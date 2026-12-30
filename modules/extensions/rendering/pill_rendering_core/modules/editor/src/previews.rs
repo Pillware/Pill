@@ -115,7 +115,7 @@ pub fn request_preview_snapshots(
 
 /// The background every preview square opens with: the editor's panel fill.
 pub fn preview_background() -> [f32; 4] {
-    style::linear(style::panel())
+    style::to_linear_color(style::panel())
 }
 
 /// The kind a request's asset is, for the log line a suite reads.

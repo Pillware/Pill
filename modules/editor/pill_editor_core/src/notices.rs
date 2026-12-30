@@ -28,9 +28,9 @@
 //! a pointer into a module's image could dangle after that module reloads.
 //!
 //! A notification asks to be printed in the Console with
-//! [`Notification::print_in_console`]; [`EditorNotices::push`] and the shell's
-//! own toasts print it through [`Notification::print_to_console`], so the
-//! Console shows it at the log level its type maps to.
+//! [`Notification::should_print_in_console`]; [`EditorNotices::push`] and the
+//! shell's own toasts print it through [`Notification::print_to_console`], so
+//! the Console shows it at the log level its type maps to.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -114,7 +114,7 @@ pub struct Notification {
     pub duration_seconds: f32,
     /// Whether it is also printed in the Console, at the log level its type
     /// maps to.
-    pub print_in_console: bool,
+    pub should_print_in_console: bool,
 }
 
 impl Notification {
@@ -126,7 +126,7 @@ impl Notification {
             title: title.into(),
             detail: String::new(),
             duration_seconds: level.default_duration_seconds(),
-            print_in_console: false,
+            should_print_in_console: false,
         }
     }
 
@@ -167,15 +167,15 @@ impl Notification {
 
     /// Sets whether the notification is also printed in the Console.
     pub fn with_print_in_console(mut self, should_print_in_console: bool) -> Self {
-        self.print_in_console = should_print_in_console;
+        self.should_print_in_console = should_print_in_console;
         self
     }
 
     /// Prints the notification as one `notification` log line with its type,
     /// title and detail as fields, which the Console shows: an error for a
     /// failure, a warning for a warning and an info line otherwise. It prints
-    /// whether or not [`Notification::print_in_console`] is set; the callers
-    /// check it.
+    /// whether or not [`Notification::should_print_in_console`] is set; the
+    /// callers check it.
     pub fn print_to_console(&self) {
         let level = self.level.name();
         let title = self.title.as_str();
@@ -259,7 +259,7 @@ impl EditorNotices {
     /// Ids count up from `0` and are never reused by the same
     /// [`EditorNotices`] value, so the shell can show each notification once.
     pub fn push(&mut self, notification: Notification) -> u64 {
-        if notification.print_in_console {
+        if notification.should_print_in_console {
             notification.print_to_console();
         }
         let notice_id = self.next_notice_id;
@@ -315,7 +315,7 @@ mod tests {
             default_notification.duration_seconds,
             WARNING_DURATION_SECONDS
         );
-        assert!(!default_notification.print_in_console);
+        assert!(!default_notification.should_print_in_console);
 
         let customized_notification = Notification::failure("reload failed")
             .with_detail("the previous generation still runs")
@@ -327,7 +327,7 @@ mod tests {
             "the previous generation still runs"
         );
         assert_eq!(customized_notification.duration_seconds, 12.0);
-        assert!(customized_notification.print_in_console);
+        assert!(customized_notification.should_print_in_console);
     }
 
     #[test]

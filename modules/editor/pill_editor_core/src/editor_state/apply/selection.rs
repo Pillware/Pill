@@ -34,9 +34,14 @@ use super::*;
 ///
 /// # Errors
 ///
-/// Returns an error message when the selection resource cannot be claimed
-/// after this function inserted it, or when `ArmEntityPick` finds no
-/// `EntityPickRequest` resource in the world.
+/// Returns an error message when:
+///
+/// - a `SetSelection` command names both entities and an asset;
+/// - `SetElementSelection` or `RestoreSelection` names elements of more than
+///   one entity;
+/// - the selection resource cannot be claimed after this function inserted
+///   it;
+/// - `ArmEntityPick` finds no `EntityPickRequest` resource in the world.
 ///
 /// # Panics
 ///
@@ -73,11 +78,12 @@ pub(super) fn apply(
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
             // A new entity set, an asset pick and a clear each replace the
-            // selection's subject, and the restore brings every slot back.
+            // picked slots; a clear leaves a resource selection alone. The
+            // restore command this arm returns puts every slot back.
             let previous_selection_command = EditorCommand::RestoreSelection {
                 entities: selection.entities().to_vec(),
-                asset: selection.asset().map(str::to_string),
-                resource: selection.resource().map(str::to_string),
+                asset: selection.asset_path().map(str::to_string),
+                resource: selection.resource_name().map(str::to_string),
                 elements: selection.elements().clone(),
             };
             let previous_elements = selection.elements().clone();
@@ -89,7 +95,7 @@ pub(super) fn apply(
                 selection.clear_picked();
             }
             notify_element_change(world, &previous_elements);
-            Ok(CommandOutcome::inverse(previous_selection_command))
+            Ok(CommandOutcome::with_inverse(previous_selection_command))
         }
 
         EditorCommand::SetElementSelection { kind, elements } => {
@@ -97,7 +103,7 @@ pub(super) fn apply(
             crate::commands::ensure_resource::<EditorSelection>(world);
             // Only the elements of an entity the world still has are kept, the
             // same rule the entity slot follows.
-            let existing: Vec<ElementRef> = elements
+            let existing_elements: Vec<ElementRef> = elements
                 .iter()
                 .copied()
                 .filter(|element| world.is_entity_valid(element.entity))
@@ -105,17 +111,16 @@ pub(super) fn apply(
             let Some(selection) = world.get_resource_mut::<EditorSelection>() else {
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
-            let previous = EditorCommand::SetElementSelection {
+            let previous_selection_command = EditorCommand::SetElementSelection {
                 kind: selection.elements().kind().to_string(),
                 elements: selection.elements().elements().to_vec(),
             };
             let previous_elements = selection.elements().clone();
-            // An empty list is how a click on empty space clears the slot: the
-            // kind goes with the elements, so nothing reads a kind nobody
-            // selected.
-            if existing.is_empty() {
+            // An empty list clears the element slot. The kind is cleared with
+            // the elements, so nothing reads a kind nobody selected.
+            if existing_elements.is_empty() {
                 selection.clear_elements();
-            } else if !selection.set_elements(kind.clone(), existing) {
+            } else if !selection.set_elements(kind.clone(), existing_elements) {
                 return Err(format!(
                     "{command:?}: a selection cannot mix elements of more than one entity"
                 ));
@@ -127,14 +132,14 @@ pub(super) fn apply(
                 selected = selection.elements().elements().len(),
                 entity = selection
                     .elements()
-                    .owner()
+                    .element_owner()
                     .map(|entity| entity.to_string())
                     .unwrap_or_else(|| "none".to_string())
                     .as_str(),
                 "elements selected"
             );
             notify_element_change(world, &previous_elements);
-            Ok(CommandOutcome::inverse(previous))
+            Ok(CommandOutcome::with_inverse(previous_selection_command))
         }
 
         EditorCommand::SelectResource { resource } => {
@@ -143,13 +148,13 @@ pub(super) fn apply(
             let Some(selection) = world.get_resource_mut::<EditorSelection>() else {
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
-            let previous_resource = selection.resource().map(str::to_string);
+            let previous_resource = selection.resource_name().map(str::to_string);
             // Choosing a resource makes it the one subject and drops the
-            // entity, asset and element selections; the `RestoreSelection`
+            // entity, asset and element selections. The `RestoreSelection`
             // inverse brings all four slots back on undo. Clearing the
             // resource (`None`) leaves the other slots alone.
             let previous_entities = selection.entities().to_vec();
-            let previous_asset = selection.asset().map(str::to_string);
+            let previous_asset = selection.asset_path().map(str::to_string);
             let previous_elements = selection.elements().clone();
             match resource {
                 Some(name) => selection.select_resource(name.clone()),
@@ -164,12 +169,14 @@ pub(super) fn apply(
                 resource = resource.as_deref().unwrap_or("none"),
                 "resource selected"
             );
-            Ok(CommandOutcome::inverse(EditorCommand::RestoreSelection {
-                entities: previous_entities,
-                asset: previous_asset,
-                resource: previous_resource,
-                elements: previous_elements,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::RestoreSelection {
+                    entities: previous_entities,
+                    asset: previous_asset,
+                    resource: previous_resource,
+                    elements: previous_elements,
+                },
+            ))
         }
 
         EditorCommand::RestoreSelection {
@@ -185,8 +192,8 @@ pub(super) fn apply(
             };
             let previous_selection_command = EditorCommand::RestoreSelection {
                 entities: selection.entities().to_vec(),
-                asset: selection.asset().map(str::to_string),
-                resource: selection.resource().map(str::to_string),
+                asset: selection.asset_path().map(str::to_string),
+                resource: selection.resource_name().map(str::to_string),
                 elements: selection.elements().clone(),
             };
             let previous_elements = selection.elements().clone();
@@ -207,7 +214,7 @@ pub(super) fn apply(
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = selection
-                    .primary()
+                    .primary_entity()
                     .map(|entity| entity.to_string())
                     .unwrap_or_else(|| "none".to_string())
                     .as_str(),
@@ -216,7 +223,7 @@ pub(super) fn apply(
                 "selection restored"
             );
             notify_element_change(world, &previous_elements);
-            Ok(CommandOutcome::inverse(previous_selection_command))
+            Ok(CommandOutcome::with_inverse(previous_selection_command))
         }
 
         EditorCommand::ArmEntityPick {
@@ -230,8 +237,8 @@ pub(super) fn apply(
                 .ok_or("the world has no entity pick request slot")?;
             entity_pick_request.target = Some(crate::editor_state::EntityPickTarget {
                 entity: *entity,
-                component: component.clone(),
-                field: field.clone(),
+                component_type_name: component.clone(),
+                field_name: field.clone(),
             });
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
@@ -249,32 +256,37 @@ pub(super) fn apply(
 
 /// Tells the active tool that the element selection moved.
 ///
-/// Every arm that can change the element slot calls this with the slot as it
-/// was, so a tool hears about an undo, a marquee and a scripted command the
-/// same way it hears about a click: one rule, whatever the source.
+/// Every arm that can change the element slot calls this with the previous
+/// selection, so a tool hears about an undo, a marquee or a scripted command
+/// the same way it hears about a click.
 fn notify_element_change(world: &pill_engine::World, previous: &ElementSelection) {
     let current = world
         .get_resource::<EditorSelection>()
         .map(|selection| selection.elements().clone())
         .unwrap_or_default();
-    let before: Vec<u64> = previous
+    let previous_element_ids: Vec<u64> = previous
         .elements()
         .iter()
         .map(|element| element.id)
         .collect();
-    let after: Vec<u64> = current
+    let current_element_ids: Vec<u64> = current
         .elements()
         .iter()
         .map(|element| element.id)
         .collect();
-    if before == after && previous.kind() == current.kind() {
+    if previous_element_ids == current_element_ids && previous.kind() == current.kind() {
         return;
     }
-    let Some(entity) = current.owner().or_else(|| previous.owner()) else {
+    let Some(entity) = current.element_owner().or_else(|| previous.element_owner()) else {
         return;
     };
     let Some(registry) = world.get_resource::<crate::tools::ToolRegistry>() else {
         return;
     };
-    registry.notify_element_selection_changed(entity, &before, &after, world);
+    registry.notify_element_selection_changed(
+        entity,
+        &previous_element_ids,
+        &current_element_ids,
+        world,
+    );
 }

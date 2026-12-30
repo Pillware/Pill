@@ -9,14 +9,10 @@
 //!   picker and the pinned element.
 //! - [`log_ui_debugger_pin`]: logs the `ui debugger pinned` line for a click
 //!   that pinned an element.
-//!
-//! # Design
-//!
 
 // Current crate
-// Unused in this build, but kept on purpose: a generated patch replays this
-// file's opening, and any shell sibling its body names resolves through this
-// glob.
+// A generated patch replays this file's opening, and any shell sibling a
+// patched body names resolves through these globs.
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
@@ -33,7 +29,7 @@ pub use ui_debugger_overlay::draw_ui_debugger_blocker;
 pub use ui_debugger_overlay::find_element_at;
 pub use ui_debugger_overlay::find_pick_at;
 pub use ui_debugger_overlay::grow_rect;
-pub use ui_debugger_overlay::paint_band;
+pub use ui_debugger_overlay::paint_overlay_rect;
 pub use ui_debugger_overlay::paint_ui_debugger_overlay;
 pub use ui_debugger_overlay::shrink_rect;
 pub use ui_debugger_overlay::sync_ui_debugger_hover_callstack;
@@ -52,20 +48,21 @@ pub use editor_ui_debugger_panel::log_ui_debugger_state;
 pub use editor_ui_debugger_panel::queue_open_location;
 pub use editor_ui_debugger_panel::DebuggerEntry;
 
-/// Logs the `ui debugger pinned` line for a click that pinned `recorded`.
+/// Logs the `ui debugger pinned` line for a click that pinned `recorded_element`.
 ///
 /// The line names the element's role and label, the shell file and line that
-/// drew it, the helper that drew it and how many containers stand around it,
-/// so a suite can wait for the pin and read it back without a dump.
-pub fn log_ui_debugger_pin(recorded: &RecordedElement) {
+/// drew it, the helper that drew it, and how many containers surround it. A
+/// test suite waits for this line and reads the pin back from it, so it needs
+/// no debugger dump.
+pub fn log_ui_debugger_pin(recorded_element: &RecordedElement) {
     pill_core::debug!(
         target: telemetry_target::EDITOR,
-        role = recorded.role.name(),
-        label = recorded.label.as_deref().unwrap_or(""),
-        file = recorded.source.file.as_str(),
-        line = recorded.source.line,
-        parents = recorded.parents.len(),
-        drawn_by = recorded.drawn_by.map_or("", |origin| origin.name),
+        role = recorded_element.role.name(),
+        label = recorded_element.label.as_deref().unwrap_or(""),
+        file = recorded_element.source.file.as_str(),
+        line = recorded_element.source.line,
+        parents = recorded_element.parents.len(),
+        drawn_by = recorded_element.drawn_by.map_or("", |origin| origin.name),
         "ui debugger pinned"
     );
 }

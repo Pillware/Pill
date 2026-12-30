@@ -4,20 +4,22 @@
 //!
 //! - [`EditorShellInput`]: what the frontend writes for the shell each frame.
 //!   That is the window's size and scale, its focus, time and frame rate, the
-//!   window's events, the cursor and paste text, and the scene badges.
+//!   window's events, the cursor and paste text, the scene badges, and what the
+//!   shell draws over a viewport (a marquee, a gizmo drag's value, the game
+//!   capture hint).
 //! - [`EditorShellFrame`]: what the shell hands back. That is the tessellated
 //!   meshes, the texture uploads, the interaction state, the cursor and
 //!   clipboard text, the viewport rectangles and the requests the pass raised.
 //!   The frontend drains it.
-//! - [`frame_from_output`]: builds the frame from egui's own output and drops
+//! - [`build_shell_frame`]: builds the frame from egui's own output and drops
 //!   paint callbacks, because only plain data crosses the boundary.
 //!
 //! # Design
 //!
 //! Everything that crosses is plain data: no handles, no device objects and no
 //! callbacks. The shell's input events travel in [`EditorShellInput`] as owned
-//! [`InputEvent`]s, so the UI reads the events of its own windows and never
-//! the game's.
+//! [`InputEvent`]s, apart from the engine's input, so the frontend decides
+//! which events the UI reads and which the game reads.
 
 // Standard library
 use std::time::Duration;
@@ -41,10 +43,11 @@ use crate::requests::ShellRequests;
 /// viewport.
 pub const BADGES_PER_VIEW_MAX: usize = 48;
 
-/// How many scene views the frontend opens at startup: the two the default
-/// dock carries. The shell reports how many view slots it needs, and the
-/// frontend opens one view for each new slot.
-pub const DEFAULT_SCENE_VIEWS: usize = 2;
+/// How many scene views the native frontend opens at startup. They start
+/// hidden, and the default dock shows only the first; the second is ready for
+/// the next scene tab. After that the shell reports how many view slots it
+/// needs, and the frontend opens one view for each new slot.
+pub const DEFAULT_SCENE_VIEW_COUNT: usize = 2;
 
 /// The most scene views one editor opens. Each view needs a child window and a
 /// renderer surface, so the frontend opens at most this many windows even when
@@ -60,7 +63,7 @@ pub const SCENE_VIEWS_MAX: usize = 8;
 #[derive(Clone, Debug)]
 pub struct EditorShellInput {
     /// Logical size (points) of the editor's main window client area.
-    pub screen_size: Vector2f,
+    pub window_size: Vector2f,
     /// Physical pixels per logical point.
     pub scale_factor: f32,
     /// Whether the editor window has keyboard focus.
@@ -86,22 +89,24 @@ pub struct EditorShellInput {
     /// is fixed for the run.
     pub project_name: std::sync::Arc<str>,
     /// Seconds since the editor started, monotonic.
-    pub time: f64,
+    pub elapsed_seconds: f64,
     /// The editor's smoothed frame rate, for the shell's overlays.
     pub frames_per_second: f32,
-    /// The events the editor's own windows reported since the last frame, in
-    /// the main window's client coordinates.
+    /// The events meant for the UI since the last frame, in the main window's
+    /// client coordinates.
     ///
-    /// The game's window is not in here. Its events go to the engine's input
-    /// instead, so a project system never sees a keystroke meant for the UI.
-    pub events: Vec<InputEvent>,
+    /// The native editor sends an event meant for the game to the engine's
+    /// input instead, so a project system never sees a keystroke meant for the
+    /// UI. The browser editor has one window, so there every event reaches both
+    /// the shell and the game.
+    pub input_events: Vec<InputEvent>,
     /// The pointer's last known position in the same coordinates, or `None`
     /// when the pointer is not over the editor's windows.
     ///
     /// egui button events carry their own position, and the input bridge needs
     /// one before the first move of a frame, because a release can arrive with
     /// no move in front of it. This value gives it that starting point.
-    pub cursor: Option<Vector2f>,
+    pub cursor_position: Option<Vector2f>,
     /// The OS clipboard's text, when this frame's events include a paste
     /// chord.
     ///
@@ -114,8 +119,9 @@ pub struct EditorShellInput {
     /// one entry per entity and view.
     ///
     /// The executable owns the views' cameras and the renderer's projection, so
-    /// only it can say where an entity appears on screen. The shell owns the
-    /// icon atlas and draws the badge on that point.
+    /// only it can say where an entity appears on screen. The renderer draws
+    /// the icon there; the shell adds the invisible rectangle over it that
+    /// answers a hover and a click.
     pub badges: Vec<ShellBadge>,
     /// The marquee a drag in a scene view is holding open, when one is.
     ///
@@ -135,19 +141,20 @@ pub struct EditorShellInput {
     /// The executable owns the capture and the keymap, so only it knows the
     /// key; the shell draws the hint over the Game view's hole.
     pub game_capture: Option<ShellGameCapture>,
-    /// Whether a scripted channel drives this run.
+    /// Whether a scripted channel drives this run. The browser editor always
+    /// sets it, because its page can drive the editor at any time.
     ///
     /// The Inspector logs a rectangle for every row so a suite can drop an
     /// asset onto one without reading pixels. A person reading the console gets
     /// nothing from those lines, so only a scripted run turns them on.
-    pub scripted: bool,
+    pub is_scripted_run: bool,
 }
 
 /// One entity's badge in one scene view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellBadge {
     /// The scene view the badge belongs to, as a view index.
-    pub view: usize,
+    pub view_index: usize,
     /// Where the entity projects to along x, in the main window's logical
     /// points.
     pub x: f32,
@@ -166,7 +173,7 @@ pub struct ShellBadge {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellMarquee {
     /// The scene view the drag belongs to, as a view index.
-    pub view: usize,
+    pub view_index: usize,
     /// The drag's rectangle, in the main window's logical points.
     pub rect: ShellRect,
 }
@@ -187,7 +194,7 @@ pub struct ShellGameCapture {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellGizmoLabel {
     /// The scene view the drag belongs to, as a view index.
-    pub view: usize,
+    pub view_index: usize,
     /// Where the label points, along x, in the main window's logical points.
     pub x: f32,
     /// Where the label points, along y, in the main window's logical points.
@@ -207,22 +214,22 @@ impl Resource for EditorShellInput {
 impl Default for EditorShellInput {
     fn default() -> Self {
         Self {
-            screen_size: Vector2f::new(1.0, 1.0),
+            window_size: Vector2f::new(1.0, 1.0),
             scale_factor: 1.0,
             focused: true,
             maximized: false,
             has_caption: false,
             project_name: std::sync::Arc::from(""),
-            time: 0.0,
+            elapsed_seconds: 0.0,
             frames_per_second: 0.0,
-            events: Vec::new(),
-            cursor: None,
+            input_events: Vec::new(),
+            cursor_position: None,
             paste_text: None,
             badges: Vec::new(),
             marquee: None,
             gizmo_label: None,
             game_capture: None,
-            scripted: false,
+            is_scripted_run: false,
         }
     }
 }
@@ -237,7 +244,7 @@ impl Default for EditorShellInput {
 #[derive(Clone, Debug, Default)]
 pub struct EguiPopoutInputs {
     /// Each popped-out tab's input, keyed by the tab's wire name.
-    pub by_panel: std::collections::BTreeMap<String, EditorShellInput>,
+    pub inputs_by_panel: std::collections::BTreeMap<String, EditorShellInput>,
 }
 
 impl Resource for EguiPopoutInputs {
@@ -286,7 +293,7 @@ pub struct EditorShellFrame {
     /// is built.
     pub meshes: Vec<ClippedPrimitive>,
     /// Texture uploads the renderer must apply before drawing.
-    pub textures: TexturesDelta,
+    pub textures_delta: TexturesDelta,
     /// The pixels-per-point the meshes were tessellated with.
     pub pixels_per_point: f32,
     /// Whether egui wants the pointer: when true, a click should go to the UI
@@ -302,8 +309,8 @@ pub struct EditorShellFrame {
     /// The scene viewports' body rectangles in logical points, one slot per
     /// view index. The frontend places that view's child window here, so each
     /// viewport follows the dock layout. A slot left `None` hides that
-    /// viewport's window, because its tab is not shown. The list has one slot
-    /// per view the dock knows, one past its highest view index.
+    /// viewport's window, because its tab is not shown. The list reaches the
+    /// highest view index the dock holds, so its length is that index plus one.
     pub scene_rects: Vec<Option<ShellRect>>,
     /// The game viewport's body rectangle in logical points. The frontend
     /// places the primary surface's child window here, so the game view
@@ -339,9 +346,9 @@ pub struct EditorShellFrame {
     /// disappears from the list has its window closed.
     pub popout_frames: Vec<PopoutFrame>,
     /// The entity whose scene badge the pointer is over, when it is over one.
-    /// The executable applies it to the icons it publishes next - the badge is
-    /// drawn by a renderer, which runs before this pass - so the style lands a
-    /// frame after the state changes.
+    /// A renderer draws the badge, and it runs before this pass. So the
+    /// executable applies the state to the icons it publishes next, and the
+    /// badge's look changes one frame after the state does.
     pub hot_badge: Option<pill_engine::Entity>,
     /// The entity whose scene badge is being pressed, when one is. The
     /// executable reads it beside [`Self::hot_badge`].
@@ -351,7 +358,7 @@ pub struct EditorShellFrame {
 /// One popped-out panel's frame: which panel it draws, and the pass's output.
 pub struct PopoutFrame {
     /// The panel's wire name, which is also its window's identity.
-    pub panel: String,
+    pub panel_name: String,
     /// The window's title, as the shell wants it shown.
     pub title: String,
     /// The pass's output, in the same shape the main window's frame takes.
@@ -375,7 +382,7 @@ impl EditorShellFrame {
     /// updates are discarded first. Popped-out windows carry frames of their
     /// own and are cleared with it.
     pub fn discard_unapplied_textures(&mut self) {
-        self.textures.clear();
+        self.textures_delta.clear();
         for popout in &mut self.popout_frames {
             popout.frame.discard_unapplied_textures();
         }
@@ -386,7 +393,7 @@ impl Default for EditorShellFrame {
     fn default() -> Self {
         Self {
             meshes: Vec::new(),
-            textures: TexturesDelta::default(),
+            textures_delta: TexturesDelta::default(),
             pixels_per_point: 1.0,
             wants_pointer: false,
             wants_keyboard: false,
@@ -417,7 +424,7 @@ impl Default for EditorShellFrame {
 /// egui describes its output as a list of primitives. A callback primitive
 /// carries arbitrary user data, which cannot cross the DLL boundary, so every
 /// primitive except a mesh is dropped here.
-pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorShellFrame {
+pub fn build_shell_frame(egui_context: &Context, egui_output: FullOutput) -> EditorShellFrame {
     let pixels_per_point = egui_output.pixels_per_point;
     // The earliest deadline any viewport named. `Duration::MAX` is egui's way
     // of saying it wants no new pass.
@@ -428,10 +435,10 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorSh
         .filter(|repaint_delay| *repaint_delay != Duration::MAX)
         .min();
     // Tessellation is the shell's heaviest CPU step and runs in this shared
-    // dylib, so its zone belongs here rather than in either caller.
+    // dylib, so its zone belongs here rather than in each caller.
     let meshes = {
         let _zone = pill_core::profile_scope!("egui tessellate");
-        context
+        egui_context
             .tessellate(egui_output.shapes, pixels_per_point)
             .into_iter()
             .filter(|clipped_primitive| {
@@ -442,8 +449,8 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorSh
             })
             .collect()
     };
-    let wants_pointer = context.egui_wants_pointer_input();
-    let wants_keyboard = context.egui_wants_keyboard_input();
+    let wants_pointer = egui_context.egui_wants_pointer_input();
+    let wants_keyboard = egui_context.egui_wants_keyboard_input();
     let platform_output = egui_output.platform_output;
     let mut clipboard_text = None;
     for command in &platform_output.commands {
@@ -453,7 +460,7 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorSh
     }
     EditorShellFrame {
         meshes,
-        textures: egui_output.textures_delta,
+        textures_delta: egui_output.textures_delta,
         pixels_per_point,
         wants_pointer,
         wants_keyboard,
@@ -503,13 +510,13 @@ mod tests {
 
     #[test]
     fn a_frame_reports_meshes_and_drops_callbacks() {
-        let context = Context::default();
-        let egui_output = context.run_ui(RawInput::default(), |ui| {
+        let egui_context = Context::default();
+        let egui_output = egui_context.run_ui(RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.label("hello");
             });
         });
-        let mut frame = frame_from_output(&context, egui_output);
+        let mut frame = build_shell_frame(&egui_context, egui_output);
         assert!(!frame.meshes.is_empty());
         assert!(frame.meshes.iter().all(|clipped_primitive| {
             matches!(
@@ -521,7 +528,7 @@ mod tests {
         assert!(frame.overlay_regions.is_empty());
         // There is no GPU in this test, and epaint's debug check fails if a
         // texture delta is dropped unapplied. Clear it the documented way.
-        frame.textures.clear();
+        frame.textures_delta.clear();
     }
 
     #[test]
@@ -541,13 +548,13 @@ mod tests {
 
     #[test]
     fn a_frame_exposes_clipboard_commands() {
-        let context = Context::default();
-        let egui_output = context.run_ui(RawInput::default(), |ui| {
+        let egui_context = Context::default();
+        let egui_output = egui_context.run_ui(RawInput::default(), |ui| {
             ui.ctx().copy_text("copied".to_owned());
         });
-        let mut frame = frame_from_output(&context, egui_output);
+        let mut frame = build_shell_frame(&egui_context, egui_output);
         assert_eq!(frame.clipboard_text.as_deref(), Some("copied"));
-        frame.textures.clear();
+        frame.textures_delta.clear();
     }
 
     /// A frame the executable never draws discards its texture updates instead
@@ -556,31 +563,31 @@ mod tests {
     fn a_discarded_frame_clears_its_texture_updates() {
         // The pixel's colour is irrelevant; it only has to be a real colour,
         // so it comes from the theme rather than being written here.
-        let image = || ColorImage {
+        let build_image = || ColorImage {
             size: [1, 1],
             source_size: egui::vec2(1.0, 1.0),
             pixels: vec![crate::style::panel()],
         };
         let mut frame = EditorShellFrame::default();
-        frame.textures.push(
+        frame.textures_delta.push(
             egui::TextureId::User(7),
-            ImageDelta::full(image(), egui::TextureOptions::NEAREST),
+            ImageDelta::full(build_image(), egui::TextureOptions::NEAREST),
         );
         let mut popout = EditorShellFrame::default();
-        popout.textures.push(
+        popout.textures_delta.push(
             egui::TextureId::User(8),
-            ImageDelta::full(image(), egui::TextureOptions::NEAREST),
+            ImageDelta::full(build_image(), egui::TextureOptions::NEAREST),
         );
         frame.popout_frames.push(PopoutFrame {
-            panel: "assets".to_string(),
+            panel_name: "assets".to_string(),
             title: "Pill Editor - Assets".to_string(),
             frame: Box::new(popout),
         });
 
         frame.discard_unapplied_textures();
 
-        assert!(frame.textures.set.is_empty());
-        assert!(frame.popout_frames[0].frame.textures.set.is_empty());
-        // Dropping the frame is what used to panic.
+        assert!(frame.textures_delta.set.is_empty());
+        assert!(frame.popout_frames[0].frame.textures_delta.set.is_empty());
+        // The frame is dropped here. epaint would panic if an update were left.
     }
 }

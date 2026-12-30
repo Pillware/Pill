@@ -410,7 +410,7 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     )
     print_ok(f"the toolbar floats at {left_group} and {right_group} inside the viewport")
 
-    # The cells act: each click queues the same `SetGizmoTool` edit the
+    # The cells act: each click queues the same `SetGizmoSettings` edit the
     # viewport menu's items queue, and the anchor line carries the state the
     # edit left - the clicks read entry mode=rotate from step 4d, so every
     # switch below is a real change.

@@ -3,12 +3,13 @@
 //! # Responsibilities
 //!
 //! - Model a placement ([`UiSlot`]): the menu bar, the top toolbar, the
-//!   viewport toolbar, one component's Inspector header, the three context
-//!   menus, and the asset menu's extension filter.
+//!   viewport toolbar, one component's Inspector header, and the component,
+//!   entity and asset context menus, the asset one filtered by file
+//!   extension.
 //! - Model the state a module publishes for a command, and optionally for one
 //!   target ([`CommandState`], [`CommandStates`]): whether the row shows, can
 //!   act, is checked, and the label, tooltip and dots it draws.
-//! - Hold the draw functions a module registered for a free-form place
+//! - Hold the draw functions modules registered for a command in one place
 //!   ([`CommandDraws`]) behind the same liveness markers the panels use.
 //! - Give a draw function its context ([`CommandDrawContext`]): the command,
 //!   its target, the state published for it, and the invocations it reports.
@@ -17,16 +18,17 @@
 //!
 //! Every place draws a command from plain data by default: the title, the
 //! icon, and the state published for the target. A module draw function is the
-//! exception, for a place whose look no data describes (the Blender logo). The
-//! draw function is a `fn` pointer into the registering image, so it is
-//! registered through a request the executable binds to that module's liveness
-//! marker and is handed out only while the marker is alive - the panel
-//! contract, because an address from an unloaded image must never be called.
+//! exception, for a look no data describes, such as a logo. It is a `fn`
+//! pointer into the registering image, and an address from an unloaded image
+//! must never be called. So a module registers it through a request, the
+//! executable ties that request to the module's liveness marker, and the
+//! function is handed out only while the marker is alive. The panels follow the
+//! same rule.
 //!
 //! Nothing here names a type from a registering crate: a placement carries an
-//! owned string, a target carries the engine's entity handle, and a state an
-//! owned label. That is what lets the values outlive the module that produced
-//! them.
+//! owned string, a target carries the engine's entity handle, and a state
+//! carries an owned label. That is what lets the values outlive the module that
+//! produced them.
 
 // Standard library
 use std::collections::HashMap;
@@ -84,17 +86,17 @@ impl UiSlot {
         Self::Toolbar
     }
 
-    /// The Inspector header of the component registered as `component`.
-    pub fn inspector_component_header(component: &str) -> Self {
+    /// The Inspector header of the component registered as `component_name`.
+    pub fn inspector_component_header(component_name: &str) -> Self {
         Self::InspectorComponentHeader {
-            component: component.to_string(),
+            component: component_name.to_string(),
         }
     }
 
-    /// The menu of the component registered as `component`.
-    pub fn component_context_menu(component: &str) -> Self {
+    /// The menu of the component registered as `component_name`.
+    pub fn component_context_menu(component_name: &str) -> Self {
         Self::ComponentContextMenu {
-            component: component.to_string(),
+            component: component_name.to_string(),
         }
     }
 
@@ -132,7 +134,7 @@ impl UiSlot {
         }
     }
 
-    /// The name the log lines and the draw registry spell this placement with.
+    /// The name the log lines and the draw code spell this placement with.
     pub fn name(&self) -> &'static str {
         match self {
             Self::MenuBar { .. } => "menu_bar",
@@ -146,15 +148,15 @@ impl UiSlot {
     }
 }
 
-/// Whether `type_name` names the component `wanted` the placement was
-/// registered for.
+/// Whether `type_name` names `wanted_type_name`, the component a placement
+/// was registered for.
 ///
-/// The whole name matches, or the short name the placement declares behind a
-/// `::`, so `ModuleTest` matches `pill_test::ModuleTest` and nothing else. A
-/// stored name written before type names dropped their module path matches
-/// too.
-pub fn matches_component(type_name: &str, wanted: &str) -> bool {
-    names_same_declared_type(wanted, type_name)
+/// The names match when they are equal, or when `type_name` ends in `::`
+/// followed by the short name the placement declares. So `my_game::Health`
+/// matches `Health`, and `MaxHealth` does not. A `type_name` that still carries
+/// its module path matches too.
+pub fn matches_component(type_name: &str, wanted_type_name: &str) -> bool {
+    names_same_declared_type(wanted_type_name, type_name)
 }
 
 // =============================================================================
@@ -178,11 +180,11 @@ pub struct CommandState {
     /// The label to draw instead of the command's title.
     pub label: Option<String>,
     /// The hover text to draw instead of the title, one line per entry.
-    pub tooltip: Option<Vec<String>>,
+    pub tooltip_lines: Option<Vec<String>>,
     /// A status dot in the button's lower-right corner, as RGBA.
-    pub indicator: Option<[u8; 4]>,
+    pub indicator_color: Option<[u8; 4]>,
     /// An attention dot in the button's upper-right corner, as RGBA.
-    pub attention: Option<[u8; 4]>,
+    pub attention_color: Option<[u8; 4]>,
 }
 
 impl Default for CommandState {
@@ -192,9 +194,9 @@ impl Default for CommandState {
             enabled: true,
             checked: None,
             label: None,
-            tooltip: None,
-            indicator: None,
-            attention: None,
+            tooltip_lines: None,
+            indicator_color: None,
+            attention_color: None,
         }
     }
 }
@@ -224,7 +226,7 @@ impl CommandState {
 
     /// Sets the hover text, one line per entry.
     pub fn with_tooltip(mut self, lines: Vec<String>) -> Self {
-        self.tooltip = Some(lines);
+        self.tooltip_lines = Some(lines);
         self
     }
 
@@ -236,13 +238,13 @@ impl CommandState {
 
     /// Adds the lower-right status dot.
     pub fn with_indicator(mut self, rgba: [u8; 4]) -> Self {
-        self.indicator = Some(rgba);
+        self.indicator_color = Some(rgba);
         self
     }
 
     /// Adds the upper-right attention dot.
     pub fn with_attention(mut self, rgba: [u8; 4]) -> Self {
-        self.attention = Some(rgba);
+        self.attention_color = Some(rgba);
         self
     }
 }
@@ -251,34 +253,43 @@ impl CommandState {
 /// and then by target.
 #[derive(Debug, Default)]
 pub struct CommandStates {
-    states: HashMap<String, HashMap<CommandTargetKey, CommandState>>,
+    states_by_command: HashMap<String, HashMap<CommandTargetKey, CommandState>>,
 }
 
 /// One target as the state table keys it, which needs a hashable value.
 type CommandTargetKey = crate::commands::CommandTarget;
 
 impl CommandStates {
-    /// Replaces every state of `id` with `states`. A module publishes the
-    /// whole table each frame, so a target that left drops out.
-    pub fn publish(&mut self, id: &str, states: HashMap<CommandTargetKey, CommandState>) {
-        self.states.insert(id.to_string(), states);
+    /// Replaces every state of `command_id` with `states_by_target`. A module
+    /// publishes the whole table each frame, so a target that is gone loses its
+    /// state.
+    pub fn publish(
+        &mut self,
+        command_id: &str,
+        states_by_target: HashMap<CommandTargetKey, CommandState>,
+    ) {
+        self.states_by_command
+            .insert(command_id.to_string(), states_by_target);
     }
 
-    /// Returns the state published for `id` on `target`, when there is one.
-    pub fn state(&self, id: &str, target: &CommandTargetKey) -> Option<&CommandState> {
-        self.states.get(id)?.get(target)
+    /// Returns the state published for `command_id` on `target`, when there is
+    /// one.
+    pub fn find_state(&self, command_id: &str, target: &CommandTargetKey) -> Option<&CommandState> {
+        self.states_by_command.get(command_id)?.get(target)
     }
 
-    /// Whether a place draws `id` on `target`: published and visible, or
+    /// Whether a place draws `command_id` on `target`: published and visible,
+    /// or nothing published at all.
+    pub fn is_visible(&self, command_id: &str, target: &CommandTargetKey) -> bool {
+        self.find_state(command_id, target)
+            .is_none_or(|state| state.visible)
+    }
+
+    /// Whether `command_id` can act on `target`: published and enabled, or
     /// nothing published at all.
-    pub fn is_visible(&self, id: &str, target: &CommandTargetKey) -> bool {
-        self.state(id, target).is_none_or(|state| state.visible)
-    }
-
-    /// Whether `id` can act on `target`: published and enabled, or nothing
-    /// published at all.
-    pub fn is_enabled(&self, id: &str, target: &CommandTargetKey) -> bool {
-        self.state(id, target).is_none_or(|state| state.enabled)
+    pub fn is_enabled(&self, command_id: &str, target: &CommandTargetKey) -> bool {
+        self.find_state(command_id, target)
+            .is_none_or(|state| state.enabled)
     }
 
     /// Inserts the resource into `world` when it holds none.
@@ -301,8 +312,8 @@ impl pill_engine::Resource for CommandStates {
 
 /// The draw function of one command in one place.
 ///
-/// It draws the command's own widget into the space the place reserved, and
-/// calls [`CommandDrawContext::invoke`] when the person clicks it.
+/// It draws the command's own widget into the place's `Ui`, and calls
+/// [`CommandDrawContext::invoke`] when the person clicks it.
 pub type CommandDrawFn = fn(&mut egui::Ui, &mut CommandDrawContext<'_>);
 
 /// What a draw function reads and reports while it draws.
@@ -311,11 +322,11 @@ pub type CommandDrawFn = fn(&mut egui::Ui, &mut CommandDrawContext<'_>);
 /// crate, so nothing here can outlive that module's image.
 pub struct CommandDrawContext<'a> {
     /// The command's id.
-    pub id: &'a str,
+    pub command_id: &'a str,
     /// What the command is asked about.
     pub target: &'a CommandTargetKey,
     /// The state the module published for this command on this target.
-    pub state: Option<&'a CommandState>,
+    pub published_state: Option<&'a CommandState>,
     /// The invocations the draw reports, applied after the pass.
     pub invocations: &'a mut Vec<CommandInvocation>,
 }
@@ -324,7 +335,7 @@ impl CommandDrawContext<'_> {
     /// Reports a click, so the command reaches its module on the next update.
     pub fn invoke(&mut self) {
         self.invocations.push(CommandInvocation {
-            id: self.id.to_string(),
+            id: self.command_id.to_string(),
             target: self.target.clone(),
         });
     }
@@ -338,7 +349,7 @@ impl CommandDrawContext<'_> {
 #[derive(Clone, Debug)]
 pub struct CommandDrawRequest {
     /// The command the draw belongs to.
-    pub id: &'static str,
+    pub command_id: &'static str,
     /// The place it draws the command in.
     pub slot: UiSlot,
     /// The crate registering it.
@@ -351,7 +362,7 @@ pub struct CommandDrawRequest {
 #[derive(Clone)]
 pub struct CommandDrawRegistration {
     /// The command's id.
-    pub id: String,
+    pub command_id: String,
     /// The place the function draws it in.
     pub slot: UiSlot,
     /// The crate that registered it.
@@ -364,7 +375,7 @@ pub struct CommandDrawRegistration {
 
 impl CommandDrawRegistration {
     /// Returns whether the module that registered this draw is still loaded.
-    pub fn alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.liveness.strong_count() > 0
     }
 }
@@ -373,10 +384,10 @@ impl std::fmt::Debug for CommandDrawRegistration {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CommandDrawRegistration")
-            .field("id", &self.id)
+            .field("id", &self.command_id)
             .field("slot", &self.slot.name())
             .field("source", &self.source)
-            .field("alive", &self.alive())
+            .field("alive", &self.is_alive())
             .finish()
     }
 }
@@ -384,7 +395,7 @@ impl std::fmt::Debug for CommandDrawRegistration {
 /// Every draw function the modules registered, live or not.
 #[derive(Debug, Default)]
 pub struct CommandDraws {
-    entries: Vec<CommandDrawRegistration>,
+    registrations: Vec<CommandDrawRegistration>,
 }
 
 impl CommandDraws {
@@ -392,46 +403,49 @@ impl CommandDraws {
     /// so a reload keeps its position.
     pub fn register(&mut self, request: &CommandDrawRequest, liveness: &Arc<ModuleLiveness>) {
         let registration = CommandDrawRegistration {
-            id: request.id.to_string(),
+            command_id: request.command_id.to_string(),
             slot: request.slot.clone(),
             source: request.source.to_string(),
             draw: request.draw,
             liveness: Arc::downgrade(liveness),
         };
-        match self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id == registration.id && entry.slot == registration.slot)
-        {
-            Some(entry) => *entry = registration,
-            None => self.entries.push(registration),
+        match self.registrations.iter_mut().find(|existing_registration| {
+            existing_registration.command_id == registration.command_id
+                && existing_registration.slot == registration.slot
+        }) {
+            Some(existing_registration) => *existing_registration = registration,
+            None => self.registrations.push(registration),
         }
     }
 
-    /// Returns the draw function for `id` in `slot`, when a live module
+    /// Returns the draw function for `command_id` in `slot`, when a live module
     /// registered one.
-    pub fn draw_for(&self, id: &str, slot: &UiSlot) -> Option<CommandDrawFn> {
-        self.entries
+    pub fn find_draw_function(&self, command_id: &str, slot: &UiSlot) -> Option<CommandDrawFn> {
+        self.registrations
             .iter()
-            .find(|entry| entry.alive() && entry.id == id && &entry.slot == slot)
-            .map(|entry| entry.draw)
+            .find(|registration| {
+                registration.is_alive()
+                    && registration.command_id == command_id
+                    && &registration.slot == slot
+            })
+            .map(|registration| registration.draw)
     }
 
     /// Returns every registration, in registration order.
-    pub fn entries(&self) -> &[CommandDrawRegistration] {
-        &self.entries
+    pub fn registrations(&self) -> &[CommandDrawRegistration] {
+        &self.registrations
     }
 
     /// Drops the registrations whose module is gone, returning how many.
-    pub fn prune(&mut self) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(CommandDrawRegistration::alive);
-        before - self.entries.len()
+    pub fn remove_unloaded_registrations(&mut self) -> usize {
+        let previous_registration_count = self.registrations.len();
+        self.registrations.retain(CommandDrawRegistration::is_alive);
+        previous_registration_count - self.registrations.len()
     }
 
     /// Returns whether no draw is registered.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.registrations.is_empty()
     }
 
     /// Inserts the resource into `world` when it holds none.
@@ -448,6 +462,10 @@ impl pill_engine::Resource for CommandDraws {
     }
 }
 
+// =============================================================================
+// Tests
+// =============================================================================
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,12 +481,15 @@ mod tests {
         assert!(!slot.matches_component("MeshRenderer"));
         // A stored name that still carries its module path matches the
         // crate-qualified declaration.
-        let qualified = UiSlot::inspector_component_header("pill_rendering::MeshRendererComponent");
-        assert!(qualified.matches_component("pill_rendering::component::MeshRendererComponent"));
+        let qualified_slot =
+            UiSlot::inspector_component_header("pill_rendering::MeshRendererComponent");
+        assert!(
+            qualified_slot.matches_component("pill_rendering::component::MeshRendererComponent")
+        );
         // An extension filter ignores case and is written with its dot.
-        let assets = UiSlot::asset_context_menu(".Scene");
-        assert!(assets.matches_extension(".scene"));
-        assert!(!assets.matches_extension(".material"));
+        let asset_slot = UiSlot::asset_context_menu(".Scene");
+        assert!(asset_slot.matches_extension(".scene"));
+        assert!(!asset_slot.matches_extension(".material"));
     }
 
     /// An unpublished state is visible and usable; a published one decides.
@@ -478,15 +499,15 @@ mod tests {
         let target = CommandTargetKey::None;
         assert!(states.is_visible("gadget.snap", &target));
         assert!(states.is_enabled("gadget.snap", &target));
-        let mut table = HashMap::new();
-        table.insert(target.clone(), CommandState::hidden());
-        states.publish("gadget.snap", table);
+        let mut states_by_target = HashMap::new();
+        states_by_target.insert(target.clone(), CommandState::hidden());
+        states.publish("gadget.snap", states_by_target);
         assert!(!states.is_visible("gadget.snap", &target));
         // Another target keeps the default, which is the point of per-target
         // state.
-        let asset = CommandTargetKey::Asset("res/a.scene".to_string());
-        assert!(states.is_visible("gadget.snap", &asset));
-        assert!(states.is_enabled("gadget.snap", &asset));
+        let asset_target = CommandTargetKey::Asset("res/a.scene".to_string());
+        assert!(states.is_visible("gadget.snap", &asset_target));
+        assert!(states.is_enabled("gadget.snap", &asset_target));
     }
 
     /// A draw function is handed out only while its module's marker is alive,
@@ -495,25 +516,29 @@ mod tests {
     fn a_draw_function_goes_dead_with_its_module() {
         fn draw(_ui: &mut egui::Ui, _context: &mut CommandDrawContext<'_>) {}
         let mut draws = CommandDraws::default();
-        let marker = Arc::new(ModuleLiveness::default());
-        let request = CommandDrawRequest {
-            id: "gadget.open",
+        let liveness_marker = Arc::new(ModuleLiveness::default());
+        let draw_request = CommandDrawRequest {
+            command_id: "gadget.open",
             slot: UiSlot::Toolbar,
             source: "pill_gadget_editor",
             draw,
         };
-        draws.register(&request, &marker);
-        assert!(draws.draw_for("gadget.open", &UiSlot::Toolbar).is_some());
+        draws.register(&draw_request, &liveness_marker);
+        assert!(draws
+            .find_draw_function("gadget.open", &UiSlot::Toolbar)
+            .is_some());
         // A different place is not what it registered for.
         assert!(draws
-            .draw_for("gadget.open", &UiSlot::ViewportToolbox)
+            .find_draw_function("gadget.open", &UiSlot::ViewportToolbox)
             .is_none());
         // The same command and place again keeps one entry.
-        draws.register(&request, &marker);
-        assert_eq!(draws.entries().len(), 1);
-        drop(marker);
-        assert!(draws.draw_for("gadget.open", &UiSlot::Toolbar).is_none());
-        assert_eq!(draws.prune(), 1);
+        draws.register(&draw_request, &liveness_marker);
+        assert_eq!(draws.registrations().len(), 1);
+        drop(liveness_marker);
+        assert!(draws
+            .find_draw_function("gadget.open", &UiSlot::Toolbar)
+            .is_none());
+        assert_eq!(draws.remove_unloaded_registrations(), 1);
         assert!(draws.is_empty());
     }
 }

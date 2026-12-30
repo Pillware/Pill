@@ -37,11 +37,11 @@ use pill_renderer_api::gizmos::{GizmoOverrideMode, GizmoRegistry};
 
 /// Refuses one scripted line, naming the line and why it cannot run.
 ///
-/// Every refusal prints the same token, whatever the cause: an unknown verb, an
-/// unknown target, a missing or malformed argument, or a handle that resolves
-/// to nothing. A suite can then tell a rejected line from a slow answer without
-/// matching every message, and `EditorSession` raises on the token at once
-/// instead of timing out.
+/// Every refusal logs the same fixed message, whatever the cause: an unknown
+/// verb, an unknown target, a missing or malformed argument, or a handle that
+/// resolves to nothing. A suite can then tell a rejected line from a slow
+/// answer without matching every message text. `EditorSession` raises on that
+/// message at once instead of timing out.
 fn reject_scripted_command(command: &str, reason: &str) {
     warn!(
         target: telemetry_target::EDITOR,
@@ -59,9 +59,9 @@ fn reject_scripted_command(command: &str, reason: &str) {
 /// nor [`reject_scripted_command`] takes the window, so an arm of
 /// [`EditorWindow::run_scripted`] can pass a handler's result here without
 /// borrowing the window a second time.
-fn reject_on_failure(line: &str, step_outcome: Result<(), String>) {
+fn reject_failed_scripted_step(scripted_line: &str, step_outcome: Result<(), String>) {
     if let Err(reason) = step_outcome {
-        reject_scripted_command(line, &reason);
+        reject_scripted_command(scripted_line, &reason);
     }
 }
 
@@ -71,19 +71,20 @@ fn reject_on_failure(line: &str, step_outcome: Result<(), String>) {
 
 impl EditorWindow {
     /// Advances a scripted drag by one frame: first the press, then the move,
-    /// then the release, which a held drag waits with. The line it logs on the release tells a suite that
-    /// the drag is over and the pointer is free again.
+    /// then the release. A held drag stops before the release. The line logged
+    /// on the release tells a suite that the drag is over and the pointer is
+    /// free again.
     ///
-    /// A drag that starts inside a scene viewport is a scene gesture as well
-    /// as a UI one: its press, move and release reach the viewport's own
-    /// handlers, which is how a suite drags a handle or a marquee. Every stage
-    /// resolves the viewport from the press point, not from the pointer, so a
-    /// pointer that leaves the viewport mid-drag keeps the same view.
+    /// If the press started inside a scene viewport, the press, move and
+    /// release also reach the viewport's own handlers. That is how a suite
+    /// drags a handle or selects with a marquee. Every stage finds the viewport
+    /// from the press point, not the current pointer, so a pointer that leaves
+    /// the viewport mid-drag keeps the same view.
     pub(super) fn advance_scripted_drag(&mut self) {
         let Some(drag) = self.scripted_drag.as_ref() else {
             return;
         };
-        let (from, to, stage) = (drag.from, drag.to, drag.stage);
+        let (from, to, stage) = (drag.press_position, drag.move_position, drag.stage);
         if drag.is_held && stage == ScriptedDragStage::Release {
             return;
         }
@@ -139,7 +140,7 @@ impl EditorWindow {
         }
     }
 
-    /// Logs the asset browser's rows: the count first, then one line per row
+    /// Logs the asset listing's rows: the count first, then one line per row
     /// with its kind and flags. A suite reads the listing from these lines.
     pub(super) fn dump_assets(&mut self) {
         info!(
@@ -148,8 +149,8 @@ impl EditorWindow {
             "[test] assets"
         );
         for row in &self.asset_entries {
-            // The suites' log patterns match the fields above in this order,
-            // so the root and the read-only flag come last.
+            // The suites' log patterns match these fields in this order, so
+            // the root and the read-only flag come last.
             info!(
                 target: telemetry_target::EDITOR,
                 path = row.key().as_str(),
@@ -174,7 +175,7 @@ impl EditorWindow {
                 None => String::new(),
             }
         };
-        let browser_rows = pill_editor_core::browser::children(&self.asset_entries, &folder);
+        let browser_rows = pill_editor_core::browser::list_children(&self.asset_entries, &folder);
         info!(
             target: telemetry_target::EDITOR,
             folder = folder.as_str(),
@@ -242,19 +243,19 @@ impl EditorWindow {
             .map(|shell_state| {
                 (
                     shell_state.console_session.selection.selected_count(),
-                    shell_state.console_session.wrap,
+                    shell_state.console_session.should_wrap_rows,
                 )
             })
             .unwrap_or((0, true));
-        let level_list = console_view.levels.list();
-        let channel_list = console_view.channels.list();
+        let level_list = console_view.levels.to_comma_separated_names();
+        let channel_list = console_view.channels.to_comma_separated_names();
         info!(
             target: telemetry_target::EDITOR,
             level = console_view.levels.summary(),
             channel = console_view.channels.summary(),
-            search = console_view.search.as_str(),
-            total = console_view.total,
-            visible = console_view.visible,
+            search = console_view.search_text.as_str(),
+            total = console_view.total_line_count,
+            visible = console_view.visible_line_count,
             engine = engine_line_count,
             game = game_line_count,
             first = first_line_text.as_str(),
@@ -282,7 +283,7 @@ impl EditorWindow {
         for entry in &entities {
             info!(
                 target: telemetry_target::EDITOR,
-                display = entry.display.as_str(),
+                display = entry.display_label.as_str(),
                 components = entry.archetype_label.as_str(),
                 "[test] entity"
             );
@@ -336,17 +337,17 @@ impl EditorWindow {
         if !self.pending_render_graph_dump {
             return;
         }
-        let Some(json) = self.host.render_graph_capture_json() else {
+        let Some(capture_json) = self.host.render_graph_capture_json() else {
             return;
         };
         self.pending_render_graph_dump = false;
         let path = pill_editor_core::layout::layout_directory().join("render_graph.json");
         let path_text = path.display().to_string();
-        match std::fs::write(&path, json.as_bytes()) {
+        match std::fs::write(&path, capture_json.as_bytes()) {
             Ok(()) => info!(
                 target: telemetry_target::EDITOR,
                 path = path_text.as_str(),
-                bytes = json.len(),
+                bytes = capture_json.len(),
                 "[test] render graph"
             ),
             Err(error) => warn!(
@@ -436,10 +437,11 @@ impl EditorWindow {
     /// Logs the icons the loaded editor modules declared, and with `probe` set,
     /// the icon the named type resolves to.
     ///
-    /// A declaration is what a surface draws, so the probe answers the same
-    /// question the Entities row, the Inspector and the Assets panel ask: the
-    /// declared icon when there is one, and the type name's guess otherwise.
-    pub(super) fn dump_icons(&mut self, probe: Option<&str>) {
+    /// A surface draws the declared icon, so the probe answers the same
+    /// question the Entities row, the Inspector and the Assets panel ask: use
+    /// the declared icon when there is one, and otherwise guess from the type
+    /// name.
+    pub(super) fn dump_icons(&mut self, probe_type_name: Option<&str>) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let declared_icons = pill_editor_core::editor_icons::icon_registry(world)
             .cloned()
@@ -454,18 +456,18 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 r#type = declaration.type_name.as_str(),
                 icon = declaration.icon.name(),
-                badge = declaration.badge,
+                badge = declaration.is_badge,
                 "[test] icon declared"
             );
         }
-        if let Some(type_name) = probe {
+        if let Some(type_name) = probe_type_name {
             let resolved_icon =
-                pill_editor_core::editor_icons::resolved_component_icon(&declared_icons, type_name);
+                pill_editor_core::editor_icons::resolve_component_icon(&declared_icons, type_name);
             info!(
                 target: telemetry_target::EDITOR,
                 r#type = type_name,
                 icon = resolved_icon.name(),
-                declared = declared_icons.icon_of(type_name).is_some(),
+                declared = declared_icons.find_icon(type_name).is_some(),
                 "[test] icon resolved"
             );
         }
@@ -590,20 +592,20 @@ impl EditorWindow {
     }
 
     /// Logs the play session's state: the run mode, the pause flag, whether
-    /// the game holds the input, and the world's restore epoch, which moves on
-    /// every Stop.
+    /// the game holds the input, and the world's restore epoch, which
+    /// increases on every Stop.
     pub(super) fn dump_play(&mut self) {
-        let capture = self.game_capture;
-        let cursor = super::game_capture::cursor_mode_name(self.applied_game_cursor.mode);
+        let capture = self.game_input_captured;
+        let cursor = super::game_capture::cursor_mode_log_name(self.applied_game_cursor.mode);
         let cursor_visible = self.applied_game_cursor.visible;
         let engine = self.host.host_mut().engine_mut();
         let mode = match engine.run_mode() {
             pill_engine_core::RunMode::Editing => "editing",
             pill_engine_core::RunMode::Playing => "playing",
         };
-        // The history's depths are part of the session's contract: the
-        // document's undo stack is set aside at Play and restored at Stop, so a
-        // suite compares these values across a session.
+        // The document's undo stack is set aside at Play and restored at Stop,
+        // so a suite compares these values across a session to check that the
+        // session leaves the history as it found it.
         let (undo, redo) = engine
             .world()
             .get_resource::<CommandHistory>()
@@ -637,25 +639,25 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             count = registry.len(),
             live = registry
-                .entries()
+                .registrations()
                 .iter()
-                .filter(|entry| entry.alive())
+                .filter(|registration| registration.is_alive())
                 .count(),
             "[test] panels"
         );
-        for (slot, entry) in registry.entries().iter().enumerate() {
+        for (slot, registration) in registry.registrations().iter().enumerate() {
             let timing = panel_budget.get(slot as u16);
             info!(
                 target: telemetry_target::EDITOR,
                 slot,
-                id = entry.id.as_str(),
-                source = entry.source.as_str(),
-                alive = entry.alive(),
-                epoch = entry.epoch,
-                micros = timing.map(|timing| timing.micros).unwrap_or(0.0),
-                passes = timing.map(|timing| timing.passes).unwrap_or(0),
+                id = registration.id.as_str(),
+                source = registration.source.as_str(),
+                alive = registration.is_alive(),
+                epoch = registration.epoch,
+                micros = timing.map(|timing| timing.mean_microseconds).unwrap_or(0.0),
+                passes = timing.map(|timing| timing.pass_count).unwrap_or(0),
                 slow = panel_budget.is_slow(slot as u16),
-                title = registry.panel_title(slot as u16).as_str(),
+                title = registry.format_panel_title(slot as u16).as_str(),
                 "[test] panel"
             );
         }
@@ -668,30 +670,30 @@ impl EditorWindow {
     pub(super) fn dump_preferences(&mut self) {
         let preferences_view = PreferencesView::from_document(
             &self.preferences_document,
-            self.gizmo_project.as_deref(),
+            self.gizmo_project_name.as_deref(),
         );
         info!(
             target: telemetry_target::EDITOR,
-            keymap_preset = preferences_view.text("keymap_preset"),
-            gizmo_scale = preferences_view.text(preferences::GIZMO_SCALE_KEY),
-            gizmo_icon_size = preferences_view.text(preferences::GIZMO_ICON_SIZE_KEY),
-            fly_speed = preferences_view.text(preferences::FLY_SPEED_KEY),
-            code_editor_command = preferences_view.text("code_editor_command"),
-            snapping_translation = preferences_view.text("snapping_steps.translation"),
-            snapping_rotation_degrees = preferences_view.text("snapping_steps.rotation_degrees"),
-            snapping_scale = preferences_view.text("snapping_steps.scale"),
-            history_step_cap = preferences_view.text("history_step_cap"),
-            history_memory_budget_mb = preferences_view.text("history_memory_budget_mb"),
+            keymap_preset = preferences_view.find_row_text("keymap_preset"),
+            gizmo_scale = preferences_view.find_row_text(preferences::GIZMO_SCALE_KEY),
+            gizmo_icon_size = preferences_view.find_row_text(preferences::GIZMO_ICON_SIZE_KEY),
+            fly_speed = preferences_view.find_row_text(preferences::FLY_SPEED_KEY),
+            code_editor_command = preferences_view.find_row_text("code_editor_command"),
+            snapping_translation = preferences_view.find_row_text("snapping_steps.translation"),
+            snapping_rotation_degrees = preferences_view.find_row_text("snapping_steps.rotation_degrees"),
+            snapping_scale = preferences_view.find_row_text("snapping_steps.scale"),
+            history_step_cap = preferences_view.find_row_text("history_step_cap"),
+            history_memory_budget_mb = preferences_view.find_row_text("history_memory_budget_mb"),
             "[test] preferences"
         );
         info!(
             target: telemetry_target::EDITOR,
-            project = preferences_view.project.as_deref().unwrap_or("-"),
+            project = preferences_view.project_name.as_deref().unwrap_or("-"),
             remembered = preferences_view.project_remembered,
-            mode = ?preferences_view.project_gizmo.mode,
-            space = ?preferences_view.project_gizmo.space,
-            snap_grid = ?preferences_view.project_gizmo.snap_grid,
-            snap_angle = ?preferences_view.project_gizmo.snap_angle,
+            mode = ?preferences_view.project_gizmo_preferences.mode,
+            space = ?preferences_view.project_gizmo_preferences.space,
+            snap_grid = ?preferences_view.project_gizmo_preferences.snap_grid,
+            snap_angle = ?preferences_view.project_gizmo_preferences.snap_angle,
             "[test] preferences project"
         );
     }
@@ -699,10 +701,10 @@ impl EditorWindow {
     /// Logs the Problems count and the first forty rows, for the suites.
     ///
     /// Each row carries its index in the panel, so a suite can open the row it
-    /// matched instead of assuming which row came first. The window is wide
-    /// enough that a build's own warnings - the shared workspace's dead code
-    /// and unused imports, reported before a project's error - cannot push
-    /// that error past the end of the dump.
+    /// matched instead of assuming which row came first. Forty rows is enough
+    /// that a build's own warnings cannot push a project's error past the end:
+    /// the shared workspace reports its dead code and unused imports before
+    /// that error.
     pub(super) fn dump_problems(&mut self) {
         info!(
             target: telemetry_target::EDITOR,
@@ -714,7 +716,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 module = row.reporter_name.as_str(),
                 severity = row.problem.severity.name(),
-                file = row.problem.file.as_deref().unwrap_or(""),
+                file = row.problem.file_path.as_deref().unwrap_or(""),
                 line = row.problem.line.unwrap_or(0),
                 index = index,
                 text = row.problem.message.as_str(),
@@ -747,9 +749,9 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     resource = resource_view.name.as_str(),
-                    field = field.field.as_str(),
+                    field = field.field_name.as_str(),
                     label = field.label.as_str(),
-                    value = inspector::value_text(&field.value).as_str(),
+                    value = inspector::format_field_value_text(&field.field_value).as_str(),
                     "[test] resource field"
                 );
             }
@@ -804,7 +806,7 @@ impl EditorWindow {
             .map(|selection| {
                 (
                     selection.entities().to_vec(),
-                    selection.asset().map(str::to_string),
+                    selection.asset_path().map(str::to_string),
                     selection.elements().kind().to_string(),
                     selection.elements().elements().to_vec(),
                 )
@@ -815,7 +817,7 @@ impl EditorWindow {
             world.get_resource::<tools::ToolRegistry>().cloned(),
             elements.first(),
         ) {
-            (Some(registry), Some(first)) => registry.active_elements(first.entity, world),
+            (Some(registry), Some(first)) => registry.collect_active_elements(first.entity, world),
             _ => Vec::new(),
         };
         info!(
@@ -876,21 +878,21 @@ impl EditorWindow {
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             return;
         };
-        let stats = &shell_state.stats;
+        let stats = &shell_state.statistics_session;
         info!(
             target: telemetry_target::EDITOR,
             fps = stats.frames_per_second,
-            shell_us = stats.shell_micros,
-            passes = stats.shell_passes,
-            panels = stats.panels.len(),
+            shell_us = stats.shell_mean_microseconds,
+            passes = stats.shell_pass_count,
+            panels = stats.panel_timings.len(),
             "[test] stats"
         );
-        for entry in &stats.panels {
+        for entry in &stats.panel_timings {
             info!(
                 target: telemetry_target::EDITOR,
-                name = entry.panel.name(),
-                us = entry.micros,
-                passes = entry.passes,
+                name = entry.panel.wire_name(),
+                us = entry.mean_microseconds,
+                passes = entry.pass_count,
                 "[test] stats panel"
             );
         }
@@ -972,13 +974,13 @@ impl EditorWindow {
                     let panel_names = leaf
                         .tabs
                         .iter()
-                        .map(|tab| tab.name())
+                        .map(|tab| tab.wire_name())
                         .collect::<Vec<_>>()
                         .join(",");
                     let active_panel_name = leaf
                         .tabs
                         .get(leaf.active.0)
-                        .map_or_else(String::new, |tab| tab.name().to_string());
+                        .map_or_else(String::new, |tab| tab.wire_name().to_string());
                     Some((path.surface.0, path.node.0, active_panel_name, panel_names))
                 }
                 _ => None,
@@ -1000,7 +1002,7 @@ impl EditorWindow {
             .dock
             .popouts()
             .iter()
-            .map(|tab| tab.name())
+            .map(|tab| tab.wire_name())
             .collect();
         for tab in popouts {
             info!(
@@ -1011,12 +1013,12 @@ impl EditorWindow {
         }
     }
 
-    /// Logs the theme the editor paints with: the layers it was merged from,
-    /// the generation that produced it, and the accent, panel and corner
-    /// values it resolved (`dump theme`), then a `[test] editor tokens` line
-    /// with a few of the editor section's tokens. The line's
+    /// Logs the theme the editor paints with (`dump theme`): the layers it was
+    /// merged from, the generation that produced it, and the accent, panel and
+    /// corner values it resolved. It then logs a `[test] editor tokens` line
+    /// with a few of the editor section's tokens. That line's
     /// `installed_panel_title_icon_gap` is read from the record the shell
-    /// installed, the one its tab titles are laid out from every frame.
+    /// installed, which lays out its tab titles every frame.
     ///
     /// These are the values the executable hands the shell, so a suite can
     /// check a layer change without reading the tab's pixels.
@@ -1025,15 +1027,15 @@ impl EditorWindow {
             .theme_layers
             .iter()
             .find(|layer_info| layer_info.layer == ThemeLayer::User)
-            .map_or("none", ThemeLayerInfo::path_text);
+            .map_or("none", ThemeLayerSource::path_text);
         let project_layer_path = self
             .theme_layers
             .iter()
             .find(|layer_info| layer_info.layer == ThemeLayer::Project)
-            .map_or("none", ThemeLayerInfo::path_text);
+            .map_or("none", ThemeLayerSource::path_text);
         info!(
             target: telemetry_target::EDITOR,
-            layers = %layers_text(&self.theme_layers),
+            layers = %format_layer_names(&self.theme_layers),
             user = %user_layer_path,
             project = %project_layer_path,
             generation = self.theme_generation,
@@ -1078,7 +1080,7 @@ impl EditorWindow {
             .map_or(0, |state| state.frame_index);
         info!(
             target: telemetry_target::EDITOR,
-            active = self.active_view,
+            active = self.active_view_index,
             interaction = self.interaction_name(),
             hovered = hovered_handle_text.as_str(),
             keymap = %self.keymap,
@@ -1098,11 +1100,11 @@ impl EditorWindow {
             .copied()
             .unwrap_or_default();
         let pointer_text = published_viewport
-            .pointer_in_view
+            .pointer_position_in_view
             .map(|(x, y)| format!("{x:.1},{y:.1}"))
             .unwrap_or_else(|| "-".to_string());
         let rect_text = published_viewport
-            .view_rect
+            .active_view_rect
             .map(|rect| {
                 format!(
                     "{:.1},{:.1},{:.1},{:.1}",
@@ -1112,7 +1114,7 @@ impl EditorWindow {
             .unwrap_or_else(|| "-".to_string());
         info!(
             target: telemetry_target::EDITOR,
-            active = published_viewport.active_view.map_or(-1, |view| view as i64),
+            active = published_viewport.active_view_index.map_or(-1, |view| view as i64),
             pointer = pointer_text.as_str(),
             rect = rect_text.as_str(),
             views = published_viewport.view_count,
@@ -1164,8 +1166,8 @@ impl EditorWindow {
     /// The click enters through the same input path as a real one, so the
     /// shell's egui pass sees it first: an overlay widget under the point takes
     /// it, and a point with no widget reaches the scene. The press and the
-    /// release arrive in one input frame, which the engine reports as both
-    /// edges of that frame, and the egui bridge passes them on in that order.
+    /// release arrive in one input frame. The engine reports both edges of
+    /// that frame, and the egui bridge passes them on in order.
     pub(super) fn inject_click(&mut self, x: f32, y: f32) {
         // Step 1: Queue the press and the release, as one input frame.
         let position = pill_core::math::Vector2f::new(x, y);
@@ -1184,13 +1186,13 @@ impl EditorWindow {
             y,
             "click injected"
         );
-        // Step 2: A click inside a visible scene viewport whose point the
-        // shell's own UI does not own activates that view and sends the same
-        // press a window event sends, so the viewport reports what is under
-        // the point. What it picks moves the shared selection, and the outline
-        // follows it. A point over an overlay region - a chip, the viewport
-        // toolbar or an open menu - or in the margin the composition overlay
-        // grows the view's window by belongs to the UI, not the scene.
+        // Step 2: A click inside a visible scene viewport that the shell's own
+        // UI does not own activates that view and sends the same press a
+        // window event sends, so the viewport reports what is under the point.
+        // The pick moves the shared selection, and the outline follows it. An
+        // overlay region - a chip, the viewport toolbar or an open menu - and
+        // the margin the composition overlay adds to the view's window both
+        // belong to the UI, not the scene.
         if let Some(view) = self.find_scene_view_at((x, y)) {
             let (origin_x, origin_y) = self.view_origin(view);
             info!(
@@ -1220,10 +1222,10 @@ impl EditorWindow {
         // Step 1: Queue the modifiers, the press, the typed text and the
         // release, in the order a window reports them.
         let held_modifiers = EngineModifiers {
-            shift: chord.shift,
-            control: chord.control,
-            alt: chord.alt,
-            super_key: chord.super_key,
+            shift: chord.has_shift_key,
+            control: chord.has_control_key,
+            alt: chord.has_alt_key,
+            super_key: chord.has_super_key,
         };
         self.queue_input(InputEvent::ModifiersChanged {
             modifiers: held_modifiers,
@@ -1262,10 +1264,10 @@ impl EditorWindow {
         self.run_bound_command(
             chord.key,
             EngineModifiers {
-                shift: chord.shift,
-                control: chord.control,
-                alt: chord.alt,
-                super_key: chord.super_key,
+                shift: chord.has_shift_key,
+                control: chord.has_control_key,
+                alt: chord.has_alt_key,
+                super_key: chord.has_super_key,
             },
         );
     }
@@ -1300,7 +1302,7 @@ impl EditorWindow {
         if self.camera_drag.is_some() {
             return "navigating";
         }
-        match self.gizmo_drag.as_ref().map(|drag| drag.kind) {
+        match self.gizmo_drag.as_ref().map(|drag| drag.handle_kind) {
             Some(HandleKind::Plane { .. }) => "dragging-plane",
             Some(HandleKind::Axis { .. }) => "dragging-axis",
             None if self.hovered_handle.is_some() => "hovering",
@@ -1369,7 +1371,7 @@ impl EditorWindow {
     /// The matching here holds no grammar: each arm names the action it
     /// queues, so the verbs and their arguments are parsed in one place, the
     /// core parser.
-    pub(super) fn run_scripted(&mut self, line: &str, command: ScriptedCommand) {
+    pub(super) fn run_scripted(&mut self, scripted_line: &str, command: ScriptedCommand) {
         match command {
             ScriptedCommand::Quit => {
                 info!(target: telemetry_target::EDITOR, "quit requested");
@@ -1379,8 +1381,12 @@ impl EditorWindow {
             ScriptedCommand::ActivatePanel(tab) => self.activate_panel(tab),
             ScriptedCommand::Palette(request) => self.scripted_palette(request),
             ScriptedCommand::ConsoleFilter(level) => self.scripted_console_filter(&level),
-            ScriptedCommand::ConsoleLevels(list) => self.scripted_console_levels(&list),
-            ScriptedCommand::ConsoleChannels(list) => self.scripted_console_channels(&list),
+            ScriptedCommand::ConsoleLevels(level_names_text) => {
+                self.scripted_console_levels(&level_names_text)
+            }
+            ScriptedCommand::ConsoleChannels(channel_names_text) => {
+                self.scripted_console_channels(&channel_names_text)
+            }
             ScriptedCommand::ConsoleClear => self.scripted_console_clear(),
             ScriptedCommand::ConsoleSearch(text) => self.scripted_console_search(text),
             ScriptedCommand::ProblemOpen(index) => self.scripted_problem_open(index),
@@ -1392,39 +1398,52 @@ impl EditorWindow {
                 component,
                 field,
                 value,
-            } => reject_on_failure(line, self.scripted_panel_field(&component, &field, &value)),
-            ScriptedCommand::Command { id, target } => {
-                reject_on_failure(line, self.scripted_command_invocation(&id, &target))
-            }
+            } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_panel_field(&component, &field, &value),
+            ),
+            ScriptedCommand::Command { id, target } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_command_invocation(&id, &target),
+            ),
             ScriptedCommand::Click { x, y } => self.inject_click(x, y),
             ScriptedCommand::RightClick { x, y } => self.inject_rclick(x, y),
-            ScriptedCommand::Drag { from, to } => {
-                reject_on_failure(line, self.start_scripted_drag(from, to, false))
-            }
+            ScriptedCommand::Drag { from, to } => reject_failed_scripted_step(
+                scripted_line,
+                self.start_scripted_drag(from, to, false),
+            ),
             ScriptedCommand::DragHold { from, to } => {
-                reject_on_failure(line, self.start_scripted_drag(from, to, true))
+                reject_failed_scripted_step(scripted_line, self.start_scripted_drag(from, to, true))
             }
             ScriptedCommand::DragRelease => match self.scripted_drag.as_mut() {
                 Some(drag) => drag.is_held = false,
-                None => reject_scripted_command(line, "no scripted drag is held"),
+                None => reject_scripted_command(scripted_line, "no scripted drag is held"),
             },
             ScriptedCommand::GizmoDrag { target, delta } => {
                 match self.scripted_gizmo_handle(&target) {
                     Some(handle) => self.start_synthetic_gizmo_drag(handle, Some(delta)),
-                    None => reject_scripted_command(line, "gizmo drag needs a known axis or plane"),
+                    None => reject_scripted_command(
+                        scripted_line,
+                        "gizmo drag needs a known axis or plane",
+                    ),
                 }
             }
             ScriptedCommand::DragElement { id, delta } => {
-                reject_on_failure(line, self.scripted_drag_element(id, delta))
+                reject_failed_scripted_step(scripted_line, self.scripted_drag_element(id, delta))
             }
             ScriptedCommand::ElementMenu { item } => {
-                reject_on_failure(line, self.scripted_element_menu(&item))
+                reject_failed_scripted_step(scripted_line, self.scripted_element_menu(&item))
             }
             ScriptedCommand::GizmoPress { target } => match self.scripted_gizmo_handle(&target) {
                 Some(handle) => self.start_synthetic_gizmo_drag(handle, None),
-                None => reject_scripted_command(line, "gizmo press needs a known axis or plane"),
+                None => reject_scripted_command(
+                    scripted_line,
+                    "gizmo press needs a known axis or plane",
+                ),
             },
-            ScriptedCommand::GizmoRelease => reject_on_failure(line, self.scripted_gizmo_release()),
+            ScriptedCommand::GizmoRelease => {
+                reject_failed_scripted_step(scripted_line, self.scripted_gizmo_release())
+            }
             ScriptedCommand::GizmoTool(mode) => self.set_gizmo_tool(mode),
             ScriptedCommand::GBuffer(view) => self.set_gbuffer_debug_view(view),
             ScriptedCommand::Key(chord) => self.inject_key(&chord),
@@ -1468,41 +1487,47 @@ impl EditorWindow {
             ScriptedCommand::Camera { navigation, delta } => {
                 self.scripted_camera(navigation, delta.0, delta.1)
             }
-            ScriptedCommand::CameraZoom(lines) => self.zoom_camera(self.active_view, lines),
+            ScriptedCommand::CameraZoom(lines) => self.zoom_camera(self.active_view_index, lines),
             ScriptedCommand::CameraFlight { action } => {
-                reject_on_failure(line, self.scripted_camera_flight(action))
+                reject_failed_scripted_step(scripted_line, self.scripted_camera_flight(action))
             }
             ScriptedCommand::Hover { view, x, y } => {
-                reject_on_failure(line, self.scripted_hover(view, x, y))
+                reject_failed_scripted_step(scripted_line, self.scripted_hover(view, x, y))
             }
             ScriptedCommand::HoverUi { x, y } => self.scripted_hover_ui(x, y),
             ScriptedCommand::Drop(path) => self.drop_files(vec![std::path::PathBuf::from(path)]),
             ScriptedCommand::HoverFile(path) => self.preview_drop(std::path::Path::new(&path)),
             ScriptedCommand::DragOut(path) => self.start_drag_out(&path, false),
             ScriptedCommand::SelectAsset(path) => self.scripted_select_asset(&path),
-            ScriptedCommand::SelectEntity(entity_text) => {
-                reject_on_failure(line, self.scripted_select_entity(&entity_text))
-            }
-            ScriptedCommand::SelectAdd(entity_text) => reject_on_failure(
-                line,
+            ScriptedCommand::SelectEntity(entity_text) => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_select_entity(&entity_text),
+            ),
+            ScriptedCommand::SelectAdd(entity_text) => reject_failed_scripted_step(
+                scripted_line,
                 self.scripted_select_extend(&entity_text, SelectionClick::Add),
             ),
-            ScriptedCommand::SelectRange(entity_text) => reject_on_failure(
-                line,
+            ScriptedCommand::SelectRange(entity_text) => reject_failed_scripted_step(
+                scripted_line,
                 self.scripted_select_extend(&entity_text, SelectionClick::Range),
             ),
             ScriptedCommand::SelectResource(name) => self.scripted_select_resource(&name),
             ScriptedCommand::UiDebugger(request) => self.scripted_ui_debugger(request),
-            ScriptedCommand::Tool(name) => reject_on_failure(line, self.scripted_tool(name)),
+            ScriptedCommand::Tool(name) => {
+                reject_failed_scripted_step(scripted_line, self.scripted_tool(name))
+            }
             ScriptedCommand::Extensions { enabled } => self.scripted_extensions(enabled),
             ScriptedCommand::SelectElement { ids, add } => {
-                reject_on_failure(line, self.scripted_select_elements(ids, add))
+                reject_failed_scripted_step(scripted_line, self.scripted_select_elements(ids, add))
             }
             ScriptedCommand::EditResource {
                 resource,
                 field,
                 value,
-            } => reject_on_failure(line, self.scripted_edit_resource(&resource, &field, &value)),
+            } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_edit_resource(&resource, &field, &value),
+            ),
             ScriptedCommand::Toolbar(action) => self.scripted_toolbar(action),
             ScriptedCommand::SceneNew => self.scripted_scene(EditorCommand::SceneNew),
             ScriptedCommand::SceneOpen(path) => {
@@ -1519,14 +1544,17 @@ impl EditorWindow {
                 entity,
                 component,
                 field,
-            } => reject_on_failure(line, self.scripted_pick_entity(&entity, &component, &field)),
+            } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_pick_entity(&entity, &component, &field),
+            ),
             ScriptedCommand::EditSet {
                 entity,
                 component,
                 field,
                 value,
-            } => reject_on_failure(
-                line,
+            } => reject_failed_scripted_step(
+                scripted_line,
                 self.scripted_edit_set(&entity, &component, &field, &value),
             ),
             ScriptedCommand::EditArray {
@@ -1535,21 +1563,22 @@ impl EditorWindow {
                 field,
                 index,
                 value,
-            } => reject_on_failure(
-                line,
+            } => reject_failed_scripted_step(
+                scripted_line,
                 self.scripted_edit_array(&entity, &component, &field, index, &value),
             ),
             ScriptedCommand::EditSelection {
                 component,
                 field,
                 value,
-            } => reject_on_failure(
-                line,
+            } => reject_failed_scripted_step(
+                scripted_line,
                 self.scripted_edit_selection(&component, &field, &value),
             ),
-            ScriptedCommand::EditAssetSettings { path, key, value } => {
-                reject_on_failure(line, self.scripted_asset_settings(&path, &key, &value))
-            }
+            ScriptedCommand::EditAssetSettings { path, key, value } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_asset_settings(&path, &key, &value),
+            ),
             ScriptedCommand::EditSystem { index, enabled } => {
                 self.scripted_edit_system(index, enabled)
             }
@@ -1559,18 +1588,24 @@ impl EditorWindow {
             ScriptedCommand::PreviewPreference { key, value } => {
                 self.scripted_preview_preference(&key, &value)
             }
-            ScriptedCommand::EditProjectSetting { path, value, local } => reject_on_failure(
-                line,
-                self.scripted_edit_project_setting(&path, &value, local),
-            ),
-            ScriptedCommand::ResetProjectSetting { path } => {
-                reject_on_failure(line, self.scripted_reset_project_setting(&path))
+            ScriptedCommand::EditProjectSetting { path, value, local } => {
+                reject_failed_scripted_step(
+                    scripted_line,
+                    self.scripted_edit_project_setting(&path, &value, local),
+                )
             }
+            ScriptedCommand::ResetProjectSetting { path } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_reset_project_setting(&path),
+            ),
             ScriptedCommand::EditComponent {
                 entity,
                 component,
                 add,
-            } => reject_on_failure(line, self.scripted_component_edit(&entity, &component, add)),
+            } => reject_failed_scripted_step(
+                scripted_line,
+                self.scripted_component_edit(&entity, &component, add),
+            ),
             ScriptedCommand::Undo => self.scripted_undo(),
             ScriptedCommand::Redo => self.scripted_redo(),
             ScriptedCommand::Copy => self.scripted_clipboard(ClipboardAction::Copy),
@@ -1581,22 +1616,22 @@ impl EditorWindow {
             ScriptedCommand::Stop => self.scripted_stop(),
             ScriptedCommand::PlayToggle => self.scripted_play_toggle(),
             ScriptedCommand::GameInputCapture => {
-                reject_on_failure(line, self.scripted_game_input_capture())
+                reject_failed_scripted_step(scripted_line, self.scripted_game_input_capture())
             }
             ScriptedCommand::GameInputRelease => self.scripted_game_input_release(),
             ScriptedCommand::NewSceneView => {
-                reject_on_failure(line, self.scripted_new_scene_view())
+                reject_failed_scripted_step(scripted_line, self.scripted_new_scene_view())
             }
             ScriptedCommand::Popout { panel, redock } => {
-                reject_on_failure(line, self.scripted_popout(panel, redock))
+                reject_failed_scripted_step(scripted_line, self.scripted_popout(panel, redock))
             }
             ScriptedCommand::Step => self.scripted_step(),
             ScriptedCommand::EntityCreate => self.scripted_entity_create(),
             ScriptedCommand::EntityDelete => self.scripted_entity_delete(),
             ScriptedCommand::SnapToggle => {
                 let gizmo_settings = self.gizmo_settings();
-                let next_snap = !gizmo_settings.is_snapping(gizmo_settings.mode);
-                self.scripted_gizmo_tool(None, None, Some(next_snap), Some(next_snap))
+                let next_snapping = !gizmo_settings.is_snapping(gizmo_settings.mode);
+                self.scripted_gizmo_tool(None, None, Some(next_snapping), Some(next_snapping))
             }
             ScriptedCommand::SpaceToggle => self.scripted_space_cycle(),
         }
@@ -1642,9 +1677,9 @@ impl EditorWindow {
     }
 
     /// Runs one scripted asset-settings edit (`edit asset-settings <path>
-    /// <key> <value>`): it queues the same recorded `SetAssetSettings` batch
-    /// the Inspector's settings rows queue. The text is parsed against the kind
-    /// of the value the key path holds today.
+    /// <key> <value>`). It queues the same recorded `SetAssetSettings` batch
+    /// the Inspector's settings rows queue. The text is parsed against the
+    /// kind of the value the key path holds today.
     ///
     /// # Errors
     ///
@@ -1653,25 +1688,27 @@ impl EditorWindow {
     /// kind, or when the key path cannot be reached in the document.
     pub(super) fn scripted_asset_settings(
         &mut self,
-        path: &str,
+        asset_path: &str,
         key: &str,
         value_text: &str,
     ) -> Result<(), String> {
         let key_path = inspector::parse_settings_key_path(key)?;
-        let Some(document) = self.read_asset_settings(path) else {
-            return Err(format!("no asset at '{path}' has a settings document"));
+        let Some(document) = self.read_asset_settings(asset_path) else {
+            return Err(format!(
+                "no asset at '{asset_path}' has a settings document"
+            ));
         };
         // A leaf the document does not hold yet is read as text. That happens
         // for a slot with no reference yet, whose picker value is a guid
         // string.
-        let leaf_kind = inspector::settings_field(&document, &key_path)
+        let leaf_kind = inspector::find_settings_leaf(&document, &key_path)
             .cloned()
             .unwrap_or_else(|| serde_json::Value::String(String::new()));
         let parsed_value = inspector::parse_settings_value(value_text, &leaf_kind)?;
         let mut patched_document = document;
         // The same inserting rule the Inspector's settings rows use.
-        inspector::patch_settings_inserting(&mut patched_document, &key_path, parsed_value)?;
-        self.queue_settings_value(path, key, patched_document);
+        inspector::patch_or_insert_settings_leaf(&mut patched_document, &key_path, parsed_value)?;
+        self.queue_settings_value(asset_path, key, patched_document);
         Ok(())
     }
 
@@ -1688,7 +1725,7 @@ impl EditorWindow {
             );
             return;
         };
-        if !shell_state.browser.open(folder) {
+        if !shell_state.browser.open_folder(folder) {
             info!(
                 target: telemetry_target::EDITOR,
                 folder,
@@ -1728,7 +1765,7 @@ impl EditorWindow {
                 Ok(())
             }
             CameraFlightAction::Wheel { lines: wheel_lines } => {
-                let wheel_view = self.active_view;
+                let wheel_view = self.active_view_index;
                 if !self.change_flight_speed(wheel_view, wheel_lines) {
                     return Err(
                         "camera fly wheel needs an RMB flight in the active view".to_string()
@@ -1755,7 +1792,7 @@ impl EditorWindow {
         delta_x: f32,
         delta_y: f32,
     ) {
-        let view = self.active_view;
+        let view = self.active_view_index;
         self.apply_camera_gesture(view, navigation, delta_x, delta_y);
         info!(
             target: telemetry_target::EDITOR,
@@ -1786,7 +1823,7 @@ impl EditorWindow {
         // resources cannot be held mutably at once.
         if action == ClipboardAction::Cut {
             if let (Some((commands, label)), Some(pending)) = (
-                clipboard::cut_commands(&selection),
+                clipboard::build_cut_commands(&selection),
                 world.get_resource_mut::<PendingEditorCommands>(),
             ) {
                 pending.push_recorded(commands, label, None);
@@ -1826,9 +1863,9 @@ impl EditorWindow {
             return Err(format!("no component named '{component_text}'"));
         };
         let (edit, label) = if add {
-            inspector::component_add(entity, &component)
+            inspector::build_component_add(entity, &component)
         } else {
-            inspector::component_remove(entity, &component)
+            inspector::build_component_remove(entity, &component)
         };
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(vec![edit], label, None);
@@ -1846,7 +1883,7 @@ impl EditorWindow {
     /// toggles to that level and every level above it. The next frame applies
     /// the set to the history.
     pub(super) fn scripted_console_filter(&mut self, level: &str) {
-        let Some(level_value) = pill_editor_core::console::level_from_name(level) else {
+        let Some(console_level) = pill_editor_core::console::parse_level_name(level) else {
             debug!(
                 target: telemetry_target::EDITOR,
                 level,
@@ -1857,7 +1894,7 @@ impl EditorWindow {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             state.console_filters.levels =
-                pill_editor_core::console::ConsoleLevels::keep_above(level_value);
+                pill_editor_core::console::ConsoleLevels::from_minimum_level(console_level);
         }
         info!(
             target: telemetry_target::EDITOR,
@@ -1868,11 +1905,11 @@ impl EditorWindow {
 
     /// Runs `console levels <list>`, which sets the Console tab's level
     /// toggles to the comma-separated list.
-    pub(super) fn scripted_console_levels(&mut self, list: &str) {
-        let Some(levels) = pill_editor_core::console::ConsoleLevels::parse(list) else {
+    pub(super) fn scripted_console_levels(&mut self, level_names_text: &str) {
+        let Some(levels) = pill_editor_core::console::ConsoleLevels::parse(level_names_text) else {
             debug!(
                 target: telemetry_target::EDITOR,
-                levels = list,
+                levels = level_names_text,
                 "console levels ignored"
             );
             return;
@@ -1883,18 +1920,19 @@ impl EditorWindow {
         }
         info!(
             target: telemetry_target::EDITOR,
-            levels = list,
+            levels = level_names_text,
             "console levels"
         );
     }
 
     /// Runs `console channels <list>`, which sets the Console tab's channel
     /// toggles to the comma-separated list.
-    pub(super) fn scripted_console_channels(&mut self, list: &str) {
-        let Some(channels) = pill_editor_core::console::ConsoleChannels::parse(list) else {
+    pub(super) fn scripted_console_channels(&mut self, channel_names_text: &str) {
+        let Some(channels) = pill_editor_core::console::ConsoleChannels::parse(channel_names_text)
+        else {
             debug!(
                 target: telemetry_target::EDITOR,
-                channels = list,
+                channels = channel_names_text,
                 "console channels ignored"
             );
             return;
@@ -1905,7 +1943,7 @@ impl EditorWindow {
         }
         info!(
             target: telemetry_target::EDITOR,
-            channels = list,
+            channels = channel_names_text,
             "console channels"
         );
     }
@@ -1926,7 +1964,7 @@ impl EditorWindow {
     pub(super) fn scripted_console_search(&mut self, search_text: String) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-            state.console_filters.search = search_text.clone();
+            state.console_filters.search_text = search_text.clone();
         }
         info!(
             target: telemetry_target::EDITOR,
@@ -1980,10 +2018,10 @@ impl EditorWindow {
             if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
                 match dialog.as_ref() {
                     Some(AssetDialog::Create { .. }) => {
-                        assets::submit_create(&mut dialog, pending);
+                        assets::submit_create_dialog(&mut dialog, pending);
                     }
                     Some(AssetDialog::Rename { .. }) => {
-                        assets::submit_rename(&mut dialog, pending);
+                        assets::submit_rename_dialog(&mut dialog, pending);
                     }
                     None => {}
                 }
@@ -2016,14 +2054,20 @@ impl EditorWindow {
     ) -> Result<(), String> {
         let (entity, component, current_value) =
             self.resolve_edit_target(entity_text, component_text, field)?;
-        let recorded_edit =
-            inspector::element_write(entity, &component, field, &current_value, index, value_text)?;
+        let recorded_edit = inspector::build_element_write(
+            entity,
+            &component,
+            field,
+            &current_value,
+            index,
+            value_text,
+        )?;
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(
                 recorded_edit.commands,
                 recorded_edit.label,
-                Some(recorded_edit.coalesce),
+                Some(recorded_edit.coalesce_key),
             );
         }
         Ok(())
@@ -2036,7 +2080,10 @@ impl EditorWindow {
     ///
     /// Returns a message when the host was not configured from a project
     /// directory, so there is no settings file to reset.
-    pub(super) fn scripted_reset_project_setting(&mut self, path: &str) -> Result<(), String> {
+    pub(super) fn scripted_reset_project_setting(
+        &mut self,
+        setting_path: &str,
+    ) -> Result<(), String> {
         let Some(directory) = self
             .host
             .host()
@@ -2049,13 +2096,13 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::ResetProjectSetting {
                 directory,
-                write_path: pill_editor_core::project_settings::base_write_path(path),
+                write_path: pill_editor_core::project_settings::base_write_path(setting_path),
                 local: None,
             }]);
         }
         info!(
             target: telemetry_target::EDITOR,
-            setting = path,
+            setting = setting_path,
             "project setting reset queued"
         );
         Ok(())
@@ -2071,8 +2118,8 @@ impl EditorWindow {
         let settings_view = capture_project_settings(self.host.host());
         info!(
             target: telemetry_target::EDITOR,
-            directory = settings_view.directory.as_deref().unwrap_or("-"),
-            entries = settings_view.entries().len(),
+            directory = settings_view.project_directory.as_deref().unwrap_or("-"),
+            entries = settings_view.entry_names().len(),
             rows = settings_view.rows.len(),
             refusal = settings_view.refusal.as_deref().unwrap_or("-"),
             "[test] settings"
@@ -2080,7 +2127,7 @@ impl EditorWindow {
         for row in &settings_view.rows {
             info!(
                 target: telemetry_target::EDITOR,
-                entry = row.entry.as_str(),
+                entry = row.entry_name.as_str(),
                 path = row.full_path.as_str(),
                 value = row.effective_text.as_str(),
                 default = row.default_text.as_str(),
@@ -2094,9 +2141,9 @@ impl EditorWindow {
     }
 
     /// Runs one scripted preferences row (`edit preference <key> <value...>`):
-    /// the same `SetPreferences` batch the tab's Save button queues, holding
-    /// just that row. The value is everything after the key, so a text value
-    /// keeps its spaces.
+    /// the same `SetPreferences` batch the Preferences tab queues when a row's
+    /// value is committed, holding just that row. The value is everything
+    /// after the key, so a text value keeps its spaces.
     pub(super) fn scripted_edit_preference(&mut self, key: &str, value: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -2134,7 +2181,7 @@ impl EditorWindow {
     /// directory, so there is no settings file to write.
     pub(super) fn scripted_edit_project_setting(
         &mut self,
-        path: &str,
+        setting_path: &str,
         value: &str,
         local: bool,
     ) -> Result<(), String> {
@@ -2150,14 +2197,14 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::SetProjectSetting {
                 directory,
-                write_path: pill_editor_core::project_settings::base_write_path(path),
+                write_path: pill_editor_core::project_settings::base_write_path(setting_path),
                 value: value.to_string(),
                 local,
             }]);
         }
         info!(
             target: telemetry_target::EDITOR,
-            setting = path,
+            setting = setting_path,
             value,
             local,
             "project setting edit queued"
@@ -2182,7 +2229,7 @@ impl EditorWindow {
     ) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
         let current_value = world.get_resource::<GizmoState>().and_then(|state| {
-            pill_editor_core::gizmo::resource_field_value(&state.settings, resource, field).ok()
+            pill_editor_core::gizmo::read_resource_field(&state.settings, resource, field).ok()
         });
         let Some(current_value) = current_value else {
             return Err(format!("'{resource}' has no editable field '{field}'"));
@@ -2191,11 +2238,11 @@ impl EditorWindow {
         let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() else {
             return Ok(());
         };
-        let (command, label) = inspector::resource_edit(resource, field, parsed_value);
+        let (command, label) = inspector::build_resource_field_edit(resource, field, parsed_value);
         pending.push_recorded(
             vec![command],
             label,
-            Some(inspector::resource_coalesce_key(resource, field)),
+            Some(inspector::build_resource_coalesce_key(resource, field)),
         );
         info!(
             target: telemetry_target::EDITOR,
@@ -2230,7 +2277,7 @@ impl EditorWindow {
             let world = self.host.host_mut().engine_mut().world_mut();
             let Some(primary_entity) = world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.primary())
+                .and_then(|selection| selection.primary_entity())
             else {
                 return Err("edit selection needs a selected entity".to_string());
             };
@@ -2242,8 +2289,9 @@ impl EditorWindow {
         };
         let (entity, component, current_value) =
             self.resolve_edit_target(&primary_entity.to_string(), component_text, field)?;
-        let selection_targets = inspector::selection_targets(&selected_details, entity, &component);
-        let recorded_edit = inspector::selection_write(
+        let selection_targets =
+            inspector::collect_selection_targets(&selected_details, entity, &component);
+        let recorded_edit = inspector::build_selection_field_write(
             &selection_targets,
             entity,
             &component,
@@ -2257,7 +2305,7 @@ impl EditorWindow {
             pending.push_recorded(
                 recorded_edit.commands,
                 recorded_edit.label,
-                Some(recorded_edit.coalesce),
+                Some(recorded_edit.coalesce_key),
             );
         }
         info!(
@@ -2272,7 +2320,7 @@ impl EditorWindow {
 
     /// Runs one scripted whole-field edit (`edit set <entity> <component>
     /// <field> <value>`): the same recorded field edit an inspector widget
-    /// queues, which is a `SetField` or its asset or entity reference variant.
+    /// queues, which is a `SetComponentField` or its asset or entity reference variant.
     /// The text is parsed against the field's current kind.
     ///
     /// # Errors
@@ -2289,13 +2337,13 @@ impl EditorWindow {
         let (entity, component, current_value) =
             self.resolve_edit_target(entity_text, component_text, field)?;
         let recorded_edit =
-            inspector::field_write(entity, &component, field, &current_value, value_text)?;
+            inspector::build_field_write(entity, &component, field, &current_value, value_text)?;
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(
                 recorded_edit.commands,
                 recorded_edit.label,
-                Some(recorded_edit.coalesce),
+                Some(recorded_edit.coalesce_key),
             );
         }
         Ok(())
@@ -2304,7 +2352,7 @@ impl EditorWindow {
     /// Runs `edit system <index> on|off` from the scripted channel: the same
     /// recorded, undoable toggle the Systems tab's on/off buttons queue.
     pub(super) fn scripted_edit_system(&mut self, index: usize, enabled: bool) {
-        let (edit, label) = systems::system_toggle(index, enabled);
+        let (edit, label) = systems::build_system_toggle(index, enabled);
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(vec![edit], label, None);
@@ -2321,7 +2369,7 @@ impl EditorWindow {
     /// edit that creates one empty entity, as the Entities menu's New Entity
     /// does.
     pub(super) fn scripted_entity_create(&mut self) {
-        let (command, label) = entities::entity_create();
+        let (command, label) = entities::build_entity_create_step();
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(vec![command], label, None);
@@ -2342,11 +2390,16 @@ impl EditorWindow {
         if self.delete_selected_elements() {
             return;
         }
-        let (entity, asset) = {
+        let (entity, selected_asset_path) = {
             let world = self.host.host_mut().engine_mut().world_mut();
             world
                 .get_resource::<EditorSelection>()
-                .map(|selection| (selection.primary(), selection.asset().map(str::to_string)))
+                .map(|selection| {
+                    (
+                        selection.primary_entity(),
+                        selection.asset_path().map(str::to_string),
+                    )
+                })
                 .unwrap_or((None, None))
         };
         let Some(entity) = entity else {
@@ -2356,7 +2409,7 @@ impl EditorWindow {
             );
             return;
         };
-        let (commands, label) = entities::entity_delete(entity, asset);
+        let (commands, label) = entities::build_entity_delete_step(entity, selected_asset_path);
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(commands, label, None);
@@ -2381,17 +2434,17 @@ impl EditorWindow {
     /// elements, or when it reports no element with that id.
     pub(super) fn scripted_drag_element(&mut self, id: u64, delta: [f32; 3]) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, element_kind, _selected)) = tools::element_selection_subject(world)
+        let Some((entity, element_kind, _selected)) = tools::find_element_selection_subject(world)
         else {
             return Err("drag element needs a selected entity to own the elements".to_string());
         };
         let registry = tools::tool_registry_mut(world).clone();
-        let reported_elements = registry.active_elements(entity, world);
+        let reported_elements = registry.collect_active_elements(entity, world);
         let Some(element) = reported_elements.iter().find(|element| element.id == id) else {
             return Err(format!("the active tool reports no element {id}"));
         };
         let element_move = tools::ElementMove {
-            element: id,
+            element_id: id,
             transform: tools::ElementTransform {
                 translation: gizmo::add(element.transform.translation, delta),
                 ..element.transform
@@ -2436,12 +2489,13 @@ impl EditorWindow {
     /// or when it does not offer that row.
     pub(super) fn scripted_element_menu(&mut self, item: &str) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, element_kind, selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected)) = tools::find_element_selection_subject(world)
+        else {
             return Err("element menu needs a selected entity to own the elements".to_string());
         };
         let registry = tools::tool_registry_mut(world).clone();
         if !registry
-            .active_menu(entity, &element_kind, &selected, world)
+            .collect_element_menu_entries(entity, &element_kind, &selected, world)
             .iter()
             .any(|entry| entry.id == item)
         {
@@ -2470,12 +2524,12 @@ impl EditorWindow {
     /// Logs what the active tool reports (`dump elements`): one line per
     /// element with its world place, then one line per menu row it offers.
     ///
-    /// A run with no selected entity or no reporting tool logs the count line
-    /// alone, so a suite can tell "nothing selected" from "the tool reports
+    /// A run with no selected entity logs the count line with no entity and
+    /// stops, so a suite can tell "nothing selected" from "the tool reports
     /// nothing".
     pub(super) fn dump_elements(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let element_subject = tools::element_selection_subject(world);
+        let element_subject = tools::find_element_selection_subject(world);
         let Some((entity, element_kind, selected)) = element_subject else {
             info!(
                 target: telemetry_target::EDITOR,
@@ -2486,8 +2540,8 @@ impl EditorWindow {
             return;
         };
         let registry = tools::tool_registry_mut(world).clone();
-        let reported_elements = registry.active_elements(entity, world);
-        let reported_kinds = registry.active_kinds(entity, world);
+        let reported_elements = registry.collect_active_elements(entity, world);
+        let reported_kinds = registry.collect_active_kinds(entity, world);
         info!(
             target: telemetry_target::EDITOR,
             entity = %entity,
@@ -2511,7 +2565,8 @@ impl EditorWindow {
                 "[test] element"
             );
         }
-        for entry in registry.active_menu(entity, &element_kind, &selected, world) {
+        for entry in registry.collect_element_menu_entries(entity, &element_kind, &selected, world)
+        {
             info!(
                 target: telemetry_target::EDITOR,
                 item = entry.id.as_str(),
@@ -2531,14 +2586,15 @@ impl EditorWindow {
     /// Delete to the entity rule.
     pub(super) fn delete_selected_elements(&mut self) -> bool {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, element_kind, selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected)) = tools::find_element_selection_subject(world)
+        else {
             return false;
         };
         if selected.is_empty() {
             return false;
         }
         let registry = tools::tool_registry_mut(world).clone();
-        if !registry.active_removes_elements(entity, world) {
+        if !registry.active_tool_removes_elements(entity, world) {
             return false;
         }
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -2577,14 +2633,16 @@ impl EditorWindow {
     pub(super) fn tool_element_key(&mut self, key: KeyCode) -> bool {
         let key_name = pill_editor_core::scripted::key_code_name(key);
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, element_kind, selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected)) = tools::find_element_selection_subject(world)
+        else {
             return false;
         };
         if selected.is_empty() {
             return false;
         }
         let registry = tools::tool_registry_mut(world).clone();
-        let key_response = registry.active_key(entity, &element_kind, key_name, &selected, world);
+        let key_response =
+            registry.respond_to_element_key(entity, &element_kind, key_name, &selected, world);
         match key_response {
             tools::KeyResponse::Default => false,
             tools::KeyResponse::Consume => {
@@ -2619,7 +2677,7 @@ impl EditorWindow {
     pub(super) fn scripted_gizmo_handle(&mut self, handle_name: &str) -> Option<u32> {
         let gizmo_settings = self.gizmo_settings();
         if let Some(axis) = parse_gizmo_axis(handle_name) {
-            return Some(gizmo::axis_handle(gizmo_settings.mode, axis));
+            return Some(gizmo::axis_handle_id(gizmo_settings.mode, axis));
         }
         let (first_axis, second_axis) = match handle_name {
             "xy" => (0, 1),
@@ -2635,7 +2693,7 @@ impl EditorWindow {
             );
             return None;
         }
-        Some(gizmo::plane_handle(first_axis, second_axis))
+        Some(gizmo::plane_handle_id(first_axis, second_axis))
     }
 
     /// Finishes the drag a `gizmo press` started, like a mouse release.
@@ -2662,10 +2720,10 @@ impl EditorWindow {
         }
     }
 
-    /// Runs `editor.tool_*` from the scripted channel: it queues the same
-    /// `SetGizmoTool` edit the viewport toolbar rows and the viewport menu
-    /// queue. The edit is applied but never recorded, because a tool choice is
-    /// a control, not an edit.
+    /// Runs `command editor.tool_snap_toggle` from the scripted channel: it
+    /// queues the same `SetGizmoSettings` edit the viewport toolbar rows and the
+    /// viewport menu queue. The edit is applied but never recorded, because a
+    /// tool choice is a control, not an edit.
     pub(super) fn scripted_gizmo_tool(
         &mut self,
         mode: Option<GizmoMode>,
@@ -2675,7 +2733,7 @@ impl EditorWindow {
     ) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push(vec![EditorCommand::SetGizmoTool {
+            pending.push(vec![EditorCommand::SetGizmoSettings {
                 mode,
                 space,
                 snap_grid,
@@ -2761,8 +2819,8 @@ impl EditorWindow {
         self.activate_panel(tab);
         info!(
             target: telemetry_target::EDITOR,
-            panel = tab.name().as_str(),
-            view = tab.scene_view().unwrap_or_default(),
+            panel = tab.wire_name().as_str(),
+            view = tab.scene_view_index().unwrap_or_default(),
             "scene view added"
         );
         Ok(())
@@ -2781,20 +2839,20 @@ impl EditorWindow {
         };
         match request {
             PaletteRequest::Query(query) => {
-                shell_state.palette.open = true;
-                shell_state.palette.query = query;
-                shell_state.palette.selected = 0;
-                shell_state.palette.logged_query = None;
+                shell_state.palette_state.open = true;
+                shell_state.palette_state.query = query;
+                shell_state.palette_state.selected_index = 0;
+                shell_state.palette_state.logged_query = None;
                 info!(
                     target: telemetry_target::EDITOR,
-                    query = shell_state.palette.query.as_str(),
+                    query = shell_state.palette_state.query.as_str(),
                     "palette opened"
                 );
             }
-            PaletteRequest::Run => shell_state.palette.run_requested = true,
+            PaletteRequest::Run => shell_state.palette_state.run_requested = true,
             PaletteRequest::Close => {
-                shell_state.palette.open = false;
-                shell_state.palette.run_requested = false;
+                shell_state.palette_state.open = false;
+                shell_state.palette_state.run_requested = false;
                 info!(
                     target: telemetry_target::EDITOR,
                     "palette dismissed"
@@ -2812,8 +2870,9 @@ impl EditorWindow {
     ///
     /// # Errors
     ///
-    /// Returns a message when nothing registers `id`, or when the line names an
-    /// entity that does not exist.
+    /// Returns a message when nothing registers `id`, when the line names an
+    /// entity that does not exist, or when the command inbox resource is
+    /// missing.
     pub(super) fn scripted_command_invocation(
         &mut self,
         id: &str,
@@ -2879,7 +2938,7 @@ impl EditorWindow {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(entity) = world
             .get_resource::<EditorSelection>()
-            .and_then(|selection| selection.primary())
+            .and_then(|selection| selection.primary_entity())
         else {
             return Err("panel field needs a selected entity".to_string());
         };
@@ -3003,7 +3062,7 @@ impl EditorWindow {
         let paused = self.host.host_mut().engine_mut().systems_paused();
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push(vec![systems::pause_toggle_command(paused)]);
+            pending.push(vec![systems::build_pause_toggle_command(paused)]);
         }
         info!(
             target: telemetry_target::EDITOR,
@@ -3130,14 +3189,14 @@ impl EditorWindow {
         if did_move {
             info!(
                 target: telemetry_target::EDITOR,
-                panel = tab.name().as_str(),
+                panel = tab.wire_name().as_str(),
                 redock,
                 "popout moved"
             );
         } else {
             return Err(format!(
                 "the {} panel is already {}",
-                tab.name(),
+                tab.wire_name(),
                 if redock { "docked" } else { "out" }
             ));
         }
@@ -3236,7 +3295,7 @@ impl EditorWindow {
         let Some(selection) = world.get_resource::<EditorSelection>() else {
             return Ok(());
         };
-        let entities = selection.clicked(click, entity, &entity_rows);
+        let entities = selection.entities_for_click(click, entity, &entity_rows);
         let count = entities.len();
         let label = match click {
             SelectionClick::Reset if count <= 1 => "select entity",
@@ -3278,31 +3337,39 @@ impl EditorWindow {
     pub(super) fn scripted_select_elements(
         &mut self,
         ids: Vec<u64>,
-        add: bool,
+        should_add_to_selection: bool,
     ) -> Result<(), String> {
         // Step 1: Read the owner and the active tool's report in one borrow.
         // The element selection's own owner wins: a tool edits the elements of
         // the entity it was entered on.
-        let (owner, reported_elements) = {
+        let (element_owner, reported_elements) = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let Some(selection) = world.get_resource::<EditorSelection>() else {
                 return Ok(());
             };
-            let Some(owner) = selection.elements().owner().or_else(|| selection.primary()) else {
+            let Some(element_owner) = selection
+                .elements()
+                .element_owner()
+                .or_else(|| selection.primary_entity())
+            else {
                 return Err(
                     "select element needs a selected entity to own the elements".to_string()
                 );
             };
             let reported_elements = match world.get_resource::<tools::ToolRegistry>() {
-                Some(registry) if registry.active_reports_elements(owner, world) => {
-                    registry.active_elements(owner, world)
+                Some(registry) if registry.active_tool_reports_elements(element_owner, world) => {
+                    registry.collect_active_elements(element_owner, world)
                 }
                 _ => Vec::new(),
             };
-            (owner, reported_elements)
+            (element_owner, reported_elements)
         };
         if reported_elements.is_empty() {
-            return self.scripted_select_unreported_elements(owner, ids, add);
+            return self.scripted_select_unreported_elements(
+                element_owner,
+                ids,
+                should_add_to_selection,
+            );
         }
         // Step 2: Apply the ids in the order given, through the click rule.
         // The report supplies the order a range click reads, exactly as the
@@ -3310,7 +3377,7 @@ impl EditorWindow {
         let element_report: Vec<ElementRef> = reported_elements
             .iter()
             .map(|element| ElementRef {
-                entity: owner,
+                entity: element_owner,
                 id: element.id,
             })
             .collect();
@@ -3318,16 +3385,16 @@ impl EditorWindow {
             let Some(element) = reported_elements.iter().find(|element| element.id == *id) else {
                 return Err(format!("the active tool reports no element {id}"));
             };
-            let click = if add || index > 0 {
+            let click = if should_add_to_selection || index > 0 {
                 SelectionClick::Add
             } else {
                 SelectionClick::Reset
             };
             self.apply_element_click_with(
                 gizmo::ElementHandleTarget {
-                    entity: owner,
-                    element: element.id,
-                    kind: element.kind.clone(),
+                    entity: element_owner,
+                    element_id: element.id,
+                    kind_name: element.kind.clone(),
                 },
                 click,
                 &element_report,
@@ -3346,9 +3413,9 @@ impl EditorWindow {
     /// caller.
     fn scripted_select_unreported_elements(
         &mut self,
-        owner: Entity,
+        element_owner: Entity,
         ids: Vec<u64>,
-        add: bool,
+        should_add_to_selection: bool,
     ) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(selection) = world.get_resource::<EditorSelection>() else {
@@ -3359,14 +3426,14 @@ impl EditorWindow {
         } else {
             selection.elements().kind().to_string()
         };
-        let mut elements: Vec<ElementRef> = if add {
+        let mut elements: Vec<ElementRef> = if should_add_to_selection {
             selection.elements().elements().to_vec()
         } else {
             Vec::new()
         };
         for id in &ids {
             let element = ElementRef {
-                entity: owner,
+                entity: element_owner,
                 id: *id,
             };
             if !elements.contains(&element) {
@@ -3386,14 +3453,14 @@ impl EditorWindow {
         }
         info!(
             target: telemetry_target::EDITOR,
-            entity = %owner,
+            entity = %element_owner,
             count,
             "element selection queued"
         );
         Ok(())
     }
 
-    /// Runs `tool <name>` / `tool none`: the recorded activation a viewport
+    /// Runs `tool <name>` / `tool none`: the same activation a viewport
     /// toolbar row makes.
     ///
     /// A built-in's name also queues the gizmo-mode command its row would, so
@@ -3404,10 +3471,12 @@ impl EditorWindow {
     /// # Errors
     ///
     /// Returns the registry's refusal when no tool has that name.
-    pub(super) fn scripted_tool(&mut self, name: Option<String>) -> Result<(), String> {
+    pub(super) fn scripted_tool(&mut self, tool_name: Option<String>) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
-        tools::activate_tool(world, name.as_deref())?;
-        let active_tool_name = tools::tool_registry_mut(world).active().map(str::to_string);
+        tools::activate_tool(world, tool_name.as_deref())?;
+        let active_tool_name = tools::tool_registry_mut(world)
+            .active_tool_name()
+            .map(str::to_string);
         // A built-in tool is a gizmo mode, so activating one queues the same
         // command its viewport toolbar row does. Any other tool's effect is its
         // element reporting, which the next frame's publish reads.
@@ -3418,7 +3487,7 @@ impl EditorWindow {
         {
             if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
                 pending.push_recorded(
-                    vec![EditorCommand::SetGizmoTool {
+                    vec![EditorCommand::SetGizmoSettings {
                         mode: Some(mode),
                         space: None,
                         snap_grid: None,
@@ -3447,8 +3516,8 @@ impl EditorWindow {
     pub(super) fn dump_tools(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let registry = tools::tool_registry_mut(world).clone();
-        let active_tool_name = registry.active().map(str::to_string);
-        let element_subject = tools::element_selection_subject(world);
+        let active_tool_name = registry.active_tool_name().map(str::to_string);
+        let element_subject = tools::find_element_selection_subject(world);
         info!(
             target: telemetry_target::EDITOR,
             count = registry.tools().len(),
@@ -3462,14 +3531,14 @@ impl EditorWindow {
                 name = tool.name.as_str(),
                 label = tool.label.as_str(),
                 shortcut = tool.shortcut.as_deref().unwrap_or("none"),
-                global = tool.global,
+                global = tool.is_global,
                 active = active_tool_name.as_deref() == Some(tool.name.as_str()),
                 "[test] tool"
             );
             for extension in registry
                 .extensions()
                 .iter()
-                .filter(|extension| extension.base_tool.eq_ignore_ascii_case(&tool.name))
+                .filter(|extension| extension.base_tool_name.eq_ignore_ascii_case(&tool.name))
             {
                 let attached = element_subject.as_ref().is_some_and(|(entity, _, _)| {
                     registry.is_extension_attached(&extension.name, *entity, world)
@@ -3477,10 +3546,10 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     name = extension.name.as_str(),
-                    base = extension.base_tool.as_str(),
+                    base = extension.base_tool_name.as_str(),
                     order = extension.order,
-                    requires = extension.requires_component.as_deref().unwrap_or("none"),
-                    kinds = extension.for_kinds.join(","),
+                    requires = extension.required_component_name.as_deref().unwrap_or("none"),
+                    kinds = extension.applicable_kinds.join(","),
                     keys = extension.keys.join(","),
                     attached,
                     "[test] tool extension"
@@ -3544,8 +3613,9 @@ impl EditorWindow {
         else {
             return;
         };
-        let pinned = debugger.pinned.as_ref();
-        let pinned_source = pinned.map_or("none".to_string(), |pinned| pinned.source.short());
+        let pinned = debugger.pinned_element.as_ref();
+        let pinned_source =
+            pinned.map_or("none".to_string(), |pinned| pinned.source.to_short_text());
         info!(
             target: telemetry_target::EDITOR,
             enabled = debugger.enabled,
@@ -3557,7 +3627,7 @@ impl EditorWindow {
             y = pinned.map_or(0.0, |pinned| pinned.rect.min.y),
             width = pinned.map_or(0.0, |pinned| pinned.rect.width()),
             height = pinned.map_or(0.0, |pinned| pinned.rect.height()),
-            selected = debugger.selected,
+            selected = debugger.selected_entry_index,
             parents = pinned.map_or(0, |pinned| pinned.parents.len()),
             drawn_by = pinned
                 .and_then(|pinned| pinned.drawn_by)
@@ -3576,7 +3646,7 @@ impl EditorWindow {
                 source = parent
                     .source
                     .as_ref()
-                    .map_or("none".to_string(), |source| source.short())
+                    .map_or("none".to_string(), |source| source.to_short_text())
                     .as_str(),
                 x = parent.rect.min.x,
                 y = parent.rect.min.y,
@@ -3631,7 +3701,7 @@ impl EditorWindow {
             };
             let selected_asset_path = world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset().map(str::to_string));
+                .and_then(|selection| selection.asset_path().map(str::to_string));
             (asset_rows, standalone_types, selected_asset_path)
         };
         // Step 2: Build a selection view for the shared asset helpers. Only the
@@ -3646,7 +3716,7 @@ impl EditorWindow {
             ToolbarAction::Create => {
                 let world = self.host.host_mut().engine_mut().world_mut();
                 if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-                    assets::open_create(
+                    assets::open_create_dialog(
                         &mut state.asset_dialog,
                         &selection,
                         &asset_rows,
@@ -3657,19 +3727,19 @@ impl EditorWindow {
             ToolbarAction::Rename => {
                 let world = self.host.host_mut().engine_mut().world_mut();
                 if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-                    assets::open_rename(&mut state.asset_dialog, &selection, &asset_rows);
+                    assets::open_rename_dialog(&mut state.asset_dialog, &selection, &asset_rows);
                 }
             }
             ToolbarAction::Delete => {
                 let world = self.host.host_mut().engine_mut().world_mut();
                 if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-                    assets::delete_selection(pending, &selection, &asset_rows);
+                    assets::delete_selected_asset(pending, &selection, &asset_rows);
                 }
             }
             ToolbarAction::Meta => {
                 let world = self.host.host_mut().engine_mut().world_mut();
                 if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-                    assets::write_meta_selection(pending, &selection, &asset_rows);
+                    assets::write_selected_asset_meta(pending, &selection, &asset_rows);
                 }
             }
         }
@@ -3701,8 +3771,8 @@ impl EditorWindow {
             return Err("a scripted drag is already in flight".to_string());
         }
         self.scripted_drag = Some(ScriptedDrag {
-            from,
-            to,
+            press_position: from,
+            move_position: to,
             stage: ScriptedDragStage::Press,
             is_held,
         });

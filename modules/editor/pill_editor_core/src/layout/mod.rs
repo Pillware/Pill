@@ -19,13 +19,13 @@ mod persistence;
 mod recovery;
 
 pub use dock::{
-    activate_panel, collect_unfocused_front_tabs, EditorDock, EditorPanel, BOTTOM_ROW_FRACTION,
-    SIDE_COLUMN_FRACTION,
+    activate_panel, ensure_focus_and_collect_unfocused_front_tabs, EditorDock, EditorPanel,
+    BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
 };
 pub use persistence::{
     layout_directory, load_or_default, save, LayoutError, LAYOUT_SCHEMA_VERSION,
 };
 pub use recovery::{
     read as read_recovery, recovery_path, remove as remove_recovery, write as write_recovery,
-    RecoveryDocument, RECOVERY_FILE, RECOVERY_VERSION,
+    RecoveryDocument, RECOVERY_FILE_NAME, RECOVERY_VERSION,
 };

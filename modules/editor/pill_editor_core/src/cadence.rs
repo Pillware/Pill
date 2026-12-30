@@ -51,9 +51,11 @@ const NEW_FRAME_FPS_WEIGHT: f32 = 0.1;
 /// What asks for the next frame.
 ///
 /// The code that notices a reason sets its flag. The event handler sets
-/// `input_arrived` and `window_resized`, and the scripted channel sets
-/// `scripted_command_arrived`. The frame itself sets the other flags. All flags
-/// are cleared at the end of each frame, once the next wake is decided.
+/// `input_arrived` and `window_resized`. The scripted channel sets
+/// `scripted_command_arrived`, and also `input_arrived` when it moves the
+/// pointer. The frame itself sets the other flags, and `input_arrived` after a
+/// drag out of the editor. All flags are cleared at the end of each frame, once
+/// the next wake is decided.
 ///
 /// Any flag asks for a frame at once. `animating` and `repaint_requested` are
 /// set again on each frame while something is moving or egui has asked to

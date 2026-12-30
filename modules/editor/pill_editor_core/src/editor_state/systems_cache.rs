@@ -1,20 +1,19 @@
-//! The Systems tab's cached tier: the system rows resolve their access names
-//! once per change of the registered system list.
+//! The Systems tab's cache: the system rows resolve their access names once per
+//! change of the registered system list.
 //!
 //! # Responsibilities
 //!
-//! - [`SystemsCache`]: keeps the last built rows beside the light engine
-//!   snapshot they were built from, and rebuilds only when that snapshot
-//!   changed.
+//! - [`SystemsCache`]: keeps the last built rows beside the engine snapshots
+//!   they were built from, and rebuilds them only when those snapshots changed.
 //!
 //! # Design
 //!
-//! [`Engine::system_snapshots`] is the cheap per-frame view of the system list;
+//! [`Engine::system_snapshots`] is the cheap per-frame view of the system list.
 //! [`Engine::system_details`] resolves every access id to a name, which is the
-//! expensive half. Comparing the snapshots the rows were built from with the
-//! engine's current ones costs one cheap capture, and the rows share their name
-//! lists through `Arc<[String]>`, so a frame that changes nothing hands the
-//! same lists out again instead of copying them.
+//! expensive part. Each frame, the cache compares the snapshots its rows were
+//! built from with the engine's current ones, which costs one cheap capture.
+//! The rows share their name lists through `Arc<[String]>`, so a frame that
+//! changes nothing returns the same lists instead of copying them.
 
 // External crates
 use pill_engine::Engine;
@@ -29,14 +28,14 @@ use super::{build_system_summaries, SystemSummary};
 /// The Systems tab's rows and the engine state they were built from.
 #[derive(Clone, Debug, Default)]
 pub struct SystemsCache {
-    /// The light snapshots the rows were built from.
+    /// The snapshots the rows were built from.
     snapshots: Vec<pill_engine::SystemSnapshot>,
     /// The rows built from the snapshots above.
     summaries: Vec<SystemSummary>,
 }
 
 impl SystemsCache {
-    /// Returns this frame's system tier, rebuilding it only when the
+    /// Returns this frame's system rows, rebuilding them only when the
     /// registered system list changed.
     pub fn refresh(&mut self, engine: &Engine) -> Vec<SystemSummary> {
         let snapshots = engine.system_snapshots();
@@ -57,8 +56,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// One resource the test's system reads, so its name list is never empty
-    /// and an `Arc` comparison tells reused rows from rebuilt ones.
+    /// A resource the test's system reads, so its name list is never empty.
+    /// Comparing the `Arc` pointers then tells reused rows from rebuilt ones.
     struct Budget;
     impl pill_engine::Resource for Budget {}
 
@@ -72,32 +71,35 @@ mod tests {
         engine.register_system("tick", |_budget: pill_engine::Res<Budget>| {});
 
         let mut cache = SystemsCache::default();
-        let first = cache.refresh(&engine);
-        assert_eq!(first.len(), 1);
-        let second = cache.refresh(&engine);
-        assert_eq!(second.len(), 1);
+        let first_rows = cache.refresh(&engine);
+        assert_eq!(first_rows.len(), 1);
+        let second_rows = cache.refresh(&engine);
+        assert_eq!(second_rows.len(), 1);
         assert!(
-            Arc::ptr_eq(&first[0].resource_reads, &second[0].resource_reads),
+            Arc::ptr_eq(
+                &first_rows[0].resource_reads,
+                &second_rows[0].resource_reads
+            ),
             "an unchanged system list reuses the names it already resolved"
         );
 
         engine.register_system("render", || {});
-        let after_registration = cache.refresh(&engine);
+        let rows_after_registration = cache.refresh(&engine);
         assert_eq!(
-            after_registration.len(),
+            rows_after_registration.len(),
             2,
             "a registration rebuilds the rows"
         );
         assert!(
             !Arc::ptr_eq(
-                &first[0].resource_reads,
-                &after_registration[0].resource_reads
+                &first_rows[0].resource_reads,
+                &rows_after_registration[0].resource_reads
             ),
             "a rebuilt row carries newly resolved names"
         );
 
         assert!(engine.set_system_enabled("tick", false));
-        let after_toggle = cache.refresh(&engine);
-        assert!(!after_toggle[0].enabled, "a toggle rebuilds the rows");
+        let rows_after_toggle = cache.refresh(&engine);
+        assert!(!rows_after_toggle[0].enabled, "a toggle rebuilds the rows");
     }
 }

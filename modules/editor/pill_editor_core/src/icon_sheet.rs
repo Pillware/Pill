@@ -26,12 +26,14 @@
 //! a time.
 //!
 //! The sheet holds **every** icon rather than the ones a frame happens to use,
-//! so its revision is a constant: a newly declared icon changes which cell a
-//! badge reads, never the image, and no cache has to watch the icon registry.
+//! so its revision is a constant. When a module declares an icon for a type,
+//! that changes which cell a badge reads, never the image, so no cache has to
+//! watch the icon registry.
 //!
 //! Rasterizing is a one-off of some tens of milliseconds (one cell per entry
-//! in [`Icon::ALL`], two glyphs each, `4 × 4` samples per texel), so it runs
-//! once per process, on the first frame a badge exists.
+//! in [`Icon::ALL`], two glyphs each, [`SHEET_SAMPLES_PER_TEXEL_SIDE`] sample
+//! rows per texel row), so it runs once per process, on the first frame a badge
+//! exists.
 
 // Standard library
 use std::sync::Arc;
@@ -49,8 +51,9 @@ use crate::icons::{self, Icon};
 /// The side of one cell, in pixels.
 pub const SHEET_CELL_PIXELS: u32 = 64;
 
-/// How many samples each cell texel takes per side when it is covered.
-pub const SHEET_SUPERSAMPLE: u32 = 4;
+/// How many sample rows each texel row is split into when an outline's coverage
+/// is measured. Along a row the overlap is computed exactly, not sampled.
+pub const SHEET_SAMPLES_PER_TEXEL_SIDE: u32 = 4;
 
 /// How many cells the sheet lays out per row.
 pub const SHEET_COLUMNS: u32 = 8;
@@ -58,8 +61,8 @@ pub const SHEET_COLUMNS: u32 = 8;
 /// The share of a cell the mark's larger side fills.
 ///
 /// The rest is margin: it keeps a glyph, and the shadow that spreads from it,
-/// inside its cell, and a caller drawing the cell at an icon's size divides by
-/// this to keep the mark the size it was before the sheet existed.
+/// inside its cell. A caller that wants the mark itself at an icon's size
+/// divides that size by this to get the size to draw the cell at.
 pub const SHEET_MARK_FRACTION: f32 = 0.72;
 
 /// How far the mark is grown before it is blurred, in cell pixels, so a thin
@@ -80,7 +83,7 @@ pub const SHADOW_OFFSET_PIXELS: u32 = 2;
 pub const SHADOW_ALPHA: f32 = 0.55;
 
 /// The size the glyph outlines are collected at, before the cell fit.
-const OUTLINE_PPEM: f32 = 100.0;
+const OUTLINE_PIXELS_PER_EM: f32 = 100.0;
 
 /// How far a flattened curve may stray from the curve, in outline units.
 const FLATTEN_TOLERANCE: f64 = 0.2;
@@ -131,7 +134,7 @@ impl IconSheet {
     }
 
     /// The image's pixels as one owned shared block, for a renderer's upload.
-    pub fn pixel_arc(&self) -> Arc<[u8]> {
+    pub fn shared_pixels(&self) -> Arc<[u8]> {
         Arc::clone(&self.pixels)
     }
 
@@ -147,7 +150,7 @@ impl IconSheet {
 
     /// `icon`'s cell as the texture coordinates a quad addresses it with:
     /// left, top, right and bottom, each in `0..=1`.
-    pub fn uv(&self, icon: Icon) -> [f32; 4] {
+    pub fn compute_cell_texture_coordinates(&self, icon: Icon) -> [f32; 4] {
         let cell = self.cell(icon);
         let left = (cell.column * SHEET_CELL_PIXELS) as f32 / self.width as f32;
         let top = (cell.row * SHEET_CELL_PIXELS) as f32 / self.height as f32;
@@ -163,12 +166,12 @@ impl IconSheet {
         if x >= self.width || y >= self.height {
             return [0, 0, 0, 0];
         }
-        let offset = ((y * self.width + x) * 4) as usize;
+        let byte_offset = ((y * self.width + x) * 4) as usize;
         [
-            self.pixels[offset],
-            self.pixels[offset + 1],
-            self.pixels[offset + 2],
-            self.pixels[offset + 3],
+            self.pixels[byte_offset],
+            self.pixels[byte_offset + 1],
+            self.pixels[byte_offset + 2],
+            self.pixels[byte_offset + 3],
         ]
     }
 }
@@ -180,10 +183,10 @@ impl IconSheet {
 /// glyph a face does not carry leaves an empty cell rather than failing the
 /// sheet.
 pub fn rasterize() -> Option<IconSheet> {
-    let duotone = FontRef::new(icons::DUOTONE_FONT).ok()?;
-    let rows = Icon::ALL.len().div_ceil(SHEET_COLUMNS as usize) as u32;
+    let duotone_font = FontRef::new(icons::DUOTONE_FONT).ok()?;
+    let row_count = Icon::ALL.len().div_ceil(SHEET_COLUMNS as usize) as u32;
     let width = SHEET_COLUMNS * SHEET_CELL_PIXELS;
-    let height = rows * SHEET_CELL_PIXELS;
+    let height = row_count * SHEET_CELL_PIXELS;
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     let mut cells = Vec::with_capacity(Icon::ALL.len());
     for (index, icon) in Icon::ALL.iter().enumerate() {
@@ -194,15 +197,22 @@ pub fn rasterize() -> Option<IconSheet> {
         cells.push(cell);
         // Step 1: both glyphs of the icon, fitted into one cell together, so
         // the fill stays exactly under the line art.
-        let (fill_char, line_char) = icon.duotone();
-        let fill_path = glyph_path(&duotone, fill_char);
-        let line_path = glyph_path(&duotone, line_char);
-        let fit = CellFit::of(&[&fill_path, &line_path]);
-        let fill = cover(&fill_path, fit);
-        let line = cover(&line_path, fit);
+        let (fill_character, line_character) = icon.duotone_glyphs();
+        let fill_path = build_glyph_path(&duotone_font, fill_character);
+        let line_path = build_glyph_path(&duotone_font, line_character);
+        let cell_fit = CellFit::from_paths(&[&fill_path, &line_path]);
+        let fill_coverage = measure_coverage(&fill_path, cell_fit);
+        let line_coverage = measure_coverage(&line_path, cell_fit);
         // Step 2: the shadow under both, and the cell written out.
-        let shadow = shadow_layer(&fill, &line);
-        write_cell(&mut pixels, width, cell, &fill, &line, &shadow);
+        let shadow_coverage = build_shadow_layer(&fill_coverage, &line_coverage);
+        write_cell(
+            &mut pixels,
+            width,
+            cell,
+            &fill_coverage,
+            &line_coverage,
+            &shadow_coverage,
+        );
     }
     Some(IconSheet {
         width,
@@ -219,43 +229,52 @@ type Contour = Vec<(f32, f32)>;
 #[derive(Default)]
 struct PathPen {
     path: BezPath,
-    start: Point,
-    cursor: Point,
+    contour_start: Point,
+    current_point: Point,
 }
 
 impl OutlinePen for PathPen {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.start = Point::new(f64::from(x), f64::from(y));
-        self.cursor = self.start;
-        self.path.move_to(self.start);
+        self.contour_start = Point::new(f64::from(x), f64::from(y));
+        self.current_point = self.contour_start;
+        self.path.move_to(self.contour_start);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.cursor = Point::new(f64::from(x), f64::from(y));
-        self.path.line_to(self.cursor);
+        self.current_point = Point::new(f64::from(x), f64::from(y));
+        self.path.line_to(self.current_point);
     }
 
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        let control = Point::new(f64::from(cx0), f64::from(cy0));
-        self.cursor = Point::new(f64::from(x), f64::from(y));
-        self.path.quad_to(control, self.cursor);
+    fn quad_to(&mut self, control_x: f32, control_y: f32, x: f32, y: f32) {
+        let control = Point::new(f64::from(control_x), f64::from(control_y));
+        self.current_point = Point::new(f64::from(x), f64::from(y));
+        self.path.quad_to(control, self.current_point);
     }
 
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        let first = Point::new(f64::from(cx0), f64::from(cy0));
-        let second = Point::new(f64::from(cx1), f64::from(cy1));
-        self.cursor = Point::new(f64::from(x), f64::from(y));
-        self.path.curve_to(first, second, self.cursor);
+    fn curve_to(
+        &mut self,
+        first_control_x: f32,
+        first_control_y: f32,
+        second_control_x: f32,
+        second_control_y: f32,
+        x: f32,
+        y: f32,
+    ) {
+        let first_control = Point::new(f64::from(first_control_x), f64::from(first_control_y));
+        let second_control = Point::new(f64::from(second_control_x), f64::from(second_control_y));
+        self.current_point = Point::new(f64::from(x), f64::from(y));
+        self.path
+            .curve_to(first_control, second_control, self.current_point);
     }
 
     fn close(&mut self) {
         self.path.close_path();
-        self.cursor = self.start;
+        self.current_point = self.contour_start;
     }
 }
 
 /// One character's outline, or an empty path when the face has no such glyph.
-fn glyph_path(font: &FontRef<'_>, character: char) -> BezPath {
+fn build_glyph_path(font: &FontRef<'_>, character: char) -> BezPath {
     let mut pen = PathPen::default();
     let Some(glyph_id) = font.charmap().map(character) else {
         return pen.path;
@@ -263,10 +282,11 @@ fn glyph_path(font: &FontRef<'_>, character: char) -> BezPath {
     let Some(glyph) = font.outline_glyphs().get(glyph_id) else {
         return pen.path;
     };
-    let settings = DrawSettings::unhinted(Size::new(OUTLINE_PPEM), LocationRef::default());
+    let draw_settings =
+        DrawSettings::unhinted(Size::new(OUTLINE_PIXELS_PER_EM), LocationRef::default());
     // A face that cannot draw one glyph leaves it empty, which the cell then
     // draws as nothing rather than failing the whole sheet.
-    let _ = glyph.draw(settings, &mut pen);
+    let _ = glyph.draw(draw_settings, &mut pen);
     pen.path
 }
 
@@ -287,83 +307,85 @@ struct CellFit {
 impl CellFit {
     /// The fit that centres `paths`' union in a cell and fills
     /// [`SHEET_MARK_FRACTION`] of it.
-    fn of(paths: &[&BezPath]) -> CellFit {
-        let mut bounds: Option<kurbo::Rect> = None;
+    fn from_paths(paths: &[&BezPath]) -> CellFit {
+        let mut union_bounds: Option<kurbo::Rect> = None;
         for path in paths {
             let path_bounds = path.bounding_box();
-            bounds = Some(match bounds {
+            union_bounds = Some(match union_bounds {
                 Some(current) => current.union(path_bounds),
                 None => path_bounds,
             });
         }
-        let cell = SHEET_CELL_PIXELS as f32;
-        let Some(bounds) = bounds else {
+        let cell_side_pixels = SHEET_CELL_PIXELS as f32;
+        let Some(bounds) = union_bounds else {
             return CellFit {
                 scale: 1.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
             };
         };
-        let span = (bounds.width().max(bounds.height()) as f32).max(f32::EPSILON);
-        let scale = cell * SHEET_MARK_FRACTION / span;
+        let larger_side = (bounds.width().max(bounds.height()) as f32).max(f32::EPSILON);
+        let scale = cell_side_pixels * SHEET_MARK_FRACTION / larger_side;
         let centre_x = bounds.center().x as f32;
         let centre_y = bounds.center().y as f32;
         CellFit {
             scale,
-            offset_x: cell * 0.5 - centre_x * scale,
-            offset_y: cell * 0.5 + centre_y * scale,
+            offset_x: cell_side_pixels * 0.5 - centre_x * scale,
+            offset_y: cell_side_pixels * 0.5 + centre_y * scale,
         }
     }
 
     /// One outline point, in cell pixels.
-    fn point(&self, point: (f32, f32)) -> (f32, f32) {
+    fn map_point_to_cell(&self, outline_point: (f32, f32)) -> (f32, f32) {
         (
-            self.offset_x + point.0 * self.scale,
-            self.offset_y - point.1 * self.scale,
+            self.offset_x + outline_point.0 * self.scale,
+            self.offset_y - outline_point.1 * self.scale,
         )
     }
 }
 
 /// The path's closed contours, flattened and mapped into the cell.
-fn contours(path: &BezPath, fit: CellFit) -> Vec<Contour> {
+fn flatten_contours(path: &BezPath, cell_fit: CellFit) -> Vec<Contour> {
     let mut contours = Vec::new();
-    let mut current: Contour = Vec::new();
+    let mut current_contour: Contour = Vec::new();
     flatten(path.iter(), FLATTEN_TOLERANCE, |element| match element {
         PathEl::MoveTo(point) => {
-            if current.len() > 2 {
-                contours.push(std::mem::take(&mut current));
+            if current_contour.len() > 2 {
+                contours.push(std::mem::take(&mut current_contour));
             } else {
-                current.clear();
+                current_contour.clear();
             }
-            current.push(fit.point((point.x as f32, point.y as f32)));
+            current_contour.push(cell_fit.map_point_to_cell((point.x as f32, point.y as f32)));
         }
-        PathEl::LineTo(point) => current.push(fit.point((point.x as f32, point.y as f32))),
+        PathEl::LineTo(point) => {
+            current_contour.push(cell_fit.map_point_to_cell((point.x as f32, point.y as f32)))
+        }
         PathEl::ClosePath => {
-            if current.len() > 2 {
-                contours.push(std::mem::take(&mut current));
+            if current_contour.len() > 2 {
+                contours.push(std::mem::take(&mut current_contour));
             } else {
-                current.clear();
+                current_contour.clear();
             }
         }
         PathEl::QuadTo(..) | PathEl::CurveTo(..) => {}
     });
-    if current.len() > 2 {
-        contours.push(current);
+    if current_contour.len() > 2 {
+        contours.push(current_contour);
     }
     contours
 }
 
-/// How much of each cell texel `contours` covers, in `0..=1`.
+/// How much of each cell texel the outline `path` covers, in `0..=1`.
 ///
-/// The coverage is accumulated per scanline: each of the
-/// [`SHEET_SUPERSAMPLE`] sub-rows per texel row crosses the contours once with
-/// the non-zero winding rule, and every span it finds spreads its overlap over
-/// the texel columns it touches. That is the same supersampled answer as
-/// testing every sample on its own, without the sample-by-sample cost.
-fn cover(path: &BezPath, fit: CellFit) -> Vec<f32> {
-    let cell = SHEET_CELL_PIXELS;
-    let contours = contours(path, fit);
-    let mut coverage = vec![0.0f32; (cell * cell) as usize];
+/// The coverage is accumulated row by row. Each texel row is split into
+/// [`SHEET_SAMPLES_PER_TEXEL_SIDE`] sample rows. A sample row finds the spans
+/// inside the outline with the non-zero winding rule, and each span adds its
+/// exact overlap to every texel column it touches. That avoids the cost of
+/// testing sample points one by one.
+fn measure_coverage(path: &BezPath, cell_fit: CellFit) -> Vec<f32> {
+    let cell_side_pixels = SHEET_CELL_PIXELS;
+    let contours = flatten_contours(path, cell_fit);
+    let mut coverage = vec![0.0f32; (cell_side_pixels * cell_side_pixels) as usize];
     if contours.is_empty() {
         return coverage;
     }
@@ -377,20 +399,20 @@ fn cover(path: &BezPath, fit: CellFit) -> Vec<f32> {
             edges.push((*last, *first));
         }
     }
-    let samples = SHEET_SUPERSAMPLE as f32;
-    // One sub-row's span overlap is already measured in cell pixels, so each
-    // of the `SHEET_SUPERSAMPLE` sub-rows contributes its own share of a texel.
-    let weight = 1.0 / samples;
+    let samples_per_side = SHEET_SAMPLES_PER_TEXEL_SIDE as f32;
+    // A span's overlap is measured in whole texels, so each of a texel row's
+    // `SHEET_SAMPLES_PER_TEXEL_SIDE` sample rows adds only its share of it.
+    let sample_row_weight = 1.0 / samples_per_side;
     let mut crossings: Vec<(f32, i32)> = Vec::new();
-    for row in 0..cell * SHEET_SUPERSAMPLE {
-        let y = (row as f32 + 0.5) / samples;
+    for sample_row in 0..cell_side_pixels * SHEET_SAMPLES_PER_TEXEL_SIDE {
+        let y = (sample_row as f32 + 0.5) / samples_per_side;
         crossings.clear();
         for &(start, end) in &edges {
             if (start.1 <= y) == (end.1 <= y) {
                 continue;
             }
-            let along = (y - start.1) / (end.1 - start.1);
-            let x = start.0 + (end.0 - start.0) * along;
+            let edge_fraction = (y - start.1) / (end.1 - start.1);
+            let x = start.0 + (end.0 - start.0) * edge_fraction;
             crossings.push((x, if end.1 > start.1 { 1 } else { -1 }));
         }
         if crossings.is_empty() {
@@ -412,11 +434,11 @@ fn cover(path: &BezPath, fit: CellFit) -> Vec<f32> {
             } else if was_inside && !is_inside {
                 add_span(
                     &mut coverage,
-                    cell,
-                    row / SHEET_SUPERSAMPLE,
+                    cell_side_pixels,
+                    sample_row / SHEET_SAMPLES_PER_TEXEL_SIDE,
                     span_start,
                     x,
-                    weight,
+                    sample_row_weight,
                 );
             }
         }
@@ -425,134 +447,160 @@ fn cover(path: &BezPath, fit: CellFit) -> Vec<f32> {
 }
 
 /// Adds one horizontal span's coverage to one texel row.
-fn add_span(coverage: &mut [f32], cell: u32, row: u32, start: f32, end: f32, weight: f32) {
-    let left = start.max(0.0);
-    let right = end.min(cell as f32);
+fn add_span(
+    coverage: &mut [f32],
+    cell_side_pixels: u32,
+    row: u32,
+    span_start: f32,
+    span_end: f32,
+    sample_row_weight: f32,
+) {
+    let left = span_start.max(0.0);
+    let right = span_end.min(cell_side_pixels as f32);
     if right <= left {
         return;
     }
-    let first = left.floor() as u32;
-    let last = (right.ceil() as u32).min(cell);
-    for column in first..last {
+    let first_column = left.floor() as u32;
+    let end_column = (right.ceil() as u32).min(cell_side_pixels);
+    for column in first_column..end_column {
         let column_left = (column as f32).max(left);
         let column_right = ((column + 1) as f32).min(right);
         if column_right > column_left {
-            coverage[(row * cell + column) as usize] += (column_right - column_left) * weight;
+            coverage[(row * cell_side_pixels + column) as usize] +=
+                (column_right - column_left) * sample_row_weight;
         }
     }
 }
 
 /// The shadow layer: the mark grown, blurred and shifted down and right.
-fn shadow_layer(fill: &[f32], line: &[f32]) -> Vec<f32> {
-    let cell = SHEET_CELL_PIXELS;
-    let mut mark: Vec<f32> = fill
+fn build_shadow_layer(fill_coverage: &[f32], line_coverage: &[f32]) -> Vec<f32> {
+    let cell_side_pixels = SHEET_CELL_PIXELS;
+    let mut mark_coverage: Vec<f32> = fill_coverage
         .iter()
-        .zip(line)
+        .zip(line_coverage)
         .map(|(fill, line)| fill.max(*line))
         .collect();
     // Growing the mark first keeps a thin stroke's shadow at its strength
     // instead of averaging it away; one blur then gives the soft edge.
-    mark = grow(&mark, cell, SHADOW_DILATE_PIXELS);
-    mark = box_blur(&mark, cell, SHADOW_BLUR_PIXELS);
-    let mut shadow = vec![0.0f32; mark.len()];
+    mark_coverage = grow_samples(&mark_coverage, cell_side_pixels, SHADOW_DILATE_PIXELS);
+    mark_coverage = blur_samples(&mark_coverage, cell_side_pixels, SHADOW_BLUR_PIXELS);
+    let mut shadow_coverage = vec![0.0f32; mark_coverage.len()];
     let offset = SHADOW_OFFSET_PIXELS as i32;
-    for row in 0..cell as i32 {
-        for column in 0..cell as i32 {
+    for row in 0..cell_side_pixels as i32 {
+        for column in 0..cell_side_pixels as i32 {
             let source_column = column - offset;
             let source_row = row - offset;
             if source_column < 0
                 || source_row < 0
-                || source_column >= cell as i32
-                || source_row >= cell as i32
+                || source_column >= cell_side_pixels as i32
+                || source_row >= cell_side_pixels as i32
             {
                 continue;
             }
-            let value = mark[(source_row as u32 * cell + source_column as u32) as usize];
-            shadow[(row as u32 * cell + column as u32) as usize] =
-                (value * SHADOW_ALPHA).clamp(0.0, 1.0);
+            let source_coverage = mark_coverage
+                [(source_row as u32 * cell_side_pixels + source_column as u32) as usize];
+            shadow_coverage[(row as u32 * cell_side_pixels + column as u32) as usize] =
+                (source_coverage * SHADOW_ALPHA).clamp(0.0, 1.0);
         }
     }
-    shadow
+    shadow_coverage
 }
 
-/// Grows every sample to the strongest one within `radius` of it.
-fn grow(samples: &[f32], cell: u32, radius: u32) -> Vec<f32> {
-    let mut output = vec![0.0f32; samples.len()];
-    for row in 0..cell {
-        for column in 0..cell {
+/// Grows every sample to the strongest one within `radius_pixels` of it.
+fn grow_samples(samples: &[f32], cell_side_pixels: u32, radius_pixels: u32) -> Vec<f32> {
+    let mut grown_samples = vec![0.0f32; samples.len()];
+    for row in 0..cell_side_pixels {
+        for column in 0..cell_side_pixels {
             let mut strongest = 0.0f32;
-            for other_row in row.saturating_sub(radius)..=(row + radius).min(cell - 1) {
-                for other_column in column.saturating_sub(radius)..=(column + radius).min(cell - 1)
+            for other_row in
+                row.saturating_sub(radius_pixels)..=(row + radius_pixels).min(cell_side_pixels - 1)
+            {
+                for other_column in column.saturating_sub(radius_pixels)
+                    ..=(column + radius_pixels).min(cell_side_pixels - 1)
                 {
-                    strongest = strongest.max(samples[(other_row * cell + other_column) as usize]);
+                    strongest = strongest
+                        .max(samples[(other_row * cell_side_pixels + other_column) as usize]);
                 }
             }
-            output[(row * cell + column) as usize] = strongest;
+            grown_samples[(row * cell_side_pixels + column) as usize] = strongest;
         }
     }
-    output
+    grown_samples
 }
 
 /// A separable box blur of one cell-sized square of samples.
-fn box_blur(samples: &[f32], cell: u32, radius: u32) -> Vec<f32> {
-    let blurred = blur_axis(samples, cell, radius, true);
-    blur_axis(&blurred, cell, radius, false)
+fn blur_samples(samples: &[f32], cell_side_pixels: u32, radius_pixels: u32) -> Vec<f32> {
+    let horizontally_blurred_samples = blur_axis(samples, cell_side_pixels, radius_pixels, true);
+    blur_axis(
+        &horizontally_blurred_samples,
+        cell_side_pixels,
+        radius_pixels,
+        false,
+    )
 }
 
-/// One axis of [`box_blur`]: `horizontal` walks rows, otherwise columns.
-fn blur_axis(samples: &[f32], cell: u32, radius: u32, horizontal: bool) -> Vec<f32> {
-    let mut output = vec![0.0f32; samples.len()];
-    let span = (radius * 2 + 1) as f32;
-    for line in 0..cell {
-        for position in 0..cell {
+/// One axis of [`blur_samples`]: along the rows when `is_horizontal`, otherwise
+/// along the columns.
+fn blur_axis(
+    samples: &[f32],
+    cell_side_pixels: u32,
+    radius_pixels: u32,
+    is_horizontal: bool,
+) -> Vec<f32> {
+    let mut blurred_samples = vec![0.0f32; samples.len()];
+    let window_length = (radius_pixels * 2 + 1) as f32;
+    for line in 0..cell_side_pixels {
+        for position in 0..cell_side_pixels {
             let mut total = 0.0f32;
-            for step in position.saturating_sub(radius)..=(position + radius).min(cell - 1) {
-                let index = if horizontal {
-                    line * cell + step
+            for window_position in position.saturating_sub(radius_pixels)
+                ..=(position + radius_pixels).min(cell_side_pixels - 1)
+            {
+                let source_index = if is_horizontal {
+                    line * cell_side_pixels + window_position
                 } else {
-                    step * cell + line
+                    window_position * cell_side_pixels + line
                 };
-                total += samples[index as usize];
+                total += samples[source_index as usize];
             }
-            let index = if horizontal {
-                line * cell + position
+            let target_index = if is_horizontal {
+                line * cell_side_pixels + position
             } else {
-                position * cell + line
+                position * cell_side_pixels + line
             };
-            output[index as usize] = total / span;
+            blurred_samples[target_index as usize] = total / window_length;
         }
     }
-    output
+    blurred_samples
 }
 
 /// Writes one icon's three layers into the sheet.
 fn write_cell(
-    pixels: &mut [u8],
+    sheet_pixels: &mut [u8],
     sheet_width: u32,
     cell: SheetCell,
-    fill: &[f32],
-    line: &[f32],
-    shadow: &[f32],
+    fill_coverage: &[f32],
+    line_coverage: &[f32],
+    shadow_coverage: &[f32],
 ) {
     let origin_x = cell.column * SHEET_CELL_PIXELS;
     let origin_y = cell.row * SHEET_CELL_PIXELS;
     for row in 0..SHEET_CELL_PIXELS {
         for column in 0..SHEET_CELL_PIXELS {
-            let index = (row * SHEET_CELL_PIXELS + column) as usize;
+            let texel_index = (row * SHEET_CELL_PIXELS + column) as usize;
             let pixel = [
-                coverage_byte(fill[index]),
-                coverage_byte(line[index]),
-                coverage_byte(shadow[index]),
+                quantize_coverage(fill_coverage[texel_index]),
+                quantize_coverage(line_coverage[texel_index]),
+                quantize_coverage(shadow_coverage[texel_index]),
                 u8::MAX,
             ];
-            let offset = (((origin_y + row) * sheet_width + origin_x + column) * 4) as usize;
-            pixels[offset..offset + 4].copy_from_slice(&pixel);
+            let byte_offset = (((origin_y + row) * sheet_width + origin_x + column) * 4) as usize;
+            sheet_pixels[byte_offset..byte_offset + 4].copy_from_slice(&pixel);
         }
     }
 }
 
 /// One coverage value as a channel byte.
-fn coverage_byte(coverage: f32) -> u8 {
+fn quantize_coverage(coverage: f32) -> u8 {
     (coverage.clamp(0.0, 1.0) * f32::from(u8::MAX)).round() as u8
 }
 

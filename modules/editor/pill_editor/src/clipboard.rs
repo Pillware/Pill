@@ -19,20 +19,20 @@
 //!
 //! On Windows the code below drives the Win32 clipboard directly. It lives here
 //! because only this executable names the `windows` crate, and a shared dylib
-//! must never carry that crate's large `raw-dylib` import set. The write path
-//! and the read path both close the clipboard on every path, because a
-//! clipboard left open blocks every other process. A read stops at the size the
-//! clipboard reports for the block (`GlobalSize`), never at the terminator the
-//! producer was supposed to write. Any process can set the registered format,
-//! so a block with no NUL inside its own size is refused and logged instead of
-//! being read past its end into this process's heap.
+//! must never carry that crate's large `raw-dylib` import set. Both the write
+//! and the read path close the clipboard on every path, because a clipboard
+//! left open blocks every other process. A read stops at the size the clipboard
+//! reports for the block (`GlobalSize`), not at the terminator the producer is
+//! supposed to write. Any process can set the registered format, so a block
+//! with no NUL inside its own size is refused and logged instead of being read
+//! past its end into this process's heap.
 //!
 //! Everywhere else the session's own clipboard tool does the work: `wl-copy`
 //! and `wl-paste` on Wayland, `xclip` on X11. That keeps a second clipboard
 //! implementation, and the display-server libraries it would need, out of this
-//! crate. The editor's payload is the text itself, so writing it as plain text
-//! leaves a paste from another editor decodable, as the Windows path does by
-//! writing both formats.
+//! crate. The editor's payload is a text document, so writing it as plain text
+//! lets another editor paste and decode it; the Windows path produces the same
+//! result by writing both formats.
 
 // External crates
 #[cfg(windows)]
@@ -57,7 +57,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 
 // Current crate
 #[cfg(windows)]
-use pill_editor_core::clipboard::FORMAT_NAME;
+use pill_editor_core::clipboard::CLIPBOARD_FORMAT_NAME;
 
 // =============================================================================
 // Constants
@@ -71,7 +71,7 @@ const CF_UNICODETEXT: u32 = 13;
 /// How many attempts a read makes to open a busy clipboard before it reports
 /// failure.
 #[cfg(windows)]
-const READ_ATTEMPTS: usize = 10;
+const READ_ATTEMPT_COUNT: usize = 10;
 
 /// The pause between clipboard read attempts.
 #[cfg(windows)]
@@ -88,7 +88,7 @@ const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 /// refused the name.
 #[cfg(windows)]
 fn payload_format_id() -> Option<u32> {
-    let format_name_utf16: Vec<u16> = FORMAT_NAME
+    let format_name_utf16: Vec<u16> = CLIPBOARD_FORMAT_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -165,10 +165,10 @@ fn write_with_clipboard_open(text: &str, format_id: u32) -> Result<(), String> {
 fn write_format_copy(text: &str, format_id: u32) -> Result<(), String> {
     let mut utf16_units: Vec<u16> = text.encode_utf16().collect();
     utf16_units.push(0);
-    let bytes = utf16_units.len() * std::mem::size_of::<u16>();
+    let byte_count = utf16_units.len() * std::mem::size_of::<u16>();
     // SAFETY: `GMEM_MOVEABLE` with a byte count is the documented allocation
     // for clipboard data; a null return means the allocation failed.
-    let block_handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
+    let block_handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_count) }
         .map_err(|error| format!("clipboard allocation: {error}"))?;
     // SAFETY: `block_handle` is the allocation just made, and the lock is taken
     // once so the buffer can be filled before the data is handed over.
@@ -179,8 +179,8 @@ fn write_format_copy(text: &str, format_id: u32) -> Result<(), String> {
         let _ = unsafe { GlobalFree(Some(block_handle)) };
         return Err("clipboard allocation could not be locked".to_string());
     }
-    // SAFETY: the destination is the locked allocation, `bytes` long, and the
-    // source is `utf16_units`, a live buffer of exactly that size.
+    // SAFETY: the destination is the locked allocation, `byte_count` long, and
+    // the source is `utf16_units`, a live buffer of exactly that size.
     unsafe {
         std::ptr::copy_nonoverlapping(
             utf16_units.as_ptr(),
@@ -215,7 +215,7 @@ fn write_format_copy(text: &str, format_id: u32) -> Result<(), String> {
 ///
 /// The clipboard is a lock shared by every process, so `OpenClipboard` can
 /// fail simply because another application holds it at that moment. The
-/// attempt is retried up to `READ_ATTEMPTS` times, `READ_RETRY_DELAY` apart,
+/// attempt is made up to `READ_ATTEMPT_COUNT` times, `READ_RETRY_DELAY` apart,
 /// and a clipboard that never frees is an error rather than an empty paste.
 ///
 /// # Errors
@@ -227,7 +227,7 @@ pub fn read() -> Result<Option<String>, String> {
     // Step 1: try to open the clipboard, pausing a little between attempts.
     let owner_window = HWND::default();
     let mut last_error = String::new();
-    for attempt in 0..READ_ATTEMPTS {
+    for attempt in 0..READ_ATTEMPT_COUNT {
         // SAFETY: `owner_window` is a null handle, the documented form for
         // reading the clipboard from a process without a window that owns the
         // data.
@@ -242,7 +242,7 @@ pub fn read() -> Result<Option<String>, String> {
             }
             Err(error) => {
                 last_error = format!("open clipboard: {error}");
-                if attempt + 1 < READ_ATTEMPTS {
+                if attempt + 1 < READ_ATTEMPT_COUNT {
                     std::thread::sleep(READ_RETRY_DELAY);
                 }
             }
@@ -261,8 +261,9 @@ pub fn read() -> Result<Option<String>, String> {
 ///
 /// # Errors
 ///
-/// No branch returns an error: the signature carries the type [`read`] passes
-/// on, but every failure here ends in `Ok`.
+/// No branch returns an error. The `Result` is there only because [`read`]
+/// passes this function's value straight through; every failure here ends in
+/// `Ok`.
 #[cfg(windows)]
 fn read_with_clipboard_open() -> Result<Option<String>, String> {
     let mut format_ids = Vec::new();
@@ -298,8 +299,8 @@ fn read_with_clipboard_open() -> Result<Option<String>, String> {
         // no NUL inside its size must not be followed out of the allocation.
         // SAFETY: `block_handle` is the clipboard's data block; the query only
         // reads the allocation's size, and neither frees nor unlocks it.
-        let bytes = unsafe { GlobalSize(HGLOBAL(block_handle.0)) };
-        let unit_capacity = bytes / std::mem::size_of::<u16>();
+        let byte_count = unsafe { GlobalSize(HGLOBAL(block_handle.0)) };
+        let unit_capacity = byte_count / std::mem::size_of::<u16>();
         let mut unit_count = 0usize;
         // SAFETY: `block_pointer` addresses the locked block of `unit_capacity`
         // UTF-16 units, so every index below `unit_capacity` is inside the
@@ -318,7 +319,7 @@ fn read_with_clipboard_open() -> Result<Option<String>, String> {
         if unterminated {
             warn!(
                 target: telemetry_target::EDITOR,
-                bytes = bytes,
+                bytes = byte_count,
                 "clipboard refused: the block carries no terminator"
             );
             continue;
@@ -356,10 +357,11 @@ enum Direction {
 
 /// Which command-line clipboard this session offers.
 ///
-/// A Wayland session gets `wl-copy`/`wl-paste`; an X11 session - or a Wayland
-/// session where the tool is missing - gets `xclip`. `None` means neither is
-/// installed: a write then fails with [`no_clipboard_tool_message`], while a
-/// read returns `Ok(None)` and the runner shows its empty-clipboard notice.
+/// A Wayland session uses `wl-copy` and `wl-paste` when both are installed. An
+/// X11 session, or a Wayland session without the Wayland tools, uses `xclip`
+/// when it is installed. `None` means no usable tool is installed: a write then
+/// fails with [`no_clipboard_tool_message`], while a read returns `Ok(None)`
+/// and the runner shows its empty-clipboard notice.
 #[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardBackend {
@@ -371,8 +373,8 @@ enum ClipboardBackend {
 
 #[cfg(not(windows))]
 impl ClipboardBackend {
-    /// The program and the arguments it needs for one direction.
-    fn command(self, direction: Direction) -> (&'static str, &'static [&'static str]) {
+    /// Returns the program and the arguments it needs for one direction.
+    fn build_command(self, direction: Direction) -> (&'static str, &'static [&'static str]) {
         match (self, direction) {
             (Self::Wayland, Direction::Write) => ("wl-copy", &[]),
             // Without `--no-newline`, `wl-paste` adds a newline this process
@@ -388,16 +390,16 @@ impl ClipboardBackend {
 /// Chooses a backend from what the session declares and what is installed.
 ///
 /// Kept apart from the environment lookup so the choice can be tested without
-/// a display server. Wayland wins only when the session says it is one *and*
-/// both of its commands are installed; otherwise the X11 tool is the answer,
-/// because it also works under XWayland.
+/// a display server. Wayland is chosen only when the session says it is one
+/// *and* both of its commands are installed; otherwise it uses `xclip` when
+/// that is installed, because `xclip` also works under XWayland.
 #[cfg(not(windows))]
 fn choose_backend(
-    wayland_session: bool,
+    is_wayland_session: bool,
     have_wayland_tools: bool,
     have_xclip: bool,
 ) -> Option<ClipboardBackend> {
-    if wayland_session && have_wayland_tools {
+    if is_wayland_session && have_wayland_tools {
         Some(ClipboardBackend::Wayland)
     } else if have_xclip {
         Some(ClipboardBackend::X11)
@@ -406,11 +408,13 @@ fn choose_backend(
     }
 }
 
-/// The clipboard backend this process uses, decided once and remembered.
+/// Returns the clipboard backend for this process, chosen on first use and then
+/// kept.
 #[cfg(not(windows))]
 fn clipboard_backend() -> Option<ClipboardBackend> {
-    static BACKEND: std::sync::OnceLock<Option<ClipboardBackend>> = std::sync::OnceLock::new();
-    *BACKEND.get_or_init(|| {
+    static CLIPBOARD_BACKEND: std::sync::OnceLock<Option<ClipboardBackend>> =
+        std::sync::OnceLock::new();
+    *CLIPBOARD_BACKEND.get_or_init(|| {
         choose_backend(
             std::env::var_os("WAYLAND_DISPLAY").is_some(),
             is_executable_on_path("wl-copy") && is_executable_on_path("wl-paste"),
@@ -419,7 +423,8 @@ fn clipboard_backend() -> Option<ClipboardBackend> {
     })
 }
 
-/// Whether `file_name` is the name of an executable file on `PATH`.
+/// Returns whether `file_name` names an executable file in one of the `PATH`
+/// directories.
 #[cfg(not(windows))]
 fn is_executable_on_path(file_name: &str) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -435,9 +440,9 @@ fn is_executable_on_path(file_name: &str) -> bool {
 
 /// Puts `text` on the session's clipboard as plain text.
 ///
-/// The text carries the editor's payload, so a paste from another editor
-/// decodes and a paste from a text editor reads the payload text. That is what
-/// the Windows path produces too, where the same text goes to both the editor's
+/// The text is the editor's payload itself, so another editor can paste and
+/// decode it, and a text editor shows the payload text. The Windows path
+/// produces the same thing: it puts the same text in both the editor's own
 /// format and the plain-text one.
 ///
 /// # Errors
@@ -449,9 +454,9 @@ pub fn write(text: &str) -> Result<(), String> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    // Step 1: pick the tool this session's clipboard answers to.
+    // Step 1: pick the clipboard tool for this session.
     let clipboard_backend = clipboard_backend().ok_or_else(no_clipboard_tool_message)?;
-    let (program, arguments) = clipboard_backend.command(Direction::Write);
+    let (program, arguments) = clipboard_backend.build_command(Direction::Write);
     // Step 2: start it with both streams sent to null. `wl-copy` forks a
     // process that keeps serving the selection after this call returns, and
     // that process would hold an inherited stream open.
@@ -482,10 +487,10 @@ pub fn write(text: &str) -> Result<(), String> {
 
 /// Returns the text the session's clipboard carries.
 ///
-/// `Ok(None)` means nothing usable was there: no clipboard tool is installed,
+/// `Ok(None)` means there is nothing to paste: no clipboard tool is installed,
 /// the selection is empty, or its owner offers no text. Both tools report the
-/// last two as a failed exit, which is why a failed exit reads as "nothing"
-/// instead of as an error - the runner shows its empty-clipboard notice for it.
+/// last two as a failed exit, so a failed exit is read as "nothing" rather than
+/// as an error. The runner shows its empty-clipboard notice for it.
 ///
 /// # Errors
 ///
@@ -497,7 +502,7 @@ pub fn read() -> Result<Option<String>, String> {
     let Some(clipboard_backend) = clipboard_backend() else {
         return Ok(None);
     };
-    let (program, arguments) = clipboard_backend.command(Direction::Read);
+    let (program, arguments) = clipboard_backend.build_command(Direction::Read);
     let command_output = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
@@ -598,11 +603,11 @@ mod tests {
         unsafe { OpenClipboard(Some(HWND::default())) }.expect("the clipboard opens");
         // SAFETY: the clipboard is open and this call owns it.
         unsafe { EmptyClipboard() }.expect("the clipboard empties");
-        let bytes = unit_count * std::mem::size_of::<u16>();
+        let byte_count = unit_count * std::mem::size_of::<u16>();
         // SAFETY: `GMEM_MOVEABLE` with a byte count is the documented
         // allocation for clipboard data; a null return fails the test.
         let block_handle =
-            unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }.expect("the block allocates");
+            unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_count) }.expect("the block allocates");
         // SAFETY: `block_handle` is the allocation just made, locked once so it
         // can be filled.
         let block_pointer = unsafe { GlobalLock(HGLOBAL(block_handle.0)) }.cast::<u16>();

@@ -1,5 +1,5 @@
 //! Recorded wrappers for the egui widgets the shell draws directly, and the
-//! shared rules a widget reports its rectangle and reveal flash with.
+//! shared reveal flash paint the panels use.
 //!
 //! # Responsibilities
 //!
@@ -41,28 +41,33 @@ pub fn record_response(
     response
 }
 
-/// Flashes `rect` when the element shows the target `flash` names: scrolls it
-/// into view once and outlines it in the fading selection colour.
+/// Flashes `element_rect` when its element is the target `flash` names:
+/// scrolls it into view once and outlines it in the fading selection colour.
 ///
 /// The caller tests the target before calling, so this helper only owns the
 /// scroll-once and stroke rules both reveal surfaces share.
+/// `flash_remaining_fraction` is the part of the flash still to run, from 0 to
+/// 1, and sets the outline's opacity.
 pub fn paint_reveal_flash(
     ui: &egui::Ui,
-    response: &egui::Response,
+    element_response: &egui::Response,
     flash: &mut RevealFlash,
-    part_left: f32,
-    rect: egui::Rect,
+    flash_remaining_fraction: f32,
+    element_rect: egui::Rect,
     corner: egui::CornerRadius,
 ) {
-    let row_metrics = style::metrics();
+    let row_metrics = style::editor_metrics();
     if !flash.has_scrolled {
-        response.scroll_to_me(Some(egui::Align::Center));
+        element_response.scroll_to_me(Some(egui::Align::Center));
         flash.has_scrolled = true;
     }
     let stroke = egui::Stroke::new(
         row_metrics.reveal_stroke_width,
-        icons::with_alpha(ui.visuals().selection.stroke.color, part_left),
+        icons::scale_alpha(
+            ui.visuals().selection.stroke.color,
+            flash_remaining_fraction,
+        ),
     );
     ui.painter()
-        .rect_stroke(rect, corner, stroke, egui::StrokeKind::Inside);
+        .rect_stroke(element_rect, corner, stroke, egui::StrokeKind::Inside);
 }

@@ -1,4 +1,5 @@
-//! The callbacks a module registered, and the marker that keeps them honest.
+//! The callbacks a module registered for editor events, and the liveness
+//! marker that shows whether the registering module is still loaded.
 //!
 //! # Responsibilities
 //!
@@ -6,25 +7,26 @@
 //! - Hold each registration with the callback's erased function pointer and
 //!   the liveness marker of the crate that registered it
 //!   ([`HookRegistration`]).
-//! - Hand the live callbacks of one event to the drain ([`EditorHookRegistry`]).
+//! - Hand the live callbacks to the drain ([`EditorHookRegistry`]).
 //!
 //! # Design
 //!
 //! The registry is a world resource of the shared `dylib`, so every editor
-//! crate reads one identity. A registration stores owned strings and `fn`
-//! pointers only; the executable keeps the strong
-//! [`ModuleLiveness`](crate::panels::ModuleLiveness) handle and the registry a
-//! [`Weak`], which is the panel contract: a callback address points into the
-//! registering image, and a strong count of zero means that image is gone.
-//! Registering again from the same crate replaces the callback it registered
-//! for the same event, so a reload cannot double a callback.
+//! crate reads one identity. A registration stores owned strings, function
+//! pointers and one callback address held as `usize`. The loading frontend
+//! keeps the strong [`ModuleLiveness`](crate::panels::ModuleLiveness) handle
+//! and the registry holds a [`Weak`], the same contract the panel registry
+//! follows: a callback address points into the registering image, and a strong
+//! count of zero means that image is gone. Registering again from the same
+//! crate replaces the callback it registered for the same event, so a reload
+//! cannot double a callback.
 
 // Standard library
 use std::sync::{Arc, Weak};
 
 // Current crate
 use crate::hooks::events::{
-    apply_field_edit_after, apply_field_edit_before, AssetEdit, ComponentEdit,
+    call_field_edit_after, call_field_edit_before, AssetEdit, ComponentEdit,
     ElementSelectionChanged, EntityEdit, HistoryEdit, PlayEdit, SceneEdit, SelectionChanged,
     ToolActivatedEdit,
 };
@@ -65,7 +67,7 @@ pub enum HookEvent {
 
 impl HookEvent {
     /// The event's wire name, as the log lines spell it.
-    pub fn name(self) -> &'static str {
+    pub fn wire_name(self) -> &'static str {
         match self {
             Self::FieldEditBefore => "field-edit-before",
             Self::FieldEditAfter => "field-edit-after",
@@ -88,23 +90,23 @@ impl HookEvent {
 /// component's type parameters has no common type across components. The
 /// applier that turns it back into the typed function is stored beside it, so
 /// the pair can only have been built by
-/// [`FieldEditBeforeHook::of`](Self) with one `T`.
+/// [`FieldEditBeforeHook::from_callback`](Self) with one `T`.
 #[derive(Clone, Copy)]
 pub struct FieldEditBeforeHook {
     /// The typed callback, as an address; see [`HookCallback`].
-    callback: usize,
+    callback_address: usize,
     /// The monomorphized applier that casts the address back and calls it.
-    apply: unsafe fn(usize, &mut HookContext<'_>, &FieldEditView<'_>) -> HookVerdict,
+    apply_field_edit: unsafe fn(usize, &mut HookContext<'_>, &FieldEditView<'_>) -> HookVerdict,
 }
 
 impl FieldEditBeforeHook {
     /// Erases one typed before-callback for component `T`.
-    pub(crate) fn of<T: pill_engine::ComponentFields>(
+    pub(crate) fn from_callback<T: pill_engine::ComponentFields>(
         callback: fn(&mut HookContext<'_>, &crate::hooks::FieldEdit<'_, T>) -> HookVerdict,
     ) -> Self {
         Self {
-            callback: callback as usize,
-            apply: apply_field_edit_before::<T>,
+            callback_address: callback as usize,
+            apply_field_edit: call_field_edit_before::<T>,
         }
     }
 }
@@ -113,7 +115,7 @@ impl std::fmt::Debug for FieldEditBeforeHook {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FieldEditBeforeHook")
-            .field("callback", &self.callback)
+            .field("callback", &self.callback_address)
             .finish()
     }
 }
@@ -122,19 +124,19 @@ impl std::fmt::Debug for FieldEditBeforeHook {
 #[derive(Clone, Copy)]
 pub struct FieldEditAfterHook {
     /// The typed callback, as an address; see [`HookCallback`].
-    callback: usize,
+    callback_address: usize,
     /// The monomorphized applier that casts the address back and calls it.
-    apply: unsafe fn(usize, &mut HookContext<'_>, &FieldEditView<'_>),
+    apply_field_edit: unsafe fn(usize, &mut HookContext<'_>, &FieldEditView<'_>),
 }
 
 impl FieldEditAfterHook {
     /// Erases one typed after-callback for component `T`.
-    pub(crate) fn of<T: pill_engine::ComponentFields>(
+    pub(crate) fn from_callback<T: pill_engine::ComponentFields>(
         callback: fn(&mut HookContext<'_>, &crate::hooks::FieldEdit<'_, T>),
     ) -> Self {
         Self {
-            callback: callback as usize,
-            apply: apply_field_edit_after::<T>,
+            callback_address: callback as usize,
+            apply_field_edit: call_field_edit_after::<T>,
         }
     }
 }
@@ -143,7 +145,7 @@ impl std::fmt::Debug for FieldEditAfterHook {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FieldEditAfterHook")
-            .field("callback", &self.callback)
+            .field("callback", &self.callback_address)
             .finish()
     }
 }
@@ -197,11 +199,12 @@ impl HookCallback {
     ///
     /// # Safety
     ///
-    /// The callback and its applier are a pair the request constructors built
-    /// together; the applier expects the address it was stored with.
+    /// The callback and its applier are a pair built together by the request
+    /// constructors. The applier expects the callback address it was stored
+    /// with.
     pub(crate) unsafe fn call_field_edit(
         self,
-        context: &mut HookContext<'_>,
+        hook_context: &mut HookContext<'_>,
         view: &FieldEditView<'_>,
     ) -> Option<HookVerdict> {
         match self {
@@ -209,16 +212,18 @@ impl HookCallback {
                 // SAFETY: the request constructors store a callback and its
                 // monomorphized applier as one pair, and neither is ever
                 // replaced without the other.
-                Some(unsafe { (before.apply)(before.callback, context, view) })
+                Some(unsafe {
+                    (before.apply_field_edit)(before.callback_address, hook_context, view)
+                })
             }
             Self::FieldEditAfter(after) => {
                 // SAFETY: same contract as the before arm.
-                unsafe { (after.apply)(after.callback, context, view) };
+                unsafe { (after.apply_field_edit)(after.callback_address, hook_context, view) };
                 None
             }
-            // Every other event carries a payload of its own; the session
-            // calls those through their plain function pointer and never
-            // reaches this method.
+            // Every other event carries a payload of its own. The hook
+            // session calls those through their plain function pointer and
+            // never reaches this method.
             _ => None,
         }
     }
@@ -228,12 +233,12 @@ impl HookCallback {
 #[derive(Clone, Debug)]
 pub struct HookRegistration {
     /// The crate that registered it.
-    pub source: String,
+    pub callback_source: String,
     /// The event it answers.
     pub event: HookEvent,
     /// The erased callback.
     pub callback: HookCallback,
-    /// The marker of the registering module: it goes dead when the module
+    /// The marker of the registering module. It goes dead when the module
     /// unloads.
     liveness: Weak<ModuleLiveness>,
 }
@@ -241,7 +246,7 @@ pub struct HookRegistration {
 impl HookRegistration {
     /// Returns whether the module that registered this callback is still
     /// loaded.
-    pub fn alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.liveness.strong_count() > 0
     }
 }
@@ -250,7 +255,7 @@ impl HookRegistration {
 #[derive(Clone, Debug)]
 pub(crate) struct LiveHook {
     /// The crate that registered it, as the log lines name it.
-    pub(crate) source: String,
+    pub(crate) callback_source: String,
     /// The event it answers.
     pub(crate) event: HookEvent,
     /// The erased callback.
@@ -272,16 +277,17 @@ impl EditorHookRegistry {
     /// one live entry per crate and event instead of one per generation.
     pub fn register(
         &mut self,
-        source: &str,
+        callback_source: &str,
         event: HookEvent,
         callback: HookCallback,
         liveness: &Arc<ModuleLiveness>,
     ) {
         self.registrations.retain(|registration| {
-            registration.alive() && !(registration.source == source && registration.event == event)
+            registration.is_alive()
+                && !(registration.callback_source == callback_source && registration.event == event)
         });
         self.registrations.push(HookRegistration {
-            source: source.to_string(),
+            callback_source: callback_source.to_string(),
             event,
             callback,
             liveness: Arc::downgrade(liveness),
@@ -289,12 +295,12 @@ impl EditorHookRegistry {
     }
 
     /// Every live callback, in registration order.
-    pub(crate) fn live_all(&self) -> Vec<LiveHook> {
+    pub(crate) fn live_hooks(&self) -> Vec<LiveHook> {
         self.registrations
             .iter()
-            .filter(|registration| registration.alive())
+            .filter(|registration| registration.is_alive())
             .map(|registration| LiveHook {
-                source: registration.source.clone(),
+                callback_source: registration.callback_source.clone(),
                 event: registration.event,
                 callback: registration.callback,
             })
@@ -302,7 +308,7 @@ impl EditorHookRegistry {
     }
 
     /// Returns every registration, in registration order.
-    pub fn entries(&self) -> &[HookRegistration] {
+    pub fn registrations(&self) -> &[HookRegistration] {
         &self.registrations
     }
 

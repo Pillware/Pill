@@ -2,22 +2,24 @@
 //!
 //! # Responsibilities
 //!
-//! - [`raw_input`]: builds one frame of [`RawInput`] from the events the
+//! - [`build_raw_input`]: builds one frame of [`RawInput`] from the events the
 //!   frontend collected for the shell, plus the shell's geometry.
-//! - [`map_key`], [`pointer_button`] and [`modifiers`]: the pure conversions
-//!   it composes. Each maps one engine value (a key, a mouse button, the
-//!   modifier state) to its egui counterpart.
+//! - [`map_key`], [`map_pointer_button`] and [`map_modifiers`]: the pure
+//!   conversions it composes. Each maps one engine value (a key, a mouse
+//!   button, the modifier state) to its egui counterpart.
 //!
 //! # Design
 //!
-//! The shell reads [`EditorShellInput::events`] and never the game's `Input`.
-//! A key typed into an Inspector field belongs to the UI, and a project
-//! system must not see it. The frontend sorts window events by window. The
-//! editor's own windows fill this list, and the game's window fills the
-//! engine's input. This bridge then replays the list as egui events. It
-//! carries the pointer position and the modifier state forward as it goes,
-//! so each event reports the state that was current at its place in the
-//! list.
+//! The shell reads [`EditorShellInput::input_events`] and never the game's
+//! `Input`. In the native editor a key typed into an Inspector field belongs
+//! to the UI, and a project system must not see it. That frontend sorts window
+//! events by window: the editor's own windows fill this list, and the game's
+//! window fills the engine's input. The browser editor passes the events of
+//! its UI window to both.
+//!
+//! This bridge replays the list as egui events. It carries the pointer
+//! position and the modifier state forward as it goes, so each event reports
+//! the state that was current at its place in the list.
 
 // External crates
 use egui::{
@@ -69,7 +71,7 @@ impl EventReplayState {
             InputEvent::ModifiersChanged {
                 modifiers: engine_modifiers,
             } => {
-                self.modifiers = modifiers(*engine_modifiers);
+                self.modifiers = map_modifiers(*engine_modifiers);
             }
             InputEvent::CursorMoved { position } => {
                 let logical_position = to_logical_position(*position);
@@ -86,14 +88,14 @@ impl EventReplayState {
             } => {
                 // Without a position egui cannot attribute the press to a
                 // widget, so a button event before any move is dropped.
-                let (Some(position), Some(pointer)) =
-                    (self.pointer_position, pointer_button(*engine_button))
+                let (Some(position), Some(egui_button)) =
+                    (self.pointer_position, map_pointer_button(*engine_button))
                 else {
                     return;
                 };
                 egui_events.push(Event::PointerButton {
                     pos: position,
-                    button: pointer,
+                    button: egui_button,
                     pressed: *button_state == ButtonState::Pressed,
                     modifiers: self.modifiers,
                 });
@@ -177,7 +179,7 @@ impl EventReplayState {
 ///
 /// A scale factor that is zero or negative falls back to one, so the divisions
 /// stay finite.
-pub fn raw_input(shell_input: &EditorShellInput) -> RawInput {
+pub fn build_raw_input(shell_input: &EditorShellInput) -> RawInput {
     let scale_factor = if shell_input.scale_factor > 0.0 {
         shell_input.scale_factor
     } else {
@@ -185,21 +187,23 @@ pub fn raw_input(shell_input: &EditorShellInput) -> RawInput {
     };
     // Step 1: build the state the events are replayed against. The pointer
     // starts where the frontend last saw it, in logical points. The modifier
-    // state starts empty, because the frontend sends the current one first.
-    let mut event_state = EventReplayState {
+    // state starts empty, because the native frontend puts the current one
+    // first in every frame's list. The browser frontend only sends changes.
+    let mut event_replay_state = EventReplayState {
         modifiers: Modifiers::default(),
         pointer_position: shell_input
-            .cursor
+            .cursor_position
             .map(|position| Pos2::new(position.x / scale_factor, position.y / scale_factor)),
     };
     // Step 2: replay the events, in the order they happened.
     let mut egui_events = Vec::new();
-    for event in &shell_input.events {
-        event_state.push_egui_events(event, scale_factor, &mut egui_events);
+    for event in &shell_input.input_events {
+        event_replay_state.push_egui_events(event, scale_factor, &mut egui_events);
     }
     // Step 3: the OS clipboard's text. egui pastes only from an `Event::Paste`,
-    // and the clipboard is not one of the window events, so the frontend reads
-    // it once per paste chord and the text is appended here.
+    // and the clipboard is not one of the window events. So the frontend reads
+    // the clipboard on a frame whose events hold a paste chord, and passes the
+    // text here to be appended.
     if let Some(text) = shell_input.paste_text.as_ref() {
         egui_events.push(Event::Paste(text.clone()));
     }
@@ -207,10 +211,10 @@ pub fn raw_input(shell_input: &EditorShellInput) -> RawInput {
     RawInput {
         screen_rect: Some(Rect::from_min_size(
             Pos2::ZERO,
-            Vec2::new(shell_input.screen_size.x, shell_input.screen_size.y),
+            Vec2::new(shell_input.window_size.x, shell_input.window_size.y),
         )),
-        viewports: root_viewport(scale_factor),
-        time: Some(shell_input.time),
+        viewports: build_root_viewport(scale_factor),
+        time: Some(shell_input.elapsed_seconds),
         focused: shell_input.focused,
         events: egui_events,
         ..Default::default()
@@ -219,7 +223,7 @@ pub fn raw_input(shell_input: &EditorShellInput) -> RawInput {
 
 /// The root viewport at the display's scale, so egui draws a point as
 /// `scale_factor` physical pixels.
-pub fn root_viewport(scale_factor: f32) -> egui::ViewportIdMap<ViewportInfo> {
+pub fn build_root_viewport(scale_factor: f32) -> egui::ViewportIdMap<ViewportInfo> {
     std::iter::once((
         ViewportId::ROOT,
         ViewportInfo {
@@ -234,8 +238,8 @@ pub fn root_viewport(scale_factor: f32) -> egui::ViewportIdMap<ViewportInfo> {
 ///
 /// The side buttons (`Back` and `Forward`) have no mapping, so they return
 /// `None` and their presses never reach egui.
-pub fn pointer_button(button: MouseButton) -> Option<egui::PointerButton> {
-    Some(match button {
+pub fn map_pointer_button(engine_button: MouseButton) -> Option<egui::PointerButton> {
+    Some(match engine_button {
         MouseButton::Left => egui::PointerButton::Primary,
         MouseButton::Right => egui::PointerButton::Secondary,
         MouseButton::Middle => egui::PointerButton::Middle,
@@ -248,7 +252,7 @@ pub fn pointer_button(button: MouseButton) -> Option<egui::PointerButton> {
 /// Ctrl becomes both `ctrl` and `command`, because egui's `command` means the
 /// platform's shortcut key. The engine's Super key is dropped, since egui's
 /// `Modifiers` has no field for it.
-pub fn modifiers(engine_modifiers: EngineModifiers) -> Modifiers {
+pub fn map_modifiers(engine_modifiers: EngineModifiers) -> Modifiers {
     Modifiers {
         alt: engine_modifiers.alt,
         ctrl: engine_modifiers.control,
@@ -382,7 +386,7 @@ mod tests {
             alt: false,
             super_key: true,
         };
-        let egui_modifiers = modifiers(engine_modifiers);
+        let egui_modifiers = map_modifiers(engine_modifiers);
         assert!(egui_modifiers.shift);
         assert!(egui_modifiers.ctrl);
         assert!(egui_modifiers.command);
@@ -392,14 +396,14 @@ mod tests {
     #[test]
     fn raw_input_carries_geometry_and_replays_the_events() {
         let mut shell_input = EditorShellInput {
-            screen_size: Vector2f::new(800.0, 600.0),
+            window_size: Vector2f::new(800.0, 600.0),
             scale_factor: 2.0,
             focused: true,
-            time: 12.5,
+            elapsed_seconds: 12.5,
             frames_per_second: 117.0,
             ..Default::default()
         };
-        let egui_input = raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input);
         assert_eq!(
             egui_input.screen_rect,
             Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)))
@@ -411,15 +415,18 @@ mod tests {
         // no input at all. Nothing is filled in from the game's state.
         assert!(egui_input.events.is_empty());
 
-        shell_input.events = vec![InputEvent::CursorLeft];
-        let egui_input = raw_input(&shell_input);
-        assert!(matches!(egui_input.events.as_slice(), [Event::PointerGone]));
+        shell_input.input_events = vec![InputEvent::CursorLeft];
+        let cursor_left_egui_input = build_raw_input(&shell_input);
+        assert!(matches!(
+            cursor_left_egui_input.events.as_slice(),
+            [Event::PointerGone]
+        ));
     }
 
     #[test]
     fn a_key_carries_the_modifiers_in_force_when_it_happened() {
         let shell_input = EditorShellInput {
-            events: vec![
+            input_events: vec![
                 InputEvent::ModifiersChanged {
                     modifiers: EngineModifiers {
                         control: true,
@@ -440,7 +447,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let egui_input = raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input);
         let [Event::Key {
             modifiers, pressed, ..
         }, Event::Key {
@@ -461,7 +468,7 @@ mod tests {
     fn a_button_press_lands_where_the_pointer_was() {
         let shell_input = EditorShellInput {
             scale_factor: 2.0,
-            events: vec![
+            input_events: vec![
                 InputEvent::CursorMoved {
                     position: Vector2f::new(200.0, 100.0),
                 },
@@ -472,8 +479,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let egui_input = raw_input(&shell_input);
-        let [Event::PointerMoved(moved), Event::PointerButton {
+        let egui_input = build_raw_input(&shell_input);
+        let [Event::PointerMoved(moved_position), Event::PointerButton {
             pos: position,
             button: pointer,
             pressed,
@@ -482,7 +489,7 @@ mod tests {
         else {
             panic!("expected a move and a press, got {:?}", egui_input.events);
         };
-        assert_eq!(*moved, Pos2::new(100.0, 50.0));
+        assert_eq!(*moved_position, Pos2::new(100.0, 50.0));
         assert_eq!(*position, Pos2::new(100.0, 50.0));
         assert_eq!(*pointer, egui::PointerButton::Primary);
         assert!(pressed);
@@ -491,27 +498,27 @@ mod tests {
     #[test]
     fn a_button_before_any_move_is_dropped() {
         let shell_input = EditorShellInput {
-            events: vec![InputEvent::MouseButton {
+            input_events: vec![InputEvent::MouseButton {
                 button: MouseButton::Left,
                 state: ButtonState::Released,
             }],
             ..Default::default()
         };
-        assert!(raw_input(&shell_input).events.is_empty());
+        assert!(build_raw_input(&shell_input).events.is_empty());
     }
 
     #[test]
     fn a_seeded_cursor_places_a_release_that_has_no_move() {
         let shell_input = EditorShellInput {
             scale_factor: 2.0,
-            cursor: Some(Vector2f::new(200.0, 100.0)),
-            events: vec![InputEvent::MouseButton {
+            cursor_position: Some(Vector2f::new(200.0, 100.0)),
+            input_events: vec![InputEvent::MouseButton {
                 button: MouseButton::Left,
                 state: ButtonState::Released,
             }],
             ..Default::default()
         };
-        let egui_input = raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input);
         let [Event::PointerButton {
             pos: position,
             pressed,
@@ -527,7 +534,7 @@ mod tests {
     #[test]
     fn text_and_ime_commit_forward_to_egui() {
         let shell_input = EditorShellInput {
-            events: vec![
+            input_events: vec![
                 InputEvent::TextInput {
                     text: "zzz".to_owned(),
                 },
@@ -541,7 +548,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let egui_input = raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input);
         assert_eq!(
             egui_input.events,
             vec![

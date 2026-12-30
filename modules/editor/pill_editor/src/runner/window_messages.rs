@@ -8,15 +8,15 @@
 //!
 //! # Design
 //!
-//! The host start runs inside winit's resume callback, so the event loop does
-//! not run and nothing retrieves the thread's messages for the whole build.
-//! The splash tick is the one thing called on that thread during the wait, so
-//! it drains the queue here: `PeekMessageW` takes the messages out and
-//! `DispatchMessageW` hands each to the window procedure winit installed. A
-//! title-bar drag or a frame resize runs the system's own move/size loop to
-//! completion inside that dispatch; winit queues the resulting window events
-//! and the event loop handles them once the start has returned. Other
-//! platforms queue events server-side and need no pump.
+//! The host start runs inside winit's resume callback. The event loop is
+//! therefore not running, and nothing retrieves this thread's messages for the
+//! whole build. The splash tick is the only thing called on that thread during
+//! the wait, so it drains the queue here: `PeekMessageW` takes the messages
+//! out, and `DispatchMessageW` hands each to the window procedure winit
+//! installed. A title-bar drag or a frame resize runs the system's own
+//! move/size loop to completion inside that dispatch. Winit queues the
+//! resulting window events, and the event loop handles them once the start has
+//! returned. Other platforms queue events server-side and need no pump.
 
 // =============================================================================
 // Constants
@@ -47,7 +47,8 @@ pub(super) fn pump_window_messages() {
 // Windows
 // =============================================================================
 
-/// The `PeekMessageW`/`DispatchMessageW` loop behind [`pump_window_messages`].
+/// The `PeekMessageW`/`DispatchMessageW` loop behind
+/// [`super::pump_window_messages`].
 #[cfg(windows)]
 mod platform {
     // External crates

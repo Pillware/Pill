@@ -2,22 +2,23 @@
 //!
 //! # Responsibilities
 //!
-//! - `asset_settings_rows` and `asset_settings_row`: draw the selected asset's
-//!   settings as a recursive walk. A container becomes a heading over its
-//!   children one level in; a leaf becomes one label and control pair.
-//! - `settings_row_label`, `settings_heading` and `settings_level`: the naming
-//!   and the indent the walk shares with the reference rows, so
-//!   `parameters.pbr_base.Color` draws a `parameters` heading, a `pbr_base`
-//!   heading and a `Color` row.
-//! - `reference_row`: one row per reference field the asset's type declares,
-//!   drawn through the shared reference field
-//!   (`pill_editor_core::reference_field`), with the rows its dropdown offers
-//!   built by `collect_settings_reference_candidates`. The same row serves a
-//!   material's shader and its texture slots, driven by the snapshot's answers
-//!   rather than by knowing a renderer type.
-//! - `reference_list_rows`, `reference_list_entry_row` and `list_drag_update`:
-//!   a reference family as a list a person reorders by dragging its rows, such
-//!   as a rendering chain's pass list.
+//! - `draw_asset_settings_rows` and `draw_asset_settings_row`: draw the
+//!   selected asset's settings as a recursive walk. A container becomes a
+//!   heading over its children one level in, and a leaf becomes one label and
+//!   control pair.
+//! - `settings_row_label`, `draw_settings_heading` and `draw_settings_level`:
+//!   the leaf label, the muted heading and the one-level indent. Together they
+//!   turn `parameters.pbr_base.Color` into a `parameters` heading, a
+//!   `pbr_base` heading and a `Color` row.
+//! - `draw_reference_row`: one row for each reference field the asset's type
+//!   declares, drawn through the shared reference field
+//!   (`pill_editor_core::reference_field`). `collect_settings_reference_candidates`
+//!   builds the rows its dropdown offers. A material's shader and its texture
+//!   slots draw through the same row, because the snapshot describes them the
+//!   same way and the row needs no renderer type.
+//! - `draw_reference_list_rows`, `draw_reference_list_entry_row` and
+//!   `update_list_drag`: a list of reference entries that a person reorders by
+//!   dragging its rows.
 //! - `settings_commit`: the recorded command a committed settings value
 //!   queues.
 //! - The colour parameter shape (`parameters.<slot>.Color`, an array of
@@ -26,13 +27,14 @@
 //! # Design
 //!
 //! Every settings edit is one recorded [`EditorCommand::SetAssetSettings`]
-//! step carrying the whole patched document, so undo and the file's round trip
-//! stay the same whichever row wrote it. A row that references another asset
-//! writes that asset's **guid**, which is the form the file holds; each
-//! listing row carries its own guid for exactly this. The first write also
-//! creates a slot the document does not hold yet.
+//! step that carries the whole patched document, so undo and the file's round
+//! trip work the same whichever row made the edit. A row that references
+//! another asset writes that asset's **guid**, the form the file holds, and
+//! each listing row carries its own guid for this. The first write to a slot
+//! the document does not hold yet creates it.
 //!
-//! The globs below are absolute paths, so a patch crate resolves them too.
+//! The two glob imports below use absolute paths, so a patch crate resolves
+//! them too.
 
 // Current crate
 #[allow(unused_imports)]
@@ -45,30 +47,31 @@ use pill_editor_shell::shell::*;
 
 /// What the settings rows share while the recursive walk draws them.
 ///
-/// One value travels down the recursion instead of a long argument list: the
-/// pickers' listing and engine store, the writes the rows queue, the session's
+/// The whole struct is passed down the recursion instead of a long argument
+/// list: the listing and engine assets the pickers read, the icons and field
+/// decorators the rows draw with, the commands the rows queue, the session's
 /// collapse state and remembered rectangles, the frame's overlay regions, and
-/// whether the asset may be written at all. Every row below the walk takes it
-/// whole, so a borrow added here reaches the whole family instead of being
-/// threaded through every signature.
+/// whether the asset may be written at all. Adding a field here reaches every
+/// row without touching each signature.
 pub struct SettingsWalk<'a> {
     /// The listing the pickers read.
     pub assets: &'a [AssetListing],
-    /// The store's own assets the pickers offer.
+    /// The store's own assets (those built in code, with no file behind them)
+    /// that the pickers offer beside the listing.
     pub engine_assets: &'a [EngineAsset],
     /// The icons the loaded editor modules declared, so an asset type's
     /// reference row draws the icon its tile draws.
     pub icons_declared: &'a editor_icons::IconRegistry,
     /// The writes the rows queue.
-    pub pending: &'a mut PendingEditorCommands,
+    pub pending_editor_commands: &'a mut PendingEditorCommands,
     /// The session the collapse state and remembered rectangles live in.
-    pub session: &'a mut InspectorSession,
+    pub inspector_session: &'a mut InspectorSession,
     /// The frame's overlay regions, so a picker's rectangle is the UI's.
     pub overlay_regions: &'a mut Vec<ShellRect>,
     /// How the asset's type declared its document fields draw: a range as a
     /// slider, a tooltip as the label's hover text. Empty for a type that
     /// declares none.
-    pub decorators: &'a [AssetFieldDecorator],
+    pub asset_field_decorators: &'a [AssetFieldDecorator],
     /// Whether the asset belongs to a module, so nothing writes it.
     pub read_only: bool,
 }
@@ -77,9 +80,8 @@ pub struct SettingsWalk<'a> {
 /// the index it held when the drag began.
 #[derive(Clone, Debug)]
 pub struct ListEntryDrag {
-    /// The settings key of the list it belongs to - `passes` for a rendering chain's pass
-    /// list.
-    pub family: String,
+    /// The settings key of the list it belongs to, such as `passes`.
+    pub list_family: String,
     /// The entry's index in that list when the drag began.
     pub index: usize,
 }
@@ -88,59 +90,68 @@ pub struct ListEntryDrag {
 // Free Functions
 // =============================================================================
 
-/// The hover text one settings row carries: the tooltip its type declared, or
-/// the whole key, which is what says where a short leaf name belongs.
-pub fn settings_row_tooltip<'a>(decorators: &'a [AssetFieldDecorator], key: &'a str) -> &'a str {
-    match AssetFieldDecorator::find(decorators, key) {
+/// Returns the hover text one settings row carries: the tooltip its type
+/// declared, or the whole key, which is what says where a short leaf name
+/// belongs.
+pub fn settings_row_tooltip<'a>(
+    asset_field_decorators: &'a [AssetFieldDecorator],
+    settings_key: &'a str,
+) -> &'a str {
+    match AssetFieldDecorator::find(asset_field_decorators, settings_key) {
         Some(FieldDecorator::Tooltip(text)) => text.as_str(),
-        _ => key,
+        _ => settings_key,
     }
 }
 
-/// The range one settings row draws as a slider, when its type declared one.
-pub fn settings_row_range(decorators: &[AssetFieldDecorator], key: &str) -> Option<(f64, f64)> {
-    match AssetFieldDecorator::find(decorators, key) {
+/// Returns the range one settings row draws as a slider, when its type
+/// declared one.
+pub fn settings_row_range(
+    asset_field_decorators: &[AssetFieldDecorator],
+    settings_key: &str,
+) -> Option<(f64, f64)> {
+    match AssetFieldDecorator::find(asset_field_decorators, settings_key) {
         Some(FieldDecorator::Range { min, max }) => Some((*min, *max)),
         _ => None,
     }
 }
 
-/// The label a settings row carries: the leaf of its key.
+/// Returns the label a settings row carries: the leaf of its key.
 ///
 /// The headings above the row already spell the path out, and a truncated
 /// `parameters...` names nothing.
-pub fn settings_row_label(key: &str) -> String {
-    key.rsplit_once('.')
-        .map_or(key, |(_, leaf)| leaf)
+pub fn settings_row_label(settings_key: &str) -> String {
+    settings_key
+        .rsplit_once('.')
+        .map_or(settings_key, |(_, leaf)| leaf)
         .to_owned()
 }
 
-/// Draw a settings container's heading: its leaf name, muted, with the whole
+/// Draws a settings container's heading: its leaf name, muted, with the whole
 /// key as its tooltip.
 ///
 /// The caller draws the container's children one level in, under the heading.
 #[track_caller]
-pub fn settings_heading(ui: &mut egui::Ui, key: &str) {
-    let name = settings_row_label(key);
+pub fn draw_settings_heading(ui: &mut egui::Ui, settings_key: &str) {
+    let label = settings_row_label(settings_key);
     let response = tooltip::on_hover_text(
-        ui.label(egui::RichText::new(&name).color(style::text_muted())),
-        key,
+        ui.label(egui::RichText::new(&label).color(style::text_muted())),
+        settings_key,
     );
     record_element(
         ElementRole::SettingsHeading,
-        Some(&name),
+        Some(&label),
         response.rect,
         std::panic::Location::caller(),
         HelperOrigin::new("settings_heading", file!(), line!()),
     );
 }
 
-/// Draw `add_contents` one settings level in.
+/// Draws `add_contents` one settings level in.
 ///
-/// The step is this module's own, because the panel's indent of 16 points is
-/// more than a short settings key needs.
+/// The step comes from this module's own token, because the panel's indent of
+/// 16 points is more than a short settings key needs.
 #[track_caller]
-pub fn settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)) {
+pub fn draw_settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)) {
     let inspector_metrics = style::editor_tokens().inspector;
     let level_container = begin_container(|| {
         RecordedContainer::new(
@@ -150,37 +161,38 @@ pub fn settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui:
             Some(HelperOrigin::new("settings_level", file!(), line!())),
         )
     });
-    let previous = ui.spacing().indent;
+    let previous_indent = ui.spacing().indent;
     ui.spacing_mut().indent = inspector_metrics.settings_row_indent;
     let response = ui.indent("pill.settings", |ui| add_contents(ui));
-    ui.spacing_mut().indent = previous;
+    ui.spacing_mut().indent = previous_indent;
     end_container(level_container, response.response.rect);
 }
 
-/// Draw the settings document's rows: objects and arrays nest their children,
+/// Draws the settings document's rows: objects and arrays nest their children,
 /// and every scalar leaf edits.
 ///
-/// With `walk.read_only` set, every row reads its value instead of editing it,
-/// because the asset belongs to a module. `references` are the reference
-/// fields the asset's type declares: each gets a picker row, whether or not
-/// the document binds it yet, and the document key behind it is left out of
-/// the walk so one field has one row. A root that is not an object draws as
-/// one read-only row.
-pub fn asset_settings_rows(
+/// With `settings_walk.read_only` set, each row reads its value instead of
+/// editing it and the reference rows are skipped, because the asset belongs
+/// to a module. `reference_fields` are the reference fields the asset's type
+/// declares: each gets a picker row (a list entry's picker row belongs to the
+/// list block), whether or not the document binds it yet, and the document key
+/// behind it is left out of the walk so one field has one row. A root that is
+/// not an object draws as one read-only row.
+pub fn draw_asset_settings_rows(
     ui: &mut egui::Ui,
     asset_path: &str,
-    settings: &JsonValue,
-    references: &[AssetReferenceField],
-    walk: &mut SettingsWalk<'_>,
+    settings_document: &JsonValue,
+    reference_fields: &[AssetReferenceField],
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
-    match settings {
+    match settings_document {
         JsonValue::Object(entries) => {
             for (key, value) in entries {
                 // A key a reference field owns is drawn by that field's row.
                 // That includes a list family, whose entries arrive as
                 // `passes[0]`, `passes[1]`, ... and whose array would
                 // otherwise be walked as raw JSON, guids and all.
-                let reference_owns_key = references.iter().any(|field| {
+                let reference_owns_key = reference_fields.iter().any(|field| {
                     field.key == *key
                         || field.key.starts_with(&format!("{key}."))
                         || reference_family(field) == Some(key.as_str())
@@ -188,88 +200,122 @@ pub fn asset_settings_rows(
                 if reference_owns_key {
                     continue;
                 }
-                asset_settings_row(ui, asset_path, settings, value, key.clone(), walk);
+                draw_asset_settings_row(
+                    ui,
+                    asset_path,
+                    settings_document,
+                    value,
+                    key.clone(),
+                    settings_walk,
+                );
             }
-            if walk.read_only {
+            if settings_walk.read_only {
                 return;
             }
-            for field in references {
+            for field in reference_fields {
                 // A list entry is drawn by its family's block, which owns the
                 // row's index, its drag handle and its remove button.
                 if reference_family(field).is_some() {
                     continue;
                 }
-                reference_row(ui, asset_path, settings, field, walk);
+                draw_reference_row(ui, asset_path, settings_document, field, settings_walk);
             }
-            reference_list_rows(ui, asset_path, settings, references, walk);
+            draw_reference_list_rows(
+                ui,
+                asset_path,
+                settings_document,
+                reference_fields,
+                settings_walk,
+            );
         }
         other => {
-            read_only_row(ui, "settings", &other.to_string());
+            draw_read_only_row(ui, "settings", &other.to_string());
         }
     }
 }
 
-/// Draw every list family a reference field set names - `passes[0]`,
-/// `passes[1]`, ... - as one editable list: a draggable row per entry, and the
-/// picker that appends the next one.
+/// Draws each list family that the reference fields name, such as
+/// `passes[0]`, `passes[1]`, ..., as one editable list: a draggable row per
+/// entry, and the picker that appends the next one.
 ///
-/// A rendering chain's `passes` list is the only family with bracketed entries; a
-/// texture family expands to dotted keys such as `textures.base_color` and
-/// draws as plain rows. A drag reorders the list, and a drag or a remove
-/// rewrites the whole array in one recorded step, so undo takes back that one
-/// change and not the whole file.
-pub fn reference_list_rows(
+/// A list family's entries have bracketed keys. A dotted key such as
+/// `textures.base_color` belongs to no family and draws as a plain reference
+/// row. A drag reorders the list, and a drag or a remove rewrites the whole
+/// array in one recorded step, so undo takes back that one change and not the
+/// whole file.
+pub fn draw_reference_list_rows(
     ui: &mut egui::Ui,
     asset_path: &str,
-    root: &JsonValue,
-    references: &[AssetReferenceField],
-    walk: &mut SettingsWalk<'_>,
+    settings_document: &JsonValue,
+    reference_fields: &[AssetReferenceField],
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
-    let mut families: Vec<(String, String)> = references
+    let mut list_families: Vec<(String, String)> = reference_fields
         .iter()
         .filter_map(|field| {
-            let family = reference_family(field)?;
-            Some((family.to_owned(), field.target.clone()))
+            let list_family = reference_family(field)?;
+            Some((list_family.to_owned(), field.target_type_name.clone()))
         })
         .collect();
-    families.sort();
-    families.dedup();
-    for (family, target) in families {
-        let entries = reference_entries(root, &family);
-        let mut rows: Vec<egui::Rect> = Vec::new();
+    list_families.sort();
+    list_families.dedup();
+    for (family, target) in list_families {
+        let list_entries = reference_entries(settings_document, &family);
+        let mut row_rects: Vec<egui::Rect> = Vec::new();
         // The block a drop reads its insertion point from: the heading, the
         // list's rows and the row that appends one. A release anywhere on it
         // counts, including on a picker button.
-        let block = ui
+        let list_block_rect = ui
             .scope(|ui| {
                 ui.separator();
                 tooltip::on_hover_text(
                     ui.label(
-                        egui::RichText::new(format!("{family} ({})", entries.len()))
+                        egui::RichText::new(format!("{family} ({})", list_entries.len()))
                             .color(style::text_muted()),
                     ),
                     "Drag a row to reorder the list",
                 );
-                for (index, entry) in entries.iter().enumerate() {
-                    let field = list_entry_field(references, &family, index, entry, &target);
-                    rows.push(reference_list_entry_row(
-                        ui, asset_path, root, &family, index, &field, walk,
+                for (index, entry) in list_entries.iter().enumerate() {
+                    let field = list_entry_field(reference_fields, &family, index, entry, &target);
+                    row_rects.push(draw_reference_list_entry_row(
+                        ui,
+                        asset_path,
+                        settings_document,
+                        &family,
+                        index,
+                        &field,
+                        settings_walk,
                     ));
                 }
                 // Appending uses the picker of the entry one past the end. The
                 // inserting patch is what creates that entry.
-                let append = AssetReferenceField {
-                    key: format!("{family}[{}]", entries.len()),
-                    target: target.clone(),
+                let append_reference_field = AssetReferenceField {
+                    key: format!("{family}[{}]", list_entries.len()),
+                    target_type_name: target.clone(),
                     guid: None,
                     nested: true,
                     label: None,
                 };
-                list_append_row(ui, asset_path, root, &append, walk);
+                draw_list_append_row(
+                    ui,
+                    asset_path,
+                    settings_document,
+                    &append_reference_field,
+                    settings_walk,
+                );
             })
             .response
             .rect;
-        list_drag_update(ui, &family, &entries, &rows, block, asset_path, root, walk);
+        update_list_drag(
+            ui,
+            &family,
+            &list_entries,
+            &row_rects,
+            list_block_rect,
+            asset_path,
+            settings_document,
+            settings_walk,
+        );
     }
 }
 
@@ -278,8 +324,9 @@ pub fn reference_list_rows(
 ///
 /// The family's block draws them, and an entry's remove rewrites the list
 /// without the one that was dropped.
-pub fn reference_entries(root: &JsonValue, family: &str) -> Vec<JsonValue> {
-    root.get(family)
+pub fn reference_entries(settings_document: &JsonValue, list_family: &str) -> Vec<JsonValue> {
+    settings_document
+        .get(list_family)
         .and_then(|list| list.as_array())
         .cloned()
         .unwrap_or_default()
@@ -291,56 +338,56 @@ pub fn reference_entries(root: &JsonValue, family: &str) -> Vec<JsonValue> {
 /// document holds an entry the snapshot does not name, the field is built from
 /// the entry itself, so the row still reads and writes.
 pub fn list_entry_field(
-    references: &[AssetReferenceField],
-    family: &str,
+    reference_fields: &[AssetReferenceField],
+    list_family: &str,
     index: usize,
-    entry: &JsonValue,
+    list_entry: &JsonValue,
     target: &str,
 ) -> AssetReferenceField {
-    let key = format!("{family}[{index}]");
-    if let Some(field) = references.iter().find(|field| field.key == key) {
+    let key = format!("{list_family}[{index}]");
+    if let Some(field) = reference_fields.iter().find(|field| field.key == key) {
         return field.clone();
     }
     AssetReferenceField {
         key,
-        target: target.to_owned(),
-        guid: reference_guid(entry),
-        nested: !matches!(entry, JsonValue::String(_)),
+        target_type_name: target.to_owned(),
+        guid: reference_guid(list_entry),
+        nested: !matches!(list_entry, JsonValue::String(_)),
         label: None,
     }
 }
 
-/// Draw one entry of a reference list: its index behind a drag handle, its
+/// Draws one entry of a reference list: its index behind a drag handle, its
 /// picker, and the button that drops it from the list.
 ///
 /// The whole row starts a drag, both the handle and the picker beside it,
 /// because a person grabs an entry by its name more often than by the handle.
 /// The row therefore moves wherever it is held, while a press that does not
-/// move still opens the picker. A drop turns the row's rectangle into an
-/// index.
-pub fn reference_list_entry_row(
+/// move still opens the picker. A drop finds its new index from the rows'
+/// rectangles.
+pub fn draw_reference_list_entry_row(
     ui: &mut egui::Ui,
     asset_path: &str,
-    root: &JsonValue,
-    family: &str,
+    settings_document: &JsonValue,
+    list_family: &str,
     index: usize,
-    field: &AssetReferenceField,
-    walk: &mut SettingsWalk<'_>,
+    reference_field: &AssetReferenceField,
+    settings_walk: &mut SettingsWalk<'_>,
 ) -> egui::Rect {
     let inspector_metrics = style::editor_tokens().inspector;
-    let row_metrics = style::metrics();
-    let key = field.key.as_str();
+    let row_metrics = style::editor_metrics();
+    let settings_key = reference_field.key.as_str();
     let drag = ListEntryDrag {
-        family: family.to_owned(),
+        list_family: list_family.to_owned(),
         index,
     };
-    let text = reference_text(field);
+    let text = reference_text(reference_field);
     // The row takes exactly the width it is given, so the rows below it keep
-    // the panel's width. A run that sizes itself by its children comes back
+    // the panel's width. A layout that sizes itself by its children comes back
     // one item spacing wider each time, and the list drifts out of the panel.
     let row_width = ui.available_width();
     let picker_width = list_picker_width(ui, row_width);
-    let mut chosen: Option<Option<String>> = None;
+    let mut chosen_reference: Option<Option<String>> = None;
     let mut button_rect = None;
     let mut remove_clicked = false;
     let response = ui
@@ -348,49 +395,63 @@ pub fn reference_list_entry_row(
             egui::vec2(row_width, row_metrics.row_height),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                // The handle shows the row's place and is what tells a person
-                // the row can be dragged. The drag payload it carries is the
-                // value the block reads back on release.
-                let handle = ui
+                // The handle shows the row's place in the list, which tells a
+                // person the row can be dragged. Its drag payload is the value
+                // the list block reads back on release.
+                let drag_handle_response = ui
                     .add_sized(
                         egui::vec2(label_column_width(ui), row_metrics.row_height),
                         egui::Label::new(
-                            icons::rich(icons::Icon::ArrowsOutCardinal, &index.to_string())
-                                .color(style::text_muted()),
+                            icons::build_icon_label_text(
+                                icons::Icon::ArrowsOutCardinal,
+                                &index.to_string(),
+                            )
+                            .color(style::text_muted()),
                         )
                         .truncate(),
                     )
                     .interact(egui::Sense::drag());
-                handle.dnd_set_drag_payload(drag.clone());
-                tooltip::on_hover_text(handle, "Drag to reorder the list");
-                label_gap(ui);
+                drag_handle_response.dnd_set_drag_payload(drag.clone());
+                tooltip::on_hover_text(drag_handle_response, "Drag to reorder the list");
+                add_label_gap(ui);
                 let button = ui.add_sized(
                     egui::vec2(picker_width, row_metrics.row_height),
-                    egui::Button::new(icons::rich(
-                        assets_tiles::asset_type_icon(walk.icons_declared, &field.target),
+                    egui::Button::new(icons::build_icon_label_text(
+                        assets_tiles::asset_type_icon(
+                            settings_walk.icons_declared,
+                            &reference_field.target_type_name,
+                        ),
                         &text,
                     ))
                     .truncate(),
                 );
-                let button = button.interact(egui::Sense::click_and_drag());
-                button.dnd_set_drag_payload(drag);
-                paint_asset_drop_border(ui, &button, &|dragged| {
-                    texture_guid_for(walk.assets, dragged).is_some()
+                let drag_button_response = button.interact(egui::Sense::click_and_drag());
+                drag_button_response.dnd_set_drag_payload(drag);
+                paint_asset_drop_border(ui, &drag_button_response, &|dragged| {
+                    listing_guid_for_path(settings_walk.assets, dragged).is_some()
                 });
-                if let Some(dropped) = dropped_asset_path(&button) {
-                    chosen = texture_guid_for(walk.assets, &dropped).map(Some);
+                if let Some(dropped) = dropped_asset_path(&drag_button_response) {
+                    chosen_reference =
+                        listing_guid_for_path(settings_walk.assets, &dropped).map(Some);
                 }
-                if button.clicked() {
-                    walk.session.reference_picker.open_key = Some(key.to_string());
-                    walk.session.reference_picker.search.clear();
+                if drag_button_response.clicked() {
+                    settings_walk
+                        .inspector_session
+                        .reference_picker
+                        .open_field_key = Some(settings_key.to_string());
+                    settings_walk
+                        .inspector_session
+                        .reference_picker
+                        .search_text
+                        .clear();
                     pill_core::debug!(
                         target: telemetry_target::EDITOR,
-                        slot = key,
-                        target = field.target.as_str(),
+                        slot = settings_key,
+                        target = reference_field.target_type_name.as_str(),
                         "settings reference picker"
                     );
                 }
-                button_rect = Some(button.rect);
+                button_rect = Some(drag_button_response.rect);
                 if tooltip::on_hover_text(
                     ui.add_sized(
                         egui::vec2(inspector_metrics.list_remove_width, row_metrics.row_height),
@@ -406,48 +467,62 @@ pub fn reference_list_entry_row(
         )
         .response;
     if let Some(rect) = button_rect {
-        if let Some(reference) = settings_reference_dropdown(ui, rect, field, walk) {
-            chosen = Some(reference);
+        if let Some(reference) =
+            draw_settings_reference_dropdown(ui, rect, reference_field, settings_walk)
+        {
+            chosen_reference = Some(reference);
         }
     }
     if remove_clicked {
-        let mut remaining_entries = reference_entries(root, family);
+        let mut remaining_entries = reference_entries(settings_document, list_family);
         remaining_entries.remove(index);
         settings_commit(
-            walk.pending,
+            settings_walk.pending_editor_commands,
             asset_path,
-            root,
-            family,
+            settings_document,
+            list_family,
             JsonValue::Array(remaining_entries),
         );
         pill_core::debug!(
             target: telemetry_target::EDITOR,
-            slot = key,
+            slot = settings_key,
             "settings list entry removed"
         );
     }
-    if let Some(reference) = chosen {
-        let settings_value = reference_value(field, reference);
-        settings_commit(walk.pending, asset_path, root, key, settings_value);
+    if let Some(reference) = chosen_reference {
+        let settings_value = reference_value(reference_field, reference);
+        settings_commit(
+            settings_walk.pending_editor_commands,
+            asset_path,
+            settings_document,
+            settings_key,
+            settings_value,
+        );
     }
-    remember_list_row_rect(walk.session, asset_path, family, index, response.rect);
+    remember_list_row_rect(
+        settings_walk.inspector_session,
+        asset_path,
+        list_family,
+        index,
+        response.rect,
+    );
     response.rect
 }
 
-/// Draw the row that appends an entry: the same picker, for the index one past
+/// Draws the row that appends an entry: the same picker, for the index one past
 /// the end, and its choice is what creates the entry.
 ///
 /// The label column stays empty so the button lines up with the rows above it,
 /// and the row takes a file dragged from the Assets tab like any other picker.
-pub fn list_append_row(
+pub fn draw_list_append_row(
     ui: &mut egui::Ui,
     asset_path: &str,
-    root: &JsonValue,
-    field: &AssetReferenceField,
-    walk: &mut SettingsWalk<'_>,
+    settings_document: &JsonValue,
+    reference_field: &AssetReferenceField,
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
-    let row_metrics = style::metrics();
-    let mut chosen: Option<Option<String>> = None;
+    let row_metrics = style::editor_metrics();
+    let mut chosen_reference: Option<Option<String>> = None;
     let mut button_rect = None;
     let row_width = ui.available_width();
     let picker_width = list_picker_width(ui, row_width);
@@ -456,77 +531,94 @@ pub fn list_append_row(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             // An empty label column keeps the button under the entries' pickers.
-            label_cell(ui, "", None);
-            label_gap(ui);
+            draw_label_cell(ui, "", None);
+            add_label_gap(ui);
             let button = ui.add_sized(
                 egui::vec2(picker_width, row_metrics.row_height),
-                egui::Button::new(icons::rich(icons::Icon::Plus, "Add")),
+                egui::Button::new(icons::build_icon_label_text(icons::Icon::Plus, "Add")),
             );
             paint_asset_drop_border(ui, &button, &|dragged| {
-                texture_guid_for(walk.assets, dragged).is_some()
+                listing_guid_for_path(settings_walk.assets, dragged).is_some()
             });
             if let Some(dropped) = dropped_asset_path(&button) {
-                chosen = texture_guid_for(walk.assets, &dropped).map(Some);
+                chosen_reference = listing_guid_for_path(settings_walk.assets, &dropped).map(Some);
             }
             if button.clicked() {
-                walk.session.reference_picker.open_key = Some(field.key.clone());
-                walk.session.reference_picker.search.clear();
+                settings_walk
+                    .inspector_session
+                    .reference_picker
+                    .open_field_key = Some(reference_field.key.clone());
+                settings_walk
+                    .inspector_session
+                    .reference_picker
+                    .search_text
+                    .clear();
             }
             button_rect = Some(button.rect);
         },
     );
     if let Some(rect) = button_rect {
-        if let Some(reference) = settings_reference_dropdown(ui, rect, field, walk) {
-            chosen = Some(reference);
+        if let Some(reference) =
+            draw_settings_reference_dropdown(ui, rect, reference_field, settings_walk)
+        {
+            chosen_reference = Some(reference);
         }
     }
-    if let Some(reference) = chosen {
-        let settings_value = reference_value(field, reference);
-        settings_commit(walk.pending, asset_path, root, &field.key, settings_value);
+    if let Some(reference) = chosen_reference {
+        let settings_value = reference_value(reference_field, reference);
+        settings_commit(
+            settings_walk.pending_editor_commands,
+            asset_path,
+            settings_document,
+            &reference_field.key,
+            settings_value,
+        );
     }
 }
 
-/// Turn a held list row into a reorder: while a row of this family is over the
-/// block, the insertion point is marked, and on release the list is rewritten
-/// in one recorded step.
+/// Turns a dragged list row into a reorder: while a row of this family is over
+/// the block, the insertion point is marked, and on release the list is
+/// rewritten in one recorded step.
 ///
 /// The drop is read from the drag payload and the pointer, not from a drop
 /// target, so a release anywhere over the block counts: on a picker button, in
 /// a gap, or on the row that appends. That is what makes dropping between two
 /// rows work.
-// The parameters are one list's drawn state (`family`, `entries`, `rows`,
-// `block`), the settings document a drop commits into, and the walk. Grouping
-// them would add a type that exists only to satisfy the lint.
+///
+/// The arguments are one list's drawn state (`list_family`, `list_entries`,
+/// `row_rects`, `list_block_rect`), the settings document a drop commits
+/// into, and the walk. Grouping them would add a type that exists only to
+/// satisfy the lint.
 #[allow(clippy::too_many_arguments)]
-pub fn list_drag_update(
+pub fn update_list_drag(
     ui: &mut egui::Ui,
-    family: &str,
-    entries: &[JsonValue],
-    rows: &[egui::Rect],
-    block: egui::Rect,
+    list_family: &str,
+    list_entries: &[JsonValue],
+    row_rects: &[egui::Rect],
+    list_block_rect: egui::Rect,
     asset_path: &str,
-    root: &JsonValue,
-    walk: &mut SettingsWalk<'_>,
+    settings_document: &JsonValue,
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
-    if !block.is_positive() {
+    if !list_block_rect.is_positive() {
         return;
     }
-    let Some(dragged) =
-        egui::DragAndDrop::payload::<ListEntryDrag>(ui.ctx()).filter(|it| it.family == family)
+    let Some(dragged_entry) = egui::DragAndDrop::payload::<ListEntryDrag>(ui.ctx())
+        .filter(|it| it.list_family == list_family)
     else {
         return;
     };
     let Some(pointer) = ui
         .ctx()
         .pointer_latest_pos()
-        .filter(|pointer| block.contains(*pointer))
+        .filter(|pointer| list_block_rect.contains(*pointer))
     else {
         return;
     };
-    let insert_at_index = insertion_index(rows, pointer.y);
-    // The held row gets an outline of its own, so the row that is moving stays
-    // readable while the line shows where it goes.
-    if let Some(source) = rows.get(dragged.index) {
+    let insert_at_index = insertion_index(row_rects, pointer.y);
+    // The dragged row gets an outline of its own, so it stays readable while
+    // the line shows where it will go.
+    if let Some(source) = row_rects.get(dragged_entry.index) {
         ui.painter().rect_stroke(
             *source,
             2.0,
@@ -534,14 +626,16 @@ pub fn list_drag_update(
             egui::StrokeKind::Inside,
         );
     }
-    let line_y = match rows.get(insert_at_index) {
+    let line_y = match row_rects.get(insert_at_index) {
         Some(row) => row.top(),
-        None => rows.last().map_or(block.bottom(), |row| row.bottom()),
+        None => row_rects
+            .last()
+            .map_or(list_block_rect.bottom(), |row| row.bottom()),
     };
     ui.painter().rect_filled(
         egui::Rect::from_min_max(
-            egui::pos2(block.left(), line_y - 1.0),
-            egui::pos2(block.right(), line_y + 1.0),
+            egui::pos2(list_block_rect.left(), line_y - 1.0),
+            egui::pos2(list_block_rect.right(), line_y + 1.0),
         ),
         0.0,
         style::accent(),
@@ -549,24 +643,24 @@ pub fn list_drag_update(
     if !ui.input(|input| input.pointer.any_released()) {
         return;
     }
-    let Some(released) = egui::DragAndDrop::take_payload::<ListEntryDrag>(ui.ctx()) else {
+    let Some(released_entry) = egui::DragAndDrop::take_payload::<ListEntryDrag>(ui.ctx()) else {
         return;
     };
-    let reordered_entries = moved_entry(entries, released.index, insert_at_index);
-    if reordered_entries == entries {
+    let reordered_entries = reordered_entries(list_entries, released_entry.index, insert_at_index);
+    if reordered_entries == list_entries {
         return;
     }
     settings_commit(
-        walk.pending,
+        settings_walk.pending_editor_commands,
         asset_path,
-        root,
-        family,
+        settings_document,
+        list_family,
         JsonValue::Array(reordered_entries),
     );
     pill_core::debug!(
         target: telemetry_target::EDITOR,
-        family,
-        from = released.index,
+        family = list_family,
+        from = released_entry.index,
         to = insert_at_index,
         "settings list reordered"
     );
@@ -574,39 +668,49 @@ pub fn list_drag_update(
 
 /// Returns the insertion point a pointer at `y` names: the first row whose
 /// middle the pointer has not passed, or the end of the list.
-pub fn insertion_index(rows: &[egui::Rect], y: f32) -> usize {
-    rows.iter()
+pub fn insertion_index(row_rects: &[egui::Rect], y: f32) -> usize {
+    row_rects
+        .iter()
         .position(|row| y < row.center().y)
-        .unwrap_or(rows.len())
+        .unwrap_or(row_rects.len())
 }
 
-/// Returns the entries with the one at `from` moved to the insertion point
-/// `to`, which is an index in `0..=len`.
+/// Returns the entries with the one at `from_index` moved to the insertion
+/// point `to_index`, which is an index in `0..=len`.
 ///
 /// A drop says where the entry goes *between* rows, so a move downwards takes
 /// the entry out first and ends one slot earlier than the raw index. An index
 /// that does not move the entry leaves the list as it was.
-pub fn moved_entry(entries: &[JsonValue], from: usize, to: usize) -> Vec<JsonValue> {
-    let mut reordered_entries = entries.to_vec();
-    if from >= reordered_entries.len() {
+pub fn reordered_entries(
+    list_entries: &[JsonValue],
+    from_index: usize,
+    to_index: usize,
+) -> Vec<JsonValue> {
+    let mut reordered_entries = list_entries.to_vec();
+    if from_index >= reordered_entries.len() {
         return reordered_entries;
     }
-    let entry = reordered_entries.remove(from);
-    let insert_at_index = if to > from { to - 1 } else { to }.min(reordered_entries.len());
-    reordered_entries.insert(insert_at_index, entry);
+    let moved_entry = reordered_entries.remove(from_index);
+    let insert_at_index = if to_index > from_index {
+        to_index - 1
+    } else {
+        to_index
+    }
+    .min(reordered_entries.len());
+    reordered_entries.insert(insert_at_index, moved_entry);
     reordered_entries
 }
 
-/// Returns the width a list row's picker takes: the row's width less its label
-/// column, the gap after it, its remove button and the spacing around them,
-/// and never less than `editor.metrics.control_min_width`.
+/// Returns the width a list row's picker takes. It is the row's width less
+/// its label column, the gap after it, its remove button and the spacing
+/// around them, and never less than `editor.metrics.control_min_width`.
 ///
 /// The trailing spacing is egui's own. A row's extent includes the gap its
 /// last control leaves, so a row sized without it comes back one gap wider and
 /// pushes every row below it out of the panel.
 pub fn list_picker_width(ui: &egui::Ui, row_width: f32) -> f32 {
     let inspector_metrics = style::editor_tokens().inspector;
-    let row_metrics = style::metrics();
+    let row_metrics = style::editor_metrics();
     let spacing = ui.spacing().item_spacing.x;
     (row_width
         - label_column_width(ui)
@@ -623,25 +727,25 @@ pub fn list_picker_width(ui: &egui::Ui, row_width: f32) -> f32 {
 /// tests read it. The log line belongs to a scripted run, like every other row
 /// rectangle's.
 pub fn remember_list_row_rect(
-    session: &mut InspectorSession,
+    inspector_session: &mut InspectorSession,
     asset_path: &str,
-    family: &str,
+    list_family: &str,
     index: usize,
-    rect: egui::Rect,
+    list_row_rect: egui::Rect,
 ) {
-    let key = format!("{asset_path}:{family}[{index}]");
+    let placement_key = format!("{asset_path}:{list_family}[{index}]");
     let Some(logged_rect) = log_rect_once(
-        &mut session.settings_row_rects,
-        session.log_rects,
-        key.clone(),
-        rect,
+        &mut inspector_session.settings_row_rects,
+        inspector_session.should_log_rects,
+        placement_key.clone(),
+        list_row_rect,
         true,
     ) else {
         return;
     };
     pill_core::debug!(
         target: telemetry_target::EDITOR,
-        row = key.as_str(),
+        row = placement_key.as_str(),
         min_x = logged_rect.min.x,
         min_y = logged_rect.min.y,
         max_x = logged_rect.max.x,
@@ -650,9 +754,9 @@ pub fn remember_list_row_rect(
     );
 }
 
-/// Draw one settings row: a leaf gets the widget its JSON kind asks for, and
-/// its commit carries the whole patched document. A container becomes a
-/// heading over its children one level in.
+/// Draws one settings row: a container becomes a heading over its children one
+/// level in, and a leaf gets the widget its JSON kind asks for. A leaf's commit
+/// carries the whole patched document.
 ///
 /// A colour parameter is the one exception: it is claimed before the container
 /// shapes below it and drawn as a swatch. A texture slot never arrives here,
@@ -662,58 +766,58 @@ pub fn remember_list_row_rect(
 /// What the rows below need travels in [`SettingsWalk`], so the recursion
 /// takes one shared value.
 #[track_caller]
-pub fn asset_settings_row(
+pub fn draw_asset_settings_row(
     ui: &mut egui::Ui,
     asset_path: &str,
-    root: &JsonValue,
-    value: &JsonValue,
-    key: String,
-    walk: &mut SettingsWalk<'_>,
+    settings_document: &JsonValue,
+    current_value: &JsonValue,
+    settings_key: String,
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
     // The colour parameter is the one array drawn as a control of its own, so
     // it is claimed before the container shapes below take the value.
-    if !walk.read_only {
-        if let Some(channels) = colour_parameter(&key, value) {
-            colour_parameter_row(
+    if !settings_walk.read_only {
+        if let Some(channels) = colour_parameter(&settings_key, current_value) {
+            draw_colour_parameter_row(
                 ui,
                 asset_path,
-                root,
-                &key,
+                settings_document,
+                &settings_key,
                 channels,
-                walk.pending,
-                walk.overlay_regions,
+                settings_walk.pending_editor_commands,
+                settings_walk.overlay_regions,
             );
             return;
         }
     }
-    match value {
+    match current_value {
         JsonValue::Object(entries) => {
-            settings_heading(ui, &key);
-            settings_level(ui, &mut |ui| {
+            draw_settings_heading(ui, &settings_key);
+            draw_settings_level(ui, &mut |ui| {
                 for (child_key, child) in entries {
-                    asset_settings_row(
+                    draw_asset_settings_row(
                         ui,
                         asset_path,
-                        root,
+                        settings_document,
                         child,
-                        format!("{key}.{child_key}"),
-                        walk,
+                        format!("{settings_key}.{child_key}"),
+                        settings_walk,
                     );
                 }
             });
             return;
         }
         JsonValue::Array(elements) => {
-            settings_heading(ui, &key);
-            settings_level(ui, &mut |ui| {
+            draw_settings_heading(ui, &settings_key);
+            draw_settings_level(ui, &mut |ui| {
                 for (index, child) in elements.iter().enumerate() {
-                    asset_settings_row(
+                    draw_asset_settings_row(
                         ui,
                         asset_path,
-                        root,
+                        settings_document,
                         child,
-                        format!("{key}[{index}]"),
-                        walk,
+                        format!("{settings_key}[{index}]"),
+                        settings_walk,
                     );
                 }
             });
@@ -722,18 +826,18 @@ pub fn asset_settings_row(
         _ => {}
     }
     // A leaf becomes the shared row, labelled with the last part of its key.
-    let label = settings_row_label(&key);
-    if walk.read_only {
-        read_only_row(ui, &label, &value.to_string());
+    let label = settings_row_label(&settings_key);
+    if settings_walk.read_only {
+        draw_read_only_row(ui, &label, &current_value.to_string());
         return;
     }
     // Step 1: Draw the leaf with the shared field its value asks for. A
     // declared range turns a number into a slider.
-    let tooltip = settings_row_tooltip(walk.decorators, &key);
-    let range = settings_row_range(walk.decorators, &key);
+    let tooltip = settings_row_tooltip(settings_walk.asset_field_decorators, &settings_key);
+    let range = settings_row_range(settings_walk.asset_field_decorators, &settings_key);
     let mut edited_value = None;
-    match value {
-        JsonValue::Bool(current) => row(ui, &label, Some(tooltip), &mut |ui| {
+    match current_value {
+        JsonValue::Bool(current) => draw_row(ui, &label, Some(tooltip), &mut |ui| {
             let mut is_checked = *current;
             if value_field::draw_bool_field(ui, &mut is_checked).is_some() {
                 edited_value = Some(JsonValue::Bool(is_checked));
@@ -751,7 +855,7 @@ pub fn asset_settings_row(
                 Some((minimum, maximum)) => base_shape.with_slider(minimum, maximum),
                 None => base_shape,
             };
-            row(ui, &label, Some(tooltip), &mut |ui| {
+            draw_row(ui, &label, Some(tooltip), &mut |ui| {
                 let mut edited_number = current.as_f64().unwrap_or_default();
                 if value_field::draw_number_field(ui, &mut edited_number, &shape).is_some() {
                     edited_value = match current_integer {
@@ -761,36 +865,46 @@ pub fn asset_settings_row(
                 }
             });
         }
-        JsonValue::String(current) => row(ui, &label, Some(tooltip), &mut |ui| {
+        JsonValue::String(current) => draw_row(ui, &label, Some(tooltip), &mut |ui| {
             let mut edited_text = current.clone();
-            let field_id =
-                egui::Id::new(("pill_editor_shell.asset_setting", asset_path, key.as_str()));
+            let field_id = egui::Id::new((
+                "pill_editor_shell.asset_setting",
+                asset_path,
+                settings_key.as_str(),
+            ));
             if value_field::draw_text_field(ui, field_id, &mut edited_text, None).is_some() {
                 edited_value = Some(JsonValue::String(edited_text));
             }
         }),
         other => {
-            read_only_row(ui, &label, &other.to_string());
+            draw_read_only_row(ui, &label, &other.to_string());
         }
     }
     // Step 2: Commit a value that moved. A drag's release reports the value it
     // already wrote, which would only add an empty undo step.
-    if let Some(edited_value) = edited_value.filter(|edited_value| edited_value != value) {
-        settings_commit(walk.pending, asset_path, root, &key, edited_value);
+    if let Some(edited_value) = edited_value.filter(|edited_value| edited_value != current_value) {
+        settings_commit(
+            settings_walk.pending_editor_commands,
+            asset_path,
+            settings_document,
+            &settings_key,
+            edited_value,
+        );
     }
 }
 
-/// Returns the channel values of a colour parameter, when `key` names one.
+/// Returns the channel values of a colour parameter, when `settings_key` names
+/// one.
 ///
 /// A colour parameter is a `Color` leaf holding three or four numbers, such as
 /// the material document's `parameters.<slot>.Color`. Every other key and
 /// every other value shape answers `None`.
-pub fn colour_parameter(key: &str, value: &JsonValue) -> Option<Vec<f32>> {
-    let leaf = key.rsplit('.').next().unwrap_or(key);
+pub fn colour_parameter(settings_key: &str, current_value: &JsonValue) -> Option<Vec<f32>> {
+    let leaf = settings_key.rsplit('.').next().unwrap_or(settings_key);
     if !leaf.eq_ignore_ascii_case("Color") {
         return None;
     }
-    let JsonValue::Array(elements) = value else {
+    let JsonValue::Array(elements) = current_value else {
         return None;
     };
     if !(3..=4).contains(&elements.len()) {
@@ -802,34 +916,44 @@ pub fn colour_parameter(key: &str, value: &JsonValue) -> Option<Vec<f32>> {
         .collect()
 }
 
-/// Draw one colour parameter with [`draw_inspector_color_field`]: a swatch whose popup
+/// Draws one colour parameter with [`draw_inspector_color_field`]: a swatch whose popup
 /// holds the picker, beside the colour's hex code.
 ///
 /// A commit writes the whole array back, as one recorded settings step.
 /// `overlay_regions` receives the picker popup's rectangle.
-pub fn colour_parameter_row(
+pub fn draw_colour_parameter_row(
     ui: &mut egui::Ui,
     asset_path: &str,
-    root: &JsonValue,
-    key: &str,
-    channels: Vec<f32>,
-    pending: &mut PendingEditorCommands,
+    settings_document: &JsonValue,
+    settings_key: &str,
+    colour_channels: Vec<f32>,
+    pending_editor_commands: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
-    let mut edited = [1.0f32; 4];
-    for (channel, value) in edited.iter_mut().zip(&channels) {
+    let mut edited_channels = [1.0f32; 4];
+    for (channel, value) in edited_channels.iter_mut().zip(&colour_channels) {
         *channel = *value;
     }
-    let label = settings_row_label(key);
-    let field_id = egui::Id::new(("pill_editor_shell.colour_parameter", asset_path, key));
-    let mut picked = None;
-    row(ui, &label, Some(key), &mut |ui| {
-        if draw_inspector_color_field(ui, field_id, &mut edited, channels.len(), overlay_regions) {
-            picked = Some(edited);
+    let label = settings_row_label(settings_key);
+    let field_id = egui::Id::new((
+        "pill_editor_shell.colour_parameter",
+        asset_path,
+        settings_key,
+    ));
+    let mut picked_channels = None;
+    draw_row(ui, &label, Some(settings_key), &mut |ui| {
+        if draw_inspector_color_field(
+            ui,
+            field_id,
+            &mut edited_channels,
+            colour_channels.len(),
+            overlay_regions,
+        ) {
+            picked_channels = Some(edited_channels);
         }
     });
-    if let Some(edited) = picked {
-        let channel_numbers: Option<Vec<JsonValue>> = channels
+    if let Some(edited) = picked_channels {
+        let channel_numbers: Option<Vec<JsonValue>> = colour_channels
             .iter()
             .enumerate()
             .map(|(index, _)| {
@@ -838,10 +962,10 @@ pub fn colour_parameter_row(
             .collect();
         if let Some(channel_numbers) = channel_numbers {
             settings_commit(
-                pending,
+                pending_editor_commands,
                 asset_path,
-                root,
-                key,
+                settings_document,
+                settings_key,
                 JsonValue::Array(channel_numbers),
             );
         }
@@ -868,8 +992,8 @@ pub fn dropped_asset_path(response: &egui::Response) -> Option<String> {
 ///
 /// That is the value itself when the document writes a bare guid, or the
 /// `guid` field of the object form.
-pub fn reference_guid(value: &JsonValue) -> Option<String> {
-    match value {
+pub fn reference_guid(written_reference: &JsonValue) -> Option<String> {
+    match written_reference {
         JsonValue::String(guid) => Some(guid.clone()),
         JsonValue::Object(entries) => entries
             .get("guid")
@@ -883,17 +1007,24 @@ pub fn reference_guid(value: &JsonValue) -> Option<String> {
 ///
 /// `passes[3]` is an entry of `passes`. A key without brackets is a plain
 /// field, not a list entry, so it answers `None`.
-pub fn reference_family(field: &AssetReferenceField) -> Option<&str> {
-    field.key.split_once('[').map(|(family, _)| family)
+pub fn reference_family(reference_field: &AssetReferenceField) -> Option<&str> {
+    reference_field
+        .key
+        .split_once('[')
+        .map(|(family, _)| family)
 }
 
 /// Returns the text a reference row shows for its field.
 ///
 /// That is the label the executable resolved: a listing path, or the name the
-/// store loaded the asset under when it has no file. When neither knows the
-/// guid, only the guid's first eight characters are shown.
-pub fn reference_text(field: &AssetReferenceField) -> String {
-    match (field.label.as_deref(), field.guid.as_deref()) {
+/// store loaded the asset under when it has no file. Without a label, the
+/// first eight characters of the guid are shown with an ellipsis, and a
+/// reference with no guid at all shows `(none)`.
+pub fn reference_text(reference_field: &AssetReferenceField) -> String {
+    match (
+        reference_field.label.as_deref(),
+        reference_field.guid.as_deref(),
+    ) {
         (Some(label), _) => label.to_owned(),
         (None, Some(guid)) => format!("{}...", guid.chars().take(8).collect::<String>()),
         (None, None) => "(none)".to_string(),
@@ -903,119 +1034,139 @@ pub fn reference_text(field: &AssetReferenceField) -> String {
 /// Returns the listing path of the asset a reference names, when the listing
 /// holds it: the row a picker marks as the current choice.
 pub fn reference_path<'a>(
-    field: &AssetReferenceField,
+    reference_field: &AssetReferenceField,
     assets: &'a [AssetListing],
 ) -> Option<&'a str> {
-    let guid = field.guid.as_deref()?;
+    let guid = reference_field.guid.as_deref()?;
     assets
         .iter()
         .find(|row| row.guid.as_deref() == Some(guid))
         .map(|row| row.path.as_str())
 }
 
-/// Draw one reference field: the referenced asset's path (or its guid, when
-/// the listing no longer holds it), the focus button, the clear button, a drop
-/// target and a picker over the rows of the type the field accepts.
+/// Draws one reference field: the referenced asset's path, or its guid when
+/// the listing does not hold it, then the focus button, the clear button, a
+/// drop target and a picker over the rows of the type the field accepts.
 ///
 /// Every choice writes the chosen asset's guid in the shape the document
 /// already uses: the object form for a nested reference, the bare string for a
 /// texture slot. A field the document does not hold yet writes the object
 /// form. The same row serves a material's shader and its declared slots,
 /// because what differs between them is data. A list entry draws through
-/// [`reference_list_entry_row`], which opens the same dropdown.
-pub fn reference_row(
+/// [`draw_reference_list_entry_row`], which opens the same dropdown.
+pub fn draw_reference_row(
     ui: &mut egui::Ui,
     asset_path: &str,
-    root: &JsonValue,
-    field: &AssetReferenceField,
-    walk: &mut SettingsWalk<'_>,
+    settings_document: &JsonValue,
+    reference_field: &AssetReferenceField,
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
-    let row_metrics = style::metrics();
-    let key = field.key.as_str();
-    let label = settings_row_label(key);
-    let text = reference_text(field);
-    let mut chosen: Option<Option<String>> = None;
-    row(ui, &label, Some(key), &mut |ui| {
-        let assets = walk.assets;
-        let candidates = if walk.session.reference_picker.open_key.as_deref() == Some(key) {
-            collect_settings_reference_candidates(walk, field)
+    let row_metrics = style::editor_metrics();
+    let settings_key = reference_field.key.as_str();
+    let label = settings_row_label(settings_key);
+    let text = reference_text(reference_field);
+    let mut chosen_reference: Option<Option<String>> = None;
+    draw_row(ui, &label, Some(settings_key), &mut |ui| {
+        let assets = settings_walk.assets;
+        let candidates = if settings_walk
+            .inspector_session
+            .reference_picker
+            .open_field_key
+            .as_deref()
+            == Some(settings_key)
+        {
+            collect_settings_reference_candidates(settings_walk, reference_field)
         } else {
             Vec::new()
         };
-        let outcome = reference_field::draw_reference_field(
+        let reference_field_outcome = reference_field::draw_reference_field(
             ui,
             reference_field::ReferenceField {
-                field_id: build_settings_reference_field_id(key),
-                key,
-                display: reference_field::ReferenceValue {
+                field_id: build_settings_reference_field_id(settings_key),
+                field_key: settings_key,
+                displayed_value: reference_field::ReferenceValue {
                     text: &text,
                     icon: icons::Icon::Code,
                     is_muted: false,
-                    is_set: field.guid.is_some(),
+                    is_set: reference_field.guid.is_some(),
                     is_clearable: true,
                     row_height: row_metrics.row_height,
-                    focus: reference_path(field, assets)
+                    focus_key: reference_path(reference_field, assets)
                         .and_then(|path| inspector::find_listing_key_for_path(assets, path)),
                 },
                 focus_icon: icons::Icon::FileMagnifyingGlass,
                 search_hint: "Search assets",
-                allow_none: reference_family(field).is_none(),
+                has_none_row: reference_family(reference_field).is_none(),
                 candidates: &candidates,
                 side_button: None,
                 drop_handler: Some(&mut |ui, response| {
                     paint_asset_drop_border(ui, response, &|dragged| {
-                        texture_guid_for(assets, dragged).is_some()
+                        listing_guid_for_path(assets, dragged).is_some()
                     });
                     dropped_asset_path(response)
-                        .and_then(|dropped| texture_guid_for(assets, &dropped))
+                        .and_then(|dropped| listing_guid_for_path(assets, &dropped))
                 }),
             },
-            &mut walk.session.reference_picker,
-            walk.overlay_regions,
+            &mut settings_walk.inspector_session.reference_picker,
+            settings_walk.overlay_regions,
         );
-        if outcome.field_response.clicked() {
+        if reference_field_outcome.field_response.clicked() {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                slot = key,
-                target = field.target.as_str(),
+                slot = settings_key,
+                target = reference_field.target_type_name.as_str(),
                 "settings reference picker"
             );
         }
-        match outcome.action {
-            Some(reference_field::ReferenceAction::Pick(guid)) => chosen = Some(Some(guid)),
-            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
-            Some(reference_field::ReferenceAction::Focus(focus)) => walk.pending.focus_asset(focus),
+        match reference_field_outcome.action {
+            Some(reference_field::ReferenceAction::Pick(guid)) => {
+                chosen_reference = Some(Some(guid))
+            }
+            Some(reference_field::ReferenceAction::Clear) => chosen_reference = Some(None),
+            Some(reference_field::ReferenceAction::Focus(focus)) => {
+                settings_walk.pending_editor_commands.focus_asset(focus)
+            }
             None => {}
         }
     });
 
-    if let Some(reference) = chosen {
-        let settings_value = reference_value(field, reference);
-        settings_commit(walk.pending, asset_path, root, key, settings_value);
+    if let Some(reference) = chosen_reference {
+        let settings_value = reference_value(reference_field, reference);
+        settings_commit(
+            settings_walk.pending_editor_commands,
+            asset_path,
+            settings_document,
+            settings_key,
+            settings_value,
+        );
     }
 }
 
-/// The id the reference field of the settings key `key` draws its buttons and
-/// its dropdown under.
-pub fn build_settings_reference_field_id(key: &str) -> egui::Id {
-    egui::Id::new(("pill_editor_shell.settings_reference", key))
+/// Returns the id the reference field of the settings key `settings_key`
+/// draws its buttons and its dropdown under.
+pub fn build_settings_reference_field_id(settings_key: &str) -> egui::Id {
+    egui::Id::new(("pill_editor_shell.settings_reference", settings_key))
 }
 
-/// The rows a settings reference's dropdown offers: every asset of the field's
-/// target type that the listing holds, then the store's own assets built in
-/// code, each marked with whether it is the field's current value.
+/// Returns the rows a settings reference's dropdown offers. First come every
+/// asset of the field's target type that the listing holds, then the store's
+/// own assets built in code. Each row says whether it is the field's current
+/// value.
 ///
 /// Only a listing row that carries a guid can be picked; a row that cannot is
 /// offered dimmed, explaining itself on hover.
 pub fn collect_settings_reference_candidates(
-    walk: &SettingsWalk<'_>,
-    field: &AssetReferenceField,
+    settings_walk: &SettingsWalk<'_>,
+    reference_field: &AssetReferenceField,
 ) -> Vec<reference_field::ReferenceCandidate<String>> {
-    let current_path = reference_path(field, walk.assets);
-    let (files, built) =
-        inspector::picker_candidates(walk.assets, walk.engine_assets, Some(&field.target));
-    let mut candidates = Vec::with_capacity(files.len() + built.len());
-    for listing in files {
+    let current_path = reference_path(reference_field, settings_walk.assets);
+    let (listing_rows, built_assets) = inspector::list_asset_picker_candidates(
+        settings_walk.assets,
+        settings_walk.engine_assets,
+        Some(&reference_field.target_type_name),
+    );
+    let mut candidates = Vec::with_capacity(listing_rows.len() + built_assets.len());
+    for listing in listing_rows {
         let from_module = !listing.root.is_empty();
         let pickable = listing.guid.is_some();
         let note = if pickable {
@@ -1026,25 +1177,28 @@ pub fn collect_settings_reference_candidates(
         candidates.push(reference_field::ReferenceCandidate {
             picked_value: listing.guid.clone().unwrap_or_default(),
             name: listing.path.clone(),
-            icon: assets_tiles::asset_type_icon(walk.icons_declared, listing.kind.text()),
-            group: from_module.then_some(reference_field::ENGINE_GROUP),
-            focus: Some(listing.key().to_string()),
+            icon: assets_tiles::asset_type_icon(settings_walk.icons_declared, listing.kind.text()),
+            group_name: from_module.then_some(reference_field::ENGINE_GROUP),
+            focus_key: Some(listing.key().to_string()),
             is_current: current_path == Some(listing.path.as_str()),
             is_pickable: pickable,
             note,
         });
     }
-    for built_asset in built {
+    for built_asset in built_assets {
         candidates.push(reference_field::ReferenceCandidate {
             picked_value: built_asset
                 .guid
                 .clone()
                 .unwrap_or_else(|| built_asset.name.clone()),
             name: built_asset.name.clone(),
-            icon: assets_tiles::asset_type_icon(walk.icons_declared, &built_asset.kind),
-            group: Some(reference_field::ENGINE_GROUP),
-            focus: None,
-            is_current: field.guid.as_deref() == built_asset.guid.as_deref(),
+            icon: assets_tiles::asset_type_icon(
+                settings_walk.icons_declared,
+                &built_asset.type_name,
+            ),
+            group_name: Some(reference_field::ENGINE_GROUP),
+            focus_key: None,
+            is_current: reference_field.guid.as_deref() == built_asset.guid.as_deref(),
             is_pickable: true,
             note: None,
         });
@@ -1052,55 +1206,64 @@ pub fn collect_settings_reference_candidates(
     candidates
 }
 
-/// Draws `field`'s reference dropdown at `rect` while the picker is open for
-/// its key, and answers the reference the person picked.
+/// Draws `reference_field`'s reference dropdown at `dropdown_rect` while the
+/// picker is open for its key, and answers the reference the person picked.
 ///
 /// The candidates are collected only while the dropdown is open, so a closed
 /// picker does no work for a row that draws every frame.
-pub fn settings_reference_dropdown(
+pub fn draw_settings_reference_dropdown(
     ui: &mut egui::Ui,
-    rect: egui::Rect,
-    field: &AssetReferenceField,
-    walk: &mut SettingsWalk<'_>,
+    dropdown_rect: egui::Rect,
+    reference_field: &AssetReferenceField,
+    settings_walk: &mut SettingsWalk<'_>,
 ) -> Option<Option<String>> {
-    let key = field.key.as_str();
-    if walk.session.reference_picker.open_key.as_deref() != Some(key) {
+    let settings_key = reference_field.key.as_str();
+    if settings_walk
+        .inspector_session
+        .reference_picker
+        .open_field_key
+        .as_deref()
+        != Some(settings_key)
+    {
         return None;
     }
-    let candidates = collect_settings_reference_candidates(walk, field);
-    let outcome = reference_field::draw_reference_dropdown(
+    let candidates = collect_settings_reference_candidates(settings_walk, reference_field);
+    let dropdown_action = reference_field::draw_reference_dropdown(
         ui,
         reference_field::ReferenceDropdown {
-            field_id: build_settings_reference_field_id(key),
-            key,
+            field_id: build_settings_reference_field_id(settings_key),
+            field_key: settings_key,
             search_hint: "Search assets",
-            allow_none: false,
-            is_set: field.guid.is_some(),
+            has_none_row: false,
+            is_set: reference_field.guid.is_some(),
             focus_icon: icons::Icon::FileMagnifyingGlass,
             candidates: &candidates,
         },
-        rect,
-        &mut walk.session.reference_picker,
-        walk.overlay_regions,
+        dropdown_rect,
+        &mut settings_walk.inspector_session.reference_picker,
+        settings_walk.overlay_regions,
     );
-    match outcome {
+    match dropdown_action {
         Some(reference_field::ReferenceAction::Pick(guid)) => Some(Some(guid)),
         Some(reference_field::ReferenceAction::Clear) => Some(None),
         Some(reference_field::ReferenceAction::Focus(focus)) => {
-            walk.pending.focus_asset(focus);
+            settings_walk.pending_editor_commands.focus_asset(focus);
             None
         }
         None => None,
     }
 }
 
-/// The settings value a chosen reference writes at `field`.
+/// Returns the settings value a chosen reference writes at `reference_field`.
 ///
-/// A nested reference writes the object form the document uses; a texture
-/// slot writes the bare guid string; clearing writes null.
-pub fn reference_value(field: &AssetReferenceField, reference: Option<String>) -> JsonValue {
-    match reference {
-        Some(guid) if field.nested => serde_json::json!({ "guid": guid }),
+/// A nested reference writes the object form the document uses, a texture
+/// slot writes the bare guid string, and clearing writes null.
+pub fn reference_value(
+    reference_field: &AssetReferenceField,
+    chosen_guid: Option<String>,
+) -> JsonValue {
+    match chosen_guid {
+        Some(guid) if reference_field.nested => serde_json::json!({ "guid": guid }),
         Some(guid) => JsonValue::String(guid),
         None => JsonValue::Null,
     }
@@ -1111,47 +1274,52 @@ pub fn reference_value(field: &AssetReferenceField, reference: Option<String>) -
 /// The path is a listing row's key, so a module row is found the same way a
 /// project row is. A path the listing does not hold, or a row without a guid,
 /// answers `None`.
-pub fn texture_guid_for(assets: &[AssetListing], path: &str) -> Option<String> {
+pub fn listing_guid_for_path(assets: &[AssetListing], listing_path: &str) -> Option<String> {
     assets
         .iter()
-        .find(|row| row.key() == path)
+        .find(|row| row.key() == listing_path)
         .and_then(|row| row.guid.clone())
 }
 
-/// Queue the recorded edit that puts `value` at `key` in the settings, and
-/// carry the whole patched document in the command.
+/// Queues the recorded edit that puts `settings_value` at `settings_key` in the
+/// settings, and carries the whole patched document in the command.
 ///
-/// A key that does not parse queues nothing and stays silent. A document the
-/// patched path cannot reach queues nothing and logs a warning naming the
-/// segment it could not reach.
+/// A key that does not parse queues nothing and stays silent. When the patch
+/// fails because the document cannot take the value, nothing is queued and a
+/// warning carries the key and the error message.
 pub fn settings_commit(
-    pending: &mut PendingEditorCommands,
+    pending_editor_commands: &mut PendingEditorCommands,
     asset_path: &str,
-    root: &JsonValue,
-    key: &str,
-    value: JsonValue,
+    settings_document: &JsonValue,
+    settings_key: &str,
+    settings_value: JsonValue,
 ) {
-    let Ok(path) = inspector::parse_settings_key_path(key) else {
+    let Ok(settings_key_path) = inspector::parse_settings_key_path(settings_key) else {
         return;
     };
-    let mut document = root.clone();
+    let mut document = settings_document.clone();
     // The inserting rule: a slot or a reference the type declares but the file
     // does not hold yet is created by its first write, which is exactly the
     // unbound-texture case.
-    if let Err(message) = inspector::patch_settings_inserting(&mut document, &path, value) {
+    if let Err(message) =
+        inspector::patch_or_insert_settings_leaf(&mut document, &settings_key_path, settings_value)
+    {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            key,
+            key = settings_key,
             error = message.as_str(),
             "asset settings edit refused"
         );
         return;
     }
-    let (command, label) = inspector::settings_edit(asset_path, document, key);
-    pending.push_recorded(
+    let (command, label) = inspector::build_asset_settings_edit(asset_path, document, settings_key);
+    pending_editor_commands.push_recorded(
         vec![command],
         label,
-        Some(inspector::settings_coalesce_key(asset_path, key)),
+        Some(inspector::build_asset_settings_coalesce_key(
+            asset_path,
+            settings_key,
+        )),
     );
 }
 
@@ -1164,7 +1332,7 @@ mod tests {
     use super::*;
     use crate::shell::test_support::*;
 
-    fn row(path: &str, kind: &str, guid: Option<&str>) -> AssetListing {
+    fn listing_row(path: &str, kind: &str, guid: Option<&str>) -> AssetListing {
         AssetListing {
             root: String::new(),
             path: path.to_string(),
@@ -1197,26 +1365,36 @@ mod tests {
     #[test]
     fn a_reference_lists_the_type_its_field_accepts() {
         let assets = vec![
-            row(
+            listing_row(
                 "materials/a.material",
                 "pill_rendering::Material",
                 Some("m"),
             ),
-            row("shaders/pbr.hlsl", "pill_rendering::Shader", Some("s")),
-            row("textures/rock.png", "pill_rendering::Texture", Some("t")),
-            row(
+            listing_row("shaders/pbr.hlsl", "pill_rendering::Shader", Some("s")),
+            listing_row("textures/rock.png", "pill_rendering::Texture", Some("t")),
+            listing_row(
                 "passes/opaque.render_pass",
                 "pill_rendering::RenderPass",
                 Some("p"),
             ),
         ];
-        let shaders = |target: &str| -> Vec<String> {
-            let (rows, _) = inspector::picker_candidates(&assets, &[], Some(target));
-            rows.iter().map(|row| row.path.clone()).collect()
+        let listing_paths_for_target = |target: &str| -> Vec<String> {
+            let (listing_rows, _) =
+                inspector::list_asset_picker_candidates(&assets, &[], Some(target));
+            listing_rows.iter().map(|row| row.path.clone()).collect()
         };
-        assert_eq!(shaders("pill_rendering::Shader"), vec!["shaders/pbr.hlsl"]);
-        assert_eq!(shaders("Texture"), vec!["textures/rock.png"]);
-        assert_eq!(shaders("RenderPass"), vec!["passes/opaque.render_pass"]);
+        assert_eq!(
+            listing_paths_for_target("pill_rendering::Shader"),
+            vec!["shaders/pbr.hlsl"]
+        );
+        assert_eq!(
+            listing_paths_for_target("Texture"),
+            vec!["textures/rock.png"]
+        );
+        assert_eq!(
+            listing_paths_for_target("RenderPass"),
+            vec!["passes/opaque.render_pass"]
+        );
     }
 
     /// A drop resolves through the listing key to the row's guid. A row with
@@ -1225,15 +1403,15 @@ mod tests {
     #[test]
     fn a_drop_resolves_to_the_listed_rows_guid() {
         let assets = vec![
-            row("textures/rock.png", "pill_rendering::Texture", Some("rock")),
-            row("textures/raw.png", "pill_rendering::Texture", None),
+            listing_row("textures/rock.png", "pill_rendering::Texture", Some("rock")),
+            listing_row("textures/raw.png", "pill_rendering::Texture", None),
         ];
         assert_eq!(
-            texture_guid_for(&assets, "textures/rock.png"),
+            listing_guid_for_path(&assets, "textures/rock.png"),
             Some("rock".to_string())
         );
-        assert_eq!(texture_guid_for(&assets, "textures/raw.png"), None);
-        assert_eq!(texture_guid_for(&assets, "textures/missing.png"), None);
+        assert_eq!(listing_guid_for_path(&assets, "textures/raw.png"), None);
+        assert_eq!(listing_guid_for_path(&assets, "textures/missing.png"), None);
     }
 
     /// A drop between rows moves the entry there. A move downwards ends one
@@ -1241,27 +1419,27 @@ mod tests {
     /// and dropping an entry on either half of itself changes nothing.
     #[test]
     fn a_drop_moves_the_entry_to_the_insertion_point() {
-        let entries = vec![
+        let list_entries = vec![
             serde_json::json!("a"),
             serde_json::json!("b"),
             serde_json::json!("c"),
         ];
-        let order = |from: usize, to: usize| -> Vec<String> {
-            moved_entry(&entries, from, to)
+        let reordered_entry_names = |from_index: usize, to_index: usize| -> Vec<String> {
+            reordered_entries(&list_entries, from_index, to_index)
                 .into_iter()
                 .map(|entry| entry.as_str().unwrap_or_default().to_owned())
                 .collect()
         };
-        assert_eq!(order(0, 0), vec!["a", "b", "c"]);
-        assert_eq!(order(0, 1), vec!["a", "b", "c"]);
-        assert_eq!(order(0, 2), vec!["b", "a", "c"]);
-        assert_eq!(order(0, 3), vec!["b", "c", "a"]);
-        assert_eq!(order(2, 0), vec!["c", "a", "b"]);
-        assert_eq!(order(1, 1), vec!["a", "b", "c"]);
-        assert_eq!(order(1, 2), vec!["a", "b", "c"]);
-        assert_eq!(order(1, 3), vec!["a", "c", "b"]);
+        assert_eq!(reordered_entry_names(0, 0), vec!["a", "b", "c"]);
+        assert_eq!(reordered_entry_names(0, 1), vec!["a", "b", "c"]);
+        assert_eq!(reordered_entry_names(0, 2), vec!["b", "a", "c"]);
+        assert_eq!(reordered_entry_names(0, 3), vec!["b", "c", "a"]);
+        assert_eq!(reordered_entry_names(2, 0), vec!["c", "a", "b"]);
+        assert_eq!(reordered_entry_names(1, 1), vec!["a", "b", "c"]);
+        assert_eq!(reordered_entry_names(1, 2), vec!["a", "b", "c"]);
+        assert_eq!(reordered_entry_names(1, 3), vec!["a", "c", "b"]);
         // A drag that began on an entry the list no longer holds leaves it.
-        assert_eq!(order(7, 0), vec!["a", "b", "c"]);
+        assert_eq!(reordered_entry_names(7, 0), vec!["a", "b", "c"]);
     }
 
     /// The insertion point is the first row whose middle the pointer has not
@@ -1269,7 +1447,7 @@ mod tests {
     /// one is its end.
     #[test]
     fn the_insertion_point_follows_the_pointer() {
-        let rows: Vec<egui::Rect> = (0..3)
+        let row_rects: Vec<egui::Rect> = (0..3)
             .map(|index| {
                 egui::Rect::from_min_size(
                     egui::pos2(0.0, index as f32 * 20.0),
@@ -1277,11 +1455,11 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(insertion_index(&rows, 0.0), 0);
-        assert_eq!(insertion_index(&rows, 8.0), 0);
-        assert_eq!(insertion_index(&rows, 9.0), 1);
-        assert_eq!(insertion_index(&rows, 29.0), 2);
-        assert_eq!(insertion_index(&rows, 49.0), 3);
+        assert_eq!(insertion_index(&row_rects, 0.0), 0);
+        assert_eq!(insertion_index(&row_rects, 8.0), 0);
+        assert_eq!(insertion_index(&row_rects, 9.0), 1);
+        assert_eq!(insertion_index(&row_rects, 29.0), 2);
+        assert_eq!(insertion_index(&row_rects, 49.0), 3);
         assert_eq!(insertion_index(&[], 10.0), 0);
     }
 
@@ -1300,33 +1478,39 @@ mod tests {
     /// the snapshot does not name still reads from the document itself.
     #[test]
     fn a_list_entry_reads_its_own_field() {
-        let references = vec![AssetReferenceField {
+        let reference_fields = vec![AssetReferenceField {
             key: "passes[0]".to_string(),
-            target: "pill_rendering::RenderPass".to_string(),
+            target_type_name: "pill_rendering::RenderPass".to_string(),
             guid: Some("first".to_string()),
             nested: true,
             label: None,
         }];
-        let expanded = list_entry_field(&references, "passes", 0, &JsonValue::Null, "RenderPass");
-        assert_eq!(expanded.key, "passes[0]");
-        assert_eq!(expanded.guid.as_deref(), Some("first"));
-        let parsed = list_entry_field(
-            &references,
+        let expanded_field = list_entry_field(
+            &reference_fields,
+            "passes",
+            0,
+            &JsonValue::Null,
+            "RenderPass",
+        );
+        assert_eq!(expanded_field.key, "passes[0]");
+        assert_eq!(expanded_field.guid.as_deref(), Some("first"));
+        let parsed_field = list_entry_field(
+            &reference_fields,
             "passes",
             1,
             &serde_json::json!({ "guid": "second" }),
             "RenderPass",
         );
-        assert_eq!(parsed.key, "passes[1]");
-        assert_eq!(parsed.guid.as_deref(), Some("second"));
-        assert!(parsed.nested);
+        assert_eq!(parsed_field.key, "passes[1]");
+        assert_eq!(parsed_field.guid.as_deref(), Some("second"));
+        assert!(parsed_field.nested);
     }
 
     /// A row's hover text is the tooltip its type declared, and the whole key when
     /// the type declared none.
     #[test]
     fn a_settings_row_shows_the_tooltip_its_type_declared() {
-        let decorators = [
+        let asset_field_decorators = [
             AssetFieldDecorator {
                 key: "ambient_sinks".to_owned(),
                 decorator: FieldDecorator::Tooltip("Voices for sounds in this scene.".to_owned()),
@@ -1341,11 +1525,11 @@ mod tests {
         ];
 
         assert_eq!(
-            inspector_settings::settings_row_tooltip(&decorators, "ambient_sinks"),
+            inspector_settings::settings_row_tooltip(&asset_field_decorators, "ambient_sinks"),
             "Voices for sounds in this scene."
         );
         assert_eq!(
-            inspector_settings::settings_row_tooltip(&decorators, "gain"),
+            inspector_settings::settings_row_tooltip(&asset_field_decorators, "gain"),
             "gain",
             "an undeclared row keeps its key as the hover text"
         );
@@ -1355,7 +1539,7 @@ mod tests {
     /// none.
     #[test]
     fn a_settings_row_reports_the_range_its_type_declared() {
-        let decorators = [AssetFieldDecorator {
+        let asset_field_decorators = [AssetFieldDecorator {
             key: "ear_separation".to_owned(),
             decorator: FieldDecorator::Range {
                 min: 0.1,
@@ -1364,11 +1548,11 @@ mod tests {
         }];
 
         assert_eq!(
-            inspector_settings::settings_row_range(&decorators, "ear_separation"),
+            inspector_settings::settings_row_range(&asset_field_decorators, "ear_separation"),
             Some((0.1, 10.0))
         );
         assert_eq!(
-            inspector_settings::settings_row_range(&decorators, "gain"),
+            inspector_settings::settings_row_range(&asset_field_decorators, "gain"),
             None,
             "a row without a range keeps its drag value"
         );
@@ -1385,32 +1569,32 @@ mod tests {
         const ASSET_PATH: &str = "pipelines/main.pipeline";
 
         #[cfg(test)]
-        fn draw(
-            context: &egui::Context,
+        fn draw_settings_reference_rows(
+            egui_context: &egui::Context,
             events: Vec<egui::Event>,
-            document: &serde_json::Value,
-            references: &[AssetReferenceField],
-            pending: &mut PendingEditorCommands,
+            settings_document: &serde_json::Value,
+            reference_fields: &[AssetReferenceField],
+            pending_editor_commands: &mut PendingEditorCommands,
             inspector_session: &mut InspectorSession,
-            regions: &mut Vec<ShellRect>,
+            overlay_regions: &mut Vec<ShellRect>,
         ) {
-            let icons_declared = editor_icons::IconRegistry::default();
-            run_pass_with(context, events, &mut |ui| {
+            let declared_icon_registry = editor_icons::IconRegistry::default();
+            run_pass_with(egui_context, events, &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.allocate_ui(egui::vec2(420.0, 300.0), |ui| {
-                        inspector_settings::reference_list_rows(
+                        inspector_settings::draw_reference_list_rows(
                             ui,
                             ASSET_PATH,
-                            document,
-                            references,
+                            settings_document,
+                            reference_fields,
                             &mut SettingsWalk {
                                 assets: &[],
                                 engine_assets: &[],
-                                icons_declared: &icons_declared,
-                                pending,
-                                session: inspector_session,
-                                overlay_regions: regions,
-                                decorators: &[],
+                                icons_declared: &declared_icon_registry,
+                                pending_editor_commands,
+                                inspector_session,
+                                overlay_regions,
+                                asset_field_decorators: &[],
                                 read_only: false,
                             },
                         );
@@ -1419,42 +1603,42 @@ mod tests {
             });
         }
 
-        let document = serde_json::json!({
+        let settings_document = serde_json::json!({
             "passes": [{ "guid": "a" }, { "guid": "b" }, { "guid": "c" }]
         });
-        let references: Vec<AssetReferenceField> = ["a", "b", "c"]
+        let reference_fields: Vec<AssetReferenceField> = ["a", "b", "c"]
             .iter()
             .enumerate()
             .map(|(index, guid)| AssetReferenceField {
                 key: format!("passes[{index}]"),
-                target: PASS_TYPE.to_string(),
+                target_type_name: PASS_TYPE.to_string(),
                 guid: Some((*guid).to_string()),
                 nested: true,
                 label: None,
             })
             .collect();
-        let mut pending = PendingEditorCommands::default();
+        let mut pending_editor_commands = PendingEditorCommands::default();
         let mut inspector_session = InspectorSession::default();
-        let mut regions: Vec<ShellRect> = Vec::new();
-        let context = egui::Context::default();
-        style::apply(&context);
+        let mut overlay_regions: Vec<ShellRect> = Vec::new();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
 
         // One idle pass lays the rows out and records their rectangles.
-        draw(
-            &context,
+        draw_settings_reference_rows(
+            &egui_context,
             Vec::new(),
-            &document,
-            &references,
-            &mut pending,
+            &settings_document,
+            &reference_fields,
+            &mut pending_editor_commands,
             &mut inspector_session,
-            &mut regions,
+            &mut overlay_regions,
         );
         let row_rects: Vec<egui::Rect> = (0..3)
             .map(|index| {
-                let key = format!("{ASSET_PATH}:passes[{index}]");
+                let settings_key = format!("{ASSET_PATH}:passes[{index}]");
                 inspector_session
                     .settings_row_rects
-                    .get(&key)
+                    .get(&settings_key)
                     .expect("the row drew")
             })
             .collect();
@@ -1462,57 +1646,59 @@ mod tests {
         // Press on the first row's picker, move to the bottom edge of the third
         // row, then release, one frame each: the three frames and event shapes of
         // a scripted drag.
-        let drag_start = egui::pos2(row_rects[0].right() - 40.0, row_rects[0].center().y);
-        let drag_end = egui::pos2(row_rects[2].right() - 40.0, row_rects[2].bottom() - 1.0);
+        let drag_start_position = egui::pos2(row_rects[0].right() - 40.0, row_rects[0].center().y);
+        let drag_end_position =
+            egui::pos2(row_rects[2].right() - 40.0, row_rects[2].bottom() - 1.0);
         let press = egui::Event::PointerButton {
-            pos: drag_start,
+            pos: drag_start_position,
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: egui::Modifiers::default(),
         };
         let release = egui::Event::PointerButton {
-            pos: drag_end,
+            pos: drag_end_position,
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::default(),
         };
         for events in [
-            vec![egui::Event::PointerMoved(drag_start), press],
-            vec![egui::Event::PointerMoved(drag_end)],
+            vec![egui::Event::PointerMoved(drag_start_position), press],
+            vec![egui::Event::PointerMoved(drag_end_position)],
             vec![release],
         ] {
-            draw(
-                &context,
+            draw_settings_reference_rows(
+                &egui_context,
                 events,
-                &document,
-                &references,
-                &mut pending,
+                &settings_document,
+                &reference_fields,
+                &mut pending_editor_commands,
                 &mut inspector_session,
-                &mut regions,
+                &mut overlay_regions,
             );
         }
 
         assert_eq!(
-            pending.batches.len(),
+            pending_editor_commands.batches.len(),
             1,
             "the drop queued one recorded edit"
         );
-        let EditorCommand::SetAssetSettings { path, settings } = &pending.batches[0].commands[0]
+        let EditorCommand::SetAssetSettings { path, settings } =
+            &pending_editor_commands.batches[0].commands[0]
         else {
             panic!(
                 "the drop writes the settings document: {:?}",
-                pending.batches[0].commands
+                pending_editor_commands.batches[0].commands
             );
         };
         assert_eq!(path, ASSET_PATH);
-        let pass_order: Vec<&str> = settings["passes"]
+        let reordered_pass_guids: Vec<&str> = settings["passes"]
             .as_array()
             .expect("the list stays an array")
             .iter()
             .map(|entry| entry["guid"].as_str().unwrap_or_default())
             .collect();
         assert_eq!(
-            pass_order,
+            reordered_pass_guids,
             vec!["b", "c", "a"],
             "the first row moved to the end"
         );
@@ -1525,20 +1711,20 @@ mod tests {
     /// are never drawn as JSON rows.
     #[test]
     fn a_reference_keys_family_is_what_a_list_row_belongs_to() {
-        let list_entry = AssetReferenceField {
+        let list_key_field = AssetReferenceField {
             key: "passes[2]".to_string(),
-            target: "demo::RenderPass".to_string(),
+            target_type_name: "demo::RenderPass".to_string(),
             guid: None,
             nested: true,
             label: None,
         };
         assert_eq!(
-            inspector_settings::reference_family(&list_entry),
+            inspector_settings::reference_family(&list_key_field),
             Some("passes")
         );
         let plain_key_field = AssetReferenceField {
             key: "shader".to_string(),
-            ..list_entry
+            ..list_key_field
         };
         assert_eq!(inspector_settings::reference_family(&plain_key_field), None);
     }

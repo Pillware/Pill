@@ -15,19 +15,21 @@
 //!
 //! # Design
 //!
-//! The registry stores owned strings and `fn` pointers only, tied to a
-//! [`ModuleLiveness`](crate::panels::ModuleLiveness) the executable holds - the
-//! same contract module panels follow, because a callback address points into
-//! the registering image and must not be called after that image unloads. A
-//! module cannot register directly: it queues a [`HookRequest`] in its
-//! `register`, and the executable or the browser binds it.
+//! The registry stores owned strings and callback pointers only. Each
+//! registration is tied to a [`ModuleLiveness`](crate::panels::ModuleLiveness)
+//! the executable holds, the same contract module panels follow: a callback
+//! address points into the registering image and must not be called after that
+//! image unloads. A module cannot register directly. It queues a [`HookRequest`]
+//! in its `register`, and the executable or the browser binds it.
 //!
-//! A callback runs at the frame boundary inside the shared drain, between the
-//! commands of one batch, so it has the world and can queue commands that join
-//! the same undo step. Before-callbacks may replace or refuse a field edit;
-//! after-callbacks react and queue follow-ups. A follow-up never fires the
-//! callbacks again, and nothing a callback queues survives a history replay:
-//! the step being replayed already holds the result.
+//! A callback runs at the frame boundary inside the shared drain. The
+//! before-callbacks see the whole batch before it applies, and the
+//! after-callbacks run after each command that applied. Either kind has the
+//! world and can queue commands that join the same undo step. Before-callbacks
+//! may replace or refuse a field edit; after-callbacks read the applied value
+//! and queue follow-ups. A follow-up never fires the callbacks again, and a
+//! command queued during a history replay is dropped, because the step being
+//! replayed already holds the result.
 //!
 //! # Writing an editor crate
 //!
@@ -46,16 +48,17 @@
 //!
 //! ```ignore
 //! use pill_editor_core::hooks::{
-//!     EditorHookRequests, FieldEdit, FieldEditHookRequest, HookContext, HookRequest, HookVerdict,
+//!     EditorHookRequests, FieldEdit, FieldEditHookRequest, HookContext, HookVerdict,
 //! };
+//! use pill_engine::component_field::FieldValue;
+//! use pill_engine::Engine;
 //!
 //! const SOURCE: &str = env!("CARGO_PKG_NAME");
 //!
-//! fn clamp(context: &mut HookContext<'_>, edit: &FieldEdit<'_, MyComponent>) -> HookVerdict {
-//!     if edit.counter > 10 {
-//!         HookVerdict::Replace(FieldValue::U32(10))
-//!     } else {
-//!         HookVerdict::Keep
+//! fn clamp(_context: &mut HookContext<'_>, edit: &FieldEdit<'_, MyComponent>) -> HookVerdict {
+//!     match &edit.current_value {
+//!         FieldValue::U32(value) if *value > 10 => HookVerdict::Replace(FieldValue::U32(10)),
+//!         _ => HookVerdict::Keep,
 //!     }
 //! }
 //!
@@ -63,7 +66,7 @@
 //!     let world = engine.world_mut();
 //!     EditorHookRequests::ensure(world);
 //!     if let Some(requests) = world.get_resource_mut::<EditorHookRequests>() {
-//!         requests.push(FieldEditHookRequest::new::<MyComponent>(SOURCE, clamp));
+//!         requests.push(FieldEditHookRequest::before::<MyComponent>(SOURCE, clamp));
 //!     }
 //!     0
 //! }
@@ -72,28 +75,33 @@
 //! What the context offers, in one list:
 //!
 //! - `world()` and `world_mut()`, the live world;
-//! - `selection()`, `gizmo()`, `active_tool()`, `viewport()` and `cause()`, the
-//!   editor state at the moment of the call;
-//! - `queue(command)` for a command that joins the current step, plus the
-//!   builders `queue_add_component`, `queue_remove_component`,
-//!   `queue_create_entity`, `queue_destroy_entity`, `queue_selection` and
-//!   `queue_gizmo`, which queue exactly what the editor's own rows queue;
+//! - `selection()`, `gizmo_state()`, `active_tool_name()`, `viewport_state()`
+//!   and `field_edit_cause()`, the editor state at the moment of the call;
+//! - `queue_command(command)` for a command that runs right after the edit
+//!   being reported, plus the builders `queue_add_component`,
+//!   `queue_remove_component`, `queue_create_entity`, `queue_destroy_entity`,
+//!   `queue_selection` and `queue_gizmo`, which queue exactly what the editor's
+//!   own rows queue;
 //! - `post_notice(level, text)` for a message the editor shows as a popup
 //!   notification, and `post_notification(notification)` for one with a
 //!   detail line, its own duration or a Console line
 //!   ([`crate::notices::Notification`]).
 //!
-//! What a verdict does: [`HookVerdict::Keep`] applies the edit as planned,
-//! [`HookVerdict::Replace`] applies another value and keeps the planned one as
-//! the step's inverse, and [`HookVerdict::Refuse`] drops the whole batch with
-//! an editor notice and logs `[editor] hook refused`.
+//! What a verdict does:
+//!
+//! - [`HookVerdict::Keep`] applies the edit as planned.
+//! - [`HookVerdict::Replace`] applies another value instead, and the step's
+//!   inverse keeps the planned one.
+//! - [`HookVerdict::Refuse`] drops the whole batch, posts an editor notice and
+//!   logs `[editor] hook refused`.
 //!
 //! Which commands record: a component add or remove, an entity create or
-//! destroy, a selection change and a field write are edits, so undo walks back
-//! over them. A gizmo change is a control, so it never records. An edit a
-//! callback queues joins the step of the edit it answered; an edit queued by a
-//! callback answering a difference (the selection, the tool, the element slot)
-//! becomes one step of its own, labelled `hook {source}`.
+//! destroy, a selection change and a field write are edits, so undo reverts
+//! them. A gizmo change is a control, so it never records.
+//!
+//! An edit a callback queues joins the step of the edit it answered. An edit
+//! queued by a callback answering a difference (the selection, the tool, the
+//! element slot) becomes one step of its own, labelled `hook {source}`.
 //!
 //! Reload rules: `register` runs on every generation, so a reload rebinds the
 //! arriving image's callbacks in place of the old ones and no event fires

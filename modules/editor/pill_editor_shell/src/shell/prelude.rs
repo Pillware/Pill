@@ -18,11 +18,12 @@
 pub use pill_core::telemetry::telemetry_target;
 pub use pill_editor_core::assets::{self, AssetDialog};
 pub use pill_editor_core::boundary::{
-    frame_from_output, EditorShellFrame, EditorShellInput, ShellBadge, ShellGameCapture,
-    ShellGizmoLabel, ShellMarquee, ShellRect, BADGES_PER_VIEW_MAX, DEFAULT_SCENE_VIEWS,
+    build_shell_frame, EditorShellFrame, EditorShellInput, ShellBadge, ShellGameCapture,
+    ShellGizmoLabel, ShellMarquee, ShellRect, BADGES_PER_VIEW_MAX, DEFAULT_SCENE_VIEW_COUNT,
     SCENE_VIEWS_MAX,
 };
 pub use pill_editor_core::browser::{self, ProjectBrowser};
+pub use pill_editor_core::combo_button;
 pub use pill_editor_core::commands::{
     find_command_shortcut, CommandInvocation, CommandTarget, CommandView, PendingEditorCommands,
 };
@@ -42,6 +43,7 @@ pub use pill_editor_core::egui_dock::{
     DockArea, DockState, NodeIndex, NodePath, SurfaceIndex, TabViewer,
 };
 pub use pill_editor_core::entities;
+pub use pill_editor_core::floating_panel;
 pub use pill_editor_core::gizmo::{GizmoMode, GizmoSpace};
 pub use pill_editor_core::gizmo_controls;
 pub use pill_editor_core::icons;
@@ -61,7 +63,9 @@ pub use pill_editor_core::panels::{
 pub use pill_editor_core::placements::{
     CommandDrawContext, CommandDraws, CommandState, CommandStates, UiSlot,
 };
+pub use pill_editor_core::popup;
 pub use pill_editor_core::preferences;
+pub use pill_editor_core::preview::{self, PreviewState};
 pub use pill_editor_core::problems;
 pub use pill_editor_core::project_settings;
 pub use pill_editor_core::reference_field;
@@ -72,8 +76,8 @@ pub use pill_editor_core::session::{
     MenubarSlot, NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
     PanelWindowSession, PanelWindowState, RevealFlash, RevealSession, RevealTarget,
     StatisticsSession, Toast, ToastSession, ViewportToolbarPopup, ViewportToolbarSession,
-    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS,
-    REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_HEIGHT_ESTIMATE,
+    WidgetsGallerySession, PANEL_BUDGET_MICROSECONDS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS,
+    REVEAL_REPAINT_MILLISECONDS, SLOW_PANEL_FRAME_COUNT, TOASTS_MAX, TOAST_HEIGHT_ESTIMATE,
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;
@@ -88,6 +92,7 @@ pub use pill_editor_core::ui_debugger::{
     RecordedElement, SourceLocation, UiStyleSnapshot,
 };
 pub use pill_editor_core::value_field;
+pub use pill_editor_core::widgets_gallery;
 pub use pill_editor_core::CALLSTACK_AVAILABLE;
 pub use pill_engine::FieldDecorator;
 pub use pill_engine::{pill_hot_fn, Entity, FieldValue, Input};

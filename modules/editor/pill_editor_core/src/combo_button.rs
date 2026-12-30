@@ -23,6 +23,7 @@ use egui::{Color32, CornerRadius, Rect, Response, Ui, Vec2};
 
 // Current crate
 use crate::icons::{Icon, IconButton};
+use crate::preview::PreviewState;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -46,20 +47,21 @@ pub struct ComboButton<'a> {
     fixed_size: Option<Vec2>,
     outer_corner_radius: Option<CornerRadius>,
     end_shift: f32,
+    preview_state: Option<PreviewState>,
 }
 
 /// What each half of a [`ComboButton`] answered this pass.
 pub struct ComboButtonResponse {
     /// The main half's response: the action the button names.
-    pub main: Response,
+    pub main_response: Response,
     /// The chevron half's response: the menu beside the action.
-    pub arrow: Response,
+    pub arrow_response: Response,
 }
 
 impl ComboButtonResponse {
     /// Returns the rectangle both halves cover together.
     pub fn rect(&self) -> Rect {
-        self.main.rect.union(self.arrow.rect)
+        self.main_response.rect.union(self.arrow_response.rect)
     }
 }
 
@@ -76,7 +78,16 @@ impl<'a> ComboButton<'a> {
             fixed_size: None,
             outer_corner_radius: None,
             end_shift: 0.0,
+            preview_state: None,
         }
+    }
+
+    /// Draws both halves in the fixed preview `preview_state` instead of from
+    /// the pointer.
+    pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
+        self.preview_state = Some(preview_state);
+        self.main_button = self.main_button.with_preview_state(preview_state);
+        self
     }
 
     /// Makes the chevron half `arrow_width` points wide.
@@ -99,10 +110,10 @@ impl<'a> ComboButton<'a> {
         self
     }
 
-    /// Fills the chevron half with `active_fill` while its menu is open
+    /// Fills the chevron half with `arrow_active_fill` while its menu is open
     /// ([`IconButton::active_fill`]).
-    pub fn arrow_active_fill(mut self, active_fill: Color32) -> Self {
-        self.arrow_active_fill = Some(active_fill);
+    pub fn select_arrow_active_fill(mut self, arrow_active_fill: Color32) -> Self {
+        self.arrow_active_fill = Some(arrow_active_fill);
         self
     }
 
@@ -149,7 +160,7 @@ impl<'a> ComboButton<'a> {
         let mut main_button = self
             .main_button
             .corner_radius(main_corners)
-            .content_shift(self.end_shift);
+            .horizontal_content_shift(self.end_shift);
         if let Some(fixed_size) = self.fixed_size {
             main_button = main_button.fixed_size(Vec2::new(
                 (fixed_size.x - self.arrow_width).max(0.0),
@@ -162,21 +173,27 @@ impl<'a> ComboButton<'a> {
             combo_ui.spacing_mut().item_spacing.x = 0.0;
             combo_ui
                 .horizontal(|row_ui| {
-                    let main = row_ui.add(main_button);
+                    let main_response = row_ui.add(main_button);
                     let mut arrow_button = IconButton::new(Icon::CaretDown, "")
                         .icon_size(crate::style::icon_metrics().combo_chevron)
                         .active(self.is_arrow_active)
                         .corner_radius(arrow_corners)
-                        .content_shift(-self.end_shift)
-                        .fixed_size(Vec2::new(self.arrow_width, main.rect.height()));
+                        .horizontal_content_shift(-self.end_shift)
+                        .fixed_size(Vec2::new(self.arrow_width, main_response.rect.height()));
+                    if let Some(preview_state) = self.preview_state {
+                        arrow_button = arrow_button.with_preview_state(preview_state);
+                    }
                     if let Some(hover_fill) = self.arrow_hover_fill {
                         arrow_button = arrow_button.hover_fill(hover_fill);
                     }
                     if let Some(active_fill) = self.arrow_active_fill {
                         arrow_button = arrow_button.active_fill(active_fill);
                     }
-                    let arrow = row_ui.add(arrow_button);
-                    ComboButtonResponse { main, arrow }
+                    let arrow_response = row_ui.add(arrow_button);
+                    ComboButtonResponse {
+                        main_response,
+                        arrow_response,
+                    }
                 })
                 .inner
         })
@@ -190,20 +207,20 @@ impl<'a> ComboButton<'a> {
 #[track_caller]
 pub fn add_combo_button(ui: &mut Ui, combo_button: ComboButton<'_>) -> ComboButtonResponse {
     let main_label = combo_button.main_button.label_text().to_owned();
-    let caller = std::panic::Location::caller();
+    let caller_location = std::panic::Location::caller();
     let response = combo_button.show(ui);
     record_element(
         ElementRole::IconButton,
         Some(&main_label),
-        response.main.rect,
-        caller,
+        response.main_response.rect,
+        caller_location,
         HelperOrigin::new("add_combo_button", file!(), line!()),
     );
     record_element(
         ElementRole::IconButton,
         Some(COMBO_ARROW_LABEL),
-        response.arrow.rect,
-        caller,
+        response.arrow_response.rect,
+        caller_location,
         HelperOrigin::new("add_combo_button", file!(), line!()),
     );
     response
@@ -235,40 +252,44 @@ mod tests {
 
     /// The press and release of one primary click at `position`.
     fn build_click_events(position: Pos2) -> Vec<Event> {
-        let press = |pressed| Event::PointerButton {
+        let build_button_event = |pressed| Event::PointerButton {
             pos: position,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::default(),
         };
-        vec![Event::PointerMoved(position), press(true), press(false)]
+        vec![
+            Event::PointerMoved(position),
+            build_button_event(true),
+            build_button_event(false),
+        ]
     }
 
     /// Draws a 40 x 24 combo button once with `events` and answers the main
     /// and chevron halves' rectangles and whether each was clicked.
     fn draw_combo_pass(egui_context: &Context, events: Vec<Event>) -> (Rect, Rect, bool, bool) {
-        let mut answer = (Rect::NOTHING, Rect::NOTHING, false, false);
+        let mut pass_outcome = (Rect::NOTHING, Rect::NOTHING, false, false);
         let mut frame_output = egui_context.run_ui(build_raw_input(events), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let response = ComboButton::new(IconButton::new(Icon::Magnet, ""))
                     .fixed_size(Vec2::new(40.0, 24.0))
                     .show(ui);
-                answer = (
-                    response.main.rect,
-                    response.arrow.rect,
-                    response.main.clicked(),
-                    response.arrow.clicked(),
+                pass_outcome = (
+                    response.main_response.rect,
+                    response.arrow_response.rect,
+                    response.main_response.clicked(),
+                    response.arrow_response.clicked(),
                 );
             });
         });
         frame_output.textures_delta.clear();
-        answer
+        pass_outcome
     }
 
     #[test]
     fn the_halves_touch_and_split_the_fixed_size() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let (main_rect, arrow_rect, _, _) = draw_combo_pass(&egui_context, Vec::new());
         assert_eq!(
             main_rect.right(),
@@ -290,7 +311,7 @@ mod tests {
     #[test]
     fn each_half_answers_its_own_click() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let (main_rect, arrow_rect, _, _) = draw_combo_pass(&egui_context, Vec::new());
         let (_, _, main_took_main_click, arrow_took_main_click) =
             draw_combo_pass(&egui_context, build_click_events(main_rect.center()));
@@ -311,7 +332,7 @@ mod tests {
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         begin_pass(&debugger);
         let mut frame_output = egui_context.run_ui(build_raw_input(Vec::new()), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {

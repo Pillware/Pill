@@ -38,12 +38,12 @@ use pill_editor_shell::shell::*;
 pub const CONSOLE_LEVELS: [(u8, &str, icons::Icon); 4] = [
     (5, "error", icons::Icon::XCircle),
     (4, "warn", icons::Icon::Warning),
-    (3, "info", icons::Icon::InfoCircle),
+    (3, "info", icons::Icon::Info),
     (2, "debug", icons::Icon::Bug),
 ];
 
-/// The channel toggles, in row order: the channel each shows, its name and
-/// its icon.
+/// The channel toggles, in row order: each one's name, the channel it shows
+/// and its icon.
 pub const CONSOLE_CHANNELS: [(&str, ConsoleChannel, icons::Icon); 2] = [
     ("engine", ConsoleChannel::Engine, icons::Icon::Gear),
     ("game", ConsoleChannel::Game, icons::Icon::Play),
@@ -63,19 +63,19 @@ pub const CONSOLE_COPY_LABEL: &str = "Copy";
 
 /// Draws the Console tab: the filter row and the counts line above, the
 /// newest rows below.
-pub fn console_panel(
+pub fn draw_console_panel(
     ui: &mut egui::Ui,
-    snapshot: &EditorSnapshot,
-    filters: &mut ConsoleFilterSettings,
-    session: &mut ConsoleSession,
-    clipboard: &mut EditorClipboard,
-    regions: &mut Vec<ShellRect>,
+    editor_snapshot: &EditorSnapshot,
+    console_filters: &mut ConsoleFilterSettings,
+    console_session: &mut ConsoleSession,
+    editor_clipboard: &mut EditorClipboard,
+    overlay_regions: &mut Vec<ShellRect>,
 ) {
-    let view = &snapshot.console;
-    draw_filter_row(ui, view, filters, session);
+    let console_view = &editor_snapshot.console;
+    draw_filter_row(ui, console_view, console_filters, console_session);
     // The copy chord is read after the filter row has drawn, so a focused
     // search field keeps Ctrl+C for its own copy.
-    consume_console_copy_chord(ui, view, session, clipboard);
+    consume_console_copy_chord(ui, console_view, console_session, editor_clipboard);
     ui.separator();
     // The counts line reads as `visible of total`: how many lines the filters
     // leave out of the history. The history drops its oldest lines at its cap,
@@ -83,21 +83,28 @@ pub fn console_panel(
     ui.label(
         egui::RichText::new(format!(
             "{} of {} lines (levels {}, channels {}, search {})",
-            view.visible,
-            view.total,
-            view.levels.summary(),
-            view.channels.summary(),
-            if filters.search.trim().is_empty() {
+            console_view.visible_line_count,
+            console_view.total_line_count,
+            console_view.levels.summary(),
+            console_view.channels.summary(),
+            if console_filters.search_text.trim().is_empty() {
                 "-"
             } else {
-                filters.search.as_str()
+                console_filters.search_text.as_str()
             }
         ))
         .small()
         .color(style::text()),
     );
-    let copy_shortcut = find_command_shortcut(&snapshot.commands, "editor.copy");
-    draw_rows(ui, view, session, clipboard, regions, copy_shortcut);
+    let copy_shortcut = find_command_shortcut(&editor_snapshot.commands, "editor.copy");
+    draw_rows(
+        ui,
+        console_view,
+        console_session,
+        editor_clipboard,
+        overlay_regions,
+        copy_shortcut,
+    );
 }
 
 /// Draws the filter row in one `editor.metrics.row_height` line: the four level toggles
@@ -105,19 +112,20 @@ pub fn console_panel(
 /// and clear buttons at the right edge.
 pub fn draw_filter_row(
     ui: &mut egui::Ui,
-    view: &ConsoleView,
-    filters: &mut ConsoleFilterSettings,
-    session: &mut ConsoleSession,
+    console_view: &ConsoleView,
+    console_filters: &mut ConsoleFilterSettings,
+    console_session: &mut ConsoleSession,
 ) {
     let console_metrics = style::editor_tokens().console;
-    let row_metrics = style::metrics();
+    let row_metrics = style::editor_metrics();
     let (row_rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), row_metrics.row_height),
         egui::Sense::hover(),
     );
-    // The left group carries the filters' toggles and the search field; a
-    // child laid out in the same rectangle from the right edge carries the
-    // two actions, so they sit at the row's end whatever the panel's width.
+    // The left group holds the filters' toggles and the search field. A
+    // second child, laid out from the right edge of the same rectangle,
+    // holds the two actions, so they sit at the row's end whatever the panel's
+    // width.
     let mut left_row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(row_rect)
@@ -129,12 +137,12 @@ pub fn draw_filter_row(
             Some(level_name),
             left_row.add(
                 icons::IconButton::new(level_icon, level_name)
-                    .active(filters.levels.shows(level))
-                    .count(view.level_counts.count(level)),
+                    .active(console_filters.levels.shows(level))
+                    .count(console_view.level_counts.count(level)),
             ),
         );
         if tooltip::on_hover_text(level_button, format!("show {level_name} lines")).clicked() {
-            filters.levels.toggle(level);
+            console_filters.levels.toggle(level);
         }
     }
     left_row.separator();
@@ -144,13 +152,18 @@ pub fn draw_filter_row(
             Some(channel_name),
             left_row.add(
                 icons::IconButton::new(channel_icon, channel_name)
-                    .active(filters.channels.shows(channel)),
+                    .active(console_filters.channels.shows(channel)),
             ),
         );
         if channel_button.clicked() {
             match channel {
-                ConsoleChannel::Engine => filters.channels.engine = !filters.channels.engine,
-                ConsoleChannel::Game => filters.channels.game = !filters.channels.game,
+                ConsoleChannel::Engine => {
+                    console_filters.channels.engine_enabled =
+                        !console_filters.channels.engine_enabled
+                }
+                ConsoleChannel::Game => {
+                    console_filters.channels.game_enabled = !console_filters.channels.game_enabled
+                }
             }
         }
     }
@@ -160,7 +173,7 @@ pub fn draw_filter_row(
     left_row.allocate_ui(
         egui::vec2(console_metrics.search_width, row_metrics.row_height),
         |ui| {
-            value_field::draw_text_field(ui, search_id, &mut filters.search, None);
+            value_field::draw_text_field(ui, search_id, &mut console_filters.search_text, None);
         },
     );
 
@@ -178,19 +191,19 @@ pub fn draw_filter_row(
         )),
     );
     if tooltip::on_hover_text(clear_button, "clear the console history").clicked() {
-        session.clear_requested = true;
-        session.selection.clear();
+        console_session.clear_requested = true;
+        console_session.selection.clear();
     }
     let wrap_button = widgets::record_response(
         ElementRole::IconButton,
         Some(CONSOLE_WRAP_LABEL),
         right_row.add(
             icons::IconButton::new(icons::Icon::ArrowsOutLineHorizontal, CONSOLE_WRAP_LABEL)
-                .active(session.wrap),
+                .active(console_session.should_wrap_rows),
         ),
     );
     if tooltip::on_hover_text(wrap_button, "wrap long lines").clicked() {
-        session.wrap = !session.wrap;
+        console_session.should_wrap_rows = !console_session.should_wrap_rows;
     }
 }
 
@@ -199,25 +212,25 @@ pub fn draw_filter_row(
 /// wrapping off.
 pub fn draw_rows(
     ui: &mut egui::Ui,
-    view: &ConsoleView,
-    session: &mut ConsoleSession,
-    clipboard: &mut EditorClipboard,
-    regions: &mut Vec<ShellRect>,
+    console_view: &ConsoleView,
+    console_session: &mut ConsoleSession,
+    editor_clipboard: &mut EditorClipboard,
+    overlay_regions: &mut Vec<ShellRect>,
     copy_shortcut: Option<&str>,
 ) {
     let line_height = measure_console_line_height(ui);
-    let mut pass = ConsoleRowPass {
-        view,
-        session,
-        clipboard,
-        regions,
+    let mut console_row_pass = ConsoleRowPass {
+        console_view,
+        console_session,
+        editor_clipboard,
+        overlay_regions,
         line_height,
         copy_shortcut,
     };
-    if pass.session.wrap {
-        draw_wrapped_rows(ui, &mut pass);
+    if console_row_pass.console_session.should_wrap_rows {
+        draw_wrapped_rows(ui, &mut console_row_pass);
     } else {
-        draw_unwrapped_rows(ui, &mut pass);
+        draw_unwrapped_rows(ui, &mut console_row_pass);
     }
 }
 
@@ -229,13 +242,13 @@ pub fn draw_rows(
 pub struct ConsoleRowPass<'a> {
     /// The view the rows belong to: its lines are the displayed order a
     /// Shift-click extends over.
-    pub view: &'a ConsoleView,
+    pub console_view: &'a ConsoleView,
     /// The tab's session state: wrapping, the selection and a pending clear.
-    pub session: &'a mut ConsoleSession,
+    pub console_session: &'a mut ConsoleSession,
     /// The editor's clipboard, where a copy queues its write.
-    pub clipboard: &'a mut EditorClipboard,
+    pub editor_clipboard: &'a mut EditorClipboard,
     /// The frame's overlay regions, which an open row menu claims.
-    pub regions: &'a mut Vec<ShellRect>,
+    pub overlay_regions: &'a mut Vec<ShellRect>,
     /// The height of one text line, the monospace style's row height.
     pub line_height: f32,
     /// The keys the row menu shows beside Copy.
@@ -244,16 +257,16 @@ pub struct ConsoleRowPass<'a> {
 
 /// Draws the rows wrapped at the panel's width, in a list that stays scrolled
 /// to the bottom.
-pub fn draw_wrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
+pub fn draw_wrapped_rows(ui: &mut egui::Ui, console_row_pass: &mut ConsoleRowPass<'_>) {
     egui::ScrollArea::vertical()
         .id_salt("console.rows")
         .stick_to_bottom(true)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (row_index, line) in pass.view.lines.iter().enumerate() {
-                draw_console_row(ui, pass, line, row_index);
+            for (row_index, line) in console_row_pass.console_view.lines.iter().enumerate() {
+                draw_console_row(ui, console_row_pass, line, row_index);
             }
-            if pass.view.lines.is_empty() {
+            if console_row_pass.console_view.lines.is_empty() {
                 ui.weak(CONSOLE_EMPTY_LABEL);
             }
             // A click on the empty space the rows leave below clears the
@@ -265,7 +278,7 @@ pub fn draw_wrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
                     egui::Sense::click(),
                 );
                 if leftover_response.clicked() {
-                    pass.session.selection.clear();
+                    console_row_pass.console_session.selection.clear();
                 }
             }
         });
@@ -274,27 +287,35 @@ pub fn draw_wrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
 /// Draws one wrapped console row across the panel's width.
 pub fn draw_console_row(
     ui: &mut egui::Ui,
-    pass: &mut ConsoleRowPass<'_>,
-    line: &ConsoleLine,
+    console_row_pass: &mut ConsoleRowPass<'_>,
+    console_line: &ConsoleLine,
     row_index: usize,
 ) {
     let row_width = ui.available_width();
-    let job = build_row_job(ui, line, row_width, pass.line_height);
-    let galley = ui.painter().layout_job(job);
-    let row_size = egui::vec2(row_width, galley.size().y.max(pass.line_height));
-    let (rect, response) = ui.allocate_exact_size(row_size, egui::Sense::click());
+    let layout_job =
+        build_row_layout_job(ui, console_line, row_width, console_row_pass.line_height);
+    let galley = ui.painter().layout_job(layout_job);
+    let row_size = egui::vec2(row_width, galley.size().y.max(console_row_pass.line_height));
+    let (row_rect, row_response) = ui.allocate_exact_size(row_size, egui::Sense::click());
     // The row's input comes before its background, so the selection a click
     // makes paints on the pass that received the click.
-    apply_console_row_input(ui, pass, &response, line);
-    paint_console_row_background(ui, pass.session, line, row_index, rect);
-    ui.painter().galley(rect.left_top(), galley, style::text());
+    apply_console_row_input(ui, console_row_pass, &row_response, console_line);
+    paint_console_row_background(
+        ui,
+        console_row_pass.console_session,
+        console_line,
+        row_index,
+        row_rect,
+    );
+    ui.painter()
+        .galley(row_rect.left_top(), galley, style::text());
 }
 
 /// The content width of the unwrapped layout: the widest row's columns at the
 /// monospace advance plus the right margin, and never narrower than the panel.
-pub fn measure_unwrapped_content_width(ui: &egui::Ui, view: &ConsoleView) -> f32 {
+pub fn measure_unwrapped_content_width(ui: &egui::Ui, console_view: &ConsoleView) -> f32 {
     let console_metrics = style::editor_tokens().console;
-    ((view.widest_columns as f32) * measure_monospace_advance(ui)
+    ((console_view.widest_row_column_count as f32) * measure_monospace_advance_width(ui)
         + console_metrics.unwrapped_margin)
         .max(ui.available_width())
 }
@@ -302,13 +323,13 @@ pub fn measure_unwrapped_content_width(ui: &egui::Ui, view: &ConsoleView) -> f32
 /// Draws the rows unwrapped: every row as wide as the widest line, in a scroll
 /// area that moves both ways, laying out and painting only the rows whose
 /// range meets the viewport.
-pub fn draw_unwrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
-    let content_width = measure_unwrapped_content_width(ui, pass.view);
-    let row_heights: Vec<f32> = pass
-        .view
+pub fn draw_unwrapped_rows(ui: &mut egui::Ui, console_row_pass: &mut ConsoleRowPass<'_>) {
+    let content_width = measure_unwrapped_content_width(ui, console_row_pass.console_view);
+    let row_heights: Vec<f32> = console_row_pass
+        .console_view
         .lines
         .iter()
-        .map(|line| display_line_count(line) as f32 * pass.line_height)
+        .map(|line| display_line_count(line) as f32 * console_row_pass.line_height)
         .collect();
     let total_height: f32 = row_heights.iter().sum();
 
@@ -327,13 +348,13 @@ pub fn draw_unwrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
             );
             // The background sits under the rows, so a click on one picks the
             // row and a click on the empty space clears the selection.
-            let background = ui.interact(
+            let background_response = ui.interact(
                 egui::Rect::from_min_size(content_origin, egui::vec2(content_width, total_height)),
                 ui.id().with("console.rows.background"),
                 egui::Sense::click(),
             );
             let mut row_top = 0.0;
-            for (row_index, line) in pass.view.lines.iter().enumerate() {
+            for (row_index, line) in console_row_pass.console_view.lines.iter().enumerate() {
                 let row_height = row_heights[row_index];
                 let row_content_rect = egui::Rect::from_min_size(
                     egui::pos2(0.0, row_top),
@@ -347,20 +368,27 @@ pub fn draw_unwrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
                 if !viewport.intersects(row_content_rect) {
                     continue;
                 }
-                let response = ui.interact(
+                let row_response = ui.interact(
                     row_rect,
-                    ui.id().with(("console.row", line.seq)),
+                    ui.id().with(("console.row", line.sequence)),
                     egui::Sense::click(),
                 );
-                apply_console_row_input(ui, pass, &response, line);
-                paint_console_row_background(ui, pass.session, line, row_index, row_rect);
-                let job = build_row_job(ui, line, content_width, pass.line_height);
-                let galley = ui.painter().layout_job(job);
+                apply_console_row_input(ui, console_row_pass, &row_response, line);
+                paint_console_row_background(
+                    ui,
+                    console_row_pass.console_session,
+                    line,
+                    row_index,
+                    row_rect,
+                );
+                let layout_job =
+                    build_row_layout_job(ui, line, content_width, console_row_pass.line_height);
+                let galley = ui.painter().layout_job(layout_job);
                 ui.painter()
                     .galley(row_rect.left_top(), galley, style::text());
             }
-            if background.clicked() {
-                pass.session.selection.clear();
+            if background_response.clicked() {
+                console_row_pass.console_session.selection.clear();
             }
         });
 }
@@ -370,16 +398,16 @@ pub fn draw_unwrapped_rows(ui: &mut egui::Ui, pass: &mut ConsoleRowPass<'_>) {
 /// so on).
 pub fn paint_console_row_background(
     ui: &egui::Ui,
-    session: &ConsoleSession,
-    line: &ConsoleLine,
+    console_session: &ConsoleSession,
+    console_line: &ConsoleLine,
     row_index: usize,
-    rect: egui::Rect,
+    row_rect: egui::Rect,
 ) {
-    if session.selection.contains(line.seq) {
-        style::selected_row(ui, rect);
+    if console_session.selection.contains(console_line.sequence) {
+        style::paint_selected_row(ui, row_rect);
     } else if row_index % 2 == 1 {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, style::log_stripe());
+            .rect_filled(row_rect, egui::CornerRadius::ZERO, style::log_stripe());
     }
 }
 
@@ -388,35 +416,56 @@ pub fn paint_console_row_background(
 /// menu's Copy puts the selection on the clipboard.
 pub fn apply_console_row_input(
     ui: &egui::Ui,
-    pass: &mut ConsoleRowPass<'_>,
-    response: &egui::Response,
-    line: &ConsoleLine,
+    console_row_pass: &mut ConsoleRowPass<'_>,
+    row_response: &egui::Response,
+    console_line: &ConsoleLine,
 ) {
     let mut copy_clicked = false;
-    let copy_shortcut = pass.copy_shortcut;
-    context_menu("console", response, &mut *pass.regions, &mut |ui| {
-        let copy_row = MenuRow::new(CONSOLE_COPY_LABEL).with_shortcut(copy_shortcut);
-        if add_menu_row(ui, copy_row).clicked() {
-            copy_clicked = true;
-            ui.close();
-        }
-    });
+    let copy_shortcut = console_row_pass.copy_shortcut;
+    open_context_menu(
+        "console",
+        row_response,
+        &mut *console_row_pass.overlay_regions,
+        &mut |ui| {
+            let copy_row = MenuRow::new(CONSOLE_COPY_LABEL).with_shortcut(copy_shortcut);
+            if add_menu_row(ui, copy_row).clicked() {
+                copy_clicked = true;
+                ui.close();
+            }
+        },
+    );
     if copy_clicked {
-        queue_console_copy(pass.view, pass.session, pass.clipboard);
+        queue_console_copy(
+            console_row_pass.console_view,
+            console_row_pass.console_session,
+            console_row_pass.editor_clipboard,
+        );
     }
-    if !response.clicked() {
+    if !row_response.clicked() {
         return;
     }
     let modifiers = ui.input(|input| input.modifiers);
     if modifiers.shift {
-        let displayed_sequences: Vec<u64> = pass.view.lines.iter().map(|line| line.seq).collect();
-        pass.session
+        let displayed_sequences: Vec<u64> = console_row_pass
+            .console_view
+            .lines
+            .iter()
+            .map(|line| line.sequence)
+            .collect();
+        console_row_pass
+            .console_session
             .selection
-            .select_range(line.seq, &displayed_sequences);
+            .select_range(console_line.sequence, &displayed_sequences);
     } else if modifiers.command {
-        pass.session.selection.toggle_one(line.seq);
+        console_row_pass
+            .console_session
+            .selection
+            .toggle_one(console_line.sequence);
     } else {
-        pass.session.selection.select_one(line.seq);
+        console_row_pass
+            .console_session
+            .selection
+            .select_one(console_line.sequence);
     }
 }
 
@@ -424,9 +473,9 @@ pub fn apply_console_row_input(
 /// keyboard focus: a focused text field keeps the chord for its own copy.
 pub fn consume_console_copy_chord(
     ui: &egui::Ui,
-    view: &ConsoleView,
-    session: &ConsoleSession,
-    clipboard: &mut EditorClipboard,
+    console_view: &ConsoleView,
+    console_session: &ConsoleSession,
+    editor_clipboard: &mut EditorClipboard,
 ) {
     if ui.memory(|memory| memory.focused().is_some()) {
         return;
@@ -438,33 +487,36 @@ pub fn consume_console_copy_chord(
         ))
     });
     if pressed {
-        queue_console_copy(view, session, clipboard);
+        queue_console_copy(console_view, console_session, editor_clipboard);
     }
 }
 
 /// Queues the selected lines' terminal text for the OS clipboard.
 pub fn queue_console_copy(
-    view: &ConsoleView,
-    session: &ConsoleSession,
-    clipboard: &mut EditorClipboard,
+    console_view: &ConsoleView,
+    console_session: &ConsoleSession,
+    editor_clipboard: &mut EditorClipboard,
 ) {
-    let text = console::copy_selected_text(&view.lines, &session.selection);
-    if text.is_empty() {
+    let selected_text =
+        console::format_selected_lines(&console_view.lines, &console_session.selection);
+    if selected_text.is_empty() {
         return;
     }
-    clipboard.request = Some(ClipboardRequest::Write(text));
+    editor_clipboard.request = Some(ClipboardRequest::Write(selected_text));
 }
 
 /// The display lines of `line`: its heading plus one per body line, the count
 /// the unwrapped layout gives the row's height.
-pub fn display_line_count(line: &ConsoleLine) -> usize {
-    1 + console::split_message_body(&line.message).lines().count()
+pub fn display_line_count(console_line: &ConsoleLine) -> usize {
+    1 + console::split_message_body(&console_line.message)
+        .lines()
+        .count()
 }
 
 /// The advance width of one monospace character, in points: the width the
 /// style's monospace font gives `"M"`. An unwrapped row's content width is
-/// `widest_columns` of these.
-pub fn measure_monospace_advance(ui: &egui::Ui) -> f32 {
+/// `widest_row_column_count` of these.
+pub fn measure_monospace_advance_width(ui: &egui::Ui) -> f32 {
     let font = ui
         .style()
         .text_styles
@@ -483,9 +535,9 @@ pub fn measure_monospace_advance(ui: &egui::Ui) -> f32 {
 /// dimmed, the padded level word in its level colour, the target in the target
 /// colour, then the message, its fields with dimmed names and a block's body
 /// lines behind the gutter.
-pub fn build_row_job(
+pub fn build_row_layout_job(
     ui: &egui::Ui,
-    line: &ConsoleLine,
+    console_line: &ConsoleLine,
     max_width: f32,
     line_height: f32,
 ) -> egui::text::LayoutJob {
@@ -497,67 +549,83 @@ pub fn build_row_job(
         .unwrap_or_else(|| {
             egui::FontId::monospace(style::editor_tokens().console.fallback_text_size)
         });
-    let format_for = |color: egui::Color32| egui::TextFormat {
+    let build_text_format_for_colour = |color: egui::Color32| egui::TextFormat {
         font_id: font.clone(),
         color,
         line_height: Some(line_height),
         ..Default::default()
     };
-    let dim = format_for(style::log_dim());
-    let plain = format_for(style::text());
-    let target = format_for(style::log_target());
-    let level = format_for(console_level_colour(line.level));
+    let dim_text_format = build_text_format_for_colour(style::log_dim());
+    let plain_text_format = build_text_format_for_colour(style::text());
+    let target_text_format = build_text_format_for_colour(style::log_target());
+    let level_text_format = build_text_format_for_colour(console_level_colour(console_line.level));
 
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = max_width;
-    job.wrap.break_anywhere = true;
-    let fields_text = console::format_fields_text(&line.fields);
-    let heading = console::split_heading_without_fields(line, &fields_text);
-    let body = console::split_message_body(&line.message);
+    let mut layout_job = egui::text::LayoutJob::default();
+    layout_job.wrap.max_width = max_width;
+    layout_job.wrap.break_anywhere = true;
+    let fields_text = console::format_fields_text(&console_line.fields);
+    let heading = console::split_heading_without_fields(console_line, &fields_text);
+    let body = console::split_message_body(&console_line.message);
 
-    append_run(&mut job, &line.time, &dim);
-    if !line.time.is_empty() {
-        append_run(&mut job, " ", &dim);
+    append_run(&mut layout_job, &console_line.time, &dim_text_format);
+    if !console_line.time.is_empty() {
+        append_run(&mut layout_job, " ", &dim_text_format);
     }
-    append_run(&mut job, console::format_level_label(line.level), &level);
-    append_run(&mut job, " ", &plain);
-    append_run(&mut job, &line.target, &target);
+    append_run(
+        &mut layout_job,
+        console::format_level_label(console_line.level),
+        &level_text_format,
+    );
+    append_run(&mut layout_job, " ", &plain_text_format);
+    append_run(&mut layout_job, &console_line.target, &target_text_format);
     if !heading.is_empty() {
-        append_run(&mut job, "  ", &plain);
-        append_run(&mut job, heading, &plain);
+        append_run(&mut layout_job, "  ", &plain_text_format);
+        append_run(&mut layout_job, heading, &plain_text_format);
     }
-    if !line.fields.is_empty() {
+    if !console_line.fields.is_empty() {
         if heading.is_empty() {
-            append_run(&mut job, "  ", &plain);
+            append_run(&mut layout_job, "  ", &plain_text_format);
         } else {
-            append_run(&mut job, pill_core::telemetry::FIELD_SEPARATOR, &dim);
+            append_run(
+                &mut layout_job,
+                pill_core::telemetry::FIELD_SEPARATOR,
+                &dim_text_format,
+            );
         }
-        for (field_index, field) in line.fields.iter().enumerate() {
+        for (field_index, field) in console_line.fields.iter().enumerate() {
             if field_index > 0 {
-                append_run(&mut job, " ", &plain);
+                append_run(&mut layout_job, " ", &plain_text_format);
             }
-            append_run(&mut job, &field.name, &dim);
-            append_run(&mut job, "=", &dim);
-            append_run(&mut job, &field.rendered_value, &plain);
+            append_run(&mut layout_job, &field.name, &dim_text_format);
+            append_run(&mut layout_job, "=", &dim_text_format);
+            append_run(&mut layout_job, &field.rendered_value, &plain_text_format);
         }
     }
     if !body.is_empty() {
         for body_line in body.lines() {
-            append_run(&mut job, "\n", &plain);
-            append_run(&mut job, console::CONSOLE_BLOCK_GUTTER, &dim);
-            append_run(&mut job, body_line, &plain);
+            append_run(&mut layout_job, "\n", &plain_text_format);
+            append_run(
+                &mut layout_job,
+                console::CONSOLE_BLOCK_GUTTER,
+                &dim_text_format,
+            );
+            append_run(&mut layout_job, body_line, &plain_text_format);
         }
     }
-    job
+    layout_job
 }
 
 /// Appends one coloured run to a layout job. An empty run adds nothing, so a
 /// line with no time or no message keeps no stray space.
-pub fn append_run(job: &mut egui::text::LayoutJob, text: &str, format: &egui::TextFormat) {
-    if text.is_empty() {
+pub fn append_run(
+    layout_job: &mut egui::text::LayoutJob,
+    run_text: &str,
+    text_format: &egui::TextFormat,
+) {
+    if run_text.is_empty() {
         return;
     }
-    job.append(text, 0.0, format.clone());
+    layout_job.append(run_text, 0.0, text_format.clone());
 }
 
 /// The height of one console text line, in points: the monospace style's row
@@ -567,11 +635,11 @@ pub fn measure_console_line_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Monospace)
 }
 
-/// Returns the colour of a level's word: the palette's log colours, the same
-/// colours a toast uses for its notice level, so one level reads the same
-/// everywhere.
-pub fn console_level_colour(level: u8) -> egui::Color32 {
-    match level {
+/// Returns the colour of a level's word from the palette's log colours: trace
+/// for levels 0 and 1, debug for 2, warn for 4, error for 5 and info for any
+/// other level.
+pub fn console_level_colour(console_level: u8) -> egui::Color32 {
+    match console_level {
         0..=1 => style::log_trace(),
         2 => style::log_debug(),
         4 => style::log_warn(),
@@ -591,15 +659,20 @@ mod tests {
     use pill_core::telemetry::capture::LogField;
 
     /// One console row with no time and no fields, for a test view.
-    fn make_console_line(sequence: u64, level: u8, target: &str, message: &str) -> ConsoleLine {
+    fn make_console_line(
+        line_sequence: u64,
+        console_level: u8,
+        log_target: &str,
+        log_message: &str,
+    ) -> ConsoleLine {
         ConsoleLine {
-            seq: sequence,
-            level,
-            target: target.to_string(),
+            sequence: line_sequence,
+            level: console_level,
+            target: log_target.to_string(),
             time: String::new(),
-            message: message.to_string(),
+            message: log_message.to_string(),
             fields: Vec::new(),
-            channel: ConsoleChannel::of_target(target),
+            channel: ConsoleChannel::from_target(log_target),
         }
     }
 
@@ -620,46 +693,53 @@ mod tests {
     /// output for text and fill checks.
     fn draw_console_pass(
         egui_context: &egui::Context,
-        snapshot: &EditorSnapshot,
-        filters: &mut ConsoleFilterSettings,
-        session: &mut ConsoleSession,
-        clipboard: &mut EditorClipboard,
-        events: Vec<egui::Event>,
+        editor_snapshot: &EditorSnapshot,
+        console_filters: &mut ConsoleFilterSettings,
+        console_session: &mut ConsoleSession,
+        editor_clipboard: &mut EditorClipboard,
+        input_events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        let mut regions = Vec::new();
-        draw_console_pass_in(
+        let mut overlay_regions = Vec::new();
+        draw_console_pass_with_regions(
             egui_context,
-            snapshot,
-            filters,
-            session,
-            clipboard,
-            &mut regions,
-            events,
+            editor_snapshot,
+            console_filters,
+            console_session,
+            editor_clipboard,
+            &mut overlay_regions,
+            input_events,
         )
     }
 
     /// One pass of the Console tab with the caller's overlay regions, so a
     /// test reads the rectangles a row's menu claimed.
-    fn draw_console_pass_in(
+    fn draw_console_pass_with_regions(
         egui_context: &egui::Context,
-        snapshot: &EditorSnapshot,
-        filters: &mut ConsoleFilterSettings,
-        session: &mut ConsoleSession,
-        clipboard: &mut EditorClipboard,
-        regions: &mut Vec<ShellRect>,
-        events: Vec<egui::Event>,
+        editor_snapshot: &EditorSnapshot,
+        console_filters: &mut ConsoleFilterSettings,
+        console_session: &mut ConsoleSession,
+        editor_clipboard: &mut EditorClipboard,
+        overlay_regions: &mut Vec<ShellRect>,
+        input_events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 720.0),
             )),
-            events,
+            events: input_events,
             ..Default::default()
         };
         let mut frame_output = egui_context.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                console_panel(ui, snapshot, filters, session, clipboard, regions);
+                draw_console_panel(
+                    ui,
+                    editor_snapshot,
+                    console_filters,
+                    console_session,
+                    editor_clipboard,
+                    overlay_regions,
+                );
             });
         });
         frame_output.textures_delta.clear();
@@ -671,7 +751,7 @@ mod tests {
     fn collect_text_colours(
         shapes: &[egui::epaint::ClippedShape],
     ) -> Vec<(String, Vec<egui::Color32>)> {
-        let mut painted = Vec::new();
+        let mut painted_text_colours = Vec::new();
         visit_painted_shapes(shapes, |shape| {
             if let egui::Shape::Text(text) = shape {
                 let colours = text
@@ -681,29 +761,33 @@ mod tests {
                     .iter()
                     .map(|section| section.format.color)
                     .collect();
-                painted.push((text.galley.text().to_string(), colours));
+                painted_text_colours.push((text.galley.text().to_string(), colours));
             }
         });
-        painted
+        painted_text_colours
     }
 
     /// The rectangle the recorded icon button `label` occupied in the last
     /// pass; fails with the recorded labels when it was not recorded.
-    fn find_recorded_control(debugger: &EditorUiDebugger, label: &str) -> egui::Rect {
-        debugger
+    fn find_recorded_control(
+        editor_ui_debugger: &EditorUiDebugger,
+        control_label: &str,
+    ) -> egui::Rect {
+        editor_ui_debugger
             .elements
             .iter()
             .find(|recorded| {
-                recorded.role == ElementRole::IconButton && recorded.label.as_deref() == Some(label)
+                recorded.role == ElementRole::IconButton
+                    && recorded.label.as_deref() == Some(control_label)
             })
             .map(|recorded| recorded.rect)
             .unwrap_or_else(|| {
-                let labels: Vec<&str> = debugger
+                let recorded_labels: Vec<&str> = editor_ui_debugger
                     .elements
                     .iter()
                     .filter_map(|recorded| recorded.label.as_deref())
                     .collect();
-                panic!("no icon button recorded as `{label}`: {labels:?}")
+                panic!("no icon button recorded as `{control_label}`: {recorded_labels:?}")
             })
     }
 
@@ -718,25 +802,25 @@ mod tests {
         warning_line.time = "[09:05:07:043]".to_string();
         let mut info_line = make_console_line(3, 3, "engine::ecs", "reload finished");
         info_line.time = "[09:05:07:044]".to_string();
-        let snapshot = snapshot_with_lines(vec![error_line, warning_line, info_line]);
+        let editor_snapshot = snapshot_with_lines(vec![error_line, warning_line, info_line]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut filters = ConsoleFilterSettings::default();
-        let mut session = ConsoleSession::default();
-        let mut clipboard = EditorClipboard::default();
-        let mut debugger = EditorUiDebugger::default();
-        debugger.set_enabled(true);
-        begin_pass(&debugger);
+        style::apply_current_theme(&egui_context);
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut console_session = ConsoleSession::default();
+        let mut editor_clipboard = EditorClipboard::default();
+        let mut editor_ui_debugger = EditorUiDebugger::default();
+        editor_ui_debugger.set_enabled(true);
+        begin_pass(&editor_ui_debugger);
         let frame_output = draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
             Vec::new(),
         );
-        end_pass(&mut debugger);
+        end_pass(&mut editor_ui_debugger);
 
         let control_labels = [
             ("error", "5"),
@@ -750,7 +834,7 @@ mod tests {
         ];
         let mut row_center = None;
         for (label, _) in control_labels {
-            let rect = find_recorded_control(&debugger, label);
+            let rect = find_recorded_control(&editor_ui_debugger, label);
             match row_center {
                 None => row_center = Some(rect.center().y),
                 Some(center) => assert!(
@@ -762,19 +846,19 @@ mod tests {
 
         // Each level toggle paints its count beside its name; the label the
         // debugger records stays the toggle's name alone.
-        let painted = collect_painted_texts(&frame_output.shapes);
+        let painted_texts = collect_painted_texts(&frame_output.shapes);
         for (label, count_text) in control_labels {
             if count_text.is_empty() {
                 continue;
             }
             assert!(
-                painted.iter().any(|(text, _)| text == label),
-                "the level toggle `{label}` paints its name: {painted:?}"
+                painted_texts.iter().any(|(text, _)| text == label),
+                "the level toggle `{label}` paints its name: {painted_texts:?}"
             );
         }
         assert!(
-            painted.iter().any(|(text, _)| text == "0"),
-            "the debug toggle shows its zero count: {painted:?}"
+            painted_texts.iter().any(|(text, _)| text == "0"),
+            "the debug toggle shows its zero count: {painted_texts:?}"
         );
     }
 
@@ -782,30 +866,30 @@ mod tests {
     /// as one row, each part in the console's own colour.
     #[test]
     fn a_line_paints_the_terminal_colours() {
-        let mut line = make_console_line(1, 3, "engine::engine", "tick | count=2");
-        line.time = "[09:05:07:042]".to_string();
-        line.fields = vec![LogField {
+        let mut console_line = make_console_line(1, 3, "engine::engine", "tick | count=2");
+        console_line.time = "[09:05:07:042]".to_string();
+        console_line.fields = vec![LogField {
             name: "count".to_string(),
             rendered_value: "2".to_string(),
         }];
-        let snapshot = snapshot_with_lines(vec![line]);
+        let editor_snapshot = snapshot_with_lines(vec![console_line]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut filters = ConsoleFilterSettings::default();
-        let mut session = ConsoleSession::default();
-        let mut clipboard = EditorClipboard::default();
+        style::apply_current_theme(&egui_context);
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut console_session = ConsoleSession::default();
+        let mut editor_clipboard = EditorClipboard::default();
         let frame_output = draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
             Vec::new(),
         );
 
-        let painted_rows = collect_text_colours(&frame_output.shapes);
-        let (row_text, row_colours) = painted_rows
+        let painted_text_colours = collect_text_colours(&frame_output.shapes);
+        let (row_text, row_colours) = painted_text_colours
             .iter()
             .find(|(text, _)| text.starts_with("[09:05:07:042]"))
             .expect("the row paints its time first");
@@ -830,38 +914,38 @@ mod tests {
     /// body lines behind the gutter.
     #[test]
     fn a_block_paints_its_body_behind_the_gutter() {
-        let mut line = make_console_line(
+        let mut console_line = make_console_line(
             1,
             4,
             "engine::hot_reload",
             "Modules to build: | total=2\n1. pill_spline\n2. project",
         );
-        line.time = "[09:05:07:043]".to_string();
-        line.fields = vec![LogField {
+        console_line.time = "[09:05:07:043]".to_string();
+        console_line.fields = vec![LogField {
             name: "total".to_string(),
             rendered_value: "2".to_string(),
         }];
-        let snapshot = snapshot_with_lines(vec![line]);
+        let editor_snapshot = snapshot_with_lines(vec![console_line]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut filters = ConsoleFilterSettings::default();
-        let mut session = ConsoleSession::default();
-        let mut clipboard = EditorClipboard::default();
+        style::apply_current_theme(&egui_context);
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut console_session = ConsoleSession::default();
+        let mut editor_clipboard = EditorClipboard::default();
         let frame_output = draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
             Vec::new(),
         );
 
-        let painted = collect_painted_texts(&frame_output.shapes);
+        let painted_texts = collect_painted_texts(&frame_output.shapes);
         assert!(
-            painted.iter().any(|(text, _)| text
+            painted_texts.iter().any(|(text, _)| text
                 == "[09:05:07:043] WARN  engine::hot_reload  Modules to build: | total=2\n│ 1. pill_spline\n│ 2. project"),
-            "the block's heading and guttered body: {painted:?}"
+            "the block's heading and guttered body: {painted_texts:?}"
         );
     }
 
@@ -871,38 +955,38 @@ mod tests {
     fn every_second_row_paints_its_stripe() {
         let lines: Vec<ConsoleLine> = (1..=3u64)
             .map(|sequence| {
-                let mut line = make_console_line(sequence, 3, "engine::ecs", "tick");
-                line.time = format!("[09:05:07:04{sequence}]");
-                line
+                let mut console_line = make_console_line(sequence, 3, "engine::ecs", "tick");
+                console_line.time = format!("[09:05:07:04{sequence}]");
+                console_line
             })
             .collect();
-        let snapshot = snapshot_with_lines(lines);
+        let editor_snapshot = snapshot_with_lines(lines);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut filters = ConsoleFilterSettings::default();
-        let mut session = ConsoleSession::default();
-        let mut clipboard = EditorClipboard::default();
+        style::apply_current_theme(&egui_context);
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut console_session = ConsoleSession::default();
+        let mut editor_clipboard = EditorClipboard::default();
         let frame_output = draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
             Vec::new(),
         );
 
-        let painted = collect_painted_texts(&frame_output.shapes);
-        let row_rect = |time: &str| {
-            painted
+        let painted_texts = collect_painted_texts(&frame_output.shapes);
+        let find_row_rect = |time: &str| {
+            painted_texts
                 .iter()
                 .find(|(text, _)| text.starts_with(time))
                 .map(|(_, rect)| *rect)
-                .unwrap_or_else(|| panic!("no row painted its time {time}: {painted:?}"))
+                .unwrap_or_else(|| panic!("no row painted its time {time}: {painted_texts:?}"))
         };
-        let first_row = row_rect("[09:05:07:041]");
-        let second_row = row_rect("[09:05:07:042]");
-        let third_row = row_rect("[09:05:07:043]");
+        let first_row_rect = find_row_rect("[09:05:07:041]");
+        let second_row_rect = find_row_rect("[09:05:07:042]");
+        let third_row_rect = find_row_rect("[09:05:07:043]");
 
         let stripes: Vec<egui::Rect> = collect_painted_fills(&frame_output.shapes)
             .into_iter()
@@ -912,16 +996,16 @@ mod tests {
         assert_eq!(stripes.len(), 1, "the second row alone paints a stripe");
         let stripe = stripes[0];
         assert!(
-            stripe.min.y <= second_row.min.y && second_row.max.y <= stripe.max.y,
-            "the stripe spans the second row: {stripe:?} around {second_row:?}"
+            stripe.min.y <= second_row_rect.min.y && second_row_rect.max.y <= stripe.max.y,
+            "the stripe spans the second row: {stripe:?} around {second_row_rect:?}"
         );
         assert!(
             stripe.width() > 200.0,
             "the stripe spans the panel's width: {stripe:?}"
         );
         assert!(
-            third_row.min.y >= stripe.max.y - 0.5,
-            "the first and third rows sit outside the stripe: {first_row:?}, {third_row:?}, {stripe:?}"
+            third_row_rect.min.y >= stripe.max.y - 0.5,
+            "the first and third rows sit outside the stripe: {first_row_rect:?}, {third_row_rect:?}, {stripe:?}"
         );
     }
 
@@ -929,89 +1013,100 @@ mod tests {
     /// sets the clear request and drops the selection.
     #[test]
     fn the_wrap_and_clear_buttons_change_the_session() {
-        let snapshot = snapshot_with_lines(vec![make_console_line(1, 3, "engine::ecs", "tick")]);
+        let editor_snapshot =
+            snapshot_with_lines(vec![make_console_line(1, 3, "engine::ecs", "tick")]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut filters = ConsoleFilterSettings::default();
-        let mut session = ConsoleSession::default();
-        let mut clipboard = EditorClipboard::default();
-        assert!(session.wrap, "the rows wrap at first");
-        session.selection.select_one(1);
+        style::apply_current_theme(&egui_context);
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut console_session = ConsoleSession::default();
+        let mut editor_clipboard = EditorClipboard::default();
+        assert!(console_session.should_wrap_rows, "the rows wrap at first");
+        console_session.selection.select_one(1);
 
-        let mut debugger = EditorUiDebugger::default();
-        debugger.set_enabled(true);
-        begin_pass(&debugger);
+        let mut editor_ui_debugger = EditorUiDebugger::default();
+        editor_ui_debugger.set_enabled(true);
+        begin_pass(&editor_ui_debugger);
         draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
             Vec::new(),
         );
-        end_pass(&mut debugger);
-        let wrap_position = find_recorded_control(&debugger, CONSOLE_WRAP_LABEL).center();
-        let clear_position = find_recorded_control(&debugger, CONSOLE_CLEAR_LABEL).center();
+        end_pass(&mut editor_ui_debugger);
+        let wrap_position = find_recorded_control(&editor_ui_debugger, CONSOLE_WRAP_LABEL).center();
+        let clear_position =
+            find_recorded_control(&editor_ui_debugger, CONSOLE_CLEAR_LABEL).center();
 
         draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
-            click_at(wrap_position),
-        );
-        assert!(!session.wrap, "the wrap button turns wrapping off");
-        draw_console_pass(
-            &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
-            click_at(wrap_position),
-        );
-        assert!(session.wrap, "a second click turns wrapping back on");
-
-        draw_console_pass(
-            &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
-            click_at(clear_position),
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
+            click_events_at(wrap_position),
         );
         assert!(
-            session.clear_requested,
+            !console_session.should_wrap_rows,
+            "the wrap button turns wrapping off"
+        );
+        draw_console_pass(
+            &egui_context,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
+            click_events_at(wrap_position),
+        );
+        assert!(
+            console_session.should_wrap_rows,
+            "a second click turns wrapping back on"
+        );
+
+        draw_console_pass(
+            &egui_context,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
+            click_events_at(clear_position),
+        );
+        assert!(
+            console_session.clear_requested,
             "the clear button asks for the history to be emptied"
         );
         assert!(
-            session.selection.is_empty(),
+            console_session.selection.is_empty(),
             "the clear button drops the selection"
         );
     }
 
     /// A pointer click at `pos` with `modifiers` held: the modifier state
     /// first, as the input bridge sends it, then the press and the release.
-    fn build_click_with_modifiers(pos: egui::Pos2, modifiers: egui::Modifiers) -> Vec<egui::Event> {
-        let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
-        events.extend(click_at(pos));
-        events
+    fn build_click_with_modifiers(
+        position: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Vec<egui::Event> {
+        let mut input_events = vec![egui::Event::ModifiersChanged(modifiers)];
+        input_events.extend(click_events_at(position));
+        input_events
     }
 
     /// A right-click at `pos`: the press and the release of the secondary
     /// button.
-    fn build_right_click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+    fn build_right_click_at(position: egui::Pos2) -> Vec<egui::Event> {
         vec![
-            egui::Event::PointerMoved(pos),
+            egui::Event::PointerMoved(position),
             egui::Event::PointerButton {
-                pos,
+                pos: position,
                 button: egui::PointerButton::Secondary,
                 pressed: true,
                 modifiers: egui::Modifiers::default(),
             },
             egui::Event::PointerButton {
-                pos,
+                pos: position,
                 button: egui::PointerButton::Secondary,
                 pressed: false,
                 modifiers: egui::Modifiers::default(),
@@ -1034,13 +1129,13 @@ mod tests {
     }
 
     /// The rectangle the text `text` was painted in during the last pass.
-    fn find_painted_rect(frame_output: &egui::FullOutput, text: &str) -> egui::Rect {
-        let painted = collect_painted_texts(&frame_output.shapes);
-        painted
+    fn find_painted_rect(frame_output: &egui::FullOutput, expected_text: &str) -> egui::Rect {
+        let painted_texts = collect_painted_texts(&frame_output.shapes);
+        painted_texts
             .iter()
-            .find(|(painted_text, _)| painted_text == text)
+            .find(|(painted_text, _)| painted_text == expected_text)
             .map(|(_, rect)| *rect)
-            .unwrap_or_else(|| panic!("no text `{text}` was painted: {painted:?}"))
+            .unwrap_or_else(|| panic!("no text `{expected_text}` was painted: {painted_texts:?}"))
     }
 
     /// With wrapping off the scroll area is as wide as the longest line, and
@@ -1054,7 +1149,7 @@ mod tests {
             snapshot_with_lines(vec![make_console_line(1, 3, "engine::ecs", "tick")]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut measured_widths = Vec::new();
         for snapshot in [&long_snapshot, &short_snapshot] {
             let mut measured_content_width = 0.0;
@@ -1071,15 +1166,15 @@ mod tests {
             frame_output.textures_delta.clear();
             measured_widths.push((measured_panel_width, measured_content_width));
         }
-        let (long_panel, long_width) = measured_widths[0];
-        let (short_panel, short_width) = measured_widths[1];
+        let (long_panel_width, long_content_width) = measured_widths[0];
+        let (short_panel_width, short_content_width) = measured_widths[1];
         assert_eq!(
-            short_width, short_panel,
+            short_content_width, short_panel_width,
             "a short line's content width is the panel's width"
         );
         assert!(
-            long_width > long_panel,
-            "the long line widens the content past the panel: {long_width} against {long_panel}"
+            long_content_width > long_panel_width,
+            "the long line widens the content past the panel: {long_content_width} against {long_panel_width}"
         );
     }
 
@@ -1089,58 +1184,62 @@ mod tests {
     fn only_the_visible_rows_are_painted_in_a_long_list() {
         let lines: Vec<ConsoleLine> = (0..180u64)
             .map(|index| {
-                let mut line =
+                let mut console_line =
                     make_console_line(index + 1, 3, "engine::ecs", &format!("tick {index}"));
-                line.time = "[09:05:07:042]".to_string();
-                line
+                console_line.time = "[09:05:07:042]".to_string();
+                console_line
             })
             .collect();
-        let snapshot = snapshot_with_lines(lines);
+        let editor_snapshot = snapshot_with_lines(lines);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut filters = ConsoleFilterSettings::default();
-        let mut session = ConsoleSession::default();
-        let mut clipboard = EditorClipboard::default();
-        session.wrap = false;
+        style::apply_current_theme(&egui_context);
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut console_session = ConsoleSession::default();
+        let mut editor_clipboard = EditorClipboard::default();
+        console_session.should_wrap_rows = false;
         for _ in 0..3 {
             let frame_output = draw_console_pass(
                 &egui_context,
-                &snapshot,
-                &mut filters,
-                &mut session,
-                &mut clipboard,
+                &editor_snapshot,
+                &mut console_filters,
+                &mut console_session,
+                &mut editor_clipboard,
                 Vec::new(),
             );
-            let painted_rows = collect_painted_texts(&frame_output.shapes)
+            let painted_row_count = collect_painted_texts(&frame_output.shapes)
                 .into_iter()
                 .filter(|(text, _)| text.starts_with("[09:05:07:042]"))
                 .count();
             assert!(
-                painted_rows > 5,
-                "the viewport shows a run of rows: {painted_rows} painted"
+                painted_row_count > 5,
+                "the viewport shows a run of rows: {painted_row_count} painted"
             );
             assert!(
-                painted_rows < 120,
-                "a long list paints only the rows its viewport shows: {painted_rows} painted"
+                painted_row_count < 120,
+                "a long list paints only the rows its viewport shows: {painted_row_count} painted"
             );
         }
         let latest_output = draw_console_pass(
             &egui_context,
-            &snapshot,
-            &mut filters,
-            &mut session,
-            &mut clipboard,
+            &editor_snapshot,
+            &mut console_filters,
+            &mut console_session,
+            &mut editor_clipboard,
             Vec::new(),
         );
-        let painted = collect_painted_texts(&latest_output.shapes);
+        let painted_texts = collect_painted_texts(&latest_output.shapes);
         assert!(
-            painted.iter().any(|(text, _)| text.contains("tick 179")),
-            "the list sticks to the bottom, showing its newest rows: {painted:?}"
+            painted_texts
+                .iter()
+                .any(|(text, _)| text.contains("tick 179")),
+            "the list sticks to the bottom, showing its newest rows: {painted_texts:?}"
         );
         assert!(
-            !painted.iter().any(|(text, _)| text.contains("tick 0")),
-            "the oldest row scrolled out of the viewport: {painted:?}"
+            !painted_texts
+                .iter()
+                .any(|(text, _)| text.contains("tick 0")),
+            "the oldest row scrolled out of the viewport: {painted_texts:?}"
         );
     }
 
@@ -1156,7 +1255,7 @@ mod tests {
         ]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut filters = ConsoleFilterSettings::default();
         let mut session = ConsoleSession::default();
         let mut clipboard = EditorClipboard::default();
@@ -1168,20 +1267,22 @@ mod tests {
             &mut clipboard,
             Vec::new(),
         );
-        let first_row = find_painted_rect(&frame_output, "INFO  engine::ecs  first row").center();
-        let third_row = find_painted_rect(&frame_output, "INFO  engine::ecs  third row").center();
+        let first_row_position =
+            find_painted_rect(&frame_output, "INFO  engine::ecs  first row").center();
+        let third_row_position =
+            find_painted_rect(&frame_output, "INFO  engine::ecs  third row").center();
 
-        let selected = draw_console_pass(
+        let selected_output = draw_console_pass(
             &egui_context,
             &snapshot,
             &mut filters,
             &mut session,
             &mut clipboard,
-            click_at(first_row),
+            click_events_at(first_row_position),
         );
         assert_eq!(session.selection.selected_count(), 1);
         assert!(session.selection.contains(1), "a click selects its row");
-        let fills = collect_painted_fills(&selected.shapes);
+        let fills = collect_painted_fills(&selected_output.shapes);
         assert!(
             fills.iter().any(|(_, fill)| *fill == style::selection()),
             "the selected row paints the selection fill"
@@ -1199,7 +1300,7 @@ mod tests {
             &mut filters,
             &mut session,
             &mut clipboard,
-            build_click_with_modifiers(third_row, egui::Modifiers::SHIFT),
+            build_click_with_modifiers(third_row_position, egui::Modifiers::SHIFT),
         );
         assert_eq!(
             session.selection.selected_count(),
@@ -1216,7 +1317,7 @@ mod tests {
             &mut filters,
             &mut session,
             &mut clipboard,
-            build_click_with_modifiers(third_row, egui::Modifiers::COMMAND),
+            build_click_with_modifiers(third_row_position, egui::Modifiers::COMMAND),
         );
         assert!(
             !session.selection.contains(3),
@@ -1231,7 +1332,7 @@ mod tests {
             &mut filters,
             &mut session,
             &mut clipboard,
-            click_at(egui::pos2(100.0, 600.0)),
+            click_events_at(egui::pos2(100.0, 600.0)),
         );
         assert!(
             session.selection.is_empty(),
@@ -1249,7 +1350,7 @@ mod tests {
         let snapshot = snapshot_with_lines(vec![line]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut filters = ConsoleFilterSettings::default();
         let mut session = ConsoleSession::default();
         let mut clipboard = EditorClipboard::default();
@@ -1285,7 +1386,7 @@ mod tests {
             Vec::new(),
         );
         end_pass(&mut debugger);
-        let search_field = debugger
+        let search_field_rect = debugger
             .elements
             .iter()
             .find(|recorded| recorded.role == ElementRole::TextField)
@@ -1297,7 +1398,7 @@ mod tests {
             &mut filters,
             &mut session,
             &mut clipboard,
-            click_at(search_field.center()),
+            click_events_at(search_field_rect.center()),
         );
         draw_console_pass(
             &egui_context,
@@ -1323,7 +1424,7 @@ mod tests {
         let snapshot = snapshot_with_lines(vec![line]);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut filters = ConsoleFilterSettings::default();
         let mut session = ConsoleSession::default();
         let mut clipboard = EditorClipboard::default();
@@ -1340,7 +1441,7 @@ mod tests {
         );
         let row_position =
             find_painted_rect(&frame_output, "[09:05:07:042] INFO  engine::engine  tick").center();
-        draw_console_pass_in(
+        draw_console_pass_with_regions(
             &egui_context,
             &snapshot,
             &mut filters,
@@ -1349,7 +1450,7 @@ mod tests {
             &mut regions,
             build_right_click_at(row_position),
         );
-        let menu_output = draw_console_pass_in(
+        let menu_output = draw_console_pass_with_regions(
             &egui_context,
             &snapshot,
             &mut filters,
@@ -1359,14 +1460,14 @@ mod tests {
             Vec::new(),
         );
         let copy_position = find_painted_rect(&menu_output, CONSOLE_COPY_LABEL).center();
-        draw_console_pass_in(
+        draw_console_pass_with_regions(
             &egui_context,
             &snapshot,
             &mut filters,
             &mut session,
             &mut clipboard,
             &mut regions,
-            click_at(copy_position),
+            click_events_at(copy_position),
         );
         assert_eq!(
             clipboard.request,

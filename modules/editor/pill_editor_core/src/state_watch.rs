@@ -2,25 +2,24 @@
 //!
 //! # Responsibilities
 //!
-//! - Notice that one of the editor's state files changed without a writer to
-//!   hook: the editor's files are also written by hand and by other tools, so
-//!   the file's own metadata is the signal ([`FileStamp`]).
+//! - Notice when one of the editor's state files changes without a writer to
+//!   hook into: the editor's files are also edited by people and by other tools,
+//!   so the file's own metadata is the signal ([`FileStamp`]).
 //! - Read a file again only when that metadata moved or the regular re-read is
-//!   due, and keep its text so a file that did not change costs nothing
+//!   due, and keep its text so an unchanged file is not read again
 //!   ([`StateFileWatch`]).
 //!
 //! # Design
 //!
 //! A watch re-reads its file when the file's stamp (its modification time and
-//! length, see [`FileStamp`]) moved. It also re-reads every
-//! [`STATE_FILE_POLL_FRAMES`] frames whatever the stamp says, which catches an
-//! edit whose modification time is too coarse to show it. A caller whose apply
-//! can fail calls [`StateFileWatch::poll_now`] until it has applied once, so
-//! the watch does not need to remember whether the caller applied its last
-//! answer.
+//! length, see [`FileStamp`]) moved. It also re-reads on every frame whose
+//! index is a multiple of [`STATE_FILE_POLL_FRAME_COUNT`], whatever the stamp
+//! says, which catches an edit whose modification time is too coarse to show
+//! it. A caller can also call [`StateFileWatch::poll_now`] to re-read the file
+//! without the stamp check.
 //!
-//! The editor's theme watch keeps a stamp for each file it follows. It looks
-//! the theme up again instead of caching a document's text, so
+//! The editor's theme watch keeps a stamp for each file it follows. It reads
+//! the theme layers again instead of caching a file's text, so
 //! [`StateFileWatch`] is not used there.
 
 // Standard library
@@ -36,7 +35,7 @@ use std::path::{Path, PathBuf};
 /// A filesystem may report a modification time that changes less often than
 /// the file does, so the stamp alone can miss an edit. This regular re-read
 /// bounds how long the editor can miss it.
-pub const STATE_FILE_POLL_FRAMES: u64 = 30;
+pub const STATE_FILE_POLL_FRAME_COUNT: u64 = 30;
 
 // =============================================================================
 // Types
@@ -45,8 +44,7 @@ pub const STATE_FILE_POLL_FRAMES: u64 = 30;
 /// The metadata of a state file, which the editor compares from frame to frame
 /// to decide whether the file needs reading at all.
 ///
-/// A missing file stamps as the default. No file that exists has that stamp,
-/// so creating the file is noticed.
+/// A missing file stamps as the default, so creating the file moves the stamp.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileStamp {
     /// The file's modification time, when the filesystem reports one.
@@ -59,7 +57,7 @@ impl FileStamp {
     /// Returns the stamp of `path`, or the default stamp when the file cannot
     /// be read.
     #[must_use]
-    pub fn of(path: &Path) -> Self {
+    pub fn from_path(path: &Path) -> Self {
         std::fs::metadata(path)
             .map(|metadata| Self {
                 modification_time: metadata.modified().ok(),
@@ -77,7 +75,7 @@ impl FileStamp {
 pub struct StateFileWatch {
     path: PathBuf,
     last_read_stamp: FileStamp,
-    text: Option<String>,
+    last_read_text: Option<String>,
     has_read_once: bool,
 }
 
@@ -88,7 +86,7 @@ impl StateFileWatch {
         Self {
             path,
             last_read_stamp: FileStamp::default(),
-            text: None,
+            last_read_text: None,
             has_read_once: false,
         }
     }
@@ -102,22 +100,22 @@ impl StateFileWatch {
     /// Returns the text of the most recent read. It is `None` before the first
     /// read and when that read did not succeed.
     #[must_use]
-    pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
+    pub fn last_read_text(&self) -> Option<&str> {
+        self.last_read_text.as_deref()
     }
 
     /// Re-reads the file when its stamp moved or when the regular re-read is
     /// due.
     ///
     /// `frame_index` is the editor's frame counter. It decides when the
-    /// regular re-read falls, once every [`STATE_FILE_POLL_FRAMES`] frames.
+    /// regular re-read falls, once every [`STATE_FILE_POLL_FRAME_COUNT`] frames.
     ///
     /// Returns `None` when the file is unchanged, `Some(None)` when it is gone
     /// or could not be read, and `Some(Some(text))` when the text is new. The
     /// first poll always reads, whatever the stamp says.
     pub fn poll(&mut self, frame_index: u64) -> Option<Option<String>> {
-        let current_stamp = FileStamp::of(&self.path);
-        let is_poll_due = frame_index.is_multiple_of(STATE_FILE_POLL_FRAMES);
+        let current_stamp = FileStamp::from_path(&self.path);
+        let is_poll_due = frame_index.is_multiple_of(STATE_FILE_POLL_FRAME_COUNT);
         if !is_poll_due && self.has_read_once && current_stamp == self.last_read_stamp {
             return None;
         }
@@ -128,12 +126,10 @@ impl StateFileWatch {
     /// Re-reads the file whatever its stamp says, and returns it only when the
     /// text changed.
     ///
-    /// The answer has the same three shapes as [`poll`](Self::poll). A caller
-    /// whose apply can fail calls this until it has applied once, so a file
-    /// that could not be applied is retried instead of being skipped as
-    /// unchanged.
+    /// The answer has the same three shapes as [`poll`](Self::poll). The first
+    /// call returns the file's current text, whatever the stamp says.
     pub fn poll_now(&mut self) -> Option<Option<String>> {
-        self.last_read_stamp = FileStamp::of(&self.path);
+        self.last_read_stamp = FileStamp::from_path(&self.path);
         self.read()
     }
 
@@ -145,11 +141,11 @@ impl StateFileWatch {
         let current_text = std::fs::read_to_string(&self.path).ok();
         let is_first_read = !self.has_read_once;
         self.has_read_once = true;
-        if !is_first_read && current_text == self.text {
+        if !is_first_read && current_text == self.last_read_text {
             return None;
         }
-        self.text = current_text;
-        Some(self.text.clone())
+        self.last_read_text = current_text;
+        Some(self.last_read_text.clone())
     }
 }
 
@@ -186,24 +182,24 @@ mod tests {
 
         // Absent: the first poll reads and reports the absence.
         assert_eq!(watch.poll(1), Some(None), "the first poll reads");
-        assert_eq!(watch.text(), None);
+        assert_eq!(watch.last_read_text(), None);
         // Still absent: the second poll reports no change.
         assert_eq!(watch.poll(2), None);
 
         // Present: the stamp moved, so the poll reads the file.
         std::fs::write(&path, "{\"a\": 1}").expect("the file");
         assert_eq!(watch.poll(3), Some(Some("{\"a\": 1}".to_owned())));
-        assert_eq!(watch.text(), Some("{\"a\": 1}"));
+        assert_eq!(watch.last_read_text(), Some("{\"a\": 1}"));
 
         // Unchanged: the stamp did not move, so nothing is read.
         assert_eq!(watch.poll(4), None);
 
         // Edited: the two documents have the same length, so a filesystem
-        // whose modification time is coarse reports the same stamp and only
-        // the regular re-read can see the edit. Polling on a frame that is due
-        // is therefore what the contract promises, not a stamp that moves.
+        // with a coarse modification time reports the same stamp. Only the
+        // regular re-read can see the edit, so the test polls on a frame where
+        // that re-read is due.
         std::fs::write(&path, "{\"a\": 2}").expect("the edit");
-        let poll_due_frame = STATE_FILE_POLL_FRAMES * 2;
+        let poll_due_frame = STATE_FILE_POLL_FRAME_COUNT * 2;
         assert_eq!(
             watch.poll(poll_due_frame),
             Some(Some("{\"a\": 2}".to_owned()))
@@ -225,13 +221,12 @@ mod tests {
         // A poll on the regular re-read frame reads the file even though the
         // stamp compares equal. The text is the same, so the poll reports
         // nothing.
-        assert_eq!(watch.poll(STATE_FILE_POLL_FRAMES), None);
+        assert_eq!(watch.poll(STATE_FILE_POLL_FRAME_COUNT), None);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// Checks that a caller that cannot apply yet can ask for a re-read
-    /// regardless of the stamp, and gets an answer only when the text really
-    /// changed.
+    /// Checks that a caller can ask for a re-read regardless of the stamp, and
+    /// gets an answer only when the text really changed.
     #[test]
     fn poll_now_reads_without_a_stamp_move() {
         let directory = scratch_directory("now");

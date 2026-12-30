@@ -9,20 +9,21 @@
 //!
 //! # Design
 //!
-//! The engine copies the world's entities and its game-state resources at Play,
-//! and the editor's own state is `PlayState::Keep`, which means the engine leaves
-//! it alone. That is the right choice for the shell and the dock - a session must
-//! not blank the panels - and the wrong one for three values that describe the
-//! *document*: a step the game recorded, a selection it changed and the unsaved
-//! marker it set all describe a world that Stop throws away.
+//! At Play the engine copies the world's entities and its game-state resources,
+//! and leaves the editor's own `PlayState::Keep` state alone. Keeping that state
+//! is right for the shell and the dock: a session must not blank the panels. It
+//! is wrong for three values that describe the open document: the steps the
+//! game recorded, the selection it changed, and the unsaved marker it set. All
+//! three describe a world that Stop throws away.
 //!
-//! So the editor keeps them itself. The history is *taken*, not copied: a
-//! `CommandHistory` is the undo stack with its limits, and an empty stack in its
-//! place means a play-time edit records somewhere harmless. The selection and the
-//! marker are small plain values, so they are copied.
+//! So the editor saves these three values itself. The history is taken out of
+//! the world, not copied: a `CommandHistory` is the undo stack with its limits,
+//! and leaving an empty stack in its place means a play-time edit records
+//! somewhere harmless. The selection and the marker are small plain values, so
+//! they are copied.
 //!
-//! The resource is `Keep` too, and that is deliberate: it belongs to the editor,
-//! and the values it holds outlive the session by definition.
+//! The session resource is `Keep` too, so the engine leaves it alone as well.
+//! It belongs to the editor, and the values it holds outlive the session.
 
 // External crates
 use pill_engine::resource::PlayState;
@@ -58,12 +59,12 @@ pub struct HeldEditorState {
 #[derive(Default)]
 pub struct EditorPlaySession {
     /// The held state; `None` between sessions.
-    held: Option<HeldEditorState>,
+    held_editor_state: Option<HeldEditorState>,
 }
 
 impl Resource for EditorPlaySession {
-    /// Editor state, not game state: the session holds it across Play and Stop
-    /// itself, and the engine must not copy or restore it.
+    /// Marks the resource as editor state that the session itself keeps across
+    /// Play and Stop, so the engine must not copy or restore it.
     fn play_state() -> PlayState {
         PlayState::Keep
     }
@@ -79,13 +80,15 @@ impl EditorPlaySession {
     /// Whether a session is holding editor state.
     #[must_use]
     pub fn is_holding(&self) -> bool {
-        self.held.is_some()
+        self.held_editor_state.is_some()
     }
 
-    /// Takes the editor state out of the world and keeps it.
+    /// Saves the editor state a game must not change.
     ///
-    /// Call it before the engine copies the world, so the copy a game runs
-    /// against cannot hold the document's history.
+    /// The history is taken out of the world and kept here; the selection and
+    /// the unsaved marker are copied. Call it before the engine copies the
+    /// world, so the copy a game runs against cannot hold the document's
+    /// history.
     pub fn save(world: &mut World) {
         Self::ensure(world);
         let held_history = match world.get_resource_mut::<CommandHistory>() {
@@ -102,7 +105,7 @@ impl EditorPlaySession {
         let Some(session) = world.get_resource_mut::<EditorPlaySession>() else {
             return;
         };
-        session.held = Some(HeldEditorState {
+        session.held_editor_state = Some(HeldEditorState {
             history: held_history,
             selection: held_selection,
             scene_dirty,
@@ -111,30 +114,30 @@ impl EditorPlaySession {
 
     /// Puts the held editor state back, and drops it.
     ///
-    /// Returns whether a session was holding anything. The history that took
-    /// the session's place is dropped, so a play-time step is never in the
-    /// document's stack.
+    /// Returns whether a session was holding anything. The history left in the
+    /// world during the session is dropped, so a play-time step never stays in
+    /// the document's stack.
     pub fn restore(world: &mut World) -> bool {
-        // The taken state is read out in its own scope, so the borrow of the
-        // session ends before the world is borrowed again.
-        let Some(held) = world
+        // Take the held state out first, so the borrow of the session ends
+        // before the world is borrowed again.
+        let Some(held_editor_state) = world
             .get_resource_mut::<EditorPlaySession>()
-            .and_then(|session| session.held.take())
+            .and_then(|session| session.held_editor_state.take())
         else {
             return false;
         };
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            *history = held.history;
+            *history = held_editor_state.history;
         } else {
-            world.insert_resource(held.history);
+            world.insert_resource(held_editor_state.history);
         }
         if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-            *selection = held.selection;
+            *selection = held_editor_state.selection;
         } else {
-            world.insert_resource(held.selection);
+            world.insert_resource(held_editor_state.selection);
         }
         if let Some(scene) = world.get_resource_mut::<SceneSession>() {
-            scene.dirty = held.scene_dirty;
+            scene.dirty = held_editor_state.scene_dirty;
         }
         true
     }
@@ -161,8 +164,8 @@ mod tests {
         world.insert_resource(EditorSelection::default());
         // One document step, and an open scene with unsaved edits.
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            let entry = HistoryEntry::engine("new entity", Vec::new(), Vec::new());
-            history.push(entry, 0, std::time::Duration::ZERO);
+            let history_entry = HistoryEntry::new("new entity", Vec::new(), Vec::new());
+            history.push(history_entry, 0, std::time::Duration::ZERO);
         }
         if let Some(scene) = world.get_resource_mut::<SceneSession>() {
             scene.dirty = true;
@@ -176,15 +179,15 @@ mod tests {
         assert_eq!(
             world
                 .get_resource::<CommandHistory>()
-                .map(CommandHistory::steps),
+                .map(CommandHistory::step_count),
             Some(0)
         );
 
         // A play-time edit records into the empty stack, clears the marker and
         // moves the selection.
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            let entry = HistoryEntry::engine("play step", Vec::new(), Vec::new());
-            history.push(entry, 0, std::time::Duration::ZERO);
+            let play_time_history_entry = HistoryEntry::new("play step", Vec::new(), Vec::new());
+            history.push(play_time_history_entry, 0, std::time::Duration::ZERO);
         }
         if let Some(scene) = world.get_resource_mut::<SceneSession>() {
             scene.dirty = false;
@@ -197,7 +200,7 @@ mod tests {
         assert_eq!(
             world
                 .get_resource::<CommandHistory>()
-                .map(CommandHistory::steps),
+                .map(CommandHistory::step_count),
             Some(1),
             "the document's own stack comes back, without the play-time step"
         );
@@ -214,7 +217,7 @@ mod tests {
         assert_eq!(
             world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset().map(str::to_string)),
+                .and_then(|selection| selection.asset_path().map(str::to_string)),
             None,
             "the selection comes back as it was, not where the session left it"
         );

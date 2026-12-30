@@ -506,7 +506,7 @@ STYLE_LITERAL_ALLOWLIST = (
     ),
     (
         "shell/module_panels/demo_panel.rs",
-        "const SLOW_MULTIPLE",
+        "const SLOW_BODY_BUDGET_MULTIPLE",
         "a demo panel's frame-time multiple",
     ),
 )

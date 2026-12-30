@@ -4,7 +4,7 @@
 //!
 //! - [`SplashWindow`]: one egui pass of the splash, presented through the same
 //!   overlay the editor's own UI uses.
-//! - [`splash_progress`]: the host's published progress, turned into the
+//! - [`build_splash_progress`]: the host's published progress, turned into the
 //!   splash's own plain data.
 //!
 //! # Design
@@ -17,8 +17,8 @@
 //! frame.
 //!
 //! It reads the host's snapshot on every frame rather than being told when to
-//! change. The snapshot is plain data behind a lock, so a frame drawn from one
-//! that is a poll old looks no different.
+//! change. The snapshot is plain data behind a lock, so a snapshot taken a poll
+//! earlier is still safe to draw from.
 //!
 //! Nothing else of the editor runs here - no shell frame and no project world -
 //! so a splash frame cannot depend on state the host has not built yet.
@@ -46,12 +46,12 @@ pub(super) const CLOSING_SPLASH_DELAY_SECONDS: f32 = 0.0;
 
 /// How many steps a startup batch's crate count is logged in.
 ///
-/// The words under the bar name the crates cargo has settled so far, so they
-/// change with every crate of a cold batch - one log line per crate, which is
-/// noise nobody reads. Bucketing the count to tenths keeps a few lines for a
-/// long build; the bar itself still fills crate by crate, because it is drawn
-/// from the progress snapshot every frame.
-const CRATE_PROGRESS_LOG_STEPS: usize = 10;
+/// The words under the bar show how many crates cargo has settled, so they
+/// change with every crate of a cold batch. That would log one line per crate,
+/// which is noise nobody reads, so the count is bucketed into tenths to keep
+/// only a few lines for a long build. The bar itself still fills crate by
+/// crate, because it is drawn from the progress snapshot every frame.
+const CRATE_PROGRESS_LOG_STEP_COUNT: usize = 10;
 
 // =============================================================================
 // Types
@@ -59,7 +59,7 @@ const CRATE_PROGRESS_LOG_STEPS: usize = 10;
 
 /// The splash, drawn through the editor's overlay while the host starts.
 pub(super) struct SplashWindow {
-    context: egui::Context,
+    egui_context: egui::Context,
     started_at: pill_core::platform::Instant,
     window_size: (u32, u32),
     scale_factor: f32,
@@ -87,7 +87,7 @@ pub(super) struct SplashWindow {
     /// logged once.
     first_frame_reported: bool,
     /// The message key the splash last logged, so each key writes one line.
-    reported_message_key: Option<String>,
+    last_reported_message_key: Option<String>,
 }
 
 impl SplashWindow {
@@ -116,7 +116,7 @@ impl SplashWindow {
         made_for_quit: bool,
     ) -> Self {
         Self {
-            context: egui::Context::default(),
+            egui_context: egui::Context::default(),
             started_at: pill_core::platform::Instant::now(),
             window_size,
             scale_factor,
@@ -132,7 +132,7 @@ impl SplashWindow {
             show_after_seconds,
             made_for_quit,
             first_frame_reported: false,
-            reported_message_key: None,
+            last_reported_message_key: None,
         }
     }
 
@@ -144,7 +144,7 @@ impl SplashWindow {
 
     /// Whether the splash presented a frame, so the caller reports the hide
     /// only after a show.
-    pub(super) fn showed(&self) -> bool {
+    pub(super) fn has_presented_frame(&self) -> bool {
         self.first_frame_reported
     }
 
@@ -177,7 +177,8 @@ impl SplashWindow {
             return;
         };
         // Step 2: one egui pass over the host's progress.
-        let progress = splash_progress(self.started_at.elapsed().as_secs_f32(), self.made_for_quit);
+        let progress =
+            build_splash_progress(self.started_at.elapsed().as_secs_f32(), self.made_for_quit);
         let size_in_points = egui::vec2(
             self.window_size.0 as f32 / self.scale_factor,
             self.window_size.1 as f32 / self.scale_factor,
@@ -192,17 +193,17 @@ impl SplashWindow {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(self.scale_factor);
-        let egui_output = self.context.run_ui(raw_input, |ui| {
+        let egui_output = self.egui_context.run_ui(raw_input, |ui| {
             pill_editor_core::splash::show(ui, &progress);
         });
-        let frame = pill_editor_core::boundary::frame_from_output(&self.context, egui_output);
+        let frame = pill_editor_core::boundary::build_shell_frame(&self.egui_context, egui_output);
         // Step 3: present the pass. A failure is logged and the start goes on.
         if let Err(error) = overlay.render(
             &self.device,
             &self.queue,
             &mut self.splash_renderer,
             &frame.meshes,
-            frame.textures,
+            frame.textures_delta,
             frame.pixels_per_point,
         ) {
             warn!(
@@ -217,7 +218,7 @@ impl SplashWindow {
             self.first_frame_reported = true;
             info!(
                 target: telemetry_target::EDITOR,
-                posture = posture_name(progress.posture),
+                posture = format_posture_name(progress.posture),
                 modules = progress.modules.len(),
                 "splash shown"
             );
@@ -225,13 +226,13 @@ impl SplashWindow {
         // Step 5: the line under the bar, once per message key. It is what the
         // splash tells the person it is doing, and the proof that the module
         // being built or loaded reached it.
-        let message = pill_editor_core::splash::message(&progress);
-        let message_key = build_splash_message_log_key(&progress, &message);
-        if self.reported_message_key.as_deref() != Some(message_key.as_str()) {
-            self.reported_message_key = Some(message_key);
+        let splash_message = pill_editor_core::splash::build_message(&progress);
+        let message_key = build_splash_message_log_key(&progress, &splash_message);
+        if self.last_reported_message_key.as_deref() != Some(message_key.as_str()) {
+            self.last_reported_message_key = Some(message_key);
             info!(
                 target: telemetry_target::EDITOR,
-                text = %message,
+                text = %splash_message,
                 "splash message"
             );
         }
@@ -243,7 +244,7 @@ impl SplashWindow {
 // =============================================================================
 
 /// The splash's posture, spelled the way the log line reports it.
-fn posture_name(posture: pill_editor_core::splash::SplashPosture) -> &'static str {
+fn format_posture_name(posture: pill_editor_core::splash::SplashPosture) -> &'static str {
     match posture {
         pill_editor_core::splash::SplashPosture::Loading => "loading",
         pill_editor_core::splash::SplashPosture::Closing => "closing",
@@ -251,32 +252,35 @@ fn posture_name(posture: pill_editor_core::splash::SplashPosture) -> &'static st
 }
 
 /// The key a splash message is logged under: its text, except that a startup
-/// batch's crate count is bucketed into [`CRATE_PROGRESS_LOG_STEPS`] steps.
+/// batch's crate count is bucketed into [`CRATE_PROGRESS_LOG_STEP_COUNT`]
+/// steps.
 ///
-/// Only the log line is keyed - the words under the bar come from
-/// [`pill_editor_core::splash::message`] on every frame, so the bar still fills
-/// as each crate settles.
+/// Only the log line is keyed. The words under the bar come from
+/// [`pill_editor_core::splash::build_message`] and the bar is drawn from the
+/// progress snapshot on every frame, so both still move as each crate settles.
 fn build_splash_message_log_key(
     progress: &pill_editor_core::splash::SplashProgress,
-    message: &str,
+    splash_message: &str,
 ) -> String {
-    let compiling_batch = progress.active_module().is_none() && progress.batch_modules.is_some();
+    let is_compiling_batch =
+        progress.active_module().is_none() && progress.batch_module_count.is_some();
     let Some(compile_progress) = progress.compile_progress else {
-        return message.to_owned();
+        return splash_message.to_owned();
     };
-    if !compiling_batch || compile_progress.total_crates == 0 {
-        return message.to_owned();
+    if !is_compiling_batch || compile_progress.total_crate_count == 0 {
+        return splash_message.to_owned();
     }
-    let settled_crates = compile_progress
-        .settled_crates
-        .min(compile_progress.total_crates);
-    let crate_step = settled_crates * CRATE_PROGRESS_LOG_STEPS / compile_progress.total_crates;
-    format!("batch crate step {crate_step} of {CRATE_PROGRESS_LOG_STEPS}")
+    let settled_crate_count = compile_progress
+        .settled_crate_count
+        .min(compile_progress.total_crate_count);
+    let crate_step =
+        settled_crate_count * CRATE_PROGRESS_LOG_STEP_COUNT / compile_progress.total_crate_count;
+    format!("batch crate step {crate_step} of {CRATE_PROGRESS_LOG_STEP_COUNT}")
 }
 
 /// Builds the splash's data from the host's published progress, the posture
 /// this splash was made for, and how long it has been showing.
-fn splash_progress(
+fn build_splash_progress(
     elapsed_seconds: f32,
     made_for_quit: bool,
 ) -> pill_editor_core::splash::SplashProgress {
@@ -295,7 +299,7 @@ fn splash_progress(
         .iter()
         .map(|module| SplashModule {
             name: module.name.clone(),
-            state: bar_section_state(module.state, is_closing),
+            state: build_bar_section_state(module.state, is_closing),
         })
         .collect();
     SplashProgress {
@@ -305,7 +309,7 @@ fn splash_progress(
             SplashPosture::Loading
         },
         modules,
-        active: snapshot.active,
+        active_module_index: snapshot.active,
         step: match snapshot.step {
             Some(pill_development_host::startup_progress::StartupStep::Building) | None => {
                 SplashStep::Building
@@ -314,10 +318,10 @@ fn splash_progress(
                 SplashStep::Loading
             }
         },
-        batch_modules: snapshot.batch,
+        batch_module_count: snapshot.batch,
         compile_progress: snapshot.batch_crates.map(|crates| SplashCompileProgress {
-            settled_crates: crates.settled,
-            total_crates: crates.total,
+            settled_crate_count: crates.settled,
+            total_crate_count: crates.total,
         }),
         elapsed_seconds,
     }
@@ -325,11 +329,12 @@ fn splash_progress(
 
 /// Turns the host's state for one module into the state its bar section shows.
 ///
-/// A start fills a section as its module lands, so the bar runs from empty to
-/// full. A quit runs the other way: a section stays full while its module is
-/// still in the process, and empties as that module is released, so the bar
-/// drains from full to empty as the editor lets go of what it loaded.
-fn bar_section_state(
+/// A start fills a section as its module builds and loads, so the bar runs
+/// from empty to full. A quit runs the other way: a section stays full while
+/// its module is still in the process, and empties as that module is released,
+/// so the bar drains from full to empty as the editor lets go of what it
+/// loaded.
+fn build_bar_section_state(
     host_state: pill_development_host::startup_progress::StartupModuleState,
     is_closing: bool,
 ) -> pill_editor_core::splash::SplashModuleState {
@@ -341,8 +346,8 @@ fn bar_section_state(
         (false, StartupModuleState::Building | StartupModuleState::Loading) => {
             SplashModuleState::Working
         }
-        // Still in the process: its section stays full, and the section about to
-        // go is the one being released.
+        // Loaded or being released: the module is still in the process, so its
+        // section stays full.
         (true, StartupModuleState::Loaded | StartupModuleState::Unloading) => {
             SplashModuleState::Done
         }
@@ -362,28 +367,40 @@ mod tests {
     use pill_development_host::startup_progress::StartupModuleState as Host;
     use pill_editor_core::splash::SplashModuleState as Section;
 
-    /// The bar fills as modules land and drains as they are released, so a quit
-    /// reads as the opposite of the start it undoes.
+    /// The bar fills as modules load and drains as they are released, so a quit
+    /// shows the reverse of the start it undoes.
     #[test]
     fn a_start_fills_the_bar_and_a_quit_drains_it() {
-        assert_eq!(bar_section_state(Host::Pending, false), Section::Pending);
-        assert_eq!(bar_section_state(Host::Building, false), Section::Working);
-        assert_eq!(bar_section_state(Host::Loading, false), Section::Working);
-        assert_eq!(bar_section_state(Host::Loaded, false), Section::Done);
         assert_eq!(
-            bar_section_state(Host::Released, false),
+            build_bar_section_state(Host::Pending, false),
+            Section::Pending
+        );
+        assert_eq!(
+            build_bar_section_state(Host::Building, false),
+            Section::Working
+        );
+        assert_eq!(
+            build_bar_section_state(Host::Loading, false),
+            Section::Working
+        );
+        assert_eq!(build_bar_section_state(Host::Loaded, false), Section::Done);
+        assert_eq!(
+            build_bar_section_state(Host::Released, false),
             Section::Pending,
             "a start has nothing released to show"
         );
 
         assert_eq!(
-            bar_section_state(Host::Loaded, true),
+            build_bar_section_state(Host::Loaded, true),
             Section::Done,
             "a module still in the process keeps its section full"
         );
-        assert_eq!(bar_section_state(Host::Unloading, true), Section::Done);
         assert_eq!(
-            bar_section_state(Host::Released, true),
+            build_bar_section_state(Host::Unloading, true),
+            Section::Done
+        );
+        assert_eq!(
+            build_bar_section_state(Host::Released, true),
             Section::Pending,
             "a released module empties its section"
         );
@@ -401,12 +418,12 @@ mod tests {
         SplashProgress {
             posture: SplashPosture::Loading,
             modules: Vec::new(),
-            active: None,
+            active_module_index: None,
             step: SplashStep::Building,
-            batch_modules: Some(7),
+            batch_module_count: Some(7),
             compile_progress: Some(SplashCompileProgress {
-                settled_crates,
-                total_crates,
+                settled_crate_count: settled_crates,
+                total_crate_count: total_crates,
             }),
             elapsed_seconds: 0.0,
         }
@@ -416,17 +433,26 @@ mod tests {
     /// line is written once per tenth of the batch.
     #[test]
     fn a_batch_message_is_logged_once_per_tenth_of_its_crates() {
-        let keys: Vec<String> = [0usize, 24, 25, 246, 247]
+        let splash_message_log_keys: Vec<String> = [0usize, 24, 25, 246, 247]
             .into_iter()
             .map(|settled_crates| {
                 let progress = new_batch_progress(settled_crates, 247);
-                let message = pill_editor_core::splash::message(&progress);
-                build_splash_message_log_key(&progress, &message)
+                let splash_message = pill_editor_core::splash::build_message(&progress);
+                build_splash_message_log_key(&progress, &splash_message)
             })
             .collect();
-        assert_eq!(keys[0], keys[1], "the first tenth is one log line");
-        assert_ne!(keys[1], keys[2], "crossing a tenth writes a new line");
-        assert_ne!(keys[3], keys[4], "the finished batch writes the last line");
+        assert_eq!(
+            splash_message_log_keys[0], splash_message_log_keys[1],
+            "the first tenth is one log line"
+        );
+        assert_ne!(
+            splash_message_log_keys[1], splash_message_log_keys[2],
+            "crossing a tenth writes a new line"
+        );
+        assert_ne!(
+            splash_message_log_keys[3], splash_message_log_keys[4],
+            "the finished batch writes the last line"
+        );
     }
 
     /// A message that names a module is logged on its own text, whatever crate
@@ -438,11 +464,11 @@ mod tests {
             name: "project".to_owned(),
             state: pill_editor_core::splash::SplashModuleState::Working,
         }];
-        progress.active = Some(0);
-        let message = pill_editor_core::splash::message(&progress);
+        progress.active_module_index = Some(0);
+        let splash_message = pill_editor_core::splash::build_message(&progress);
         assert_eq!(
-            build_splash_message_log_key(&progress, &message),
-            message,
+            build_splash_message_log_key(&progress, &splash_message),
+            splash_message,
             "a module line keeps its own text as the key"
         );
     }

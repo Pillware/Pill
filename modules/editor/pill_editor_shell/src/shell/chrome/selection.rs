@@ -8,13 +8,13 @@
 //! - [`select_entity`] and [`select_entity_click`]: put the shared selection
 //!   on one entity, alone or from a click on a list row.
 //! - [`select_asset`]: put it on an asset the Assets tab drew.
-//! - [`report_selection_change`]: the `[editor] selection changed` token a
-//!   move the click helpers made logs.
+//! - [`report_selection_change`]: logs the `[editor] selection changed` token
+//!   when the click helpers move the selection.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
 // Current crate
-// Unused here on purpose: a patch crate repeats this file's opening lines, so
+// Unused here on purpose. A patch crate repeats this file's opening lines, so
 // the glob must be present for a patched body that names a sibling in the
 // shell.
 #[allow(unused_imports)]
@@ -52,30 +52,31 @@ pub fn select_entity(selection: &mut EditorSelection, entity: Entity) -> bool {
 
 /// Applies one click on an entity row to the shared selection.
 ///
-/// `rows` is the list's own order, which only a range click reads: a range is
-/// every row from the primary to the clicked one, so Shift-click selects what
-/// the list shows between them. With no anchor in `rows`, a range click
-/// behaves like a plain one. Returns whether the selection changed.
+/// `rows` is the list's own order. A range click is the only click that reads
+/// it: it selects every row from the primary to the clicked one, so
+/// Shift-click selects what the list shows between them. With no anchor in
+/// `rows`, a range click behaves like a plain one. Returns whether the
+/// selection changed.
 pub fn select_entity_click(
     selection: &mut EditorSelection,
     entity: Entity,
     click: SelectionClick,
     rows: &[Entity],
 ) -> bool {
-    let before = selection.entities().to_vec();
-    let clicked = selection.clicked(click, entity, rows);
+    let previous_selection_entities = selection.entities().to_vec();
+    let clicked = selection.entities_for_click(click, entity, rows);
     selection.set_entities(clicked);
-    report_selection_change(selection, &before, entity)
+    report_selection_change(selection, &previous_selection_entities, entity)
 }
 
 /// Logs the `[editor] selection changed` token for a move the click helpers
 /// made, and returns whether the entity set changed.
 pub fn report_selection_change(
     selection: &EditorSelection,
-    before: &[Entity],
+    previous_selection_entities: &[Entity],
     entity: Entity,
 ) -> bool {
-    if selection.entities() == before {
+    if selection.entities() == previous_selection_entities {
         return false;
     }
     pill_core::debug!(
@@ -93,14 +94,14 @@ pub fn report_selection_change(
 /// An asset pick drops the selected entity, resource and elements, so clicking
 /// an asset tile while an entity is selected is a move even when that asset
 /// was already the last file picked.
-pub fn select_asset(selection: &mut EditorSelection, path: &str) -> bool {
-    if selection.inspector_state() == InspectorState::Asset(path.to_string()) {
+pub fn select_asset(selection: &mut EditorSelection, asset_path: &str) -> bool {
+    if selection.inspector_state() == InspectorState::Asset(asset_path.to_string()) {
         return false;
     }
-    selection.select_asset(path.to_string());
+    selection.select_asset(asset_path.to_string());
     pill_core::debug!(
         target: telemetry_target::EDITOR,
-        path,
+        path = asset_path,
         "asset selected"
     );
     true
@@ -127,7 +128,7 @@ mod tests {
             .expect("entity builds");
         let mut selection = EditorSelection::default();
         assert!(select_entity(&mut selection, entity));
-        assert_eq!(selection.primary(), Some(entity));
+        assert_eq!(selection.primary_entity(), Some(entity));
         // A second click on the selected row is not a change.
         assert!(!select_entity(&mut selection, entity));
     }
@@ -136,7 +137,7 @@ mod tests {
     fn an_asset_row_click_moves_the_asset_selection() {
         let mut selection = EditorSelection::default();
         assert!(select_asset(&mut selection, "textures/rock.png"));
-        assert_eq!(selection.asset(), Some("textures/rock.png"));
+        assert_eq!(selection.asset_path(), Some("textures/rock.png"));
         // A second click on the selected row is not a change.
         assert!(!select_asset(&mut selection, "textures/rock.png"));
     }
@@ -157,7 +158,7 @@ mod tests {
         assert!(select_entity(&mut selection, entity));
         assert_eq!(selection.inspector_state(), InspectorState::Entity(entity));
         assert_eq!(
-            selection.asset(),
+            selection.asset_path(),
             None,
             "the entity click dropped the asset"
         );

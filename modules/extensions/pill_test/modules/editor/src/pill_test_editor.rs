@@ -129,34 +129,34 @@ pub fn before_every_field_edit(
     context: &mut HookContext<'_>,
     edit: &FieldEdit<'_, ModuleTest>,
 ) -> HookVerdict {
-    let gizmo = context.gizmo().map(|state| state.settings);
-    let viewport = context.viewport();
+    let gizmo = context.gizmo_state().map(|state| state.settings);
+    let viewport = context.viewport_state();
     let gizmo_text = gizmo
         .map(|settings| format!("{:?}/{:?}", settings.mode, settings.space))
         .unwrap_or_default();
     let pointer_text = viewport
-        .pointer_in_view
+        .pointer_position_in_view
         .map(|(x, y)| format!("{x:.0},{y:.0}"))
         .unwrap_or_default();
     pill_core::info!(
         target: telemetry_target::EDITOR,
         entity = %edit.entity,
         field = edit.field_name,
-        value = ?edit.current,
-        cause = edit.cause.name(),
-        phase = edit.phase.name(),
+        value = ?edit.current_value,
+        cause = edit.field_edit_cause.name(),
+        phase = edit.field_edit_phase.name(),
         primary = edit.is_primary,
         gizmo = %gizmo_text,
         snap = gizmo
             .map(|gizmo_state| gizmo_state.is_snapping(gizmo_state.mode))
             .unwrap_or(false),
-        tool = context.active_tool().unwrap_or_default(),
+        tool = context.active_tool_name().unwrap_or_default(),
         selection = context.selection().entities().len(),
-        view = viewport.active_view.map_or(-1, |view| view as i64),
+        view = viewport.active_view_index.map_or(-1, |view| view as i64),
         pointer = %pointer_text,
         "[test] hook field-edit-before"
     );
-    match edit.current.as_f32() {
+    match edit.current_value.as_f32() {
         Some(value) if value == MAGIC_CLAMP => HookVerdict::Replace(FieldValue::F32(MAGIC_CLAMPED)),
         Some(value) if value == MAGIC_REFUSE => {
             HookVerdict::Refuse("the editor api refuses -1".to_string())
@@ -172,18 +172,18 @@ pub fn after_every_field_edit(context: &mut HookContext<'_>, edit: &FieldEdit<'_
         target: telemetry_target::EDITOR,
         entity = %edit.entity,
         field = edit.field_name,
-        value = ?edit.current,
-        previous = ?edit.previous,
-        cause = edit.cause.name(),
-        phase = edit.phase.name(),
+        value = ?edit.current_value,
+        previous = ?edit.previous_value,
+        cause = edit.field_edit_cause.name(),
+        phase = edit.field_edit_phase.name(),
         "[test] hook field-edit-after"
     );
     // The follow-up: a second write that joins the step the edit is already
     // part of, so one undo reverts both.
     if edit.field == ModuleTestField::AccumulatedTime
-        && edit.current.as_f32() == Some(MAGIC_FOLLOW_UP)
+        && edit.current_value.as_f32() == Some(MAGIC_FOLLOW_UP)
     {
-        context.queue(EditorCommand::SetField {
+        context.queue_command(EditorCommand::SetComponentField {
             entity: edit.entity,
             component: probe_component_name(),
             field: "processed_frame_count".to_string(),
@@ -207,13 +207,13 @@ pub fn on_component_edit(context: &mut HookContext<'_>, edit: &ComponentEdit<'_>
     pill_core::info!(
         target: telemetry_target::EDITOR,
         entity = %edit.entity,
-        component = edit.component,
+        component = edit.component_type_name,
         added = edit.added,
         "[test] hook component-edit"
     );
     // The selection builder: a component that arrives while nothing is
     // selected selects its entity, as one recorded step.
-    if edit.added && context.selection().primary().is_none() {
+    if edit.added && context.selection().primary_entity().is_none() {
         context.queue_selection(vec![edit.entity]);
         pill_core::info!(
             target: telemetry_target::EDITOR,
@@ -237,8 +237,8 @@ pub fn on_entity_edit(_context: &mut HookContext<'_>, edit: &EntityEdit) {
 pub fn on_asset_edit(_context: &mut HookContext<'_>, edit: &AssetEdit<'_>) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        kind = edit.kind.name(),
-        path = edit.path,
+        kind = edit.edit_kind.name(),
+        path = edit.asset_path,
         "[test] hook asset-edit"
     );
 }
@@ -247,8 +247,8 @@ pub fn on_asset_edit(_context: &mut HookContext<'_>, edit: &AssetEdit<'_>) {
 pub fn on_history_edit(_context: &mut HookContext<'_>, edit: &HistoryEdit<'_>) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        direction = edit.direction,
-        label = edit.label,
+        direction = edit.history_direction,
+        label = edit.step_label,
         "[test] hook history-edit"
     );
 }
@@ -257,14 +257,14 @@ pub fn on_history_edit(_context: &mut HookContext<'_>, edit: &HistoryEdit<'_>) {
 pub fn on_selection_changed(context: &mut HookContext<'_>, edit: &SelectionChanged) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        previous = edit.previous.entities.len(),
-        current = edit.current.entities.len(),
-        primary = edit.current.entities.last().map(|entity| entity.to_string()).unwrap_or_default(),
+        previous = edit.previous_selection.entities.len(),
+        current = edit.current_selection.entities.len(),
+        primary = edit.current_selection.entities.last().map(|entity| entity.to_string()).unwrap_or_default(),
         "[test] hook selection-changed"
     );
     // The component builder: an entity selected without the probe component
     // gets one, as one recorded step of its own.
-    let Some(entity) = edit.current.entities.last().copied() else {
+    let Some(entity) = edit.current_selection.entities.last().copied() else {
         return;
     };
     if context
@@ -289,7 +289,7 @@ pub fn on_scene_edit(_context: &mut HookContext<'_>, edit: &SceneEdit<'_>) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         loaded = edit.loaded,
-        path = edit.path.unwrap_or_default(),
+        path = edit.scene_path.unwrap_or_default(),
         "[test] hook scene-edit"
     );
 }
@@ -307,8 +307,8 @@ pub fn on_play_edit(_context: &mut HookContext<'_>, edit: &PlayEdit) {
 pub fn on_tool_activated(_context: &mut HookContext<'_>, edit: &ToolActivatedEdit) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        previous = edit.previous.as_deref().unwrap_or_default(),
-        current = edit.current.as_deref().unwrap_or_default(),
+        previous = edit.previous_tool_name.as_deref().unwrap_or_default(),
+        current = edit.current_tool_name.as_deref().unwrap_or_default(),
         "[test] hook tool-activated"
     );
 }
@@ -317,9 +317,9 @@ pub fn on_tool_activated(_context: &mut HookContext<'_>, edit: &ToolActivatedEdi
 pub fn on_element_selection(_context: &mut HookContext<'_>, edit: &ElementSelectionChanged) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        entity = edit.entity.map(|entity| entity.to_string()).unwrap_or_default(),
-        kind = edit.kind,
-        current = edit.current.len(),
+        entity = edit.element_owner.map(|entity| entity.to_string()).unwrap_or_default(),
+        kind = edit.element_kind,
+        current = edit.current_element_ids.len(),
         "[test] hook element-selection"
     );
 }
@@ -412,7 +412,7 @@ pub fn test_editor_commands(
 /// the module rather than from data.
 pub fn draw_test_command(ui: &mut egui::Ui, context: &mut CommandDrawContext<'_>) {
     let label = context
-        .state
+        .published_state
         .and_then(|state| state.label.as_deref())
         .unwrap_or("Test Mark");
     if ui.add(egui::Button::new(label).small()).clicked() {
@@ -439,7 +439,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     let world = engine.world_mut();
     EditorHookRequests::ensure(world);
     let requests_to_queue = [
-        FieldEditHookRequest::new::<ModuleTest>(SOURCE, before_every_field_edit),
+        FieldEditHookRequest::before::<ModuleTest>(SOURCE, before_every_field_edit),
         FieldEditHookRequest::after::<ModuleTest>(SOURCE, after_every_field_edit),
         HookRequest::component_edit(SOURCE, on_component_edit),
         HookRequest::entity_edit(SOURCE, on_entity_edit),
@@ -449,7 +449,7 @@ pub fn register(engine: &mut Engine) -> u32 {
         HookRequest::scene_edit(SOURCE, on_scene_edit),
         HookRequest::play_edit(SOURCE, on_play_edit),
         HookRequest::tool_activated(SOURCE, on_tool_activated),
-        HookRequest::element_selection(SOURCE, on_element_selection),
+        HookRequest::element_selection_changed(SOURCE, on_element_selection),
     ];
     let callback_count = requests_to_queue.len();
     let Some(requests) = world.get_resource_mut::<EditorHookRequests>() else {
@@ -465,8 +465,8 @@ pub fn register(engine: &mut Engine) -> u32 {
     // marker.
     CommandRegistrations::ensure(world);
     let mut command = CommandSpec::new(COMMAND_ID, "Test Editor Command")
-        .menu(&["Edit", "Test Editor Command"])
-        .icon(Icon::CheckCircle)
+        .with_menu_path(&["Edit", "Test Editor Command"])
+        .with_icon(Icon::CheckCircle)
         .place(UiSlot::inspector_component_header(PROBE_COMPONENT))
         .place(UiSlot::Toolbar);
     for preset in [
@@ -483,18 +483,18 @@ pub fn register(engine: &mut Engine) -> u32 {
     // the menu of a scene asset and the viewport toolbox. One command, so the
     // target the invocation carries says which place it came from.
     let context = CommandSpec::new(CONTEXT_COMMAND_ID, "Test Context Command")
-        .icon(Icon::CheckCircle)
+        .with_icon(Icon::CheckCircle)
         .place(UiSlot::component_context_menu(PROBE_COMPONENT))
         .place(UiSlot::entity_context_menu())
         .place(UiSlot::asset_context_menu(".scene"))
         .place(UiSlot::ViewportToolbox);
     if let Some(registrations) = world.get_resource_mut::<CommandRegistrations>() {
         registrations.push(CommandRegistration {
-            owner: SOURCE.to_string(),
+            command_owner: SOURCE.to_string(),
             commands: vec![command, drawn, context],
         });
         registrations.push_draw(CommandDrawRequest {
-            id: DRAWN_COMMAND_ID,
+            command_id: DRAWN_COMMAND_ID,
             slot: UiSlot::inspector_component_header(PROBE_COMPONENT),
             source: SOURCE,
             draw: draw_test_command,

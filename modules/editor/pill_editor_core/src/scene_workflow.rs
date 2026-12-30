@@ -5,10 +5,10 @@
 //! # Responsibilities
 //!
 //! - [`SceneSession`]: the open scene's path and guid, and the unsaved marker
-//!   every undoable command sets. A world resource, so reloading the editor
+//!   an undoable scene edit sets. A world resource, so reloading the editor
 //!   shell keeps the open document.
-//! - [`new_scene`], [`open_scene`], [`write_scene`]: the scene commands behind
-//!   New, Open and Save. Open and Save go through the engine's
+//! - [`start_new_scene`], [`open_scene`], [`write_scene`]: the scene commands
+//!   behind New, Open and Save. Open and Save go through the engine's
 //!   [`import_scene_document`], [`load_scene`] and [`save_scene`].
 //!
 //! # Design
@@ -54,7 +54,7 @@ pub struct OpenScene {
 pub struct SceneSession {
     /// The scene file the world came from, or `None` when no file backs it
     /// (a new scene).
-    pub open: Option<OpenScene>,
+    pub open_scene: Option<OpenScene>,
     /// Whether an undoable command has run since the scene was last saved or
     /// opened.
     pub dirty: bool,
@@ -78,9 +78,9 @@ impl SceneSession {
     /// The open scene's display name: the scene's file name, or `untitled`,
     /// with ` *` appended while the scene is marked dirty.
     #[must_use]
-    pub fn title(&self) -> String {
-        let display_name = match &self.open {
-            Some(open) => browser::file_name(&open.path).to_string(),
+    pub fn scene_title(&self) -> String {
+        let display_name = match &self.open_scene {
+            Some(open) => browser::split_file_name(&open.path).to_string(),
             None => "untitled".to_string(),
         };
         if self.dirty {
@@ -97,9 +97,10 @@ impl SceneSession {
 
 /// Mark the document as changed since it was last saved or opened.
 ///
-/// Called after each undoable command that applied, including selection and
-/// asset-file commands. The scene commands clear the marker themselves when
-/// they start, open or save a scene.
+/// Called after every undoable command that applied except the project
+/// settings edits, which change a settings file rather than the scene.
+/// Selection and asset-file commands do mark the document. The scene commands
+/// clear the marker themselves when they start, open or save a scene.
 pub fn mark_dirty(world: &mut World) {
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
         session.dirty = true;
@@ -110,11 +111,11 @@ pub fn mark_dirty(world: &mut World) {
 /// selection and history are cleared.
 ///
 /// Returns how many entities were removed.
-pub fn new_scene(engine: &mut Engine) -> usize {
+pub fn start_new_scene(engine: &mut Engine) -> usize {
     let removed_entity_count = clear_world(engine.world_mut());
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
-        session.open = None;
+        session.open_scene = None;
         session.dirty = false;
     }
     reset_document_state(world);
@@ -139,13 +140,13 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
     // needs it to save the file back under the same identity.
     let guid = guid.ok_or_else(|| format!("the scene file `{path}` carries no guid"))?;
     // Step 2: Replace the world.
-    let database = scene_database(engine);
+    let asset_database = scene_database(engine);
     clear_world(engine.world_mut());
-    let scene_load = load_scene(engine, &database, &document);
+    let scene_load = load_scene(engine, &asset_database, &document);
     // Step 3: Record the scene as the open document.
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
-        session.open = Some(OpenScene {
+        session.open_scene = Some(OpenScene {
             path: path.to_string(),
             guid,
         });
@@ -165,7 +166,7 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
     Ok(scene_load)
 }
 
-/// Write the world to the open scene, or to `path` for a save-as.
+/// Write the world to the open scene, or to `save_as_path` for a save-as.
 ///
 /// Saving to the open scene keeps its guid; a save-as writes a fresh one
 /// unless the target file already exists, in which case its guid is kept so
@@ -178,29 +179,29 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
 /// # Errors
 ///
 /// Returns an error when no asset types are registered, when no scene is open
-/// and `path` is `None`, when no asset directory is mounted, or when the engine
-/// has no [`AssetManager`].
+/// and `save_as_path` is `None`, when no asset directory is mounted, or when
+/// the engine has no [`AssetManager`].
 ///
 /// It also fails when the document cannot be rendered or written, or when the
-/// written file does not read back with the guid that was assigned.
-pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene, String> {
+/// written file does not read back with the guid chosen for it.
+pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<OpenScene, String> {
     // Step 1: Find the open scene and the file to write.
-    let registry = engine
+    let import_registry = engine
         .world()
         .get_resource::<ImportRegistry>()
         .cloned()
         .ok_or_else(|| "no asset types are registered".to_string())?;
-    let open = engine
+    let open_scene = engine
         .world()
         .get_resource::<SceneSession>()
-        .and_then(|session| session.open.clone());
-    let target = path
+        .and_then(|session| session.open_scene.clone());
+    let target = save_as_path
         .map(str::to_string)
-        .or_else(|| open.as_ref().map(|open| open.path.clone()))
+        .or_else(|| open_scene.as_ref().map(|open| open.path.clone()))
         .ok_or_else(|| "no scene is open; use Save Scene As".to_string())?;
-    let root = pill_engine::asset_store::mounted_directory()
+    let asset_directory = pill_engine::asset_store::mounted_directory()
         .ok_or("no asset directory is mounted".to_owned())?;
-    let file = root.join(&target);
+    let scene_file_path = asset_directory.join(&target);
 
     // Step 2: Build the document and report what the file cannot hold.
     let (document, save_report) = {
@@ -208,7 +209,7 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
         let assets = world
             .get_resource::<AssetManager>()
             .ok_or_else(|| "the engine has no AssetManager".to_string())?;
-        save_scene(world, assets, &registry, None)
+        save_scene(world, assets, &import_registry, None)
     };
     // Some fields cannot be written to the file: a text or list field, a float
     // that is NaN or infinite, and a handle to an asset with no guid (game code
@@ -236,19 +237,19 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
     }
 
     // Step 3: Choose the guid and write the file.
-    let guid = match (open.as_ref(), path) {
+    let guid = match (open_scene.as_ref(), save_as_path) {
         // Save to the open scene: keep its guid.
         (Some(open), None) => open.guid,
         // Save As onto an existing scene file: keep the guid that file holds.
-        _ if file.is_file() => match existing_guid(engine, &target) {
+        _ if scene_file_path.is_file() => match read_existing_guid(engine, &target) {
             Some(guid) => guid,
-            None => fresh_guid()?,
+            None => generate_scene_guid()?,
         },
-        _ => fresh_guid()?,
+        _ => generate_scene_guid()?,
     };
     let bytes = render_standalone::<Scene>(guid, &document)
         .map_err(|error| format!("the scene cannot be rendered: {error}"))?;
-    crate::editor_files::write_bytes(&file, &bytes).map_err(|error| error.message())?;
+    crate::editor_files::write_bytes(&scene_file_path, &bytes).map_err(|error| error.message())?;
 
     // Step 4: Read the file back and record it as the open scene. A file the
     // engine cannot read fails here rather than at the next open.
@@ -272,7 +273,7 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
     let saved_scene = OpenScene { path: target, guid };
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
-        session.open = Some(saved_scene.clone());
+        session.open_scene = Some(saved_scene.clone());
         session.dirty = false;
     }
     pill_core::info!(
@@ -286,12 +287,12 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
     Ok(saved_scene)
 }
 
-/// The guid the scene file at `path` already carries, or `None` when it cannot
-/// be read.
-fn existing_guid(engine: &mut Engine, path: &str) -> Option<AssetGuid> {
+/// The guid the scene file at `scene_path` already carries, or `None` when it
+/// cannot be read.
+fn read_existing_guid(engine: &mut Engine, scene_path: &str) -> Option<AssetGuid> {
     let assets = engine.world_mut().get_resource_mut::<AssetManager>()?;
     assets
-        .import_standalone_asset::<Scene>(Path::new(path))
+        .import_standalone_asset::<Scene>(Path::new(scene_path))
         .ok()
         .and_then(|imported| imported.guid)
 }
@@ -301,7 +302,7 @@ fn existing_guid(engine: &mut Engine, path: &str) -> Option<AssetGuid> {
 /// # Errors
 ///
 /// Returns an error when the platform random source cannot produce one.
-fn fresh_guid() -> Result<AssetGuid, String> {
+fn generate_scene_guid() -> Result<AssetGuid, String> {
     AssetGuid::random().map_err(|error| format!("no random source for a scene guid: {error}"))
 }
 
@@ -348,7 +349,7 @@ pub fn is_document_command(command: &EditorCommand) -> bool {
 /// Surrounding spaces are trimmed, and the extension is matched in any letter
 /// case, so `My Scene.SCENE` is left alone.
 #[must_use]
-pub fn scene_file_name(requested_name: &str) -> String {
+pub fn build_scene_file_name(requested_name: &str) -> String {
     let trimmed = requested_name.trim();
     if trimmed.to_ascii_lowercase().ends_with(".scene") {
         trimmed.to_string()
@@ -360,11 +361,11 @@ pub fn scene_file_name(requested_name: &str) -> String {
 /// The path a Save As defaults to: the open scene's path, or
 /// `scenes/untitled.scene` when no scene file is open.
 #[must_use]
-pub fn default_save_path(scene_session: &SceneSession) -> String {
-    match &scene_session.open {
+pub fn compute_default_save_path(scene_session: &SceneSession) -> String {
+    match &scene_session.open_scene {
         Some(open) => open.path.clone(),
         None => PathBuf::from("scenes")
-            .join(scene_file_name("untitled"))
+            .join(build_scene_file_name("untitled"))
             .to_string_lossy()
             .replace('\\', "/"),
     }

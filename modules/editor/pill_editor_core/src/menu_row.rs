@@ -29,6 +29,7 @@ use egui::{
 
 // Current crate
 use crate::icons::{paint_duotone, Icon};
+use crate::preview::{apply_preview_state, PreviewState};
 use crate::style;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
@@ -51,6 +52,9 @@ pub struct MenuRow<'a> {
     is_enabled: bool,
     /// Whether the row removes something, which draws its label in red.
     is_destructive: bool,
+    /// A fixed preview state the widgets gallery draws the row in instead of
+    /// the pointer's state.
+    preview_state: Option<PreviewState>,
 }
 
 impl<'a> MenuRow<'a> {
@@ -63,7 +67,16 @@ impl<'a> MenuRow<'a> {
             shortcut: None,
             is_enabled: true,
             is_destructive: false,
+            preview_state: None,
         }
+    }
+
+    /// Draws the row in the fixed `preview_state` instead of from the pointer:
+    /// `Hovered` lights the row, `Active` paints its pressed fill and `On`
+    /// shows its check.
+    pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
+        self.preview_state = Some(preview_state);
+        self
     }
 
     /// Puts `icon` in the leading slot.
@@ -221,14 +234,14 @@ fn draw_row(ui: &mut Ui, row: MenuRow<'_>, row_end: RowEnd, is_submenu_open: boo
     } else {
         Sense::hover()
     };
-    let (row_rect, response) = ui.allocate_at_least(vec2(row_width, menu_row.height), row_sense);
+    let (row_rect, mut response) =
+        ui.allocate_at_least(vec2(row_width, menu_row.height), row_sense);
+    if let Some(preview_state) = row.preview_state {
+        apply_preview_state(&mut response, preview_state);
+    }
+    let is_checked = row.is_checked || row.preview_state.is_some_and(PreviewState::is_on);
     response.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::Button,
-            row.is_enabled,
-            row.is_checked,
-            row.label,
-        )
+        WidgetInfo::selected(WidgetType::Button, row.is_enabled, is_checked, row.label)
     });
     // Step 2: Fill the row under the pointer, the focus or an open submenu.
     let is_highlighted =
@@ -254,7 +267,7 @@ fn draw_row(ui: &mut Ui, row: MenuRow<'_>, row_end: RowEnd, is_submenu_open: boo
         ),
         vec2(menu_row.slot_size, menu_row.slot_size),
     );
-    if row.is_checked {
+    if is_checked {
         paint_duotone(ui.painter(), slot_rect, Icon::Check, label_color);
     } else if let Some(slot_icon) = row.slot_icon {
         let is_label_colored = is_highlighted || row.is_destructive || !row.is_enabled;
@@ -272,20 +285,23 @@ fn draw_row(ui: &mut Ui, row: MenuRow<'_>, row_end: RowEnd, is_submenu_open: boo
     ui.painter()
         .galley_with_override_text_color(label_position, label_galley, label_color);
     // Step 4: Draw the row's end against its right padding.
-    let end_right = row_rect.right() - menu_row.right_padding;
+    let row_end_right = row_rect.right() - menu_row.right_padding;
     match row_end {
         RowEnd::Empty => {}
         RowEnd::Shortcut(shortcut_galley) => {
             let shortcut_size = shortcut_galley.size();
             let shortcut_position = pos2(
-                end_right - shortcut_size.x,
+                row_end_right - shortcut_size.x,
                 row_rect.center().y - shortcut_size.y / 2.0,
             );
             ui.painter()
                 .galley(shortcut_position, shortcut_galley, style::text_muted());
         }
         RowEnd::Chevron => {
-            let chevron_center = pos2(end_right - menu_row.chevron_size / 2.0, row_rect.center().y);
+            let chevron_center = pos2(
+                row_end_right - menu_row.chevron_size / 2.0,
+                row_rect.center().y,
+            );
             let chevron_rect = Rect::from_center_size(
                 chevron_center,
                 vec2(menu_row.chevron_size, menu_row.chevron_size),
@@ -311,7 +327,7 @@ mod tests {
     use egui::{Context, RawInput};
 
     /// Runs `add_contents` in one pass over a screen with the editor's style
-    /// and returns the texts it painted with where each starts and its size.
+    /// and returns the texts it painted, each with its rectangle and colour.
     fn draw_rows(
         egui_context: &Context,
         events: Vec<egui::Event>,
@@ -341,7 +357,7 @@ mod tests {
     /// Creates a context with the editor's style.
     fn build_editor_context() -> Context {
         let egui_context = Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         egui_context
     }
 
@@ -349,7 +365,7 @@ mod tests {
     fn find_text(painted_texts: &[(String, Rect, Color32)], text: &str) -> (Rect, Color32) {
         painted_texts
             .iter()
-            .find(|(painted, _, _)| painted == text)
+            .find(|(painted_text, _, _)| painted_text == text)
             .map(|(_, rect, color)| (*rect, *color))
             .unwrap_or_else(|| panic!("no {text:?} was painted: {painted_texts:?}"))
     }
@@ -420,7 +436,7 @@ mod tests {
         assert_eq!(find_text(&painted_texts, "Redock").1, disabled_color);
 
         for (is_enabled, expected_click_count) in [(true, 1), (false, 0)] {
-            let egui_context = build_editor_context();
+            let click_egui_context = build_editor_context();
             let mut click_count = 0;
             let click_position = pos2(30.0, 10.0);
             let click_events = [true, false].map(|pressed| egui::Event::PointerButton {
@@ -433,7 +449,7 @@ mod tests {
                 vec![egui::Event::PointerMoved(click_position)],
                 click_events.to_vec(),
             ] {
-                draw_rows(&egui_context, events, &mut |ui| {
+                draw_rows(&click_egui_context, events, &mut |ui| {
                     let row = MenuRow::new("Redock").with_enabled(is_enabled);
                     click_count += usize::from(add_menu_row(ui, row).clicked());
                 });
@@ -476,5 +492,71 @@ mod tests {
         );
         let expected_height = menu_row.separator_width + 2.0 * menu_row.separator_margin;
         assert!((used_rect.height() - expected_height).abs() < 0.01);
+    }
+
+    /// A preview row paints the highlight fill under `Hovered`, the pressed
+    /// fill under `Active` and shows its check under `On`; `Idle` stays flat.
+    #[test]
+    fn the_preview_states_pick_the_menu_row_looks() {
+        let egui_context = build_editor_context();
+        let menu_row = style::editor_tokens().menu_row;
+        let check_glyph = char::from_u32(Icon::Check.codepoint())
+            .expect("the check's codepoint is a character")
+            .to_string();
+        let mut row_rects = Vec::new();
+        let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+            for preview_state in [
+                PreviewState::Idle,
+                PreviewState::Hovered,
+                PreviewState::Active,
+                PreviewState::On,
+            ] {
+                let row_rect = add_menu_row(
+                    ui,
+                    MenuRow::new("Grid")
+                        .with_icon(Icon::GridFour)
+                        .with_preview_state(preview_state),
+                )
+                .rect;
+                row_rects.push((preview_state, row_rect));
+            }
+        });
+        frame_output.textures_delta.clear();
+        let find_fill_at = |row_rect: Rect| {
+            frame_output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect_shape) if rect_shape.rect == row_rect => {
+                        Some(rect_shape.fill)
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            find_fill_at(row_rects[0].1),
+            None,
+            "the idle row stays flat"
+        );
+        assert_eq!(
+            find_fill_at(row_rects[1].1),
+            Some(style::to_egui_color(menu_row.fill_hover))
+        );
+        assert_eq!(
+            find_fill_at(row_rects[2].1),
+            Some(style::to_egui_color(menu_row.fill_active))
+        );
+        let painted_texts = draw_rows(&egui_context, Vec::new(), &mut |ui| {
+            add_menu_row(
+                ui,
+                MenuRow::new("Grid").with_preview_state(PreviewState::On),
+            );
+        });
+        assert!(
+            painted_texts
+                .iter()
+                .any(|(text, _, _)| *text == check_glyph),
+            "the On preview did not show the row's check"
+        );
     }
 }

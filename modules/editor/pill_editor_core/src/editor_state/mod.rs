@@ -13,10 +13,10 @@
 //! # Design
 //!
 //! - **Reads** are tiered snapshots ([`EditorSnapshot`]) rebuilt from a live
-//!   `&Engine` at the frame boundary. A capture reads everything it shows from
-//!   the live engine instead of from a cache, so a hot reload cannot leave
-//!   stale rows behind. Components are addressed by name and looked up again
-//!   on every capture.
+//!   `&Engine` at the frame boundary. A capture reads its entity and component
+//!   rows from the live engine instead of keeping them in a cache, so a hot
+//!   reload cannot leave stale rows behind. Components are addressed by name
+//!   and looked up again on every capture.
 //! - **Mutations** are queued [`EditorCommand`]s applied at the frame
 //!   boundary, before the frame runs. Each command's engine change is all or
 //!   nothing, and a failure comes back as an `(index, message)` pair for the
@@ -37,7 +37,7 @@ use pill_engine::{Engine, Entity, FieldValue, RunPhase, SystemDetail, SystemOwne
 
 // Current crate
 use command::CommandOutcome;
-pub use command::{CommandFamily, EditorCommand, RecordedApply};
+pub use command::{CommandFamily, EditorCommand, RecordedApplyOutcome};
 
 mod apply;
 mod command;
@@ -57,13 +57,13 @@ pub(crate) trait CommandObserver {
     fn after_command(
         &mut self,
         engine: &mut Engine,
-        index: usize,
+        command_index: usize,
         command: &EditorCommand,
-        inverse: Option<&EditorCommand>,
+        inverse_command: Option<&EditorCommand>,
     );
 
     /// Takes the commands a callback queued for the command just reported.
-    fn take_followups(&mut self) -> Vec<EditorCommand>;
+    fn take_followup_commands(&mut self) -> Vec<EditorCommand>;
 }
 
 /// The observer that does nothing: the form [`EditorCommand::apply_recorded`]
@@ -74,13 +74,13 @@ impl CommandObserver for NoopObserver {
     fn after_command(
         &mut self,
         _engine: &mut Engine,
-        _index: usize,
+        _command_index: usize,
         _command: &EditorCommand,
-        _inverse: Option<&EditorCommand>,
+        _inverse_command: Option<&EditorCommand>,
     ) {
     }
 
-    fn take_followups(&mut self) -> Vec<EditorCommand> {
+    fn take_followup_commands(&mut self) -> Vec<EditorCommand> {
         Vec::new()
     }
 }
@@ -115,7 +115,7 @@ pub struct EntityListEntry {
     /// entity.
     pub entity: Entity,
     /// `"{id}v{generation}"` display label.
-    pub display: String,
+    pub display_label: String,
     /// Number of components attached.
     pub component_count: usize,
     /// Joined component type names, for the list subtitle.
@@ -130,7 +130,7 @@ impl EntityListEntry {
     ///
     /// The Hierarchy list, an entity reference row and the picker all name an
     /// entity this way, so a reference reads the same wherever it is shown.
-    pub fn display_of(entity: Entity) -> String {
+    pub fn display_label_of(entity: Entity) -> String {
         format!("{}v{}", entity.id(), entity.generation())
     }
 }
@@ -176,14 +176,14 @@ pub struct ComponentView {
     /// be unloaded before the next capture.
     pub fields: Vec<ComponentFieldView>,
     /// One current value per field, parallel to `fields`.
-    pub values: Vec<FieldValue>,
-    /// What each asset reference field names, parallel to `values`.
+    pub field_values: Vec<FieldValue>,
+    /// What each asset reference field names, parallel to `field_values`.
     ///
     /// It holds `None` for a field that is not an asset reference. The labels
     /// are resolved when the view is captured, because the shell cannot read
     /// the asset store.
     pub asset_labels: Vec<Option<AssetReferenceLabel>>,
-    /// What each entity reference field names, parallel to `values`.
+    /// What each entity reference field names, parallel to `field_values`.
     ///
     /// It holds `None` for a field that is not an entity reference. The labels
     /// are resolved when the view is captured, for the same reason.
@@ -228,7 +228,7 @@ pub enum AssetReferenceLabel {
 impl AssetReferenceLabel {
     /// Returns the label of an asset value, read through the world's import
     /// registry.
-    pub fn of(world: &pill_engine::World, field_value: &FieldValue) -> Option<Self> {
+    pub fn from_field_value(world: &pill_engine::World, field_value: &FieldValue) -> Option<Self> {
         let FieldValue::Asset {
             asset_type,
             index,
@@ -240,12 +240,12 @@ impl AssetReferenceLabel {
         if (*index, *generation) == (u32::MAX, u32::MAX) {
             return Some(Self::Unset);
         }
-        let identity = asset_type.as_deref().and_then(|asset_type| {
-            let registry = world.get_resource::<pill_engine::ImportRegistry>()?;
-            let assets = world.get_resource::<pill_engine::AssetManager>()?;
-            registry.asset_identity(assets, asset_type, *index, *generation)
+        let asset_identity = asset_type.as_deref().and_then(|asset_type| {
+            let import_registry = world.get_resource::<pill_engine::ImportRegistry>()?;
+            let asset_manager = world.get_resource::<pill_engine::AssetManager>()?;
+            import_registry.asset_identity(asset_manager, asset_type, *index, *generation)
         });
-        Some(match identity {
+        Some(match asset_identity {
             Some(identity) => match identity.name {
                 Some(name) => Self::Named(name),
                 None => Self::Unnamed,
@@ -279,7 +279,7 @@ pub enum EntityReferenceLabel {
 
 impl EntityReferenceLabel {
     /// Returns the label of an entity value, checked against the world.
-    pub fn of(world: &pill_engine::World, field_value: &FieldValue) -> Option<Self> {
+    pub fn from_field_value(world: &pill_engine::World, field_value: &FieldValue) -> Option<Self> {
         let FieldValue::Entity { id, generation } = field_value else {
             return None;
         };
@@ -288,7 +288,7 @@ impl EntityReferenceLabel {
             return Some(Self::Unset);
         }
         Some(if world.is_entity_valid(entity) {
-            Self::Live(EntityListEntry::display_of(entity))
+            Self::Live(EntityListEntry::display_label_of(entity))
         } else {
             Self::Missing
         })
@@ -311,9 +311,9 @@ pub struct EntityPickTarget {
     /// The entity the field belongs to.
     pub entity: Entity,
     /// Registered component type name.
-    pub component: String,
+    pub component_type_name: String,
     /// Field name.
-    pub field: String,
+    pub field_name: String,
 }
 
 /// The world resource that carries an armed entity pick.
@@ -412,11 +412,11 @@ impl AssetKind {
     /// Parses a listing label into the kind it names.
     ///
     /// [`FOLDER_KIND`] is the folder; any other label spells a type path.
-    pub fn parse(label: &str) -> Self {
-        if label == FOLDER_KIND {
+    pub fn parse(listing_label: &str) -> Self {
+        if listing_label == FOLDER_KIND {
             Self::Folder
         } else {
-            Self::Type(label.to_string())
+            Self::Type(listing_label.to_string())
         }
     }
 
@@ -502,7 +502,7 @@ impl AssetListing {
 pub struct EngineAsset {
     /// The registered type name a picker matches on, as a listing row's
     /// [`AssetListing::kind`].
-    pub kind: String,
+    pub type_name: String,
     /// The name the store holds it under (`pill.pbr.opaque`).
     pub name: String,
     /// Its guid: what a picker writes, because no path names it.
@@ -513,7 +513,7 @@ pub struct EngineAsset {
 /// of the create dialog, built straight from the loaded modules'
 /// registrations.
 #[derive(Clone, Debug, PartialEq)]
-pub struct StandaloneTypeInfo {
+pub struct StandaloneAssetType {
     /// The registered type name, written to the file's `asset_type`.
     pub type_name: String,
     /// The last `::` segment of the type name, for the dialog row.
@@ -530,10 +530,10 @@ pub struct AssetDetail {
     /// [`AssetListing::key`] is the selection identity the Inspector matches
     /// on, so the detail carries the row itself rather than copies of its
     /// fields.
-    pub row: AssetListing,
+    pub listing_row: AssetListing,
     /// The import settings document: a standalone asset's body, or the
     /// sidecar's `settings`. It is `None` for folders and unknown extensions.
-    pub settings: Option<serde_json::Value>,
+    pub import_settings_document: Option<serde_json::Value>,
     /// The reference fields the asset's type declares, expanded: one entry per
     /// picker the Inspector draws, whether or not the document binds it yet.
     pub references: Vec<AssetReferenceField>,
@@ -554,10 +554,13 @@ pub struct AssetFieldDecorator {
 
 impl AssetFieldDecorator {
     /// The decorator declared for `key`, if the type declared one.
-    pub fn find<'a>(decorators: &'a [Self], key: &str) -> Option<&'a pill_engine::FieldDecorator> {
-        decorators
-            .iter()
-            .find_map(|entry| (entry.key == key).then_some(&entry.decorator))
+    pub fn find<'a>(
+        decorators: &'a [Self],
+        document_key: &str,
+    ) -> Option<&'a pill_engine::FieldDecorator> {
+        decorators.iter().find_map(|asset_field_decorator| {
+            (asset_field_decorator.key == document_key).then_some(&asset_field_decorator.decorator)
+        })
     }
 }
 
@@ -568,7 +571,7 @@ pub struct AssetReferenceField {
     /// `textures.<slot>`, or `passes[<index>]`.
     pub key: String,
     /// The registered type name its picker offers, as a listing row's kind.
-    pub target: String,
+    pub target_type_name: String,
     /// The guid the document holds now, when it holds one.
     pub guid: Option<String>,
     /// Whether the document writes `{ "guid": … }` (a named reference) rather
@@ -585,7 +588,7 @@ impl AssetDetail {
     /// Returns the asset as the tree, the grid and the selection name it: the
     /// row's own key, so a detail and the row it came from cannot disagree.
     pub fn key(&self) -> String {
-        self.row.key()
+        self.listing_row.key()
     }
 }
 
@@ -639,10 +642,10 @@ impl SelectionClick {
     /// Shift wins over Control because a range needs an anchor, and a set that
     /// both extends and ranges has no meaning. The scene's element presses and
     /// the shell's row clicks take their meaning from this one rule.
-    pub fn from_modifiers(shift: bool, control: bool) -> SelectionClick {
-        if shift {
+    pub fn from_modifiers(shift_held: bool, control_held: bool) -> SelectionClick {
+        if shift_held {
             SelectionClick::Range
-        } else if control {
+        } else if control_held {
             SelectionClick::Add
         } else {
             SelectionClick::Reset
@@ -683,7 +686,8 @@ pub enum InspectorState {
 /// because a new subject means a new set of elements.
 ///
 /// The slots are written through the methods that enforce the rule; they stay
-/// readable through [`Self::asset`] and [`Self::resource`]. A stored state may
+/// readable through [`Self::asset_path`] and [`Self::resource_name`]. A stored
+/// state may
 /// name more than one subject, which [`Self::restore`] recreates and
 /// [`Self::inspector_state`] resolves in a fixed order.
 #[derive(Clone, Default)]
@@ -692,9 +696,9 @@ pub struct EditorSelection {
     /// the primary.
     entities: Vec<Entity>,
     /// The selected asset's project-relative path, when one is selected.
-    asset: Option<String>,
+    asset_path: Option<String>,
     /// The selected world resource's stable name, when one is selected.
-    resource: Option<String>,
+    resource_name: Option<String>,
     /// The selected elements of one entity, when a tool has them selected.
     elements: ElementSelection,
 }
@@ -751,7 +755,7 @@ impl ElementSelection {
     }
 
     /// The entity every selected element belongs to, when anything is selected.
-    pub fn owner(&self) -> Option<Entity> {
+    pub fn element_owner(&self) -> Option<Entity> {
         self.elements.first().map(|element| element.entity)
     }
 
@@ -767,14 +771,14 @@ impl ElementSelection {
     /// Returns `false` and changes nothing when the elements name more than one
     /// entity: element ids are only unique within one entity, so a mixed set
     /// could not be read back. The caller reports the refusal.
-    pub fn set(&mut self, kind: String, elements: Vec<ElementRef>) -> bool {
-        let mut owners = elements.iter().map(|element| element.entity);
-        if let Some(first) = owners.next() {
-            if owners.any(|entity| entity != first) {
+    pub fn set(&mut self, element_kind: String, elements: Vec<ElementRef>) -> bool {
+        let mut element_owners = elements.iter().map(|element| element.entity);
+        if let Some(first) = element_owners.next() {
+            if element_owners.any(|entity| entity != first) {
                 return false;
             }
         }
-        self.kind = kind;
+        self.kind = element_kind;
         self.elements = elements;
         true
     }
@@ -793,37 +797,42 @@ impl EditorSelection {
     /// The function is pure, so the shell (which reads the modifiers) and the
     /// scripted channel (which names the mode) share one rule for what a click
     /// means. A range click needs the primary as its anchor and both rows
-    /// present in `rows`. Without them it behaves like a plain click.
-    pub fn clicked(&self, click: SelectionClick, entity: Entity, rows: &[Entity]) -> Vec<Entity> {
+    /// present in `hierarchy_rows`. Without them it behaves like a plain click.
+    pub fn entities_for_click(
+        &self,
+        click: SelectionClick,
+        clicked_entity: Entity,
+        hierarchy_rows: &[Entity],
+    ) -> Vec<Entity> {
         match click {
-            SelectionClick::Reset => vec![entity],
+            SelectionClick::Reset => vec![clicked_entity],
             SelectionClick::Add => {
                 let mut entities: Vec<Entity> = self
                     .entities
                     .iter()
                     .copied()
-                    .filter(|selected| *selected != entity)
+                    .filter(|selected| *selected != clicked_entity)
                     .collect();
-                entities.push(entity);
+                entities.push(clicked_entity);
                 entities
             }
             SelectionClick::Range => {
-                let anchor = self.primary();
+                let anchor = self.primary_entity();
                 let indices = anchor
-                    .and_then(|anchor| rows.iter().position(|row| *row == anchor))
-                    .zip(rows.iter().position(|row| *row == entity));
+                    .and_then(|anchor| hierarchy_rows.iter().position(|row| *row == anchor))
+                    .zip(hierarchy_rows.iter().position(|row| *row == clicked_entity));
                 match indices {
                     Some((anchor_index, entity_index)) => {
-                        let (first, last) = if anchor_index <= entity_index {
+                        let (first_index, last_index) = if anchor_index <= entity_index {
                             (anchor_index, entity_index)
                         } else {
                             (entity_index, anchor_index)
                         };
-                        rows[first..=last].to_vec()
+                        hierarchy_rows[first_index..=last_index].to_vec()
                     }
                     // A range needs an anchor that the list shows. Without one
                     // the click is a plain one.
-                    None => vec![entity],
+                    None => vec![clicked_entity],
                 }
             }
         }
@@ -831,7 +840,7 @@ impl EditorSelection {
 
     /// Returns the entity the gizmo acts on and the Inspector edits first,
     /// which is the one selected last.
-    pub fn primary(&self) -> Option<Entity> {
+    pub fn primary_entity(&self) -> Option<Entity> {
         self.entities.last().copied()
     }
 
@@ -843,74 +852,82 @@ impl EditorSelection {
     /// selection whatever kind it held. An extend or a range click only works
     /// inside the selection's kind, and that refusal is what stops control
     /// points and tangents from being selected together. A range needs the last
-    /// selected element and the clicked one in `reported`, and falls back to a
-    /// plain click without them, exactly as [`Self::clicked`] does for rows.
+    /// selected element and the clicked one in `reported_elements`, and falls
+    /// back to a plain click without them, exactly as
+    /// [`Self::entities_for_click`] does for rows.
     ///
     /// # Errors
     ///
     /// Returns [`ElementClickRefusal::KindMismatch`] when an extend or range
     /// click names a kind the selection does not hold, and
     /// [`ElementClickRefusal::OtherEntity`] when it would mix two entities.
-    pub fn clicked_elements(
+    pub fn elements_for_click(
         &self,
         click: SelectionClick,
-        target: ElementRef,
-        kind: &str,
-        reported: &[ElementRef],
+        clicked_element: ElementRef,
+        element_kind: &str,
+        reported_elements: &[ElementRef],
     ) -> Result<ElementSelection, ElementClickRefusal> {
-        let current = self.elements();
-        if click != SelectionClick::Reset && !current.kind().is_empty() {
-            if current.kind() != kind {
+        let current_element_selection = self.elements();
+        if click != SelectionClick::Reset && !current_element_selection.kind().is_empty() {
+            if current_element_selection.kind() != element_kind {
                 return Err(ElementClickRefusal::KindMismatch {
-                    selected: current.kind().to_string(),
-                    clicked: kind.to_string(),
+                    selected: current_element_selection.kind().to_string(),
+                    clicked: element_kind.to_string(),
                 });
             }
-            if current
+            if current_element_selection
                 .elements()
                 .iter()
-                .any(|element| element.entity != target.entity)
+                .any(|element| element.entity != clicked_element.entity)
             {
                 return Err(ElementClickRefusal::OtherEntity);
             }
         }
-        let mut next = ElementSelection::default();
+        let mut next_element_selection = ElementSelection::default();
         let elements = match click {
-            SelectionClick::Reset => vec![target],
+            SelectionClick::Reset => vec![clicked_element],
             SelectionClick::Add => {
-                let mut elements: Vec<ElementRef> = current
+                let mut elements: Vec<ElementRef> = current_element_selection
                     .elements()
                     .iter()
-                    .filter(|element| element.id != target.id)
+                    .filter(|element| element.id != clicked_element.id)
                     .copied()
                     .collect();
-                elements.push(target);
+                elements.push(clicked_element);
                 elements
             }
             SelectionClick::Range => {
-                let anchor = current.elements().last().map(|element| element.id);
-                let span = anchor
-                    .and_then(|anchor| {
-                        reported
+                let anchor_element_id = current_element_selection
+                    .elements()
+                    .last()
+                    .map(|element| element.id);
+                let range_elements = anchor_element_id
+                    .and_then(|anchor_element_id| {
+                        reported_elements
                             .iter()
-                            .position(|element| element.id == anchor)
-                            .zip(reported.iter().position(|element| element.id == target.id))
+                            .position(|element| element.id == anchor_element_id)
+                            .zip(
+                                reported_elements
+                                    .iter()
+                                    .position(|element| element.id == clicked_element.id),
+                            )
                     })
                     .map(|(anchor_index, target_index)| {
-                        let (first, last) = if anchor_index <= target_index {
+                        let (first_index, last_index) = if anchor_index <= target_index {
                             (anchor_index, target_index)
                         } else {
                             (target_index, anchor_index)
                         };
-                        reported[first..=last].to_vec()
+                        reported_elements[first_index..=last_index].to_vec()
                     });
-                span.unwrap_or_else(|| vec![target])
+                range_elements.unwrap_or_else(|| vec![clicked_element])
             }
         };
-        if !next.set(kind.to_string(), elements) {
+        if !next_element_selection.set(element_kind.to_string(), elements) {
             return Err(ElementClickRefusal::OtherEntity);
         }
-        Ok(next)
+        Ok(next_element_selection)
     }
 
     /// Returns every selected entity, in selection order.
@@ -920,14 +937,14 @@ impl EditorSelection {
 
     /// Returns the selected asset's project-relative path, when one is
     /// selected.
-    pub fn asset(&self) -> Option<&str> {
-        self.asset.as_deref()
+    pub fn asset_path(&self) -> Option<&str> {
+        self.asset_path.as_deref()
     }
 
     /// Returns the selected world resource's stable name, when one is
     /// selected.
-    pub fn resource(&self) -> Option<&str> {
-        self.resource.as_deref()
+    pub fn resource_name(&self) -> Option<&str> {
+        self.resource_name.as_deref()
     }
 
     /// Returns whether `entity` is selected.
@@ -941,13 +958,13 @@ impl EditorSelection {
     /// more than one, and this picks one in a fixed order: resource, entity,
     /// asset, then none.
     pub fn inspector_state(&self) -> InspectorState {
-        if let Some(resource) = self.resource.as_ref() {
+        if let Some(resource) = self.resource_name.as_ref() {
             return InspectorState::Resource(resource.clone());
         }
-        if let Some(entity) = self.primary() {
+        if let Some(entity) = self.primary_entity() {
             return InspectorState::Entity(entity);
         }
-        if let Some(asset) = self.asset.as_ref() {
+        if let Some(asset) = self.asset_path.as_ref() {
             return InspectorState::Asset(asset.clone());
         }
         InspectorState::None
@@ -961,8 +978,8 @@ impl EditorSelection {
     /// it was.
     pub fn set_entities(&mut self, entities: Vec<Entity>) {
         if !entities.is_empty() {
-            self.asset = None;
-            self.resource = None;
+            self.asset_path = None;
+            self.resource_name = None;
             self.elements.clear();
         }
         self.entities = entities;
@@ -979,8 +996,8 @@ impl EditorSelection {
     /// Adding an entity that is already selected only makes it primary, so a
     /// Ctrl-click on a selected row does not lose the rest of the set.
     pub fn add_entity(&mut self, entity: Entity) {
-        self.asset = None;
-        self.resource = None;
+        self.asset_path = None;
+        self.resource_name = None;
         self.elements.clear();
         self.entities.retain(|selected| *selected != entity);
         self.entities.push(entity);
@@ -988,20 +1005,20 @@ impl EditorSelection {
 
     /// Selects the asset at `path` as the one subject, dropping the entity,
     /// resource and element selections.
-    pub fn select_asset(&mut self, path: String) {
+    pub fn select_asset(&mut self, asset_path: String) {
         self.entities.clear();
-        self.resource = None;
+        self.resource_name = None;
         self.elements.clear();
-        self.asset = Some(path);
+        self.asset_path = Some(asset_path);
     }
 
     /// Selects the world resource `name` as the one subject, dropping the
     /// entity, asset and element selections.
-    pub fn select_resource(&mut self, name: String) {
+    pub fn select_resource(&mut self, resource_name: String) {
         self.entities.clear();
-        self.asset = None;
+        self.asset_path = None;
         self.elements.clear();
-        self.resource = Some(name);
+        self.resource_name = Some(resource_name);
     }
 
     /// Deselects one entity without disturbing the others.
@@ -1019,26 +1036,26 @@ impl EditorSelection {
     /// empty.
     pub fn clear_picked(&mut self) {
         self.clear_entities();
-        self.asset = None;
+        self.asset_path = None;
         self.clear_elements();
     }
 
     /// Clears every slot.
     pub fn clear_all(&mut self) {
         self.clear_entities();
-        self.asset = None;
-        self.resource = None;
+        self.asset_path = None;
+        self.resource_name = None;
         self.clear_elements();
     }
 
     /// Clears the asset slot, as deleting the selected file does.
     pub fn clear_asset(&mut self) {
-        self.asset = None;
+        self.asset_path = None;
     }
 
     /// Clears the resource slot, leaving the other slots alone.
     pub fn clear_resource(&mut self) {
-        self.resource = None;
+        self.resource_name = None;
     }
 
     /// Restores all four slots as one step.
@@ -1051,8 +1068,8 @@ impl EditorSelection {
     pub fn restore(
         &mut self,
         entities: Vec<Entity>,
-        asset: Option<String>,
-        resource: Option<String>,
+        asset_path: Option<String>,
+        resource_name: Option<String>,
         elements: ElementSelection,
     ) -> bool {
         let mut restored_elements = ElementSelection::default();
@@ -1060,8 +1077,8 @@ impl EditorSelection {
             return false;
         }
         self.set_entities(entities);
-        self.asset = asset;
-        self.resource = resource;
+        self.asset_path = asset_path;
+        self.resource_name = resource_name;
         self.elements = restored_elements;
         true
     }
@@ -1077,8 +1094,8 @@ impl EditorSelection {
     /// Returns `false` and leaves the slot alone on a refusal, which the caller
     /// reports: a tool that reports elements of two entities at once is a tool
     /// bug, not a selection the editor can store.
-    pub fn set_elements(&mut self, kind: String, elements: Vec<ElementRef>) -> bool {
-        self.elements.set(kind, elements)
+    pub fn set_elements(&mut self, element_kind: String, elements: Vec<ElementRef>) -> bool {
+        self.elements.set(element_kind, elements)
     }
 
     /// Drops the element selection. The entity slot is left alone: the elements
@@ -1103,12 +1120,12 @@ impl pill_engine::Resource for EditorSelection {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EditorSnapshot {
     /// The editor's frame index at capture time.
-    pub revision: u64,
+    pub frame_index: u64,
     /// One row per live entity. This is the tier whose cost grows with the
     /// world.
     pub entities: Vec<EntityListEntry>,
     /// Detail of the selected entity, if the selection is still alive.
-    pub detail: Option<EntityDetail>,
+    pub primary_entity_detail: Option<EntityDetail>,
     /// The detail of every selected entity, in selection order. The Inspector
     /// draws the primary's rows and reads this to find which other selected
     /// entities a component edit can reach, and which rows the selection
@@ -1126,7 +1143,7 @@ pub struct EditorSnapshot {
     pub engine_assets: Vec<EngineAsset>,
     /// The live standalone asset types: what a create dialog may
     /// offer.
-    pub standalone_types: Vec<StandaloneTypeInfo>,
+    pub standalone_types: Vec<StandaloneAssetType>,
     /// The selected asset's detail: the Inspector's asset
     /// section.
     pub asset_detail: Option<AssetDetail>,
@@ -1193,7 +1210,7 @@ pub struct EditorSnapshot {
     pub theme_generation: u64,
     /// The layers [`Self::theme`] was merged from, in apply order. The code
     /// default is always first.
-    pub theme_layers: Vec<crate::style::ThemeLayerInfo>,
+    pub theme_layers: Vec<crate::style::ThemeLayerSource>,
     /// The font bytes the theme's layers resolved, installed
     /// with the theme.
     pub theme_fonts: crate::kit::style::ThemeFonts,
@@ -1258,7 +1275,7 @@ pub struct GizmoTypeView {
     /// addresses.
     pub type_name: String,
     /// The package that declared the component.
-    pub owner: String,
+    pub declaring_package: String,
     /// Whether the type's gizmo draws.
     pub visible: bool,
 }
@@ -1267,11 +1284,11 @@ pub struct GizmoTypeView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResourceFieldView {
     /// The field's name, the key a write addresses.
-    pub field: String,
+    pub field_name: String,
     /// The row's label.
     pub label: String,
     /// The value, as the row's widget shows it.
-    pub value: FieldValue,
+    pub field_value: FieldValue,
 }
 
 impl pill_engine::Resource for EditorSnapshot {
@@ -1286,41 +1303,41 @@ impl EditorSnapshot {
     /// Builds the tiers this crate can read from a live engine. It never
     /// mutates the world.
     ///
-    /// This is a partial build, and the name says so. It fills the tiers the
-    /// model crate can read for itself: `entities`, `systems`, `components`,
-    /// the command registry, the console, the problems, the resources, the
-    /// scene's document state, the paused, run-mode, gizmo and grid settings,
-    /// the active gizmo frame, the element menu, the component tool rows and
-    /// the gizmo type rows. It leaves the rest for the frame's caller to supply
-    /// before publishing:
+    /// It fills the tiers the model crate can read for itself: `entities`,
+    /// `systems`, `components`, the command registry, the console, the
+    /// problems, the resources, the scene's document state, the paused,
+    /// run-mode, gizmo and grid settings, the active gizmo frame, the element
+    /// menu, the component tool rows and the gizmo type rows. It leaves the
+    /// rest for the frame's caller to supply before publishing:
     ///
     /// - `assets`, `engine_assets`, `standalone_types` and `asset_detail` (the
-    ///   listing the executable walks),
-    /// - `detail` and `selected_details` (the selected entities' rows),
+    ///   listing the executable builds),
+    /// - `primary_entity_detail` and `selected_details` (the selected
+    ///   entities' rows),
     /// - `preferences` (the reader's view of the preferences document),
     /// - the four theme fields (the executable resolves the layers),
     /// - `undo_depth` and `redo_depth` (the executable owns the history).
     ///
     /// The shell only ever reads the published value, so a tier added here
     /// still has to be filled, or published, by the executable.
-    pub fn capture_engine_tiers(engine: &Engine, revision: u64) -> Self {
+    pub fn capture_engine_tiers(engine: &Engine, frame_index: u64) -> Self {
         let systems = Self::capture_systems(engine);
-        Self::capture_engine_tiers_with_systems(engine, revision, systems)
+        Self::capture_engine_tiers_with_systems(engine, frame_index, systems)
     }
 
     /// [`Self::capture_engine_tiers`] with the system tier supplied by the
-    /// caller: a caller that keeps a
-    /// [`SystemsCache`](super::SystemsCache) hands the tier it already holds,
-    /// so the access names resolve only when the system list changes.
+    /// caller: a caller that keeps a [`SystemsCache`] hands the tier it
+    /// already holds, so the access names resolve only when the system list
+    /// changes.
     pub fn capture_engine_tiers_with_systems(
         engine: &Engine,
-        revision: u64,
+        frame_index: u64,
         systems: Vec<SystemSummary>,
     ) -> Self {
         Self {
-            revision,
+            frame_index,
             entities: Self::capture_entities(engine),
-            detail: None,
+            primary_entity_detail: None,
             selected_details: Vec::new(),
             systems,
             components: Self::capture_components(engine),
@@ -1334,7 +1351,7 @@ impl EditorSnapshot {
             gizmo: engine
                 .world()
                 .get_resource::<crate::gizmo::GizmoState>()
-                .map(|state| state.settings)
+                .map(|gizmo_state| gizmo_state.settings)
                 .unwrap_or_default(),
             // The scene cameras are the executable's own state; a capture made
             // without one leaves the views on their default camera.
@@ -1351,11 +1368,11 @@ impl EditorSnapshot {
             active_tool: engine
                 .world()
                 .get_resource::<crate::tools::ToolRegistry>()
-                .and_then(|registry| registry.active().map(str::to_string)),
+                .and_then(|registry| registry.active_tool_name().map(str::to_string)),
             last_builtin_mode: engine
                 .world()
                 .get_resource::<crate::tools::ToolRegistry>()
-                .map(|registry| registry.last_builtin().gizmo_mode()),
+                .map(|registry| registry.last_builtin_tool().gizmo_mode()),
             gizmo_types: engine
                 .world()
                 .get_resource::<pill_renderer_api::gizmos::GizmoRegistry>()
@@ -1365,7 +1382,7 @@ impl EditorSnapshot {
                         .iter()
                         .map(|entry| GizmoTypeView {
                             type_name: entry.type_name.clone(),
-                            owner: entry.owner.clone(),
+                            declaring_package: entry.owner.clone(),
                             visible: registry.is_type_visible(&entry.type_name),
                         })
                         .collect()
@@ -1378,23 +1395,23 @@ impl EditorSnapshot {
             // rather than the crate's neutral fallback.
             theme: crate::style::default_theme(),
             theme_generation: 1,
-            theme_layers: vec![crate::style::ThemeLayerInfo::code()],
+            theme_layers: vec![crate::style::ThemeLayerSource::code_default()],
             theme_fonts: crate::kit::style::ThemeFonts::default(),
             undo_depth: 0,
             redo_depth: 0,
             scene_title: engine
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
-                .map(crate::scene_workflow::SceneSession::title)
+                .map(crate::scene_workflow::SceneSession::scene_title)
                 .unwrap_or_else(|| "untitled".to_string()),
             scene_open: engine
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
-                .is_some_and(|session| session.open.is_some()),
+                .is_some_and(|session| session.open_scene.is_some()),
             scene_save_path: engine
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
-                .map(crate::scene_workflow::default_save_path)
+                .map(crate::scene_workflow::compute_default_save_path)
                 .unwrap_or_else(|| "scenes/untitled.scene".to_string()),
             commands: engine
                 .world()
@@ -1431,7 +1448,7 @@ impl EditorSnapshot {
         let tool_frame_index = world
             .get_resource::<crate::gizmo::GizmoState>()?
             .tool_frame? as usize;
-        crate::tools::selection_frames(world)
+        crate::tools::collect_selection_frames(world)
             .into_iter()
             .nth(tool_frame_index)
             .map(|frame| frame.name)
@@ -1443,13 +1460,20 @@ impl EditorSnapshot {
     /// component tool keeps its plain context menu.
     fn capture_element_menu(engine: &Engine) -> Vec<crate::tools::ElementMenuEntry> {
         let world = engine.world();
-        let Some((entity, kind, selected)) = crate::tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected_element_ids)) =
+            crate::tools::find_element_selection_subject(world)
+        else {
             return Vec::new();
         };
-        let Some(registry) = world.get_resource::<crate::tools::ToolRegistry>() else {
+        let Some(tool_registry) = world.get_resource::<crate::tools::ToolRegistry>() else {
             return Vec::new();
         };
-        registry.active_menu(entity, &kind, &selected, world)
+        tool_registry.collect_element_menu_entries(
+            entity,
+            &element_kind,
+            &selected_element_ids,
+            world,
+        )
     }
 
     /// The component tools the Inspector's entity is offered, in registration
@@ -1462,21 +1486,21 @@ impl EditorSnapshot {
         let world = engine.world();
         let Some(entity) = world
             .get_resource::<EditorSelection>()
-            .and_then(EditorSelection::primary)
+            .and_then(EditorSelection::primary_entity)
         else {
             return Vec::new();
         };
-        let Some(registry) = world.get_resource::<crate::tools::ToolRegistry>() else {
+        let Some(tool_registry) = world.get_resource::<crate::tools::ToolRegistry>() else {
             return Vec::new();
         };
-        let active = registry.active();
-        registry
-            .offered_component_tools(entity, world)
+        let active_tool_name = tool_registry.active_tool_name();
+        tool_registry
+            .collect_offered_component_tools(entity, world)
             .into_iter()
             .map(|tool| ComponentToolRow {
                 name: tool.name.clone(),
                 label: tool.label.clone(),
-                active: active == Some(tool.name.as_str()),
+                active: active_tool_name == Some(tool.name.as_str()),
             })
             .collect()
     }
@@ -1491,14 +1515,14 @@ impl EditorSnapshot {
     ///
     /// This is also the change test itself, so an empty answer means the two
     /// captures draw the same data. Several fields are deliberately not
-    /// compared, so a capture that only added log lines is not a reason to
-    /// draw: the frame index, `theme_fonts` (a font change always moves the
-    /// theme generation, which is compared), `theme` (resolved from that
+    /// compared: the frame index, `theme_fonts` (a font change always moves
+    /// the theme generation, which is compared), `theme` (resolved from that
     /// generation), the tiers only the executable fills (`focus_game_on_play`,
-    /// `project_settings`, `scene_view_cameras`, `icons`), and the two tiers a
-    /// frame feeds itself, the console and the problems. The test lives here,
-    /// beside the fields it walks, so a new field is one line away from the
-    /// decision that has to include it.
+    /// `project_settings`, `scene_view_cameras`, `icons`), and the two tiers
+    /// the frame updates itself, the console and the problems. A capture that
+    /// only added console output is therefore not a reason to draw. The test
+    /// lives here, beside the fields it compares, so a new field is one line
+    /// away from the decision that has to include it.
     #[must_use]
     pub fn changed_fields(&self, current: &Self) -> String {
         macro_rules! compare_fields {
@@ -1511,13 +1535,13 @@ impl EditorSnapshot {
             };
         }
         let previous = self;
-        let mut changed: Vec<&str> = Vec::new();
+        let mut changed_field_names: Vec<&str> = Vec::new();
         compare_fields!(
             previous,
             current,
-            changed,
+            changed_field_names,
             entities,
-            detail,
+            primary_entity_detail,
             selected_details,
             systems,
             components,
@@ -1541,19 +1565,19 @@ impl EditorSnapshot {
         if previous.theme_generation != current.theme_generation
             || previous.theme_layers != current.theme_layers
         {
-            changed.push("theme");
+            changed_field_names.push("theme");
         }
         if previous.undo_depth != current.undo_depth || previous.redo_depth != current.redo_depth {
-            changed.push("history");
+            changed_field_names.push("history");
         }
         if previous.scene_title != current.scene_title
             || previous.scene_open != current.scene_open
             || previous.scene_save_path != current.scene_save_path
         {
-            changed.push("scene");
+            changed_field_names.push("scene");
         }
-        compare_fields!(previous, current, changed, commands, resources);
-        changed.join(",")
+        compare_fields!(previous, current, changed_field_names, commands, resources);
+        changed_field_names.join(",")
     }
 
     /// Reads the editable resources' values through their curated tables.
@@ -1566,22 +1590,22 @@ impl EditorSnapshot {
         let world = engine.world();
         let Some(gizmo_settings) = world
             .get_resource::<crate::gizmo::GizmoState>()
-            .map(|state| state.settings)
+            .map(|gizmo_state| gizmo_state.settings)
         else {
             return Vec::new();
         };
         crate::resources::EDITABLE_RESOURCES
             .iter()
-            .map(|entry| ResourceView {
-                name: entry.name.to_string(),
-                label: entry.label.to_string(),
-                fields: entry
+            .map(|resource_entry| ResourceView {
+                name: resource_entry.name.to_string(),
+                label: resource_entry.label.to_string(),
+                fields: resource_entry
                     .fields
                     .iter()
                     .map(|field| ResourceFieldView {
-                        field: field.name.to_string(),
+                        field_name: field.name.to_string(),
                         label: field.label.to_string(),
-                        value: (field.read)(&gizmo_settings),
+                        field_value: (field.read)(&gizmo_settings),
                     })
                     .collect(),
             })
@@ -1602,12 +1626,12 @@ impl EditorSnapshot {
             .entity_rows()
             .into_iter()
             .map(|row| {
-                let display_label = EntityListEntry::display_of(row.entity);
+                let display_label = EntityListEntry::display_label_of(row.entity);
                 let archetype_label = row.components.join(", ");
                 let component_count = row.components.len();
                 EntityListEntry {
                     entity: row.entity,
-                    display: display_label,
+                    display_label,
                     component_count,
                     archetype_label,
                     component_types: row.components,
@@ -1665,18 +1689,18 @@ impl EditorSnapshot {
                 };
                 let asset_labels = field_values
                     .iter()
-                    .map(|field_value| AssetReferenceLabel::of(world, field_value))
+                    .map(|field_value| AssetReferenceLabel::from_field_value(world, field_value))
                     .collect();
                 let entity_labels = field_values
                     .iter()
-                    .map(|field_value| EntityReferenceLabel::of(world, field_value))
+                    .map(|field_value| EntityReferenceLabel::from_field_value(world, field_value))
                     .collect();
                 Some(ComponentView {
                     type_name,
                     persistable,
                     editable,
                     fields,
-                    values: field_values,
+                    field_values,
                     asset_labels,
                     entity_labels,
                 })
@@ -1692,8 +1716,8 @@ impl EditorSnapshot {
         engine: &Engine,
         selection: &EditorSelection,
     ) -> (Option<EntityDetail>, Vec<EntityDetail>) {
-        let detail = selection
-            .primary()
+        let primary_entity_detail = selection
+            .primary_entity()
             .and_then(|entity| Self::capture_detail(engine, entity));
         let selected_details = selection
             .entities()
@@ -1701,7 +1725,7 @@ impl EditorSnapshot {
             .take(SELECTED_DETAILS_MAX)
             .filter_map(|entity| Self::capture_detail(engine, *entity))
             .collect();
-        (detail, selected_details)
+        (primary_entity_detail, selected_details)
     }
 }
 
@@ -1723,7 +1747,7 @@ fn resolve_asset_reference(
     // Step 1: work out what the reference names - a path to load, or an asset
     // the store already holds.
     let world = engine.world_mut();
-    let registry = world
+    let import_registry = world
         .get_resource::<pill_engine::ImportRegistry>()
         .cloned()
         .ok_or("no asset types are registered")?;
@@ -1737,11 +1761,11 @@ fn resolve_asset_reference(
             None => {
                 // No file names the guid, so the asset was built in code and
                 // the store already holds it. Its handle is the whole answer.
-                let assets = world
+                let asset_manager = world
                     .get_resource::<pill_engine::AssetManager>()
                     .ok_or("the world has no asset store")?;
-                let (asset_type, _name, index, generation) = registry
-                    .loaded_by_guid(assets, guid)
+                let (asset_type, _name, index, generation) = import_registry
+                    .loaded_by_guid(asset_manager, guid)
                     .ok_or_else(|| format!("no asset in the project has the guid {guid}"))?;
                 return Ok(FieldValue::Asset {
                     asset_type: Some(asset_type),
@@ -1754,9 +1778,12 @@ fn resolve_asset_reference(
             // A name the store holds is an asset with no file to load, such as
             // a rendering chain's built-in pass or the renderer's default material. It is
             // addressed by the name it was added under.
-            let held_asset = world
-                .get_resource::<pill_engine::AssetManager>()
-                .and_then(|assets| registry.loaded_by_name(assets, asset_reference));
+            let held_asset =
+                world
+                    .get_resource::<pill_engine::AssetManager>()
+                    .and_then(|asset_manager| {
+                        import_registry.loaded_by_name(asset_manager, asset_reference)
+                    });
             if let Some((asset_type, index, generation)) = held_asset {
                 return Ok(FieldValue::Asset {
                     asset_type: Some(asset_type),
@@ -1769,20 +1796,20 @@ fn resolve_asset_reference(
     };
     // Step 2: load the file the reference names, and hand back the handle it
     // loaded as.
-    let assets = world
+    let asset_manager = world
         .get_resource_mut::<pill_engine::AssetManager>()
         .ok_or("the world has no asset store")?;
-    let outcome = registry
+    let import_outcome = import_registry
         .load_by_path(
-            assets,
+            asset_manager,
             std::path::Path::new(&asset_path),
             pill_engine::MetadataPolicy::CreateIfMissing,
         )
         .map_err(|error| error.to_string())?;
     Ok(FieldValue::Asset {
-        asset_type: Some(outcome.type_name),
-        index: outcome.index,
-        generation: outcome.generation,
+        asset_type: Some(import_outcome.type_name),
+        index: import_outcome.index,
+        generation: import_outcome.generation,
     })
 }
 
@@ -1793,12 +1820,12 @@ fn resolve_asset_reference(
 /// position; a detail beyond the snapshots is dropped rather than listed under
 /// a made-up name.
 fn build_system_summaries(
-    snapshots: &[pill_engine::SystemSnapshot],
-    details: &[SystemDetail],
+    system_snapshots: &[pill_engine::SystemSnapshot],
+    system_details: &[SystemDetail],
 ) -> Vec<SystemSummary> {
-    snapshots
+    system_snapshots
         .iter()
-        .zip(details)
+        .zip(system_details)
         .map(|(snapshot, detail)| SystemSummary {
             index: snapshot.index,
             name: snapshot.name.clone(),
@@ -1847,7 +1874,7 @@ pub fn registered_components(world: &pill_engine::World) -> Vec<RegisteredCompon
 
 /// Returns the mounted asset directory that the asset commands resolve their
 /// relative paths against.
-fn asset_authoring_root() -> Result<PathBuf, String> {
+fn asset_authoring_directory() -> Result<PathBuf, String> {
     pill_engine::asset_store::mounted_directory().ok_or("no asset directory is mounted".to_owned())
 }
 
@@ -1866,14 +1893,14 @@ fn refuse_module_resource(command: &EditorCommand, relative_path: &Path) -> Resu
     if under_extensions_root || pill_engine::asset_store::is_module_asset(relative_path) {
         return Err(format!(
             "{command:?}: `{}` is a module's resource and cannot be modified",
-            asset_slash(relative_path)
+            to_asset_command_path(relative_path)
         ));
     }
     Ok(())
 }
 
 /// Returns `path` as a `/`-separated string, the form asset commands carry.
-pub(crate) fn asset_slash(path: &Path) -> String {
+pub(crate) fn to_asset_command_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -1885,54 +1912,55 @@ pub(crate) fn asset_slash(path: &Path) -> String {
 /// The apply places the file by this path and the drain selects what was
 /// created by it, so the two cannot disagree about what a create is called.
 pub(crate) fn standalone_destination(
-    registry: &pill_engine::ImportRegistry,
+    import_registry: &pill_engine::ImportRegistry,
     type_name: &str,
-    folder: &str,
-    name: &str,
+    asset_folder: &str,
+    asset_name: &str,
 ) -> Result<PathBuf, String> {
-    let extension = registry
+    let file_extension = import_registry
         .standalone_types()
         .into_iter()
         .find(|(registered, _)| registered == type_name)
         .map(|(_, extension)| extension)
         .ok_or_else(|| format!("`{type_name}` is not a standalone asset type"))?;
-    let folder = folder.trim().trim_matches('/');
-    let relative_folder = if folder.is_empty() {
+    let asset_folder = asset_folder.trim().trim_matches('/');
+    let relative_folder = if asset_folder.is_empty() {
         PathBuf::new()
     } else {
-        pill_engine::asset_metadata::checked_relative(folder)?
+        pill_engine::asset_metadata::checked_relative(asset_folder)?
     };
-    let file_name = pill_engine::asset_metadata::standalone_file_name(name, &extension)?;
+    let file_name = pill_engine::asset_metadata::standalone_file_name(asset_name, &file_extension)?;
     Ok(relative_folder.join(&file_name))
 }
 
 /// Returns the guid a standalone asset's own header holds, when its bytes are a
 /// document and the guid parses.
-fn document_guid(bytes: &[u8]) -> Option<pill_engine::AssetGuid> {
-    let document = pill_engine::asset_document::parse(bytes).ok()?;
+fn document_guid(document_bytes: &[u8]) -> Option<pill_engine::AssetGuid> {
+    let document = pill_engine::asset_document::parse(document_bytes).ok()?;
     pill_engine::AssetGuid::parse(document.get("guid")?.as_str()?)
 }
 
 /// Writes `bytes` to `file_path`, creating its parent folder first. The
 /// temporary sibling, its rename into place and its cleanup on failure are
 /// the engine's asset-write rule.
-fn write_asset_bytes(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    create_asset_parent(file_path)?;
-    pill_engine::asset_store::write_replacing(file_path, bytes).map_err(|error| error.to_string())
+fn write_asset_bytes(file_path: &Path, asset_bytes: &[u8]) -> Result<(), String> {
+    create_asset_parent_directory(file_path)?;
+    pill_engine::asset_store::write_replacing(file_path, asset_bytes)
+        .map_err(|error| error.to_string())
 }
 
 /// Writes `bytes` as a new asset file, refusing a destination that already
 /// exists. The parent folder is created first.
-fn write_new_asset_bytes(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    create_asset_parent(file_path)?;
-    pill_engine::asset_store::write_new(file_path, bytes).map_err(|error| error.to_string())
+fn write_new_asset_bytes(file_path: &Path, asset_bytes: &[u8]) -> Result<(), String> {
+    create_asset_parent_directory(file_path)?;
+    pill_engine::asset_store::write_new(file_path, asset_bytes).map_err(|error| error.to_string())
 }
 
 /// Creates the folder `file_path` lives in when it is missing.
-fn create_asset_parent(file_path: &Path) -> Result<(), String> {
-    if let Some(parent) = file_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create `{}`: {error}", parent.display()))?;
+fn create_asset_parent_directory(file_path: &Path) -> Result<(), String> {
+    if let Some(parent_directory) = file_path.parent() {
+        std::fs::create_dir_all(parent_directory)
+            .map_err(|error| format!("cannot create `{}`: {error}", parent_directory.display()))?;
     }
     Ok(())
 }
@@ -1944,18 +1972,18 @@ fn create_asset_parent(file_path: &Path) -> Result<(), String> {
 /// change is not left for the asset watcher to import as an unrecorded edit.
 /// The removal can fail as well, from a locked file, a permission or a disk
 /// error, and those cases are what this reports: the paths still on disk.
-fn roll_back_files(paths: &[String]) -> Vec<String> {
-    roll_back_files_with(paths, &mut |path| std::fs::remove_file(path))
+fn roll_back_files(file_paths: &[String]) -> Vec<String> {
+    roll_back_files_with(file_paths, &mut |path| std::fs::remove_file(path))
 }
 
 /// Same as [`roll_back_files`] with a file remover the caller supplies, so the
 /// failing branch can be tested without a permission change.
 fn roll_back_files_with(
-    paths: &[String],
+    file_paths: &[String],
     remove_file: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Vec<String> {
     let mut left_behind_paths = Vec::new();
-    for path in paths {
+    for path in file_paths {
         if remove_file(path).is_err() && Path::new(path).exists() {
             left_behind_paths.push(path.clone());
         }
@@ -1964,7 +1992,7 @@ fn roll_back_files_with(
 }
 
 /// Logs the files a command meant to take back and could not.
-fn warn_left_behind(left_behind_paths: &[String]) {
+fn warn_left_behind_paths(left_behind_paths: &[String]) {
     if left_behind_paths.is_empty() {
         return;
     }
@@ -1977,13 +2005,13 @@ fn warn_left_behind(left_behind_paths: &[String]) {
 
 /// Extends a failed command's message with the paths its rollback left on
 /// disk. The Console has to say what is still there, not only what failed.
-fn with_rollback_paths(message: String, left_behind_paths: &[String]) -> String {
+fn with_rollback_paths(failure_message: String, left_behind_paths: &[String]) -> String {
     if left_behind_paths.is_empty() {
-        return message;
+        return failure_message;
     }
-    warn_left_behind(left_behind_paths);
+    warn_left_behind_paths(left_behind_paths);
     format!(
-        "{message} (rollback incomplete: {})",
+        "{failure_message} (rollback incomplete: {})",
         left_behind_paths.join(", ")
     )
 }
@@ -2001,17 +2029,17 @@ mod tests {
     /// unsaved marker.
     #[test]
     fn a_settings_edit_records_the_file_text_it_replaced() {
-        let root = std::env::temp_dir().join("pill-editor-settings-undo-test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let file = root.join("project_settings.yaml");
-        let original = "name: \"Probe\"\n\nengine:\n  debug_draw: false\n";
-        std::fs::write(&file, original).unwrap();
+        let test_directory = std::env::temp_dir().join("pill-editor-settings-undo-test");
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        let project_settings_path = test_directory.join("project_settings.yaml");
+        let original_file_text = "name: \"Probe\"\n\nengine:\n  debug_draw: false\n";
+        std::fs::write(&project_settings_path, original_file_text).unwrap();
 
         let mut engine = Engine::new();
         crate::scene_workflow::SceneSession::ensure(engine.world_mut());
         let edit = EditorCommand::SetProjectSetting {
-            directory: root.display().to_string(),
+            directory: test_directory.display().to_string(),
             write_path: "engine.debug_draw".to_string(),
             value: "true".to_string(),
             local: false,
@@ -2020,7 +2048,7 @@ mod tests {
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
         assert!(recorded.fully_invertible, "a settings edit is a step");
         assert!(
-            std::fs::read_to_string(&file)
+            std::fs::read_to_string(&project_settings_path)
                 .unwrap()
                 .contains("debug_draw: true"),
             "the edit lands"
@@ -2037,23 +2065,23 @@ mod tests {
         let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
         assert!(undone.failures.is_empty(), "{:?}", undone.failures);
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            original,
+            std::fs::read_to_string(&project_settings_path).unwrap(),
+            original_file_text,
             "the undo restores every byte"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A reset that names no file clears both, and its one inverse puts both
     /// back; a target that was added leaves no trace once undone.
     #[test]
     fn a_two_file_reset_and_a_target_add_undo_to_the_same_bytes() {
-        let root = std::env::temp_dir().join("pill-editor-settings-undo-both-test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let project_settings_path = root.join("project_settings.yaml");
-        let local_settings_path = root.join("project_settings.local.yaml");
+        let test_directory = std::env::temp_dir().join("pill-editor-settings-undo-both-test");
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        let project_settings_path = test_directory.join("project_settings.yaml");
+        let local_settings_path = test_directory.join("project_settings.local.yaml");
         let project_text = "name: \"Probe\"\nengine:\n  debug_draw: true\n";
         let local_text = "engine:\n  debug_draw: false\n";
         std::fs::write(&project_settings_path, project_text).unwrap();
@@ -2061,7 +2089,7 @@ mod tests {
 
         let mut engine = Engine::new();
         let reset = EditorCommand::ResetProjectSetting {
-            directory: root.display().to_string(),
+            directory: test_directory.display().to_string(),
             write_path: "engine.debug_draw".to_string(),
             local: None,
         };
@@ -2087,25 +2115,29 @@ mod tests {
         );
 
         let add = EditorCommand::AddBuildTarget {
-            directory: root.display().to_string(),
+            directory: test_directory.display().to_string(),
             local: true,
             frontend: "embedded_device".to_string(),
             name: "esp32_c6".to_string(),
         };
-        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&add));
-        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        let add_recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&add));
+        assert!(
+            add_recorded.failures.is_empty(),
+            "{:?}",
+            add_recorded.failures
+        );
         assert!(std::fs::read_to_string(&local_settings_path)
             .unwrap()
             .contains("esp32_c6"));
-        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
-        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        let add_undone = EditorCommand::apply_recorded(&mut engine, &add_recorded.inverses);
+        assert!(add_undone.failures.is_empty(), "{:?}", add_undone.failures);
         assert_eq!(
             std::fs::read_to_string(&local_settings_path).unwrap(),
             local_text,
             "the added target leaves no trace"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A click replaces the selection, Ctrl adds to it, and Shift covers the
@@ -2117,38 +2149,38 @@ mod tests {
 
         let selection = EditorSelection::default();
         assert_eq!(
-            selection.clicked(SelectionClick::Reset, second, &rows),
+            selection.entities_for_click(SelectionClick::Reset, second, &rows),
             vec![second]
         );
 
         // Ctrl adds, and re-adding an entity already selected only makes it
         // primary rather than duplicating it.
-        let mut selection = EditorSelection::default();
-        selection.set_entities(vec![first]);
-        let added = selection.clicked(SelectionClick::Add, third, &rows);
+        let mut add_selection = EditorSelection::default();
+        add_selection.set_entities(vec![first]);
+        let added = add_selection.entities_for_click(SelectionClick::Add, third, &rows);
         assert_eq!(added, vec![first, third]);
-        selection.set_entities(added);
+        add_selection.set_entities(added);
         assert_eq!(
-            selection.clicked(SelectionClick::Add, first, &rows),
+            add_selection.entities_for_click(SelectionClick::Add, first, &rows),
             vec![third, first]
         );
 
         // Shift selects over the list's own order, in either direction.
-        let mut selection = EditorSelection::default();
-        selection.set_entities(vec![first, second]);
+        let mut range_selection = EditorSelection::default();
+        range_selection.set_entities(vec![first, second]);
         assert_eq!(
-            selection.clicked(SelectionClick::Range, fourth, &rows),
+            range_selection.entities_for_click(SelectionClick::Range, fourth, &rows),
             vec![second, third, fourth]
         );
         assert_eq!(
-            selection.clicked(SelectionClick::Range, second, &rows),
+            range_selection.entities_for_click(SelectionClick::Range, second, &rows),
             vec![second]
         );
 
         // A range with no anchor the list shows is a plain click.
         let empty = EditorSelection::default();
         assert_eq!(
-            empty.clicked(SelectionClick::Range, third, &rows),
+            empty.entities_for_click(SelectionClick::Range, third, &rows),
             vec![third]
         );
     }
@@ -2205,8 +2237,8 @@ mod tests {
             replaced_entities.inspector_state(),
             InspectorState::Entity(second)
         );
-        assert_eq!(replaced_entities.asset(), None);
-        assert_eq!(replaced_entities.resource(), None);
+        assert_eq!(replaced_entities.asset_path(), None);
+        assert_eq!(replaced_entities.resource_name(), None);
         assert!(replaced_entities.elements().is_empty());
 
         let mut single_entity = selection_with_every_slot();
@@ -2216,15 +2248,15 @@ mod tests {
             InspectorState::Entity(second)
         );
         assert_eq!(single_entity.entities(), &[second]);
-        assert_eq!(single_entity.asset(), None);
-        assert_eq!(single_entity.resource(), None);
+        assert_eq!(single_entity.asset_path(), None);
+        assert_eq!(single_entity.resource_name(), None);
         assert!(single_entity.elements().is_empty());
 
         let mut added_entity = selection_with_every_slot();
         added_entity.add_entity(second);
         assert_eq!(added_entity.entities(), &[first, second]);
-        assert_eq!(added_entity.asset(), None);
-        assert_eq!(added_entity.resource(), None);
+        assert_eq!(added_entity.asset_path(), None);
+        assert_eq!(added_entity.resource_name(), None);
         assert!(added_entity.elements().is_empty());
 
         let mut with_asset = selection_with_every_slot();
@@ -2234,7 +2266,7 @@ mod tests {
             InspectorState::Asset("models/cube.obj".to_string())
         );
         assert!(with_asset.entities().is_empty());
-        assert_eq!(with_asset.resource(), None);
+        assert_eq!(with_asset.resource_name(), None);
         assert!(with_asset.elements().is_empty());
 
         let mut with_resource = selection_with_every_slot();
@@ -2244,7 +2276,7 @@ mod tests {
             InspectorState::Resource("lighting".to_string())
         );
         assert!(with_resource.entities().is_empty());
-        assert_eq!(with_resource.asset(), None);
+        assert_eq!(with_resource.asset_path(), None);
         assert!(with_resource.elements().is_empty());
 
         // An empty entity set clears only the entity slot, so a clear leaves
@@ -2252,8 +2284,8 @@ mod tests {
         let mut cleared_entities = selection_with_every_slot();
         cleared_entities.set_entities(Vec::new());
         assert!(cleared_entities.entities().is_empty());
-        assert_eq!(cleared_entities.asset(), Some("textures/rock.png"));
-        assert_eq!(cleared_entities.resource(), Some("lighting"));
+        assert_eq!(cleared_entities.asset_path(), Some("textures/rock.png"));
+        assert_eq!(cleared_entities.resource_name(), Some("lighting"));
     }
 
     /// Each clear method drops only the slots it names.
@@ -2280,29 +2312,29 @@ mod tests {
         let mut picked = selection_with_every_slot();
         picked.clear_picked();
         assert!(picked.entities().is_empty());
-        assert_eq!(picked.asset(), None);
-        assert_eq!(picked.resource(), Some("lighting"));
+        assert_eq!(picked.asset_path(), None);
+        assert_eq!(picked.resource_name(), Some("lighting"));
         assert!(picked.elements().is_empty());
 
         let mut all = selection_with_every_slot();
         all.clear_all();
         assert!(all.entities().is_empty());
-        assert_eq!(all.asset(), None);
-        assert_eq!(all.resource(), None);
+        assert_eq!(all.asset_path(), None);
+        assert_eq!(all.resource_name(), None);
         assert!(all.elements().is_empty());
 
         let mut asset = selection_with_every_slot();
         asset.clear_asset();
         assert_eq!(asset.entities(), &[first]);
-        assert_eq!(asset.asset(), None);
-        assert_eq!(asset.resource(), Some("lighting"));
+        assert_eq!(asset.asset_path(), None);
+        assert_eq!(asset.resource_name(), Some("lighting"));
         assert!(!asset.elements().is_empty());
 
         let mut resource = selection_with_every_slot();
         resource.clear_resource();
         assert_eq!(resource.entities(), &[first]);
-        assert_eq!(resource.asset(), Some("models/cube.obj"));
-        assert_eq!(resource.resource(), None);
+        assert_eq!(resource.asset_path(), Some("models/cube.obj"));
+        assert_eq!(resource.resource_name(), None);
         assert!(!resource.elements().is_empty());
     }
 
@@ -2338,8 +2370,8 @@ mod tests {
             elements,
         ));
         assert_eq!(selection.entities(), &[first]);
-        assert_eq!(selection.asset(), None);
-        assert_eq!(selection.resource(), None);
+        assert_eq!(selection.asset_path(), None);
+        assert_eq!(selection.resource_name(), None);
         assert!(selection.elements().is_empty());
     }
 
@@ -2472,7 +2504,7 @@ mod tests {
             .world()
             .get_resource::<EditorSelection>()
             .expect("the pick wrote the selection");
-        assert_eq!(after_entity_pick.resource(), None);
+        assert_eq!(after_entity_pick.resource_name(), None);
         assert_eq!(inspector_state(&engine), InspectorState::Entity(entity));
 
         // A clear leaves a resource subject alone, because a resource is only
@@ -2590,13 +2622,13 @@ mod tests {
     fn element_clicks_replace_extend_and_range_within_one_kind() {
         let element_owner = Entity::from_raw(1, 0);
         let other_entity = Entity::from_raw(2, 0);
-        let reported: Vec<ElementRef> = (0..4)
+        let reported_elements: Vec<ElementRef> = (0..4)
             .map(|id| ElementRef {
                 entity: element_owner,
                 id,
             })
             .collect();
-        let target = reported[2];
+        let clicked_element = reported_elements[2];
 
         // A plain click replaces whatever kind the selection held.
         let mut selection = EditorSelection::default();
@@ -2607,33 +2639,59 @@ mod tests {
                 id: 9
             }]
         ));
-        let next = selection
-            .clicked_elements(SelectionClick::Reset, target, "point", &reported)
+        let reset_clicked_selection = selection
+            .elements_for_click(
+                SelectionClick::Reset,
+                clicked_element,
+                "point",
+                &reported_elements,
+            )
             .expect("a plain click always applies");
-        assert_eq!(next.kind(), "point");
-        assert_eq!(next.elements(), &[target]);
+        assert_eq!(reset_clicked_selection.kind(), "point");
+        assert_eq!(reset_clicked_selection.elements(), &[clicked_element]);
 
         // Ctrl-clicking the same kind extends, and re-clicking an element
         // already selected only makes it last.
-        selection.set_elements("point".to_string(), vec![reported[0]]);
-        let next = selection
-            .clicked_elements(SelectionClick::Add, target, "point", &reported)
-            .expect("the kinds agree");
-        assert_eq!(next.elements(), &[reported[0], target]);
-        selection.set_elements("point".to_string(), vec![reported[0], target]);
-        let next = selection
-            .clicked_elements(SelectionClick::Add, reported[0], "point", &reported)
+        selection.set_elements("point".to_string(), vec![reported_elements[0]]);
+        let add_clicked_selection = selection
+            .elements_for_click(
+                SelectionClick::Add,
+                clicked_element,
+                "point",
+                &reported_elements,
+            )
             .expect("the kinds agree");
         assert_eq!(
-            next.elements(),
-            &[target, reported[0]],
+            add_clicked_selection.elements(),
+            &[reported_elements[0], clicked_element]
+        );
+        selection.set_elements(
+            "point".to_string(),
+            vec![reported_elements[0], clicked_element],
+        );
+        let reclicked_element_selection = selection
+            .elements_for_click(
+                SelectionClick::Add,
+                reported_elements[0],
+                "point",
+                &reported_elements,
+            )
+            .expect("the kinds agree");
+        assert_eq!(
+            reclicked_element_selection.elements(),
+            &[clicked_element, reported_elements[0]],
             "an element already selected moves to the end, it is not duplicated"
         );
 
         // A Ctrl-click naming another kind is refused, and the refusal names
         // both kinds.
         let refusal = selection
-            .clicked_elements(SelectionClick::Add, target, "tangent", &reported)
+            .elements_for_click(
+                SelectionClick::Add,
+                clicked_element,
+                "tangent",
+                &reported_elements,
+            )
             .expect_err("a tangent cannot extend a point selection");
         assert_eq!(
             refusal,
@@ -2644,15 +2702,28 @@ mod tests {
         );
         assert!(refusal.to_string().contains("points"), "{refusal}");
         assert!(selection
-            .clicked_elements(SelectionClick::Range, target, "tangent", &reported)
+            .elements_for_click(
+                SelectionClick::Range,
+                clicked_element,
+                "tangent",
+                &reported_elements
+            )
             .is_err());
 
         // Shift covers the report order between the anchor and the click.
-        selection.set_elements("point".to_string(), vec![reported[0]]);
-        let next = selection
-            .clicked_elements(SelectionClick::Range, target, "point", &reported)
+        selection.set_elements("point".to_string(), vec![reported_elements[0]]);
+        let range_clicked_selection = selection
+            .elements_for_click(
+                SelectionClick::Range,
+                clicked_element,
+                "point",
+                &reported_elements,
+            )
             .expect("the kinds agree");
-        assert_eq!(next.elements(), &reported[0..=2]);
+        assert_eq!(
+            range_clicked_selection.elements(),
+            &reported_elements[0..=2]
+        );
 
         // A range whose anchor the report no longer holds is a plain click.
         selection.set_elements(
@@ -2662,10 +2733,18 @@ mod tests {
                 id: 77,
             }],
         );
-        let next = selection
-            .clicked_elements(SelectionClick::Range, target, "point", &reported)
+        let unanchored_range_clicked_selection = selection
+            .elements_for_click(
+                SelectionClick::Range,
+                clicked_element,
+                "point",
+                &reported_elements,
+            )
             .expect("the kinds agree");
-        assert_eq!(next.elements(), &[target]);
+        assert_eq!(
+            unanchored_range_clicked_selection.elements(),
+            &[clicked_element]
+        );
 
         // An extend that would mix two entities is refused by name.
         selection.set_elements(
@@ -2677,7 +2756,12 @@ mod tests {
         );
         assert_eq!(
             selection
-                .clicked_elements(SelectionClick::Add, target, "point", &reported)
+                .elements_for_click(
+                    SelectionClick::Add,
+                    clicked_element,
+                    "point",
+                    &reported_elements
+                )
                 .expect_err("two entities cannot share one element selection"),
             ElementClickRefusal::OtherEntity
         );
@@ -2750,7 +2834,7 @@ mod tests {
         assert_eq!(detail.components.len(), 1);
         assert!(detail.components[0].type_name.contains("DemoComponent"));
         assert_eq!(
-            detail.components[0].values,
+            detail.components[0].field_values,
             vec![FieldValue::F32(2.0), FieldValue::Bool(true)]
         );
     }
@@ -2775,10 +2859,13 @@ mod tests {
         let mut selection = EditorSelection::default();
         selection.set_entities(vec![carrier, plain]);
 
-        let (detail, selected_details) =
+        let (primary_entity_detail, selected_details) =
             EditorSnapshot::capture_selection_details(&engine, &selection);
 
-        assert_eq!(detail.map(|detail| detail.entity), Some(plain));
+        assert_eq!(
+            primary_entity_detail.map(|detail| detail.entity),
+            Some(plain)
+        );
         assert_eq!(selected_details.len(), 2);
         assert_eq!(selected_details[0].entity, carrier);
         assert_eq!(selected_details[0].components.len(), 1);
@@ -2802,7 +2889,7 @@ mod tests {
             false
         }
 
-        fn requires_component(&self) -> Option<&'static str> {
+        fn required_component_name(&self) -> Option<&'static str> {
             Some("DemoComponent")
         }
     }
@@ -2824,7 +2911,7 @@ mod tests {
             .create_entity()
             .build()
             .expect("the plain entity builds");
-        crate::tools::tool_registry_mut(engine.world_mut()).register(&DemoComponentTool);
+        crate::tools::tool_registry_mut(engine.world_mut()).register_tool(&DemoComponentTool);
 
         // Nothing selected: no row.
         let empty = EditorSnapshot::capture_engine_tiers(&engine, 0);
@@ -2843,10 +2930,12 @@ mod tests {
                 active: false,
             }]
         );
-        let changed = empty.changed_fields(&offered);
+        let changed_fields = empty.changed_fields(&offered);
         assert!(
-            changed.split(',').any(|field| field == "component_tools"),
-            "a row appearing is a change the frame has to draw: {changed}"
+            changed_fields
+                .split(',')
+                .any(|field| field == "component_tools"),
+            "a row appearing is a change the frame has to draw: {changed_fields}"
         );
 
         // Choosing the tool turns its row active.
@@ -2857,9 +2946,9 @@ mod tests {
         assert!(chosen.component_tools[0].active);
 
         // An entity that carries nothing is offered nothing.
-        let mut selection = EditorSelection::default();
-        selection.select_only(plain);
-        engine.world_mut().insert_resource(selection);
+        let mut plain_selection = EditorSelection::default();
+        plain_selection.select_only(plain);
+        engine.world_mut().insert_resource(plain_selection);
         let nothing_offered = EditorSnapshot::capture_engine_tiers(&engine, 3);
         assert!(nothing_offered.component_tools.is_empty());
     }
@@ -2876,20 +2965,20 @@ mod tests {
             })
             .build()
             .expect("entity builds");
-        let component = demo_component_name();
+        let component_type_name = demo_component_name();
 
         let failures = EditorCommand::apply(
             &mut engine,
             &[
-                EditorCommand::SetField {
+                EditorCommand::SetComponentField {
                     entity,
-                    component: component.clone(),
+                    component: component_type_name.clone(),
                     field: "strength".to_string(),
                     value: FieldValue::F32(5.0),
                 },
-                EditorCommand::SetField {
+                EditorCommand::SetComponentField {
                     entity,
-                    component: component.clone(),
+                    component: component_type_name.clone(),
                     field: "strength".to_string(),
                     value: FieldValue::U32(3),
                 },
@@ -2899,7 +2988,7 @@ mod tests {
         assert_eq!(failures.len(), 1);
         let field_value = engine
             .world()
-            .read_component_field(entity, &component, "strength")
+            .read_component_field(entity, &component_type_name, "strength")
             .expect("read");
         assert_eq!(field_value, FieldValue::F32(5.0));
     }
@@ -2908,7 +2997,7 @@ mod tests {
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct ArrayComponent {
-        values: [i16; 3],
+        samples: [i16; 3],
     }
     impl pill_engine::Component for ArrayComponent {}
 
@@ -2929,12 +3018,12 @@ mod tests {
     #[test]
     fn create_entity_command_builds_seeded_components() {
         let mut engine = demo_engine();
-        let component = demo_component_name();
+        let component_type_name = demo_component_name();
         let failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::CreateEntity {
                 components: vec![ComponentSeed {
-                    type_name: component.clone(),
+                    type_name: component_type_name.clone(),
                     fields: vec![
                         ("strength".to_string(), FieldValue::F32(9.0)),
                         ("enabled".to_string(), FieldValue::Bool(true)),
@@ -2947,9 +3036,9 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert_eq!(snapshot.entities.len(), 1);
         let entity = snapshot.entities[0].entity;
-        let detail = EditorSnapshot::capture_detail(&engine, entity).expect("detail");
+        let entity_detail = EditorSnapshot::capture_detail(&engine, entity).expect("detail");
         assert_eq!(
-            detail.components[0].values,
+            entity_detail.components[0].field_values,
             vec![FieldValue::F32(9.0), FieldValue::Bool(true)]
         );
     }
@@ -2957,7 +3046,7 @@ mod tests {
     #[test]
     fn destroy_entity_command_removes_row_and_queued_edits_error() {
         let mut engine = demo_engine();
-        let component = demo_component_name();
+        let component_type_name = demo_component_name();
         let entity = engine
             .world_mut()
             .create_entity()
@@ -2977,9 +3066,9 @@ mod tests {
         // Editing a dead entity surfaces an error instead of panicking.
         let failures = EditorCommand::apply(
             &mut engine,
-            &[EditorCommand::SetField {
+            &[EditorCommand::SetComponentField {
                 entity,
-                component: component.clone(),
+                component: component_type_name.clone(),
                 field: "strength".to_string(),
                 value: FieldValue::F32(2.0),
             }],
@@ -3005,7 +3094,7 @@ mod tests {
         let component_type_name = demo_component_name();
         let failures = EditorCommand::apply(
             &mut engine,
-            &[EditorCommand::SetField {
+            &[EditorCommand::SetComponentField {
                 entity,
                 component: component_type_name.clone(),
                 field: "strength".into(),
@@ -3023,7 +3112,7 @@ mod tests {
     #[test]
     fn add_and_remove_component_commands_round_trip() {
         let mut engine = demo_engine();
-        let array_component = array_component_name();
+        let array_component_type_name = array_component_name();
         engine
             .world_mut()
             .register_component_with_layout::<ArrayComponent>(ARRAY_COMPONENT_FIELDS);
@@ -3042,19 +3131,19 @@ mod tests {
             &mut engine,
             &[EditorCommand::AddComponent {
                 entity,
-                component: array_component.clone(),
+                component: array_component_type_name.clone(),
             }],
         );
         assert!(failures.is_empty(), "add failed: {failures:?}");
-        let detail = EditorSnapshot::capture_detail(&engine, entity).expect("detail");
-        assert_eq!(detail.components.len(), 2);
-        let added = detail
+        let entity_detail = EditorSnapshot::capture_detail(&engine, entity).expect("detail");
+        assert_eq!(entity_detail.components.len(), 2);
+        let added = entity_detail
             .components
             .iter()
-            .find(|view| view.type_name == array_component)
+            .find(|view| view.type_name == array_component_type_name)
             .expect("added component visible");
         assert_eq!(
-            added.values,
+            added.field_values,
             vec![FieldValue::Array(vec![
                 FieldValue::I16(0),
                 FieldValue::I16(0),
@@ -3063,40 +3152,46 @@ mod tests {
         );
 
         // Adding the same component twice is refused.
-        let failures = EditorCommand::apply(
+        let duplicate_add_failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::AddComponent {
                 entity,
-                component: array_component.clone(),
+                component: array_component_type_name.clone(),
             }],
         );
-        assert_eq!(failures.len(), 1);
+        assert_eq!(duplicate_add_failures.len(), 1);
 
         // RemoveComponent detaches it again, leaving the other component.
-        let failures = EditorCommand::apply(
+        let remove_failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::RemoveComponent {
                 entity,
-                component: array_component.clone(),
+                component: array_component_type_name.clone(),
             }],
         );
-        assert!(failures.is_empty(), "remove failed: {failures:?}");
-        let detail = EditorSnapshot::capture_detail(&engine, entity).expect("detail");
-        assert_eq!(detail.components.len(), 1);
-        assert!(detail.components[0].type_name.contains("DemoComponent"));
+        assert!(
+            remove_failures.is_empty(),
+            "remove failed: {remove_failures:?}"
+        );
+        let entity_detail_after_remove =
+            EditorSnapshot::capture_detail(&engine, entity).expect("detail");
+        assert_eq!(entity_detail_after_remove.components.len(), 1);
+        assert!(entity_detail_after_remove.components[0]
+            .type_name
+            .contains("DemoComponent"));
     }
 
     #[test]
     fn set_array_element_command_writes_one_element() {
         let mut engine = demo_engine();
-        let component = array_component_name();
+        let array_component_type_name = array_component_name();
         engine
             .world_mut()
             .register_component_with_layout::<ArrayComponent>(ARRAY_COMPONENT_FIELDS);
         let entity = engine
             .world_mut()
             .create_entity()
-            .with(ArrayComponent { values: [1, 2, 3] })
+            .with(ArrayComponent { samples: [1, 2, 3] })
             .build()
             .expect("entity builds");
 
@@ -3104,7 +3199,7 @@ mod tests {
             &mut engine,
             &[EditorCommand::SetArrayElement {
                 entity,
-                component: component.clone(),
+                component: array_component_type_name.clone(),
                 field: "values".to_string(),
                 index: 1,
                 value: FieldValue::I16(9),
@@ -3113,7 +3208,7 @@ mod tests {
         assert!(failures.is_empty(), "array write failed: {failures:?}");
         let field_value = engine
             .world()
-            .read_component_field(entity, &component, "values")
+            .read_component_field(entity, &array_component_type_name, "values")
             .expect("read");
         assert_eq!(
             field_value,
@@ -3158,11 +3253,11 @@ mod tests {
 
     #[test]
     fn pause_step_and_system_toggle_commands_drive_the_engine() {
-        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = std::sync::Arc::clone(&runs);
+        let run_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_in_system = std::sync::Arc::clone(&run_count);
         let mut engine = Engine::new();
         engine.register_system("duplicate", move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter_in_system.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         engine.begin_module_registration(SystemOwner::extension(0));
         engine.register_system("duplicate", || {});
@@ -3173,43 +3268,43 @@ mod tests {
             EditorCommand::apply(&mut engine, &[EditorCommand::SetPaused { paused: true }]);
         assert!(failures.is_empty());
         engine.process_frame().unwrap();
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(run_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // One step command runs exactly one phase.
-        let failures = EditorCommand::apply(&mut engine, &[EditorCommand::StepOnce]);
-        assert!(failures.is_empty());
+        let step_failures = EditorCommand::apply(&mut engine, &[EditorCommand::StepOnce]);
+        assert!(step_failures.is_empty());
         engine.process_frame().unwrap();
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(run_count.load(std::sync::atomic::Ordering::SeqCst), 1);
         engine.process_frame().unwrap();
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(run_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Index-based toggle disables exactly one of the two same-named
         // systems.
-        let failures = EditorCommand::apply(
+        let toggle_failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::SetSystemEnabled {
                 index: 0,
                 enabled: false,
             }],
         );
-        assert!(failures.is_empty());
-        let after = engine.system_snapshots();
-        assert!(!after[0].enabled);
-        assert!(after[1].enabled);
+        assert!(toggle_failures.is_empty());
+        let system_snapshots_after_toggle = engine.system_snapshots();
+        assert!(!system_snapshots_after_toggle[0].enabled);
+        assert!(system_snapshots_after_toggle[1].enabled);
     }
 
     /// Applies a recorded batch, undoes it, and checks a field's value.
-    fn round_trip_field(
+    fn assert_field_round_trip(
         engine: &mut Engine,
         entity: Entity,
         component_type_name: &str,
         new_value: FieldValue,
     ) {
-        let before = engine
+        let previous_value = engine
             .world()
             .read_component_field(entity, component_type_name, "strength")
             .expect("read before");
-        let command = EditorCommand::SetField {
+        let command = EditorCommand::SetComponentField {
             entity,
             component: component_type_name.to_string(),
             field: "strength".to_string(),
@@ -3223,18 +3318,18 @@ mod tests {
         // Undo restores the previous value; redo applies the edit again.
         let undo = EditorCommand::apply_recorded(engine, &recorded.inverses);
         assert!(undo.failures.is_empty());
-        let restored = engine
+        let restored_value = engine
             .world()
             .read_component_field(entity, component_type_name, "strength")
             .expect("read restored");
-        assert_eq!(restored, before);
+        assert_eq!(restored_value, previous_value);
         let redo = EditorCommand::apply_recorded(engine, std::slice::from_ref(&command));
         assert!(redo.failures.is_empty());
-        let reapplied = engine
+        let reapplied_value = engine
             .world()
             .read_component_field(entity, component_type_name, "strength")
             .expect("read reapplied");
-        assert_eq!(reapplied, new_value);
+        assert_eq!(reapplied_value, new_value);
     }
 
     #[test]
@@ -3249,8 +3344,13 @@ mod tests {
             })
             .build()
             .expect("entity builds");
-        let component = demo_component_name();
-        round_trip_field(&mut engine, entity, &component, FieldValue::F32(7.5));
+        let component_type_name = demo_component_name();
+        assert_field_round_trip(
+            &mut engine,
+            entity,
+            &component_type_name,
+            FieldValue::F32(7.5),
+        );
     }
 
     #[test]
@@ -3263,15 +3363,15 @@ mod tests {
             .world_mut()
             .create_entity()
             .with(ArrayComponent {
-                values: [10, 20, 30],
+                samples: [10, 20, 30],
             })
             .build()
             .expect("entity builds");
-        let component = array_component_name();
+        let component_type_name = array_component_name();
 
         let edit = EditorCommand::SetArrayElement {
             entity,
-            component: component.clone(),
+            component: component_type_name.clone(),
             field: "values".to_string(),
             index: 1,
             value: FieldValue::I16(99),
@@ -3282,12 +3382,12 @@ mod tests {
 
         let undo = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
         assert!(undo.failures.is_empty());
-        let values = engine
+        let field_value = engine
             .world()
-            .read_component_field(entity, &component, "values")
+            .read_component_field(entity, &component_type_name, "values")
             .expect("read array");
         assert_eq!(
-            values,
+            field_value,
             FieldValue::Array(vec![
                 FieldValue::I16(10),
                 FieldValue::I16(20),
@@ -3299,27 +3399,27 @@ mod tests {
         // recorded either.
         let out_of_range_edit = EditorCommand::SetArrayElement {
             entity,
-            component,
+            component: component_type_name,
             field: "values".to_string(),
             index: 9,
             value: FieldValue::I16(1),
         };
-        let recorded =
+        let out_of_range_recorded =
             EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&out_of_range_edit));
-        assert_eq!(recorded.failures.len(), 1);
-        assert!(!recorded.fully_invertible);
-        assert!(recorded.inverses.is_empty());
+        assert_eq!(out_of_range_recorded.failures.len(), 1);
+        assert!(!out_of_range_recorded.fully_invertible);
+        assert!(out_of_range_recorded.inverses.is_empty());
     }
 
     #[test]
     fn recorded_apply_inverts_create_and_destroy_with_restore() {
         let mut engine = demo_engine();
-        let component = demo_component_name();
+        let component_type_name = demo_component_name();
 
         // Create: the inverse destroys the very handle the creation took.
         let create = EditorCommand::CreateEntity {
             components: vec![ComponentSeed {
-                type_name: component.clone(),
+                type_name: component_type_name.clone(),
                 fields: vec![
                     ("strength".to_string(), FieldValue::F32(4.5)),
                     ("enabled".to_string(), FieldValue::Bool(true)),
@@ -3328,17 +3428,19 @@ mod tests {
         };
         let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&create));
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
-        let [EditorCommand::DestroyEntity { entity: created }] = recorded.inverses.as_slice()
+        let [EditorCommand::DestroyEntity {
+            entity: created_entity,
+        }] = recorded.inverses.as_slice()
         else {
             panic!(
                 "create must invert to a destroy, got {:?}",
                 recorded.inverses
             );
         };
-        let created = *created;
+        let created_entity = *created_entity;
         let undo = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
         assert!(undo.failures.is_empty());
-        assert!(!engine.world().is_entity_valid(created));
+        assert!(!engine.world().is_entity_valid(created_entity));
 
         // Destroy: the inverse restores the entity, with its values, under a
         // fresh handle reported as a remap.
@@ -3352,24 +3454,37 @@ mod tests {
             .build()
             .expect("entity builds");
         let destroy = EditorCommand::DestroyEntity { entity };
-        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&destroy));
-        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
-        let [EditorCommand::RestoreEntity { previous, .. }] = recorded.inverses.as_slice() else {
+        let destroy_recorded =
+            EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&destroy));
+        assert!(
+            destroy_recorded.failures.is_empty(),
+            "{:?}",
+            destroy_recorded.failures
+        );
+        let [EditorCommand::RestoreEntity { previous, .. }] = destroy_recorded.inverses.as_slice()
+        else {
             panic!(
                 "destroy must invert to a restore, got {:?}",
-                recorded.inverses
+                destroy_recorded.inverses
             );
         };
         assert_eq!(*previous, entity);
-        let undo = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
-        assert!(undo.failures.is_empty(), "{:?}", undo.failures);
-        let [(dead_handle, restored_handle)] = undo.remaps.as_slice() else {
-            panic!("restore must report the remap, got {:?}", undo.remaps);
+        let destroy_undo = EditorCommand::apply_recorded(&mut engine, &destroy_recorded.inverses);
+        assert!(
+            destroy_undo.failures.is_empty(),
+            "{:?}",
+            destroy_undo.failures
+        );
+        let [(dead_handle, restored_handle)] = destroy_undo.entity_remaps.as_slice() else {
+            panic!(
+                "restore must report the remap, got {:?}",
+                destroy_undo.entity_remaps
+            );
         };
         assert_eq!(*dead_handle, entity);
         let strength = engine
             .world()
-            .read_component_field(*restored_handle, &component, "strength")
+            .read_component_field(*restored_handle, &component_type_name, "strength")
             .expect("restored value");
         assert_eq!(strength, FieldValue::F32(6.5));
 
@@ -3399,12 +3514,12 @@ mod tests {
             })
             .build()
             .expect("entity builds");
-        let component = array_component_name();
+        let array_component_type_name = array_component_name();
 
         // Add inverts to remove.
         let add = EditorCommand::AddComponent {
             entity,
-            component: component.clone(),
+            component: array_component_type_name.clone(),
         };
         let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&add));
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
@@ -3420,36 +3535,45 @@ mod tests {
             &mut engine,
             &[EditorCommand::AddComponent {
                 entity,
-                component: component.clone(),
+                component: array_component_type_name.clone(),
             }],
         );
         assert!(failures.is_empty());
-        let failures = EditorCommand::apply(
+        let element_write_failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::SetArrayElement {
                 entity,
-                component: component.clone(),
+                component: array_component_type_name.clone(),
                 field: "values".to_string(),
                 index: 2,
                 value: FieldValue::I16(42),
             }],
         );
-        assert!(failures.is_empty());
+        assert!(element_write_failures.is_empty());
 
         let remove = EditorCommand::RemoveComponent {
             entity,
-            component: component.clone(),
+            component: array_component_type_name.clone(),
         };
-        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&remove));
-        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
-        let undo = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
-        assert!(undo.failures.is_empty(), "{:?}", undo.failures);
-        let values = engine
+        let remove_recorded =
+            EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&remove));
+        assert!(
+            remove_recorded.failures.is_empty(),
+            "{:?}",
+            remove_recorded.failures
+        );
+        let remove_undo = EditorCommand::apply_recorded(&mut engine, &remove_recorded.inverses);
+        assert!(
+            remove_undo.failures.is_empty(),
+            "{:?}",
+            remove_undo.failures
+        );
+        let field_value = engine
             .world()
-            .read_component_field(entity, &component, "values")
+            .read_component_field(entity, &array_component_type_name, "values")
             .expect("values restored");
         assert_eq!(
-            values,
+            field_value,
             FieldValue::Array(vec![
                 FieldValue::I16(0),
                 FieldValue::I16(0),
@@ -3488,8 +3612,8 @@ mod tests {
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
         assert!(!recorded.fully_invertible);
         assert!(recorded.inverses.is_empty());
-        let active = crate::tools::active_tool(&engine);
-        assert_eq!(active.as_deref(), Some("rotate"));
+        let active_tool_name = crate::tools::find_active_tool_name(&engine);
+        assert_eq!(active_tool_name.as_deref(), Some("rotate"));
     }
 
     /// A name nobody registered fails the command with the registry's list of
@@ -3509,7 +3633,7 @@ mod tests {
             reason.contains("spline") && reason.contains("translate"),
             "the failure names the missing tool and the ones that exist: {reason}"
         );
-        assert_eq!(crate::tools::active_tool(&engine), None);
+        assert_eq!(crate::tools::find_active_tool_name(&engine), None);
     }
 
     #[test]
@@ -3533,11 +3657,11 @@ mod tests {
             ],
         ));
         assert_eq!(selection.elements().kind(), "control point");
-        assert_eq!(selection.elements().owner(), Some(first));
+        assert_eq!(selection.elements().element_owner(), Some(first));
         assert!(selection.elements().contains(first, 2));
 
         // A set that names two entities is refused and changes nothing.
-        let before = selection.elements().clone();
+        let previous_element_selection = selection.elements().clone();
         assert!(!selection.set_elements(
             "control point".to_string(),
             vec![
@@ -3553,7 +3677,7 @@ mod tests {
         ));
         assert_eq!(
             selection.elements(),
-            &before,
+            &previous_element_selection,
             "a refused set leaves the selection as it was"
         );
 
@@ -3612,14 +3736,14 @@ mod tests {
         // pick found it: nothing was selected there before the pick.
         let undo = EditorCommand::apply_recorded(&mut engine, &pick.inverses);
         assert!(undo.failures.is_empty(), "{:?}", undo.failures);
-        let selection = engine
+        let undone_selection = engine
             .world()
             .get_resource::<EditorSelection>()
             .expect("the undo wrote the selection");
-        assert_eq!(selection.elements().elements().len(), 2);
-        assert_eq!(selection.elements().kind(), "control point");
+        assert_eq!(undone_selection.elements().elements().len(), 2);
+        assert_eq!(undone_selection.elements().kind(), "control point");
         assert_eq!(
-            selection.primary(),
+            undone_selection.primary_entity(),
             None,
             "the entity slot held nothing before the pick, so the undo clears it"
         );
@@ -3648,7 +3772,7 @@ mod tests {
         assert!(failures.is_empty(), "{failures:?}");
 
         // The delete the menu records clears the selection, then destroys.
-        let (commands, label) = crate::entities::entity_delete(entity, None);
+        let (commands, label) = crate::entities::build_entity_delete_step(entity, None);
         assert_eq!(label, "delete entity");
         let recorded = EditorCommand::apply_recorded(&mut engine, &commands);
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
@@ -3658,36 +3782,40 @@ mod tests {
             .world()
             .get_resource::<EditorSelection>()
             .expect("the delete wrote the selection resource");
-        assert_eq!(selection.primary(), None, "the delete clears the selection");
+        assert_eq!(
+            selection.primary_entity(),
+            None,
+            "the delete clears the selection"
+        );
 
         // The undo restores the entity under a fresh handle, and the batch's
         // own selection command follows it there.
         let undo = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
         assert!(undo.failures.is_empty(), "{:?}", undo.failures);
-        let [(previous, restored)] = undo.remaps.as_slice() else {
+        let [(previous, restored_handle)] = undo.entity_remaps.as_slice() else {
             panic!(
                 "the delete's undo must report the restore's remap, got {:?}",
-                undo.remaps
+                undo.entity_remaps
             );
         };
         assert_eq!(*previous, entity);
-        let selection = engine
+        let restored_selection = engine
             .world()
             .get_resource::<EditorSelection>()
             .expect("selection resource");
         assert_eq!(
-            selection.primary(),
-            Some(*restored),
+            restored_selection.primary_entity(),
+            Some(*restored_handle),
             "the selection must follow the restored entity to its fresh handle"
         );
         assert_eq!(
-            selection.asset(),
+            restored_selection.asset_path(),
             None,
             "the delete was of an entity-only selection, so no asset comes back"
         );
         let strength = engine
             .world()
-            .read_component_field(*restored, &demo_component_name(), "strength")
+            .read_component_field(*restored_handle, &demo_component_name(), "strength")
             .expect("restored value");
         assert_eq!(strength, FieldValue::F32(6.5));
     }
@@ -3761,7 +3889,7 @@ mod tests {
     }];
 
     /// One `.meta` sidecar's text: the header naming `asset_type` and `guid`.
-    fn sidecar(asset_type: &str, guid: &str) -> String {
+    fn build_sidecar_text(asset_type: &str, guid: &str) -> String {
         let document = serde_json::json!({
             "format_version": 1,
             "asset_type": asset_type,
@@ -3778,13 +3906,13 @@ mod tests {
     /// scratch `res` that holds `a.note`, `b.note` and `c.card`, each with a
     /// `.meta`. The asset database is built over that folder, and one entity's
     /// note field references nothing.
-    fn reference_engine(scenario_name: &str) -> (Engine, Entity, String, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!(
+    fn build_reference_engine(scenario_name: &str) -> (Engine, Entity, String, std::path::PathBuf) {
+        let test_directory = std::env::temp_dir().join(format!(
             "pill-editor-asset-reference-{scenario_name}-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
         for (file, guid, asset_type) in [
             (
                 "a.note",
@@ -3802,10 +3930,14 @@ mod tests {
                 "pill_editor_core::tests::Card",
             ),
         ] {
-            std::fs::write(root.join(file), "x").unwrap();
-            std::fs::write(root.join(format!("{file}.meta")), sidecar(asset_type, guid)).unwrap();
+            std::fs::write(test_directory.join(file), "x").unwrap();
+            std::fs::write(
+                test_directory.join(format!("{file}.meta")),
+                build_sidecar_text(asset_type, guid),
+            )
+            .unwrap();
         }
-        pill_engine::asset_store::mount_directory(&root);
+        pill_engine::asset_store::mount_directory(&test_directory);
         let mut engine = Engine::new();
         let world = engine.world_mut();
         world.register_imported_asset::<Note>();
@@ -3816,11 +3948,14 @@ mod tests {
             "note",
             "pill_editor_core::tests::Note",
         );
-        let registry = world
+        let import_registry = world
             .get_resource::<pill_engine::ImportRegistry>()
             .unwrap()
             .clone();
-        world.insert_resource(pill_engine::AssetDatabase::from_directory(&root, &registry));
+        world.insert_resource(pill_engine::AssetDatabase::from_directory(
+            &test_directory,
+            &import_registry,
+        ));
         let entity = world
             .create_entity()
             .with(NoteHolder {
@@ -3830,24 +3965,28 @@ mod tests {
             .unwrap();
         let component_type_name =
             pill_engine::component::ComponentRegistry::registered_name::<NoteHolder>();
-        (engine, entity, component_type_name, root)
+        (engine, entity, component_type_name, test_directory)
     }
 
     /// Returns the note field's label as the Inspector would show it.
-    fn note_label(engine: &Engine, entity: Entity) -> AssetReferenceLabel {
-        let detail = EditorSnapshot::capture_detail(engine, entity).unwrap();
-        let view = detail
+    fn read_note_field_label(engine: &Engine, entity: Entity) -> AssetReferenceLabel {
+        let entity_detail = EditorSnapshot::capture_detail(engine, entity).unwrap();
+        let component_view = entity_detail
             .components
             .iter()
             .find(|view| view.type_name.contains("NoteHolder"))
             .unwrap();
-        view.asset_labels[0]
+        component_view.asset_labels[0]
             .clone()
             .expect("an asset field has a label")
     }
 
     /// One `SetFieldAsset` for the note field.
-    fn pick(entity: Entity, component_type_name: &str, reference: Option<&str>) -> EditorCommand {
+    fn pick_asset_reference(
+        entity: Entity,
+        component_type_name: &str,
+        reference: Option<&str>,
+    ) -> EditorCommand {
         EditorCommand::SetFieldAsset {
             entity,
             component: component_type_name.to_owned(),
@@ -3861,23 +4000,31 @@ mod tests {
     /// restores the previous reference, and `None` clears the field.
     #[test]
     fn asset_picks_load_assign_undo_clear_and_refuse() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let (mut engine, entity, component_type_name, root) = reference_engine("pick");
-        assert_eq!(note_label(&engine, entity), AssetReferenceLabel::Unset);
+        let _mount = crate::test_support::lock_asset_mount();
+        let (mut engine, entity, component_type_name, test_directory) =
+            build_reference_engine("pick");
+        assert_eq!(
+            read_note_field_label(&engine, entity),
+            AssetReferenceLabel::Unset
+        );
 
         let applied = EditorCommand::apply_recorded(
             &mut engine,
-            &[pick(entity, &component_type_name, Some("a.note"))],
+            &[pick_asset_reference(
+                entity,
+                &component_type_name,
+                Some("a.note"),
+            )],
         );
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
         assert_eq!(
-            note_label(&engine, entity),
+            read_note_field_label(&engine, entity),
             AssetReferenceLabel::Named("a.note".to_owned())
         );
 
         let by_guid = EditorCommand::apply_recorded(
             &mut engine,
-            &[pick(
+            &[pick_asset_reference(
                 entity,
                 &component_type_name,
                 Some("000000000000000000000000000000b1"),
@@ -3885,7 +4032,7 @@ mod tests {
         );
         assert!(by_guid.failures.is_empty(), "{:?}", by_guid.failures);
         assert_eq!(
-            note_label(&engine, entity),
+            read_note_field_label(&engine, entity),
             AssetReferenceLabel::Named("b.note".to_owned())
         );
 
@@ -3893,7 +4040,7 @@ mod tests {
         let undo = EditorCommand::apply_recorded(&mut engine, &by_guid.inverses);
         assert!(undo.failures.is_empty(), "{:?}", undo.failures);
         assert_eq!(
-            note_label(&engine, entity),
+            read_note_field_label(&engine, entity),
             AssetReferenceLabel::Named("a.note".to_owned())
         );
 
@@ -3902,20 +4049,29 @@ mod tests {
         for reference in ["c.card", "missing.note", "000000000000000000000000000000ff"] {
             let refused = EditorCommand::apply_recorded(
                 &mut engine,
-                &[pick(entity, &component_type_name, Some(reference))],
+                &[pick_asset_reference(
+                    entity,
+                    &component_type_name,
+                    Some(reference),
+                )],
             );
             assert_eq!(refused.failures.len(), 1, "{reference} is refused");
             assert_eq!(
-                note_label(&engine, entity),
+                read_note_field_label(&engine, entity),
                 AssetReferenceLabel::Named("a.note".to_owned())
             );
         }
 
-        let cleared =
-            EditorCommand::apply_recorded(&mut engine, &[pick(entity, &component_type_name, None)]);
+        let cleared = EditorCommand::apply_recorded(
+            &mut engine,
+            &[pick_asset_reference(entity, &component_type_name, None)],
+        );
         assert!(cleared.failures.is_empty(), "{:?}", cleared.failures);
-        assert_eq!(note_label(&engine, entity), AssetReferenceLabel::Unset);
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            read_note_field_label(&engine, entity),
+            AssetReferenceLabel::Unset
+        );
+        std::fs::remove_dir_all(&test_directory).unwrap();
     }
 
     /// A pick may name a guid the store holds with no file behind it: an asset
@@ -3928,10 +4084,10 @@ mod tests {
         let guid = pill_engine::AssetGuid::random().expect("a fresh guid");
         {
             let world = engine.world_mut();
-            let assets = world
+            let asset_manager = world
                 .get_resource_mut::<pill_engine::AssetManager>()
                 .expect("the engine owns an asset store");
-            assets
+            asset_manager
                 .add_named_with_guid(
                     "built.theme",
                     guid,
@@ -3948,21 +4104,24 @@ mod tests {
                 generation,
             } => {
                 assert_eq!(asset_type.as_deref(), Some("pill_ui_theme::ThemeOverrides"));
-                let handle = engine
+                let theme_handle = engine
                     .world()
                     .get_resource::<pill_engine::AssetManager>()
-                    .and_then(|assets| {
-                        assets.handle_by_name::<pill_ui_theme::ThemeOverrides>("built.theme")
+                    .and_then(|asset_manager| {
+                        asset_manager.handle_by_name::<pill_ui_theme::ThemeOverrides>("built.theme")
                     })
                     .expect("the asset stayed loaded");
-                assert_eq!((index, generation), (handle.index(), handle.generation()));
+                assert_eq!(
+                    (index, generation),
+                    (theme_handle.index(), theme_handle.generation())
+                );
             }
             other => panic!("expected an asset value, got {other:?}"),
         }
 
-        let unknown = pill_engine::AssetGuid::random().expect("a fresh guid");
-        let error = resolve_asset_reference(&mut engine, &unknown.to_string()).unwrap_err();
-        assert!(error.contains(&unknown.to_string()), "{error}");
+        let unknown_guid = pill_engine::AssetGuid::random().expect("a fresh guid");
+        let error = resolve_asset_reference(&mut engine, &unknown_guid.to_string()).unwrap_err();
+        assert!(error.contains(&unknown_guid.to_string()), "{error}");
     }
 
     /// A pick may name a store asset by the name it was added under, which is
@@ -3973,10 +4132,10 @@ mod tests {
         pill_ui_theme::register(engine.world_mut());
         {
             let world = engine.world_mut();
-            let assets = world
+            let asset_manager = world
                 .get_resource_mut::<pill_engine::AssetManager>()
                 .expect("the engine owns an asset store");
-            assets
+            asset_manager
                 .add_named(
                     "pill.theme.default",
                     pill_ui_theme::ThemeOverrides::default(),
@@ -3992,14 +4151,18 @@ mod tests {
                 generation,
             } => {
                 assert_eq!(asset_type.as_deref(), Some("pill_ui_theme::ThemeOverrides"));
-                let handle = engine
+                let theme_handle = engine
                     .world()
                     .get_resource::<pill_engine::AssetManager>()
-                    .and_then(|assets| {
-                        assets.handle_by_name::<pill_ui_theme::ThemeOverrides>("pill.theme.default")
+                    .and_then(|asset_manager| {
+                        asset_manager
+                            .handle_by_name::<pill_ui_theme::ThemeOverrides>("pill.theme.default")
                     })
                     .expect("the asset stayed loaded");
-                assert_eq!((index, generation), (handle.index(), handle.generation()));
+                assert_eq!(
+                    (index, generation),
+                    (theme_handle.index(), theme_handle.generation())
+                );
             }
             other => panic!("expected an asset value, got {other:?}"),
         }
@@ -4056,20 +4219,20 @@ mod tests {
     }
 
     /// Returns the holder's reference label as the Inspector would show it.
-    fn target_label(engine: &Engine, entity: Entity) -> EntityReferenceLabel {
-        let detail = EditorSnapshot::capture_detail(engine, entity).unwrap();
-        let view = detail
+    fn read_target_field_label(engine: &Engine, entity: Entity) -> EntityReferenceLabel {
+        let entity_detail = EditorSnapshot::capture_detail(engine, entity).unwrap();
+        let component_view = entity_detail
             .components
             .iter()
             .find(|view| view.type_name.contains("TargetHolder"))
             .unwrap();
-        view.entity_labels[0]
+        component_view.entity_labels[0]
             .clone()
             .expect("an entity field has a label")
     }
 
     /// One `SetFieldEntity` for the target field.
-    fn retarget(
+    fn retarget_entity_reference(
         entity: Entity,
         component_type_name: &str,
         reference: Option<Entity>,
@@ -4084,7 +4247,7 @@ mod tests {
 
     /// Arming a row records the field a scene click will name. The runner takes
     /// that request and turns the click into one recorded step, using the same
-    /// `entity_edit` the row's own picker and drop use.
+    /// `build_entity_reference_edit` the row's own picker and drop use.
     #[test]
     fn an_armed_row_answers_the_scene_press_with_one_recorded_step() {
         let (mut engine, holder, first, second) = holder_engine();
@@ -4100,8 +4263,12 @@ mod tests {
         // document. Clicking a reference row's target button therefore does not
         // make the title claim unsaved changes.
         assert!(!armed.recordable(), "arming an entity pick is not an edit");
-        let outcome = EditorCommand::apply_recorded(&mut engine, &[armed]);
-        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        let arm_recorded = EditorCommand::apply_recorded(&mut engine, &[armed]);
+        assert!(
+            arm_recorded.failures.is_empty(),
+            "{:?}",
+            arm_recorded.failures
+        );
         assert!(
             !engine
                 .world_mut()
@@ -4110,13 +4277,13 @@ mod tests {
                 .unwrap_or(false),
             "arming an entity pick marked the scene dirty"
         );
-        let target = engine
+        let armed_request = engine
             .world_mut()
             .get_resource_mut::<EntityPickRequest>()
             .and_then(|request| request.take())
             .expect("the arm left a target for the press");
-        assert_eq!(target.entity, holder);
-        assert_eq!(target.field, "target");
+        assert_eq!(armed_request.entity, holder);
+        assert_eq!(armed_request.field_name, "target");
         assert!(
             engine
                 .world_mut()
@@ -4128,22 +4295,25 @@ mod tests {
 
         // The runner turns the answer into one recorded step, which undoes back
         // to the reference the field held.
-        let (edit, label) = crate::inspector::entity_edit(
-            target.entity,
-            &target.component,
-            &target.field,
+        let (edit, label) = crate::inspector::build_entity_reference_edit(
+            armed_request.entity,
+            &armed_request.component_type_name,
+            &armed_request.field_name,
             Some(second),
         );
         assert_eq!(label, "set TargetHolder.target");
         let applied = EditorCommand::apply_recorded(&mut engine, &[edit]);
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
         assert_eq!(
-            target_label(&engine, holder),
-            EntityReferenceLabel::Live(EntityListEntry::display_of(second))
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Live(EntityListEntry::display_label_of(second))
         );
         let undone = EditorCommand::apply_recorded(&mut engine, &applied.inverses);
         assert!(undone.failures.is_empty(), "{:?}", undone.failures);
-        assert_eq!(target_label(&engine, holder), EntityReferenceLabel::Unset);
+        assert_eq!(
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Unset
+        );
         assert_ne!(first, second);
     }
 
@@ -4155,16 +4325,23 @@ mod tests {
         let (mut engine, holder, first, second) = holder_engine();
         let component_type_name =
             pill_engine::component::ComponentRegistry::registered_name::<TargetHolder>();
-        assert_eq!(target_label(&engine, holder), EntityReferenceLabel::Unset);
+        assert_eq!(
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Unset
+        );
 
         let applied = EditorCommand::apply_recorded(
             &mut engine,
-            &[retarget(holder, &component_type_name, Some(first))],
+            &[retarget_entity_reference(
+                holder,
+                &component_type_name,
+                Some(first),
+            )],
         );
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
         assert_eq!(
-            target_label(&engine, holder),
-            EntityReferenceLabel::Live(EntityListEntry::display_of(first))
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Live(EntityListEntry::display_label_of(first))
         );
         assert_eq!(
             engine
@@ -4177,20 +4354,24 @@ mod tests {
 
         let rewritten = EditorCommand::apply_recorded(
             &mut engine,
-            &[retarget(holder, &component_type_name, Some(second))],
+            &[retarget_entity_reference(
+                holder,
+                &component_type_name,
+                Some(second),
+            )],
         );
         assert!(rewritten.failures.is_empty(), "{:?}", rewritten.failures);
         assert_eq!(
-            target_label(&engine, holder),
-            EntityReferenceLabel::Live(EntityListEntry::display_of(second))
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Live(EntityListEntry::display_label_of(second))
         );
 
         // Undo: the inverse is a plain field write of the previous handle.
         let undo = EditorCommand::apply_recorded(&mut engine, &rewritten.inverses);
         assert!(undo.failures.is_empty(), "{:?}", undo.failures);
         assert_eq!(
-            target_label(&engine, holder),
-            EntityReferenceLabel::Live(EntityListEntry::display_of(first))
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Live(EntityListEntry::display_label_of(first))
         );
 
         // The target dies: the row shows the reference as missing, because the
@@ -4198,7 +4379,11 @@ mod tests {
         let _ = engine.world_mut().destroy_entity(second);
         let pointed_at_dead = EditorCommand::apply_recorded(
             &mut engine,
-            &[retarget(holder, &component_type_name, Some(second))],
+            &[retarget_entity_reference(
+                holder,
+                &component_type_name,
+                Some(second),
+            )],
         );
         assert_eq!(
             pointed_at_dead.failures.len(),
@@ -4207,14 +4392,24 @@ mod tests {
         );
 
         let _ = engine.world_mut().destroy_entity(first);
-        assert_eq!(target_label(&engine, holder), EntityReferenceLabel::Missing);
+        assert_eq!(
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Missing
+        );
 
         let cleared = EditorCommand::apply_recorded(
             &mut engine,
-            &[retarget(holder, &component_type_name, None)],
+            &[retarget_entity_reference(
+                holder,
+                &component_type_name,
+                None,
+            )],
         );
         assert!(cleared.failures.is_empty(), "{:?}", cleared.failures);
-        assert_eq!(target_label(&engine, holder), EntityReferenceLabel::Unset);
+        assert_eq!(
+            read_target_field_label(&engine, holder),
+            EntityReferenceLabel::Unset
+        );
     }
 
     /// A standalone type that refuses every document, so a create writes its
@@ -4282,21 +4477,21 @@ mod tests {
     /// writes it into the file.
     #[test]
     fn a_created_file_names_the_default_shader() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root =
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-default-shader-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         engine
             .world_mut()
             .register_standalone_asset::<ShaderCarrier>();
-        let shader = pill_engine::AssetGuid::from_name("a test shader");
+        let shader_guid = pill_engine::AssetGuid::from_name("a test shader");
         engine
             .world_mut()
-            .insert_resource(pill_renderer_api::editor::DefaultShader::with(shader));
+            .insert_resource(pill_renderer_api::editor::DefaultShader::with(shader_guid));
 
         let failures = EditorCommand::apply(
             &mut engine,
@@ -4309,11 +4504,11 @@ mod tests {
         );
         assert!(failures.is_empty(), "{failures:?}");
 
-        let bytes = std::fs::read(root.join("named.shadercarrier")).unwrap();
-        let document = pill_engine::asset_document::parse(&bytes).unwrap();
+        let document_bytes = std::fs::read(test_directory.join("named.shadercarrier")).unwrap();
+        let document = pill_engine::asset_document::parse(&document_bytes).unwrap();
         assert_eq!(
             document["asset"]["shader"],
-            serde_json::json!(shader.to_string()),
+            serde_json::json!(shader_guid.to_string()),
             "the file names the renderer's shader"
         );
     }
@@ -4322,14 +4517,14 @@ mod tests {
     /// defaulted, so a create with no renderer still writes a usable file.
     #[test]
     fn a_created_file_without_a_renderer_answer_names_no_shader() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root = std::env::temp_dir().join(format!(
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory = std::env::temp_dir().join(format!(
             "pill-editor-no-default-shader-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         engine
@@ -4347,8 +4542,8 @@ mod tests {
         );
         assert!(failures.is_empty(), "{failures:?}");
 
-        let bytes = std::fs::read(root.join("bare.shadercarrier")).unwrap();
-        let document = pill_engine::asset_document::parse(&bytes).unwrap();
+        let document_bytes = std::fs::read(test_directory.join("bare.shadercarrier")).unwrap();
+        let document = pill_engine::asset_document::parse(&document_bytes).unwrap();
         assert_eq!(
             document["asset"]["shader"],
             serde_json::Value::Null,
@@ -4360,35 +4555,36 @@ mod tests {
     /// message and in the log. A failure that changed the disk has to say so.
     #[test]
     fn a_rollback_that_cannot_finish_names_the_file_it_left() {
-        let path = std::env::temp_dir().join(format!(
+        let left_behind_file_path = std::env::temp_dir().join(format!(
             "pill-editor-rollback-left-{}.tmp",
             std::process::id()
         ));
-        std::fs::write(&path, b"kept").unwrap();
-        let path_text = path.display().to_string();
+        std::fs::write(&left_behind_file_path, b"kept").unwrap();
+        let left_behind_path_text = left_behind_file_path.display().to_string();
 
-        let left_behind_paths = roll_back_files_with(std::slice::from_ref(&path_text), &mut |_| {
-            Err(std::io::Error::other("a handle holds it"))
-        });
+        let left_behind_paths =
+            roll_back_files_with(std::slice::from_ref(&left_behind_path_text), &mut |_| {
+                Err(std::io::Error::other("a handle holds it"))
+            });
         assert_eq!(
             left_behind_paths,
-            vec![path_text.clone()],
+            vec![left_behind_path_text.clone()],
             "the file is still there"
         );
         let message = with_rollback_paths("import failed".to_string(), &left_behind_paths);
         assert!(message.starts_with("import failed"), "{message}");
         assert!(
-            message.contains(&path_text),
+            message.contains(&left_behind_path_text),
             "the message must name what the rollback left: {message}"
         );
 
         // A rollback that finishes adds nothing to the message and leaves no
         // file behind.
-        let cleaned = roll_back_files(std::slice::from_ref(&path_text));
-        assert!(cleaned.is_empty());
-        assert!(!path.exists());
+        let leftover_paths = roll_back_files(std::slice::from_ref(&left_behind_path_text));
+        assert!(leftover_paths.is_empty());
+        assert!(!left_behind_file_path.exists());
         assert_eq!(
-            with_rollback_paths("import failed".to_string(), &cleaned),
+            with_rollback_paths("import failed".to_string(), &leftover_paths),
             "import failed"
         );
     }
@@ -4398,10 +4594,10 @@ mod tests {
     /// leaves no temporary sibling behind.
     #[test]
     fn an_asset_write_creates_its_parent_folder_and_leaves_no_temporary_sibling() {
-        let root =
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-asset-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let file_path = root.join("nested/folder/asset.txt");
+        let _ = std::fs::remove_dir_all(&test_directory);
+        let file_path = test_directory.join("nested/folder/asset.txt");
         write_asset_bytes(&file_path, b"first").unwrap();
         assert_eq!(std::fs::read(&file_path).unwrap(), b"first");
         write_asset_bytes(&file_path, b"second").unwrap();
@@ -4422,19 +4618,19 @@ mod tests {
             temporary_siblings.is_empty(),
             "a completed write leaves no temporary sibling"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A create whose import refuses the file it just wrote leaves no file,
     /// and a delete that cannot remove the sidecar puts the asset back.
     #[test]
     fn a_failed_create_or_delete_leaves_the_directory_as_it_found_it() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root =
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-asset-rollback-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         engine.world_mut().register_standalone_asset::<Refused>();
@@ -4455,7 +4651,7 @@ mod tests {
             failures[0].1
         );
         assert!(
-            !root.join("broken.refused").exists(),
+            !test_directory.join("broken.refused").exists(),
             "a create whose import refused the file must not leave it behind"
         );
 
@@ -4468,12 +4664,12 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
 
             const FILE_SHARE_READ: u32 = 0x0000_0001;
-            let asset_path = root.join("kept.refused");
+            let asset_path = test_directory.join("kept.refused");
             std::fs::write(&asset_path, "{\"asset_type\": \"refused\"}").unwrap();
-            let sidecar_path = root.join("kept.refused.meta");
+            let sidecar_path = test_directory.join("kept.refused.meta");
             std::fs::write(
                 &sidecar_path,
-                sidecar(
+                build_sidecar_text(
                     "pill_editor_core::tests::Refused",
                     "000000000000000000000000000000d1",
                 ),
@@ -4489,26 +4685,26 @@ mod tests {
                 "the sidecar must be unremovable for this test"
             );
 
-            let failures = EditorCommand::apply(
+            let delete_failures = EditorCommand::apply(
                 &mut engine,
                 &[EditorCommand::DeleteAssetFile {
                     path: "kept.refused".to_owned(),
                 }],
             );
             assert_eq!(
-                failures.len(),
+                delete_failures.len(),
                 1,
                 "the unremovable sidecar fails the delete"
             );
             assert!(
                 asset_path.exists(),
                 "a delete that could not finish must put the asset back: {}",
-                failures[0].1
+                delete_failures[0].1
             );
             drop(held_sidecar);
         }
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A created asset that an undo deleted comes back when the step is redone.
@@ -4517,12 +4713,12 @@ mod tests {
     /// still holds.
     #[test]
     fn a_redone_create_writes_the_file_again() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root =
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-asset-redo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         pill_ui_theme::register(engine.world_mut());
@@ -4537,18 +4733,18 @@ mod tests {
         // which guid.
         let asset_path = std::path::Path::new("probe.theme");
         let store_state = |engine: &Engine| {
-            let registry = engine
+            let import_registry = engine
                 .world()
                 .get_resource::<pill_engine::ImportRegistry>()
                 .cloned()
                 .expect("the theme registration registers its types");
-            let assets = engine
+            let asset_manager = engine
                 .world()
                 .get_resource::<pill_engine::AssetManager>()
                 .expect("the engine has an AssetManager");
             (
-                registry.is_loaded(assets, asset_path),
-                registry.guid_by_path(assets, asset_path),
+                import_registry.is_loaded(asset_manager, asset_path),
+                import_registry.guid_by_path(asset_manager, asset_path),
             )
         };
 
@@ -4560,15 +4756,15 @@ mod tests {
         };
         let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&create));
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
-        let path = root.join("probe.theme");
-        assert!(path.exists(), "the create writes the file");
+        let asset_file_path = test_directory.join("probe.theme");
+        assert!(asset_file_path.exists(), "the create writes the file");
         {
             let world = engine.world_mut();
             let history = world
                 .get_resource_mut::<crate::history::CommandHistory>()
                 .unwrap();
             history.push(
-                crate::history::HistoryEntry::engine(
+                crate::history::HistoryEntry::new(
                     "create asset probe".to_owned(),
                     vec![create],
                     recorded.inverses,
@@ -4583,8 +4779,8 @@ mod tests {
             matches!(undo, crate::drain::HistoryOutcome::Queued { .. }),
             "{undo:?}"
         );
-        crate::drain::apply_pending(&mut engine, 1);
-        assert!(!path.exists(), "the undo deletes the file");
+        crate::drain::apply_pending_batches(&mut engine, 1);
+        assert!(!asset_file_path.exists(), "the undo deletes the file");
         assert_eq!(
             store_state(&engine),
             (false, None),
@@ -4596,23 +4792,28 @@ mod tests {
             matches!(redo, crate::drain::HistoryOutcome::Queued { .. }),
             "{redo:?}"
         );
-        let replay = {
+        let replay_batches = {
             let world = engine.world_mut();
-            let pending = world
+            let pending_commands = world
                 .get_resource_mut::<crate::commands::PendingEditorCommands>()
                 .unwrap();
-            std::mem::take(&mut pending.batches)
+            std::mem::take(&mut pending_commands.batches)
         };
-        assert_eq!(replay.len(), 1, "the redo queues one batch");
-        let recorded = EditorCommand::apply_recorded(&mut engine, &replay[0].commands);
-        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
-        assert!(path.exists(), "the redo writes the file again");
+        assert_eq!(replay_batches.len(), 1, "the redo queues one batch");
+        let replay_recorded =
+            EditorCommand::apply_recorded(&mut engine, &replay_batches[0].commands);
+        assert!(
+            replay_recorded.failures.is_empty(),
+            "{:?}",
+            replay_recorded.failures
+        );
+        assert!(asset_file_path.exists(), "the redo writes the file again");
         assert!(
             store_state(&engine).0,
             "the redo's create loads the asset again"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A replace keeps the identity the store already holds at the path, even
@@ -4620,12 +4821,12 @@ mod tests {
     /// the handle stays what it was.
     #[test]
     fn a_replace_keeps_the_guid_the_store_holds_and_reloads_the_value() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root =
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-asset-replace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         pill_ui_theme::register(engine.world_mut());
@@ -4636,24 +4837,24 @@ mod tests {
             name: "probe".to_owned(),
             overwrite,
         };
-        let path = root.join("probe.theme");
+        let asset_file_path = test_directory.join("probe.theme");
         let failures = EditorCommand::apply(&mut engine, &[create(None)]);
         assert!(failures.is_empty(), "{:?}", failures);
 
         // The store's identity, and the version of the value it holds.
         let (loaded_guid, loaded_version) = {
             let world = engine.world();
-            let registry = world
+            let import_registry = world
                 .get_resource::<pill_engine::ImportRegistry>()
                 .cloned()
                 .unwrap();
-            let assets = world.get_resource::<pill_engine::AssetManager>().unwrap();
-            let guid = registry
-                .guid_by_path(assets, std::path::Path::new("probe.theme"))
+            let asset_manager = world.get_resource::<pill_engine::AssetManager>().unwrap();
+            let guid = import_registry
+                .guid_by_path(asset_manager, std::path::Path::new("probe.theme"))
                 .expect("the create loaded the file");
-            let version = assets
+            let version = asset_manager
                 .handle_by_name::<pill_ui_theme::ThemeOverrides>("probe.theme")
-                .and_then(|handle| assets.content_version(handle));
+                .and_then(|theme_handle| asset_manager.content_version(theme_handle));
             (guid, version)
         };
 
@@ -4661,32 +4862,33 @@ mod tests {
         // at that path, so the replace has to keep the guid the store knows
         // instead of the one the file claims.
         let other_guid = pill_engine::AssetGuid::random().unwrap();
-        std::fs::write(&path, theme_document(other_guid)).unwrap();
+        std::fs::write(&asset_file_path, build_theme_document(other_guid)).unwrap();
 
-        let failures = EditorCommand::apply(&mut engine, &[create(Some(true))]);
-        assert!(failures.is_empty(), "{:?}", failures);
+        let replace_failures = EditorCommand::apply(&mut engine, &[create(Some(true))]);
+        assert!(replace_failures.is_empty(), "{:?}", replace_failures);
         assert_eq!(
-            document_guid(&std::fs::read(&path).unwrap()),
+            document_guid(&std::fs::read(&asset_file_path).unwrap()),
             Some(loaded_guid),
             "the replace keeps the guid the store holds"
         );
         let (after_guid, after_version) = {
             let world = engine.world();
-            let registry = world
+            let import_registry = world
                 .get_resource::<pill_engine::ImportRegistry>()
                 .cloned()
                 .unwrap();
-            let assets = world.get_resource::<pill_engine::AssetManager>().unwrap();
-            let guid = registry.guid_by_path(assets, std::path::Path::new("probe.theme"));
-            let version = assets
+            let asset_manager = world.get_resource::<pill_engine::AssetManager>().unwrap();
+            let guid =
+                import_registry.guid_by_path(asset_manager, std::path::Path::new("probe.theme"));
+            let version = asset_manager
                 .handle_by_name::<pill_ui_theme::ThemeOverrides>("probe.theme")
-                .and_then(|handle| assets.content_version(handle));
+                .and_then(|theme_handle| asset_manager.content_version(theme_handle));
             (guid, version)
         };
         assert_eq!(after_guid, Some(loaded_guid), "the identity survives");
         assert_ne!(after_version, loaded_version, "the value reloaded");
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A path the store still holds with no file behind it binds the fresh guid
@@ -4694,12 +4896,12 @@ mod tests {
     /// person asked for.
     #[test]
     fn a_create_over_a_stale_loaded_path_binds_the_fresh_guid() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root =
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-asset-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         pill_ui_theme::register(engine.world_mut());
@@ -4709,47 +4911,55 @@ mod tests {
             name: "ghost".to_owned(),
             overwrite,
         };
-        let path = root.join("ghost.theme");
+        let asset_file_path = test_directory.join("ghost.theme");
         let failures = EditorCommand::apply(&mut engine, &[create(None)]);
         assert!(failures.is_empty(), "{:?}", failures);
-        let stale_guid = document_guid(&std::fs::read(&path).unwrap()).unwrap();
+        let stale_guid = document_guid(&std::fs::read(&asset_file_path).unwrap()).unwrap();
 
         // The file is gone while the store keeps the path loaded, because
         // nothing tells the editor the asset left.
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&asset_file_path).unwrap();
 
-        let failures = EditorCommand::apply(&mut engine, &[create(None)]);
-        assert!(failures.is_empty(), "{:?}", failures);
-        let fresh_guid = document_guid(&std::fs::read(&path).unwrap()).unwrap();
+        let stale_path_create_failures = EditorCommand::apply(&mut engine, &[create(None)]);
+        assert!(
+            stale_path_create_failures.is_empty(),
+            "{:?}",
+            stale_path_create_failures
+        );
+        let fresh_guid = document_guid(&std::fs::read(&asset_file_path).unwrap()).unwrap();
         assert_ne!(fresh_guid, stale_guid, "the create binds a fresh guid");
-        let bound = {
+        let bound_guid = {
             let world = engine.world();
-            let registry = world
+            let import_registry = world
                 .get_resource::<pill_engine::ImportRegistry>()
                 .cloned()
                 .unwrap();
-            let assets = world.get_resource::<pill_engine::AssetManager>().unwrap();
-            registry.guid_by_path(assets, std::path::Path::new("ghost.theme"))
+            let asset_manager = world.get_resource::<pill_engine::AssetManager>().unwrap();
+            import_registry.guid_by_path(asset_manager, std::path::Path::new("ghost.theme"))
         };
-        assert_eq!(bound, Some(fresh_guid), "the store holds the new identity");
+        assert_eq!(
+            bound_guid,
+            Some(fresh_guid),
+            "the store holds the new identity"
+        );
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A replace whose import refuses the file puts the bytes it replaced
     /// back, rather than deleting what was there.
     #[test]
     fn a_refused_replace_restores_the_previous_file() {
-        let _mount = crate::test_support::asset_mount_lock();
-        let root =
+        let _mount = crate::test_support::lock_asset_mount();
+        let test_directory =
             std::env::temp_dir().join(format!("pill-editor-asset-restore-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        pill_engine::asset_store::mount_directory(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
+        std::fs::create_dir_all(&test_directory).unwrap();
+        pill_engine::asset_store::mount_directory(&test_directory);
 
         let mut engine = Engine::new();
         engine.world_mut().register_standalone_asset::<Refused>();
-        let path = root.join("kept.refused");
+        let asset_file_path = test_directory.join("kept.refused");
         let previous_document = serde_json::json!({
             "format_version": 1,
             "asset_type": "pill_editor_core::tests::Refused",
@@ -4758,7 +4968,7 @@ mod tests {
         });
         let previous_bytes =
             pill_engine::asset_document::render(&previous_document).expect("the document renders");
-        std::fs::write(&path, &previous_bytes).unwrap();
+        std::fs::write(&asset_file_path, &previous_bytes).unwrap();
 
         let failures = EditorCommand::apply(
             &mut engine,
@@ -4771,24 +4981,25 @@ mod tests {
         );
         assert_eq!(failures.len(), 1, "the refusing import fails the replace");
         assert_eq!(
-            std::fs::read(&path).unwrap(),
+            std::fs::read(&asset_file_path).unwrap(),
             previous_bytes,
             "a replace that could not load leaves the file it replaced"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&test_directory);
     }
 
     /// A theme overrides document with `guid` in its header, which is what a
     /// standalone asset's own file holds.
-    fn theme_document(guid: pill_engine::AssetGuid) -> Vec<u8> {
-        let document = serde_json::json!({
+    fn build_theme_document(asset_guid: pill_engine::AssetGuid) -> Vec<u8> {
+        let theme_overrides_document = serde_json::json!({
             "format_version": pill_engine::asset_metadata::METADATA_FORMAT_VERSION,
             "asset_type": "pill_ui_theme::ThemeOverrides",
-            "guid": guid.to_string(),
+            "guid": asset_guid.to_string(),
             "asset": {},
         });
-        pill_engine::asset_document::render(&document).expect("the document renders")
+        pill_engine::asset_document::render(&theme_overrides_document)
+            .expect("the document renders")
     }
 
     /// The comparison names every moved field in table order, with the grouped
@@ -4796,7 +5007,7 @@ mod tests {
     #[test]
     fn changed_fields_names_moved_fields_in_table_order() {
         let snapshot = EditorSnapshot::default();
-        let moved = EditorSnapshot {
+        let moved_snapshot = EditorSnapshot {
             component_tools: vec![ComponentToolRow::default()],
             paused: true,
             theme_generation: 2,
@@ -4806,7 +5017,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            snapshot.changed_fields(&moved),
+            snapshot.changed_fields(&moved_snapshot),
             "paused,component_tools,theme,history,scene,resources"
         );
     }

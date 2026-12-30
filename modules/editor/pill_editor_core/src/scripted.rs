@@ -13,8 +13,8 @@
 //! writes the lines, so renaming a verb or swapping two arguments breaks a
 //! suite. Both editors parse with this module and run only the commands their
 //! build supports. A command a build cannot run is refused with the same
-//! `[editor] scripted command rejected` line the Python side raises on. This
-//! module names model types only, so the browser build can link it.
+//! `[editor] scripted command rejected` line the Python editor session waits
+//! for. This module names model types only, so the browser build can link it.
 //!
 //! Arguments are whitespace-separated words. A trailing free-text value
 //! (`edit set`, a path, a name) takes the rest of the line and keeps its
@@ -157,8 +157,10 @@ pub enum ScriptedCommand {
     GizmoRelease,
     /// `gizmo <translate|rotate|scale>` - switch the active tool.
     GizmoTool(GizmoMode),
-    /// `gbuffer <depth|normals|motion|instance|off>` - select the G-buffer
-    /// channel the editor's scene views show.
+    /// `gbuffer <channel|off>` - select the G-buffer debug channel the
+    /// editor's scene views show. The channels are `depth`, `normals`,
+    /// `motion`, `instance`, `shadow`, `reflection`, `indirect`, `occlusion`,
+    /// `history` and `graph`; `off` (or `none`) turns the view off.
     GBuffer(Option<pill_renderer_api::editor::GBufferDebugView>),
     /// `extensions <on|off>` - register or drop the tool extensions the
     /// executable carries for the suites, so an area can drive the plain tool
@@ -237,7 +239,7 @@ pub enum ScriptedCommand {
     ///
     /// Reserved: the native runner answers it, the browser editor refuses it
     /// by name, and no suite drives it, so the parser's test table is the only
-    /// code that runs it.
+    /// test that runs it.
     SelectRange(String),
     /// `select resource <name>` - move the shared selection onto an editable
     /// world resource.
@@ -250,8 +252,8 @@ pub enum ScriptedCommand {
     /// extending it.
     ///
     /// The ids are the tool's own. When the active tool reports no elements,
-    /// the editor records them under the `element` kind, so the "one kind per
-    /// selection" rule has something to hold.
+    /// the editor records them under the `element` kind, because an element
+    /// selection always names one kind.
     SelectElement {
         /// The element ids to select, in selection order.
         ids: Vec<u64>,
@@ -298,8 +300,9 @@ pub enum ScriptedCommand {
     /// `pick entity <entity> <component> <field>` - arm an entity reference
     /// row, so the next scene press names its reference.
     ///
-    /// Reserved: no suite drives it, so the parser's test table is the only
-    /// code that runs it.
+    /// Reserved: the native runner answers it, the browser editor refuses it
+    /// by name, and no suite drives it, so the parser's test table is the only
+    /// test that runs it.
     PickEntity {
         /// The entity the field belongs to.
         entity: String,
@@ -650,34 +653,34 @@ pub struct KeyChord {
     /// The key itself.
     pub key: KeyCode,
     /// Whether Control is held.
-    pub control: bool,
+    pub has_control_key: bool,
     /// Whether Shift is held.
-    pub shift: bool,
+    pub has_shift_key: bool,
     /// Whether Alt is held.
-    pub alt: bool,
+    pub has_alt_key: bool,
     /// Whether the platform's Super key (Windows, Command) is held.
-    pub super_key: bool,
+    pub has_super_key: bool,
 }
 
 impl KeyChord {
     /// The chord written out, as the log line and a suite read it:
     /// `ctrl+shift+z`, `w`.
     pub fn label(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        if self.control {
-            parts.push("ctrl");
+        let mut label_parts: Vec<&str> = Vec::new();
+        if self.has_control_key {
+            label_parts.push("ctrl");
         }
-        if self.shift {
-            parts.push("shift");
+        if self.has_shift_key {
+            label_parts.push("shift");
         }
-        if self.alt {
-            parts.push("alt");
+        if self.has_alt_key {
+            label_parts.push("alt");
         }
-        if self.super_key {
-            parts.push("super");
+        if self.has_super_key {
+            label_parts.push("super");
         }
-        parts.push(key_code_name(self.key));
-        parts.join("+")
+        label_parts.push(key_code_name(self.key));
+        label_parts.join("+")
     }
 
     /// The character the chord types into a text field, when it types one.
@@ -689,15 +692,19 @@ impl KeyChord {
     /// digit also types nothing: the number row's symbols are not in the
     /// key-name table, and the unshifted digit would be the wrong character.
     pub fn typed_character(&self) -> Option<char> {
-        if self.control || self.alt || self.super_key {
+        if self.has_control_key || self.has_alt_key || self.has_super_key {
             return None;
         }
-        let name = key_code_name(self.key);
-        if let Some(character) = name.chars().next().filter(|_| name.len() == 1) {
+        let key_name = key_code_name(self.key);
+        if let Some(character) = key_name.chars().next().filter(|_| key_name.len() == 1) {
             if character.is_ascii_digit() {
-                return if self.shift { None } else { Some(character) };
+                return if self.has_shift_key {
+                    None
+                } else {
+                    Some(character)
+                };
             }
-            return Some(if self.shift {
+            return Some(if self.has_shift_key {
                 character.to_ascii_uppercase()
             } else {
                 character
@@ -869,7 +876,7 @@ impl ScriptedCommand {
             // `popout <tab> redock` moves it back into the dock.
             "popout" => {
                 let editor_panel = panel(&mut cursor, "popout needs a panel name")?;
-                let redock = match cursor.word() {
+                let should_redock = match cursor.word() {
                     Some("redock") => true,
                     Some(other) => {
                         return Err(ParseError::new(format!(
@@ -881,7 +888,7 @@ impl ScriptedCommand {
                 cursor.finish(verb)?;
                 Ok(ScriptedCommand::Popout {
                     panel: editor_panel,
-                    redock,
+                    redock: should_redock,
                 })
             }
             "click" => {
@@ -944,12 +951,12 @@ impl ScriptedCommand {
             // context menu by its id.
             "element" => match cursor.word() {
                 Some("menu") => {
-                    let item = cursor
+                    let element_menu_item_id = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("element menu needs an item id"))?;
                     cursor.finish("element menu")?;
                     Ok(ScriptedCommand::ElementMenu {
-                        item: item.to_string(),
+                        item: element_menu_item_id.to_string(),
                     })
                 }
                 _ => Err(ParseError::new("element needs `menu <item>`")),
@@ -958,7 +965,7 @@ impl ScriptedCommand {
             // `console filter <level>`, `console levels <list>`,
             // `console channels <list>`, `console search <text>` and
             // `console clear` set the Console tab's filters or ask for its
-            // history to be emptied. The executable applies them next frame.
+            // history to be emptied. The tab applies them on the next frame.
             "console" => match cursor.word() {
                 Some("filter") => {
                     let level = cursor
@@ -1044,11 +1051,11 @@ impl ScriptedCommand {
                     let reason = "panel field needs a component, a field and a value";
                     let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
                     let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-                    let value = cursor.text("panel field needs a value")?;
+                    let field_value = cursor.text("panel field needs a value")?;
                     Ok(ScriptedCommand::PanelField {
                         component: component.to_string(),
                         field: field.to_string(),
-                        value,
+                        value: field_value,
                     })
                 }
                 other => match other.and_then(panel_by_name) {
@@ -1124,8 +1131,8 @@ impl ScriptedCommand {
                 }
             },
             "dump" => {
-                let dump = dump(&mut cursor)?;
-                Ok(ScriptedCommand::Dump(dump))
+                let requested_dump = dump(&mut cursor)?;
+                Ok(ScriptedCommand::Dump(requested_dump))
             }
             "editor_ui_debugger" => {
                 let action = cursor.word().ok_or_else(|| {
@@ -1145,8 +1152,8 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::UiDebugger(request))
             }
             "browser" => {
-                let folder = cursor.text("browser needs a folder path or root")?;
-                Ok(ScriptedCommand::Browser(folder))
+                let folder_path = cursor.text("browser needs a folder path or root")?;
+                Ok(ScriptedCommand::Browser(folder_path))
             }
             "camera" => camera(&mut cursor),
             "preview" => {
@@ -1189,17 +1196,17 @@ impl ScriptedCommand {
                     Ok(ScriptedCommand::SelectRange(entity_handle.to_string()))
                 }
                 Some("resource") => {
-                    let name = cursor
+                    let resource_name = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select resource needs a resource name"))?;
                     cursor.finish(verb)?;
-                    Ok(ScriptedCommand::SelectResource(name.to_string()))
+                    Ok(ScriptedCommand::SelectResource(resource_name.to_string()))
                 }
                 Some("element") => {
-                    let next = cursor
+                    let next_word = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select element needs ids"))?;
-                    let (add, id_list_text) = if next == "add" {
+                    let (extends_selection, id_list_text) = if next_word == "add" {
                         (
                             true,
                             cursor.word().ok_or_else(|| {
@@ -1207,7 +1214,7 @@ impl ScriptedCommand {
                             })?,
                         )
                     } else {
-                        (false, next)
+                        (false, next_word)
                     };
                     cursor.finish(verb)?;
                     let ids = id_list_text
@@ -1218,7 +1225,7 @@ impl ScriptedCommand {
                             })
                         })
                         .collect::<Result<Vec<u64>, ParseError>>()?;
-                    Ok(ScriptedCommand::SelectElement { ids, add })
+                    Ok(ScriptedCommand::SelectElement { ids, add: extends_selection })
                 }
                 _ => Err(ParseError::new("unknown select target")),
             },
@@ -1228,14 +1235,14 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Toolbar(action))
             }
             "tool" => {
-                let name = cursor.word().ok_or_else(|| {
+                let tool_name = cursor.word().ok_or_else(|| {
                     ParseError::new("tool needs a name, or `none` to clear it")
                 })?;
                 cursor.finish(verb)?;
-                let target = if name.eq_ignore_ascii_case("none") {
+                let target = if tool_name.eq_ignore_ascii_case("none") {
                     None
                 } else {
-                    Some(name.to_string())
+                    Some(tool_name.to_string())
                 };
                 Ok(ScriptedCommand::Tool(target))
             }
@@ -1255,18 +1262,18 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Extensions { enabled })
             }
             "gbuffer" => {
-                let name = cursor
+                let channel_name = cursor
                     .word()
                     .ok_or_else(|| ParseError::new("gbuffer needs a channel name or `off`"))?;
-                let view = if name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("none")
+                let view = if channel_name.eq_ignore_ascii_case("off") || channel_name.eq_ignore_ascii_case("none")
                 {
                     None
                 } else {
                     Some(
-                        pill_renderer_api::editor::GBufferDebugView::from_name(name).ok_or_else(
+                        pill_renderer_api::editor::GBufferDebugView::from_name(channel_name).ok_or_else(
                             || {
                                 ParseError::new(format!(
-                                    "unknown debug view '{name}'; expected depth, normals, motion, instance, shadow, reflection, indirect, occlusion, history, graph or off"
+                                    "unknown debug view '{channel_name}'; expected depth, normals, motion, instance, shadow, reflection, indirect, occlusion, history, graph or off"
                                 ))
                             },
                         )?,
@@ -1279,7 +1286,7 @@ impl ScriptedCommand {
             "edit" => edit(&mut cursor),
             "reset" => reset(&mut cursor),
             "pick" => pick(&mut cursor),
-            "scene" => scene_action(&mut cursor),
+            "scene" => scene(&mut cursor),
             "command" => command(&mut cursor),
             other => Err(ParseError::new(format!("unknown verb '{other}'"))),
         }
@@ -1312,7 +1319,7 @@ fn reset(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 ///
 /// Returns an error when the action is missing or unknown, and when `open`
 /// names no path.
-fn scene_action(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
+fn scene(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     let parsed_command = match cursor.word() {
         Some("new") => ScriptedCommand::SceneNew,
         Some("open") => {
@@ -1346,9 +1353,10 @@ fn scene_action(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> 
 ///
 /// # Errors
 ///
-/// Returns an error when the action or the target is missing, and when the
-/// target is not a tool, an axis or a plane. A drag also fails when its two
-/// deltas are missing or not numbers.
+/// Returns an error when the action is missing or is not a tool, `drag`,
+/// `press` or `release`, when `drag` or `press` names no target word, and when
+/// a drag's two pixel deltas are missing or not numbers. The axis or plane
+/// name itself is checked by the executable, not here.
 fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("drag") => {
@@ -1358,12 +1366,15 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                     ParseError::new("gizmo drag needs an axis or plane and two pixel deltas")
                 })?
                 .to_string();
-            let delta = point(
+            let delta_pixels = point(
                 cursor,
                 "gizmo drag needs an axis or plane and two pixel deltas",
             )?;
             cursor.finish("gizmo drag")?;
-            Ok(ScriptedCommand::GizmoDrag { target, delta })
+            Ok(ScriptedCommand::GizmoDrag {
+                target,
+                delta: delta_pixels,
+            })
         }
         Some("press") => {
             let target = cursor
@@ -1401,7 +1412,7 @@ fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         .ok_or_else(|| ParseError::new("camera needs orbit, pan, dolly, zoom or fly"))?;
     match gesture_name {
         "orbit" | "pan" => {
-            let delta = point(cursor, "camera orbit and pan need two pixel deltas")?;
+            let delta_pixels = point(cursor, "camera orbit and pan need two pixel deltas")?;
             cursor.finish("camera")?;
             Ok(ScriptedCommand::Camera {
                 navigation: if gesture_name == "orbit" {
@@ -1409,21 +1420,21 @@ fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 } else {
                     CameraNavigation::Pan
                 },
-                delta,
+                delta: delta_pixels,
             })
         }
         "dolly" => {
-            let delta_y = number(cursor, "camera dolly needs a pixel delta")?;
+            let delta_y_pixels = number(cursor, "camera dolly needs a pixel delta")?;
             cursor.finish("camera dolly")?;
             Ok(ScriptedCommand::Camera {
                 navigation: CameraNavigation::Dolly,
-                delta: (0.0, delta_y),
+                delta: (0.0, delta_y_pixels),
             })
         }
         "zoom" => {
-            let lines = number(cursor, "camera zoom needs a line count")?;
+            let line_count = number(cursor, "camera zoom needs a line count")?;
             cursor.finish("camera zoom")?;
-            Ok(ScriptedCommand::CameraZoom(lines))
+            Ok(ScriptedCommand::CameraZoom(line_count))
         }
         "fly" => {
             let action_word = cursor.word().ok_or_else(|| {
@@ -1493,8 +1504,10 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
             // A bare `dump icons` lists the declarations. A line that also
             // names a type resolves that type, which lets a suite prove a
             // declared icon is the one a surface draws.
-            let probe = cursor.word().map(str::to_string);
-            let requested_dump = Dump::Icons { probe };
+            let probe_type_name = cursor.word().map(str::to_string);
+            let requested_dump = Dump::Icons {
+                probe: probe_type_name,
+            };
             cursor.finish("dump icons")?;
             return Ok(requested_dump);
         }
@@ -1603,12 +1616,12 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             let entity = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit set needs a value")?;
+            let field_value = cursor.text("edit set needs a value")?;
             Ok(ScriptedCommand::EditSet {
                 entity: entity.to_string(),
                 component: component.to_string(),
                 field: field.to_string(),
-                value,
+                value: field_value,
             })
         }
         Some("array") => {
@@ -1622,35 +1635,35 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                     "edit array needs a numeric index, got '{index_text}'"
                 ))
             })?;
-            let value = cursor.text("edit array needs a value")?;
+            let field_value = cursor.text("edit array needs a value")?;
             Ok(ScriptedCommand::EditArray {
                 entity: entity.to_string(),
                 component: component.to_string(),
                 field: field.to_string(),
                 index,
-                value,
+                value: field_value,
             })
         }
         Some("selection") => {
             let reason = "edit selection needs a component, a field and a value";
             let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit selection needs a value")?;
+            let field_value = cursor.text("edit selection needs a value")?;
             Ok(ScriptedCommand::EditSelection {
                 component: component.to_string(),
                 field: field.to_string(),
-                value,
+                value: field_value,
             })
         }
         Some("asset-settings") => {
             let reason = "edit asset-settings needs a path, a key and a value";
             let path = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit asset-settings needs a value")?;
+            let setting_value = cursor.text("edit asset-settings needs a value")?;
             Ok(ScriptedCommand::EditAssetSettings {
                 path: path.to_string(),
                 key: key.to_string(),
-                value,
+                value: setting_value,
             })
         }
         Some("system") => {
@@ -1670,10 +1683,10 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         Some("preference") => {
             let reason = "edit preference needs a key and a value";
             let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit preference needs a key and a value")?;
+            let preference_value = cursor.text("edit preference needs a key and a value")?;
             Ok(ScriptedCommand::EditPreference {
                 key: key.to_string(),
-                value,
+                value: preference_value,
             })
         }
         Some("setting") => {
@@ -1681,14 +1694,14 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             // that sends the write to `project_settings.local.yaml`.
             let reason = "edit setting needs a dotted path and a value";
             let path = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text(reason)?;
-            let (value, local) = match value.strip_suffix(" local") {
+            let raw_setting_value = cursor.text(reason)?;
+            let (setting_value, local) = match raw_setting_value.strip_suffix(" local") {
                 Some(value) => (value.trim_end().to_string(), true),
-                None => (value, false),
+                None => (raw_setting_value, false),
             };
             Ok(ScriptedCommand::EditProjectSetting {
                 path: path.to_string(),
-                value,
+                value: setting_value,
                 local,
             })
         }
@@ -1699,11 +1712,11 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             let field = cursor
                 .word()
                 .ok_or_else(|| ParseError::new("edit resource needs a field"))?;
-            let value = cursor.text("edit resource needs a value")?;
+            let field_value = cursor.text("edit resource needs a value")?;
             Ok(ScriptedCommand::EditResource {
                 resource: resource.to_string(),
                 field: field.to_string(),
-                value,
+                value: field_value,
             })
         }
         Some(action @ ("add" | "remove")) => {
@@ -1737,12 +1750,12 @@ fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
     match asset_action.as_str() {
         "create" => {
             let type_name = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let folder = cursor.path("edit asset create needs a folder")?;
-            let name = cursor.text("edit asset create needs a name")?;
+            let folder_path = cursor.path("edit asset create needs a folder")?;
+            let asset_name = cursor.text("edit asset create needs a name")?;
             Ok(AssetEdit::Create {
                 type_name: type_name.to_string(),
-                folder,
-                name,
+                folder: folder_path,
+                name: asset_name,
             })
         }
         "delete" => {
@@ -1750,9 +1763,12 @@ fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
             Ok(AssetEdit::Delete { path })
         }
         "move" => {
-            let from = cursor.path("edit asset move needs a source")?;
-            let to = cursor.text("edit asset move needs a destination")?;
-            Ok(AssetEdit::Move { from, to })
+            let source_path = cursor.path("edit asset move needs a source")?;
+            let destination_path = cursor.text("edit asset move needs a destination")?;
+            Ok(AssetEdit::Move {
+                from: source_path,
+                to: destination_path,
+            })
         }
         "meta" => {
             let path = cursor.text("edit asset meta needs a path")?;
@@ -1862,15 +1878,15 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
     // last one names the key.
     let mut chord = KeyChord {
         key: KeyCode::Escape,
-        control: false,
-        shift: false,
-        alt: false,
-        super_key: false,
+        has_control_key: false,
+        has_shift_key: false,
+        has_alt_key: false,
+        has_super_key: false,
     };
-    let mut parts = text.split('+').peekable();
+    let mut chord_text_parts = text.split('+').peekable();
     let mut key = None;
-    while let Some(part) = parts.next() {
-        let is_last = parts.peek().is_none();
+    while let Some(part) = chord_text_parts.next() {
+        let is_last = chord_text_parts.peek().is_none();
         if is_last {
             // A trailing `+` leaves no key part. That is a malformed chord
             // rather than an unknown key name, so it gets the general reason.
@@ -1886,10 +1902,10 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
             break;
         }
         match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => chord.control = true,
-            "shift" => chord.shift = true,
-            "alt" => chord.alt = true,
-            "super" | "win" | "cmd" => chord.super_key = true,
+            "ctrl" | "control" => chord.has_control_key = true,
+            "shift" => chord.has_shift_key = true,
+            "alt" => chord.has_alt_key = true,
+            "super" | "win" | "cmd" => chord.has_super_key = true,
             _ => {
                 return Err(ParseError::new(format!(
                     "key chord modifier '{part}' is not ctrl, shift, alt or super"
@@ -1904,8 +1920,8 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
 }
 
 /// One key name: a single letter or digit, `f1`..`f24`, or a named key.
-fn key_code(name: &str) -> Option<KeyCode> {
-    let lowercase_key_name = name.to_ascii_lowercase();
+fn key_code(key_name: &str) -> Option<KeyCode> {
+    let lowercase_key_name = key_name.to_ascii_lowercase();
     if lowercase_key_name.len() == 1 {
         let character = lowercase_key_name.chars().next()?;
         return match character {
@@ -2158,16 +2174,16 @@ fn point(cursor: &mut Cursor<'_>, reason: &str) -> Result<(f32, f32), ParseError
 
 /// The tab a scripted name selects.
 ///
-/// It reads the name with [`EditorPanel::from_wire`], the parser every side of
-/// the editor shares. A name this channel accepts is therefore a name the
+/// It reads the name with [`EditorPanel::from_wire_name`], the same parser the
+/// popout windows use. A name this channel accepts is therefore a name the
 /// dock and the popout map accept.
-fn panel_by_name(name: &str) -> Option<EditorPanel> {
-    EditorPanel::from_wire(name)
+fn panel_by_name(panel_name: &str) -> Option<EditorPanel> {
+    EditorPanel::from_wire_name(panel_name)
 }
 
 /// The tool a scripted name selects.
-fn gizmo_mode(name: &str) -> Option<GizmoMode> {
-    match name {
+fn gizmo_mode(mode_name: &str) -> Option<GizmoMode> {
+    match mode_name {
         "translate" => Some(GizmoMode::Translate),
         "rotate" => Some(GizmoMode::Rotate),
         "scale" => Some(GizmoMode::Scale),
@@ -2203,16 +2219,16 @@ mod tests {
     fn unmodified_chord(key: KeyCode) -> KeyChord {
         KeyChord {
             key,
-            control: false,
-            shift: false,
-            alt: false,
-            super_key: false,
+            has_control_key: false,
+            has_shift_key: false,
+            has_alt_key: false,
+            has_super_key: false,
         }
     }
 
     #[test]
     fn every_verb_parses() {
-        let accepted = vec![
+        let accepted_cases = vec![
             Accept {
                 line: "quit",
                 command: ScriptedCommand::Quit,
@@ -2339,22 +2355,22 @@ mod tests {
             Accept {
                 line: "key ctrl+z",
                 command: ScriptedCommand::Key(KeyChord {
-                    control: true,
+                    has_control_key: true,
                     ..unmodified_chord(KeyCode::KeyZ)
                 }),
             },
             Accept {
                 line: "key ctrl+shift+s",
                 command: ScriptedCommand::Key(KeyChord {
-                    control: true,
-                    shift: true,
+                    has_control_key: true,
+                    has_shift_key: true,
                     ..unmodified_chord(KeyCode::KeyS)
                 }),
             },
             Accept {
                 line: "key alt+enter",
                 command: ScriptedCommand::Key(KeyChord {
-                    alt: true,
+                    has_alt_key: true,
                     ..unmodified_chord(KeyCode::Enter)
                 }),
             },
@@ -2609,7 +2625,7 @@ mod tests {
             Accept {
                 // Reserved for the shell's reference rows: the line arms the
                 // row, and the next scene press names it. No suite drives it,
-                // so this test table is the only code that runs it.
+                // so this test table is the only test that runs it.
                 line: "pick entity 3v1 ShowcaseComponent note",
                 command: ScriptedCommand::PickEntity {
                     entity: "3v1".to_string(),
@@ -2650,7 +2666,7 @@ mod tests {
             Accept {
                 // Reserved for the shell's Entities list. The native runner
                 // answers it, the browser editor refuses it by name, and no
-                // suite drives it, so this test table is the only code that
+                // suite drives it, so this test table is the only test that
                 // runs it.
                 line: "select range 3v4",
                 command: ScriptedCommand::SelectRange("3v4".to_string()),
@@ -2913,7 +2929,7 @@ mod tests {
                 command: ScriptedCommand::SpaceToggle,
             },
         ];
-        for case in accepted {
+        for case in accepted_cases {
             assert_eq!(
                 ScriptedCommand::parse(case.line),
                 Ok(case.command),
@@ -2926,7 +2942,8 @@ mod tests {
     #[test]
     fn quoted_and_padded_values_keep_their_text() {
         // One surrounding pair of quotes is removed, escapes are applied and
-        // the value's own spaces survive. That is why `Cursor::text` exists.
+        // the value's own spaces survive because `Cursor::text` takes the rest
+        // of the line.
         assert_eq!(
             ScriptedCommand::parse("edit set 3v1 C f \"  padded  \""),
             Ok(ScriptedCommand::EditSet {
@@ -2947,7 +2964,7 @@ mod tests {
 
     #[test]
     fn malformed_lines_are_refused_with_a_reason() {
-        let refused = vec![
+        let refused_cases = vec![
             Refuse {
                 line: "",
                 reason: "the line is empty",
@@ -3073,7 +3090,7 @@ mod tests {
                 reason: "editor_ui_debugger needs on, off or pick, got 'toggle'",
             },
         ];
-        for case in refused {
+        for case in refused_cases {
             let error = ScriptedCommand::parse(case.line)
                 .expect_err(&format!("{:?} should be refused", case.line));
             assert_eq!(error.reason, case.reason, "refusing {:?}", case.line);
@@ -3132,7 +3149,7 @@ mod tests {
         assert_eq!(unmodified_chord(KeyCode::KeyW).typed_character(), Some('w'));
         assert_eq!(
             KeyChord {
-                control: true,
+                has_control_key: true,
                 ..unmodified_chord(KeyCode::KeyW)
             }
             .typed_character(),

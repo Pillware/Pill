@@ -7,8 +7,8 @@
 //! - Define the type-erased field payload the registry hands around
 //!   ([`FieldEditView`]) and the typed view a callback reads ([`FieldEdit`]).
 //! - Define what a before-callback decides ([`HookVerdict`]).
-//! - Erase a typed callback to a plain `fn` pointer, and call it back with the
-//!   component type it was registered for.
+//! - Turn a stored callback address back into the typed callback and call it
+//!   with the component type it was registered for.
 
 // Standard library
 use std::any::type_name;
@@ -91,35 +91,37 @@ pub enum HookVerdict {
 
 /// One field edit, as the type-erased registry hands it to a callback.
 ///
-/// `component` and `field_name` borrow the queued command for the call only;
-/// the values are owned copies.
+/// `component_type_name` and `field_name` borrow the queued command for the
+/// call only; the values are owned copies.
 #[derive(Clone, Debug)]
 pub struct FieldEditView<'a> {
     /// The entity the edit targets.
     pub entity: Entity,
     /// The component's registered type name.
-    pub component: &'a str,
+    pub component_type_name: &'a str,
     /// The field's name, as the field layer spells it.
     pub field_name: &'a str,
     /// The array element the edit targets, when it targets one.
-    pub index: Option<usize>,
+    pub element_index: Option<usize>,
     /// The value before the edit.
-    pub previous: FieldValue,
+    pub previous_value: FieldValue,
     /// The value the edit proposes for a before-callback, or the applied value
     /// for an after-callback.
-    pub current: FieldValue,
+    pub current_value: FieldValue,
     /// What made the edit happen.
-    pub cause: FieldEditCause,
+    pub field_edit_cause: FieldEditCause,
     /// The interaction phase the edit belongs to.
-    pub phase: FieldEditPhase,
+    pub field_edit_phase: FieldEditPhase,
     /// Whether the entity is the selection's primary.
     pub is_primary: bool,
 }
 
 /// One field edit, typed by the component and its generated field enum.
 ///
-/// A callback registered with [`FieldEditHookRequest::new`](crate::hooks::FieldEditHookRequest::new)
-/// receives this view only for the component type it named; an edit of another
+/// A callback registered with
+/// [`FieldEditHookRequest::before`](crate::hooks::FieldEditHookRequest::before)
+/// or [`FieldEditHookRequest::after`](crate::hooks::FieldEditHookRequest::after)
+/// receives this view only for the component type it named. An edit of another
 /// component, or of a field the type does not have, never reaches it.
 pub struct FieldEdit<'a, T: ComponentFields> {
     /// The entity the edit targets.
@@ -129,16 +131,16 @@ pub struct FieldEdit<'a, T: ComponentFields> {
     /// The field's text name, for log lines.
     pub field_name: &'a str,
     /// The array element the edit targets, when it targets one.
-    pub index: Option<usize>,
+    pub element_index: Option<usize>,
     /// The value before the edit.
-    pub previous: FieldValue,
+    pub previous_value: FieldValue,
     /// The value the edit proposes for a before-callback, or the applied value
     /// for an after-callback.
-    pub current: FieldValue,
+    pub current_value: FieldValue,
     /// What made the edit happen.
-    pub cause: FieldEditCause,
+    pub field_edit_cause: FieldEditCause,
     /// The interaction phase the edit belongs to.
-    pub phase: FieldEditPhase,
+    pub field_edit_phase: FieldEditPhase,
     /// Whether the entity is the selection's primary.
     pub is_primary: bool,
 }
@@ -147,13 +149,14 @@ pub struct FieldEdit<'a, T: ComponentFields> {
 // Erasure
 // =============================================================================
 
-/// Whether `component` names `T`, by its registered name or its Rust path.
+/// Whether `component_type_name` names `T`, by its registered name or its Rust
+/// path.
 ///
 /// A command carries the name the world registered the component under; an
 /// editor test may queue the Rust path instead, so both are accepted.
-pub(crate) fn component_matches<T: ComponentFields>(component: &str) -> bool {
-    component == pill_engine::component::ComponentRegistry::registered_name::<T>()
-        || component == type_name::<T>()
+pub(crate) fn component_matches<T: ComponentFields>(component_type_name: &str) -> bool {
+    component_type_name == pill_engine::component::ComponentRegistry::registered_name::<T>()
+        || component_type_name == type_name::<T>()
 }
 
 /// Calls one typed before-callback with the view of the component it named.
@@ -161,22 +164,24 @@ pub(crate) fn component_matches<T: ComponentFields>(component: &str) -> bool {
 /// # Safety
 ///
 /// `callback` must be a `fn(&mut HookContext<'_>, &FieldEdit<'_, T>) ->
-/// HookVerdict` stored by [`FieldEditBeforeHook::of::<T>`] with this same `T`.
-/// The registry only ever pairs a callback with the applier it was stored with,
-/// and drops both together when the registering module unloads.
-pub(crate) unsafe fn apply_field_edit_before<T: ComponentFields>(
+/// HookVerdict` stored by
+/// [`FieldEditHookRequest::before`](crate::hooks::FieldEditHookRequest::before)
+/// with this same `T`. The registry only ever pairs a callback with the applier
+/// it was stored with, and drops both together when the registering module
+/// unloads.
+pub(crate) unsafe fn call_field_edit_before<T: ComponentFields>(
     callback: usize,
-    context: &mut HookContext<'_>,
-    view: &FieldEditView<'_>,
+    hook_context: &mut HookContext<'_>,
+    field_edit_view: &FieldEditView<'_>,
 ) -> HookVerdict {
-    let Some(edit) = build_typed_field_edit::<T>(view) else {
+    let Some(edit) = build_typed_field_edit::<T>(field_edit_view) else {
         return HookVerdict::Keep;
     };
     // SAFETY: the caller's contract states that `callback` names a function
     // with exactly this signature for this `T`.
-    let callback: fn(&mut HookContext<'_>, &FieldEdit<'_, T>) -> HookVerdict =
+    let typed_callback: fn(&mut HookContext<'_>, &FieldEdit<'_, T>) -> HookVerdict =
         unsafe { core::mem::transmute(callback) };
-    callback(context, &edit)
+    typed_callback(hook_context, &edit)
 }
 
 /// Calls one typed after-callback with the view of the component it named.
@@ -184,42 +189,42 @@ pub(crate) unsafe fn apply_field_edit_before<T: ComponentFields>(
 /// # Safety
 ///
 /// `callback` must be a `fn(&mut HookContext<'_>, &FieldEdit<'_, T>)` stored by
-/// [`FieldEditAfterHook::of::<T>`] with this same `T`, under the same rule as
-/// [`apply_field_edit_before`].
-pub(crate) unsafe fn apply_field_edit_after<T: ComponentFields>(
+/// [`FieldEditHookRequest::after`](crate::hooks::FieldEditHookRequest::after)
+/// with this same `T`, under the same rule as [`call_field_edit_before`].
+pub(crate) unsafe fn call_field_edit_after<T: ComponentFields>(
     callback: usize,
-    context: &mut HookContext<'_>,
-    view: &FieldEditView<'_>,
+    hook_context: &mut HookContext<'_>,
+    field_edit_view: &FieldEditView<'_>,
 ) {
-    let Some(edit) = build_typed_field_edit::<T>(view) else {
+    let Some(edit) = build_typed_field_edit::<T>(field_edit_view) else {
         return;
     };
     // SAFETY: the caller's contract states that `callback` names a function
     // with exactly this signature for this `T`.
-    let callback: fn(&mut HookContext<'_>, &FieldEdit<'_, T>) =
+    let typed_callback: fn(&mut HookContext<'_>, &FieldEdit<'_, T>) =
         unsafe { core::mem::transmute(callback) };
-    callback(context, &edit);
+    typed_callback(hook_context, &edit);
 }
 
 /// Builds the typed field edit a callback receives, or `None` when the view
 /// names another component or a field `T` does not have.
 fn build_typed_field_edit<'a, T: ComponentFields>(
-    view: &FieldEditView<'a>,
+    field_edit_view: &FieldEditView<'a>,
 ) -> Option<FieldEdit<'a, T>> {
-    if !component_matches::<T>(view.component) {
+    if !component_matches::<T>(field_edit_view.component_type_name) {
         return None;
     }
-    let field = T::Field::from_name(view.field_name)?;
+    let field = T::Field::from_name(field_edit_view.field_name)?;
     Some(FieldEdit {
-        entity: view.entity,
+        entity: field_edit_view.entity,
         field,
-        field_name: view.field_name,
-        index: view.index,
-        previous: view.previous.clone(),
-        current: view.current.clone(),
-        cause: view.cause,
-        phase: view.phase,
-        is_primary: view.is_primary,
+        field_name: field_edit_view.field_name,
+        element_index: field_edit_view.element_index,
+        previous_value: field_edit_view.previous_value.clone(),
+        current_value: field_edit_view.current_value.clone(),
+        field_edit_cause: field_edit_view.field_edit_cause,
+        field_edit_phase: field_edit_view.field_edit_phase,
+        is_primary: field_edit_view.is_primary,
     })
 }
 
@@ -233,7 +238,7 @@ pub struct ComponentEdit<'a> {
     /// The entity the component belongs to.
     pub entity: Entity,
     /// The component's registered type name.
-    pub component: &'a str,
+    pub component_type_name: &'a str,
     /// `true` when it was added, `false` when it was removed.
     pub added: bool,
 }
@@ -282,18 +287,18 @@ impl AssetEditKind {
 #[derive(Clone, Copy, Debug)]
 pub struct AssetEdit<'a> {
     /// What the edit did.
-    pub kind: AssetEditKind,
+    pub edit_kind: AssetEditKind,
     /// The asset key involved: the file's path, or the import's destination.
-    pub path: &'a str,
+    pub asset_path: &'a str,
 }
 
 /// One walk through the undo history.
 #[derive(Clone, Copy, Debug)]
 pub struct HistoryEdit<'a> {
     /// `"undo"` or `"redo"`.
-    pub direction: &'a str,
+    pub history_direction: &'a str,
     /// The step's label, as the history recorded it.
-    pub label: &'a str,
+    pub step_label: &'a str,
 }
 
 /// The selection's four slots at one moment.
@@ -302,24 +307,24 @@ pub struct SelectionSnapshot {
     /// The selected entities, the primary last.
     pub entities: Vec<Entity>,
     /// The selected asset's key.
-    pub asset: Option<String>,
+    pub asset_path: Option<String>,
     /// The selected resource's stable name.
-    pub resource: Option<String>,
+    pub resource_name: Option<String>,
     /// The element slot's kind, empty when nothing is selected.
     pub element_kind: String,
     /// The entity the selected elements belong to.
     pub element_owner: Option<Entity>,
     /// The selected element ids.
-    pub elements: Vec<u64>,
+    pub element_ids: Vec<u64>,
 }
 
 /// One selection change, whatever made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionChanged {
     /// The selection before the change.
-    pub previous: SelectionSnapshot,
+    pub previous_selection: SelectionSnapshot,
     /// The selection after it.
-    pub current: SelectionSnapshot,
+    pub current_selection: SelectionSnapshot,
 }
 
 /// One scene document change.
@@ -328,7 +333,7 @@ pub struct SceneEdit<'a> {
     /// `true` for an opened file, `false` for a new empty scene.
     pub loaded: bool,
     /// The opened file's path, when one was opened.
-    pub path: Option<&'a str>,
+    pub scene_path: Option<&'a str>,
 }
 
 /// One play-mode change.
@@ -342,20 +347,20 @@ pub struct PlayEdit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolActivatedEdit {
     /// The tool that was active, when one was.
-    pub previous: Option<String>,
+    pub previous_tool_name: Option<String>,
     /// The tool that is active now, when one is.
-    pub current: Option<String>,
+    pub current_tool_name: Option<String>,
 }
 
 /// One element-selection change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementSelectionChanged {
     /// The entity the elements belong to now.
-    pub entity: Option<Entity>,
+    pub element_owner: Option<Entity>,
     /// The kind the elements belong to.
-    pub kind: String,
+    pub element_kind: String,
     /// The previously selected element ids.
-    pub previous: Vec<u64>,
+    pub previous_element_ids: Vec<u64>,
     /// The element ids selected now.
-    pub current: Vec<u64>,
+    pub current_element_ids: Vec<u64>,
 }

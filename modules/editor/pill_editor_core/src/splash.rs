@@ -9,8 +9,8 @@
 //!   progress while one is compiling.
 //! - [`show`]: paint the background, the spinner, the bar and the message into a
 //!   `Ui`, and hand back the geometry it used.
-//! - [`message`]: the words under the bar, as a plain function so a test reads
-//!   them without a texture.
+//! - [`build_message`]: the words under the bar, as a plain function so a test
+//!   reads them without a texture.
 //!
 //! # Design
 //!
@@ -24,10 +24,9 @@
 //! stays crisp at any scale and takes the theme's colour.
 //!
 //! Every colour comes from [`crate::style`], so the panel and the bar follow
-//! the theme like the rest of the editor. A finished section is the theme's
-//! red (`danger`), the colour the bar was asked for; a section being worked on
-//! is half way from the recessed `well` surface towards that red, and a
-//! section not started is the `well` itself.
+//! the theme like the rest of the editor. A filled section is the theme's red
+//! (`danger`). A section being worked on is half way from the recessed `well`
+//! surface towards that red, and an empty section is the `well` itself.
 
 // External crates
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, TextStyle, Ui, Vec2};
@@ -61,13 +60,16 @@ pub enum SplashStep {
 }
 
 /// How far one module has got.
+///
+/// A start fills the sections as the modules load. A quit empties them again
+/// as the modules are released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplashModuleState {
-    /// Planned, and nothing has happened to it yet.
+    /// Not started yet, or already released on a quit: its section is empty.
     Pending,
-    /// Being built, loaded or released right now.
+    /// Being built or loaded right now.
     Working,
-    /// Built and loaded, or released: its section is filled.
+    /// Loaded, and on a quit not released yet: its section is filled.
     Done,
 }
 
@@ -85,9 +87,9 @@ pub struct SplashModule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplashCompileProgress {
     /// How many crates cargo has reported as compiling or fresh.
-    pub settled_crates: usize,
+    pub settled_crate_count: usize,
     /// How many crates the host precalculated for the batch.
-    pub total_crates: usize,
+    pub total_crate_count: usize,
 }
 
 /// Everything the splash draws.
@@ -98,12 +100,12 @@ pub struct SplashProgress {
     /// One entry per module the host plans to work through, in its order.
     pub modules: Vec<SplashModule>,
     /// The index of the module being worked on, if any.
-    pub active: Option<usize>,
+    pub active_module_index: Option<usize>,
     /// What is being done to it.
     pub step: SplashStep,
     /// How many modules the host is compiling in one startup batch, while
     /// that batch runs: the line names the batch instead of one module.
-    pub batch_modules: Option<usize>,
+    pub batch_module_count: Option<usize>,
     /// The startup batch's crate progress, once the host has precalculated a
     /// total: the bar shows it in place of the module sections.
     pub compile_progress: Option<SplashCompileProgress>,
@@ -116,14 +118,14 @@ pub struct SplashProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplashLayout {
     /// The background the splash filled: the whole window, not a card on it.
-    pub panel: Rect,
+    pub panel_rect: Rect,
     /// The box the spinner was drawn in.
-    pub spinner: Rect,
+    pub spinner_rect: Rect,
     /// The bar, as drawn.
-    pub bar: Rect,
+    pub bar_rect: Rect,
     /// The bar's pieces in draw order: one rectangle per module while the
     /// module bar shows, the filled part while the compilation bar shows.
-    pub sections: Vec<Rect>,
+    pub section_rects: Vec<Rect>,
     /// The line of text under the bar.
     pub message: String,
 }
@@ -140,9 +142,9 @@ impl SplashProgress {
         Self {
             posture: SplashPosture::Loading,
             modules: Vec::new(),
-            active: None,
+            active_module_index: None,
             step: SplashStep::Loading,
-            batch_modules: None,
+            batch_module_count: None,
             compile_progress: None,
             elapsed_seconds: 0.0,
         }
@@ -151,7 +153,8 @@ impl SplashProgress {
     /// The module being worked on, if any.
     #[must_use]
     pub fn active_module(&self) -> Option<&SplashModule> {
-        self.active.and_then(|index| self.modules.get(index))
+        self.active_module_index
+            .and_then(|index| self.modules.get(index))
     }
 }
 
@@ -162,14 +165,14 @@ impl SplashProgress {
 /// The line under the bar: the module being worked on, the modules a startup
 /// batch is compiling, or what the editor is doing when neither is.
 #[must_use]
-pub fn message(progress: &SplashProgress) -> String {
+pub fn build_message(progress: &SplashProgress) -> String {
     let posture = progress.posture;
     let Some(module) = progress.active_module() else {
-        return match (posture, progress.batch_modules) {
+        return match (posture, progress.batch_module_count) {
             (SplashPosture::Loading, Some(module_count)) => match progress.compile_progress {
-                Some(compile_progress) if compile_progress.total_crates > 0 => format!(
+                Some(compile_progress) if compile_progress.total_crate_count > 0 => format!(
                     "building {module_count} modules - {} / {} crates",
-                    compile_progress.settled_crates, compile_progress.total_crates
+                    compile_progress.settled_crate_count, compile_progress.total_crate_count
                 ),
                 _ => format!("building {module_count} modules"),
             },
@@ -187,12 +190,12 @@ pub fn message(progress: &SplashProgress) -> String {
 
 /// The colour a section of the bar is filled with: the theme red when it is
 /// done, a blend half way from the recessed well towards that red while it is
-/// being worked on, and the well itself when nothing has happened to it yet.
+/// being worked on, and the well itself while it is pending.
 #[must_use]
-pub fn section_color(state: SplashModuleState) -> Color32 {
-    match state {
+pub fn select_section_color(module_state: SplashModuleState) -> Color32 {
+    match module_state {
         SplashModuleState::Done => style::danger(),
-        SplashModuleState::Working => style::mix(style::well(), style::danger(), 0.5),
+        SplashModuleState::Working => style::mix_colors(style::well(), style::danger(), 0.5),
         SplashModuleState::Pending => style::well(),
     }
 }
@@ -200,40 +203,44 @@ pub fn section_color(state: SplashModuleState) -> Color32 {
 /// Paints the splash into `ui`, and answers with the geometry it used.
 pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     let splash_metrics = crate::style::editor_tokens().splash;
-    let area = ui.available_rect_before_wrap();
+    let panel_rect = ui.available_rect_before_wrap();
     let painter = ui.painter();
     // The splash owns the whole window: there is nothing behind it to show, so
     // its background is the window itself rather than a card floating on one.
-    painter.rect_filled(area, CornerRadius::ZERO, style::panel());
-    // The pieces keep one block in the middle of the window whatever its size,
-    // so a window that grows or shrinks does not move the bar under the pointer.
-    let content_top = area.center().y - splash_metrics.panel_height * 0.5;
-    let spinner = Rect::from_min_size(
+    painter.rect_filled(panel_rect, CornerRadius::ZERO, style::panel());
+    // The spinner, the bar and the message form one block of a fixed size in
+    // the middle of the window, so resizing the window never changes the gaps
+    // between them.
+    let content_top = panel_rect.center().y - splash_metrics.panel_height * 0.5;
+    let spinner_rect = Rect::from_min_size(
         Pos2::new(
-            area.center().x - splash_metrics.spinner_size * 0.5,
+            panel_rect.center().x - splash_metrics.spinner_size * 0.5,
             content_top + splash_metrics.spinner_top,
         ),
         Vec2::splat(splash_metrics.spinner_size),
     );
     pill_spinner::draw(
         painter,
-        spinner.center(),
+        spinner_rect.center(),
         splash_metrics.spinner_size,
         progress.elapsed_seconds,
     );
-    let bar = Rect::from_center_size(
+    let bar_rect = Rect::from_center_size(
         Pos2::new(
-            area.center().x,
-            spinner.max.y + splash_metrics.bar_gap + splash_metrics.bar_height * 0.5,
+            panel_rect.center().x,
+            spinner_rect.max.y + splash_metrics.bar_gap + splash_metrics.bar_height * 0.5,
         ),
         Vec2::new(
             splash_metrics.panel_width - splash_metrics.bar_inset,
             splash_metrics.bar_height,
         ),
     );
-    let sections = draw_bar(painter, bar, progress);
-    let message = message(progress);
-    let message_position = Pos2::new(area.center().x, bar.max.y + splash_metrics.message_gap);
+    let section_rects = draw_bar(painter, bar_rect, progress);
+    let message = build_message(progress);
+    let message_position = Pos2::new(
+        panel_rect.center().x,
+        bar_rect.max.y + splash_metrics.message_gap,
+    );
     painter.text(
         message_position,
         Align2::CENTER_TOP,
@@ -241,14 +248,14 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
         TextStyle::Body.resolve(ui.style()),
         style::text(),
     );
-    // The splash owns the whole window while it shows, so it takes the pointer
-    // and keeps the widgets behind it from reacting.
-    ui.allocate_rect(area, Sense::hover());
+    // The splash owns the whole window while it shows, so it reserves all of
+    // the space in `ui`: nothing added after it is placed on top of it.
+    ui.allocate_rect(panel_rect, Sense::hover());
     SplashLayout {
-        panel: area,
-        spinner,
-        bar,
-        sections,
+        panel_rect,
+        spinner_rect,
+        bar_rect,
+        section_rects,
         message,
     }
 }
@@ -258,44 +265,53 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
 /// While the startup batch has a precalculated crate total, the bar is one
 /// piece filled by the settled fraction; otherwise the bar is one section per
 /// module.
-fn draw_bar(painter: &egui::Painter, bar: Rect, progress: &SplashProgress) -> Vec<Rect> {
+fn draw_bar(painter: &egui::Painter, bar_rect: Rect, progress: &SplashProgress) -> Vec<Rect> {
     let splash_metrics = crate::style::editor_tokens().splash;
-    let corner = CornerRadius::same((splash_metrics.bar_height / 2.0) as u8);
+    let corner_radius = CornerRadius::same((splash_metrics.bar_height / 2.0) as u8);
     if let Some(compile_progress) = progress
         .compile_progress
-        .filter(|compile_progress| compile_progress.total_crates > 0)
+        .filter(|compile_progress| compile_progress.total_crate_count > 0)
     {
-        painter.rect_filled(bar, corner, style::well());
-        let settled_fraction = (compile_progress.settled_crates as f32
-            / compile_progress.total_crates as f32)
+        painter.rect_filled(bar_rect, corner_radius, style::well());
+        let settled_fraction = (compile_progress.settled_crate_count as f32
+            / compile_progress.total_crate_count as f32)
             .clamp(0.0, 1.0);
-        let filled = Rect::from_min_size(
-            bar.min,
-            Vec2::new(bar.width() * settled_fraction, bar.height()),
+        let filled_rect = Rect::from_min_size(
+            bar_rect.min,
+            Vec2::new(bar_rect.width() * settled_fraction, bar_rect.height()),
         );
-        if filled.width() > 0.0 {
-            painter.rect_filled(filled, corner, section_color(SplashModuleState::Done));
+        if filled_rect.width() > 0.0 {
+            painter.rect_filled(
+                filled_rect,
+                corner_radius,
+                select_section_color(SplashModuleState::Done),
+            );
         }
-        return vec![filled];
+        return vec![filled_rect];
     }
-    let count = progress.modules.len();
-    if count == 0 {
-        painter.rect_filled(bar, corner, style::well());
+    let module_count = progress.modules.len();
+    if module_count == 0 {
+        painter.rect_filled(bar_rect, corner_radius, style::well());
         return Vec::new();
     }
-    let total_gap = splash_metrics.section_gap * (count.saturating_sub(1)) as f32;
-    let section_width = (bar.width() - total_gap) / count as f32;
-    let mut sections = Vec::with_capacity(count);
+    let total_gap = splash_metrics.section_gap * (module_count.saturating_sub(1)) as f32;
+    let section_width = (bar_rect.width() - total_gap) / module_count as f32;
+    let mut section_rects = Vec::with_capacity(module_count);
     for (index, module) in progress.modules.iter().enumerate() {
-        let left = bar.min.x + index as f32 * (section_width + splash_metrics.section_gap);
-        let section = Rect::from_min_size(
-            Pos2::new(left, bar.min.y),
-            Vec2::new(section_width, bar.height()),
+        let section_left =
+            bar_rect.min.x + index as f32 * (section_width + splash_metrics.section_gap);
+        let section_rect = Rect::from_min_size(
+            Pos2::new(section_left, bar_rect.min.y),
+            Vec2::new(section_width, bar_rect.height()),
         );
-        painter.rect_filled(section, corner, section_color(module.state));
-        sections.push(section);
+        painter.rect_filled(
+            section_rect,
+            corner_radius,
+            select_section_color(module.state),
+        );
+        section_rects.push(section_rect);
     }
-    sections
+    section_rects
 }
 
 // =============================================================================
@@ -307,35 +323,38 @@ mod tests {
     use super::*;
     use egui::{pos2, Context, RawInput, Rect};
 
-    fn module(name: &str, state: SplashModuleState) -> SplashModule {
+    fn build_module(module_name: &str, module_state: SplashModuleState) -> SplashModule {
         SplashModule {
-            name: name.to_owned(),
-            state,
+            name: module_name.to_owned(),
+            state: module_state,
         }
     }
 
     /// Paints one splash and answers with its layout.
-    fn painted(progress: &SplashProgress) -> SplashLayout {
-        let context = Context::default();
+    fn paint_splash(progress: &SplashProgress) -> SplashLayout {
+        let egui_context = Context::default();
         let mut layout = None;
-        let mut output = context.run_ui(
+        let mut frame_output = egui_context.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
                 ..RawInput::default()
             },
             |ui| layout = Some(show(ui, progress)),
         );
-        output.textures_delta.clear();
+        frame_output.textures_delta.clear();
         layout.expect("the splash painted")
     }
 
-    fn loading(modules: Vec<SplashModule>, active: Option<usize>) -> SplashProgress {
+    fn build_loading_progress(
+        modules: Vec<SplashModule>,
+        active_module_index: Option<usize>,
+    ) -> SplashProgress {
         SplashProgress {
             posture: SplashPosture::Loading,
             modules,
-            active,
+            active_module_index,
             step: SplashStep::Building,
-            batch_modules: None,
+            batch_module_count: None,
             compile_progress: None,
             elapsed_seconds: 0.0,
         }
@@ -344,60 +363,78 @@ mod tests {
     #[test]
     fn the_bar_has_one_section_per_module() {
         let splash_metrics = crate::style::editor_tokens().splash;
-        let progress = loading(
+        let progress = build_loading_progress(
             vec![
-                module("pill_rendering", SplashModuleState::Done),
-                module("pill_renderer", SplashModuleState::Working),
-                module("scene", SplashModuleState::Pending),
+                build_module("pill_rendering", SplashModuleState::Done),
+                build_module("pill_renderer", SplashModuleState::Working),
+                build_module("scene", SplashModuleState::Pending),
             ],
             Some(1),
         );
-        let layout = painted(&progress);
-        assert_eq!(layout.sections.len(), 3, "one section per module");
-        let widths: Vec<f32> = layout.sections.iter().map(Rect::width).collect();
-        assert!((widths[0] - widths[1]).abs() < 0.01 && (widths[1] - widths[2]).abs() < 0.01);
-        assert!(layout.sections[0].min.x < layout.sections[1].min.x);
-        assert!(layout.sections[2].max.x <= layout.bar.max.x + 0.01);
-        for section in &layout.sections {
-            assert!((section.height() - splash_metrics.bar_height).abs() < 0.01);
-            assert!(layout.bar.contains_rect(*section));
+        let layout = paint_splash(&progress);
+        assert_eq!(layout.section_rects.len(), 3, "one section per module");
+        let section_widths: Vec<f32> = layout.section_rects.iter().map(Rect::width).collect();
+        assert!(
+            (section_widths[0] - section_widths[1]).abs() < 0.01
+                && (section_widths[1] - section_widths[2]).abs() < 0.01
+        );
+        assert!(layout.section_rects[0].min.x < layout.section_rects[1].min.x);
+        assert!(layout.section_rects[2].max.x <= layout.bar_rect.max.x + 0.01);
+        for section_rect in &layout.section_rects {
+            assert!((section_rect.height() - splash_metrics.bar_height).abs() < 0.01);
+            assert!(layout.bar_rect.contains_rect(*section_rect));
         }
     }
 
     #[test]
     fn a_done_section_is_the_themes_red_and_a_pending_one_the_well() {
-        assert_eq!(section_color(SplashModuleState::Done), style::danger());
-        assert_eq!(section_color(SplashModuleState::Pending), style::well());
         assert_eq!(
-            section_color(SplashModuleState::Working),
-            style::mix(style::well(), style::danger(), 0.5),
+            select_section_color(SplashModuleState::Done),
+            style::danger()
+        );
+        assert_eq!(
+            select_section_color(SplashModuleState::Pending),
+            style::well()
+        );
+        assert_eq!(
+            select_section_color(SplashModuleState::Working),
+            style::mix_colors(style::well(), style::danger(), 0.5),
             "a section being worked on sits between the well and the done red"
         );
-        assert_ne!(section_color(SplashModuleState::Working), style::well());
-        assert_ne!(section_color(SplashModuleState::Working), style::danger());
+        assert_ne!(
+            select_section_color(SplashModuleState::Working),
+            style::well()
+        );
+        assert_ne!(
+            select_section_color(SplashModuleState::Working),
+            style::danger()
+        );
     }
 
     #[test]
     fn the_message_names_the_module_and_the_verb() {
-        let mut progress = loading(
+        let mut progress = build_loading_progress(
             vec![
-                module("pill_rendering", SplashModuleState::Done),
-                module("pill_renderer", SplashModuleState::Working),
+                build_module("pill_rendering", SplashModuleState::Done),
+                build_module("pill_renderer", SplashModuleState::Working),
             ],
             Some(1),
         );
-        assert_eq!(message(&progress), "building pill_renderer module");
+        assert_eq!(build_message(&progress), "building pill_renderer module");
         progress.step = SplashStep::Loading;
-        assert_eq!(message(&progress), "loading pill_renderer module");
+        assert_eq!(build_message(&progress), "loading pill_renderer module");
         progress.posture = SplashPosture::Closing;
-        assert_eq!(message(&progress), "unloading pill_renderer module");
-        progress.active = None;
-        assert_eq!(message(&progress), "closing the editor");
+        assert_eq!(build_message(&progress), "unloading pill_renderer module");
+        progress.active_module_index = None;
+        assert_eq!(build_message(&progress), "closing the editor");
     }
 
     #[test]
     fn a_start_with_no_plan_says_the_editor_is_starting() {
-        assert_eq!(message(&SplashProgress::starting()), "starting the editor");
+        assert_eq!(
+            build_message(&SplashProgress::starting()),
+            "starting the editor"
+        );
         assert!(SplashProgress::starting().modules.is_empty());
     }
 
@@ -405,136 +442,151 @@ mod tests {
     /// and the line names the batch instead of the editor "starting".
     #[test]
     fn a_batch_names_how_many_modules_it_builds() {
-        let mut progress = loading(vec![module("scene", SplashModuleState::Pending)], None);
-        progress.batch_modules = Some(5);
-        assert_eq!(message(&progress), "building 5 modules");
-        progress.batch_modules = None;
-        assert_eq!(message(&progress), "starting the editor");
+        let mut progress = build_loading_progress(
+            vec![build_module("scene", SplashModuleState::Pending)],
+            None,
+        );
+        progress.batch_module_count = Some(5);
+        assert_eq!(build_message(&progress), "building 5 modules");
+        progress.batch_module_count = None;
+        assert_eq!(build_message(&progress), "starting the editor");
     }
 
     /// Once the host has precalculated the batch's crates, the line names both
     /// the crates cargo has reported and the total.
     #[test]
     fn a_batch_with_crate_progress_names_both_counts() {
-        let mut progress = loading(vec![module("scene", SplashModuleState::Pending)], None);
-        progress.batch_modules = Some(5);
+        let mut progress = build_loading_progress(
+            vec![build_module("scene", SplashModuleState::Pending)],
+            None,
+        );
+        progress.batch_module_count = Some(5);
         progress.compile_progress = Some(SplashCompileProgress {
-            settled_crates: 12,
-            total_crates: 53,
+            settled_crate_count: 12,
+            total_crate_count: 53,
         });
-        assert_eq!(message(&progress), "building 5 modules - 12 / 53 crates");
+        assert_eq!(
+            build_message(&progress),
+            "building 5 modules - 12 / 53 crates"
+        );
     }
 
     /// The compilation bar is one piece filled by the settled fraction of the
     /// total.
     #[test]
     fn the_compile_bar_fills_by_the_settled_fraction() {
-        let mut progress = loading(
+        let mut progress = build_loading_progress(
             vec![
-                module("pill_rendering", SplashModuleState::Pending),
-                module("scene", SplashModuleState::Pending),
+                build_module("pill_rendering", SplashModuleState::Pending),
+                build_module("scene", SplashModuleState::Pending),
             ],
             None,
         );
-        progress.batch_modules = Some(2);
+        progress.batch_module_count = Some(2);
         progress.compile_progress = Some(SplashCompileProgress {
-            settled_crates: 20,
-            total_crates: 80,
+            settled_crate_count: 20,
+            total_crate_count: 80,
         });
-        let layout = painted(&progress);
+        let layout = paint_splash(&progress);
         assert_eq!(
-            layout.sections.len(),
+            layout.section_rects.len(),
             1,
             "the compile bar replaces the module sections"
         );
-        let filled = layout.sections[0];
-        assert!((filled.width() - layout.bar.width() * 0.25).abs() < 0.01);
-        assert!((filled.min.x - layout.bar.min.x).abs() < 0.01);
-        assert!((filled.height() - layout.bar.height()).abs() < 0.01);
+        let filled_rect = layout.section_rects[0];
+        assert!((filled_rect.width() - layout.bar_rect.width() * 0.25).abs() < 0.01);
+        assert!((filled_rect.min.x - layout.bar_rect.min.x).abs() < 0.01);
+        assert!((filled_rect.height() - layout.bar_rect.height()).abs() < 0.01);
     }
 
     /// A settled count past the precalculated total never fills past the bar.
     #[test]
     fn the_compile_bar_never_fills_past_the_bar() {
-        let mut progress = loading(vec![module("scene", SplashModuleState::Pending)], None);
-        progress.batch_modules = Some(2);
+        let mut progress = build_loading_progress(
+            vec![build_module("scene", SplashModuleState::Pending)],
+            None,
+        );
+        progress.batch_module_count = Some(2);
         progress.compile_progress = Some(SplashCompileProgress {
-            settled_crates: 90,
-            total_crates: 80,
+            settled_crate_count: 90,
+            total_crate_count: 80,
         });
-        let layout = painted(&progress);
-        assert!((layout.sections[0].width() - layout.bar.width()).abs() < 0.01);
+        let layout = paint_splash(&progress);
+        assert!((layout.section_rects[0].width() - layout.bar_rect.width()).abs() < 0.01);
     }
 
     /// When the batch ends the host clears the crate counts, and the module
     /// sections bar is what the splash draws again.
     #[test]
     fn the_module_bar_returns_when_the_batch_ends() {
-        let mut progress = loading(
+        let mut progress = build_loading_progress(
             vec![
-                module("pill_rendering", SplashModuleState::Pending),
-                module("scene", SplashModuleState::Pending),
+                build_module("pill_rendering", SplashModuleState::Pending),
+                build_module("scene", SplashModuleState::Pending),
             ],
             None,
         );
-        progress.batch_modules = Some(2);
+        progress.batch_module_count = Some(2);
         progress.compile_progress = Some(SplashCompileProgress {
-            settled_crates: 12,
-            total_crates: 53,
+            settled_crate_count: 12,
+            total_crate_count: 53,
         });
-        assert_eq!(painted(&progress).sections.len(), 1);
-        progress.batch_modules = None;
+        assert_eq!(paint_splash(&progress).section_rects.len(), 1);
+        progress.batch_module_count = None;
         progress.compile_progress = None;
-        assert_eq!(painted(&progress).sections.len(), 2);
+        assert_eq!(paint_splash(&progress).section_rects.len(), 2);
     }
 
     #[test]
     fn the_spinner_turns_with_time() {
-        let first = pill_spinner::PillFrame::at(0.0);
-        let later = pill_spinner::PillFrame::at(0.4);
+        let first_frame = pill_spinner::PillFrame::from_elapsed_seconds(0.0);
+        let later_frame = pill_spinner::PillFrame::from_elapsed_seconds(0.4);
         assert!(
-            later.spin_degrees.abs() > first.spin_degrees.abs(),
+            later_frame.spin_degrees.abs() > first_frame.spin_degrees.abs(),
             "the mark is further round after a moment"
         );
         assert_eq!(
-            pill_spinner::PillFrame::at(-1.0),
-            first,
+            pill_spinner::PillFrame::from_elapsed_seconds(-1.0),
+            first_frame,
             "time never runs backwards"
         );
     }
 
     #[test]
     fn the_background_is_the_whole_window_and_the_pieces_are_centred() {
-        let progress = loading(vec![module("scene", SplashModuleState::Working)], Some(0));
-        let layout = painted(&progress);
+        let progress = build_loading_progress(
+            vec![build_module("scene", SplashModuleState::Working)],
+            Some(0),
+        );
+        let layout = paint_splash(&progress);
         assert_eq!(
-            layout.panel,
+            layout.panel_rect,
             Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0)),
             "the splash fills the window it draws in"
         );
-        assert!((layout.spinner.center().x - 400.0).abs() < 0.01);
-        assert!((layout.bar.center().x - 400.0).abs() < 0.01);
+        assert!((layout.spinner_rect.center().x - 400.0).abs() < 0.01);
+        assert!((layout.bar_rect.center().x - 400.0).abs() < 0.01);
         assert!(
-            layout.spinner.max.y < layout.bar.min.y,
+            layout.spinner_rect.max.y < layout.bar_rect.min.y,
             "the spinner sits above the bar"
         );
-        assert!(layout.bar.min.y > layout.panel.min.y);
-        assert!(layout.bar.max.y < layout.panel.max.y);
-        assert_eq!(layout.sections.len(), 1);
-        assert_eq!(layout.sections[0], layout.bar);
+        assert!(layout.bar_rect.min.y > layout.panel_rect.min.y);
+        assert!(layout.bar_rect.max.y < layout.panel_rect.max.y);
+        assert_eq!(layout.section_rects.len(), 1);
+        assert_eq!(layout.section_rects[0], layout.bar_rect);
     }
 
     #[test]
     fn the_message_is_painted_under_the_bar_inside_the_window() {
-        let progress = loading(
+        let progress = build_loading_progress(
             vec![
-                module("pill_rendering", SplashModuleState::Done),
-                module("pill_renderer", SplashModuleState::Working),
+                build_module("pill_rendering", SplashModuleState::Done),
+                build_module("pill_renderer", SplashModuleState::Working),
             ],
             Some(1),
         );
-        let context = Context::default();
-        let mut output = context.run_ui(
+        let egui_context = Context::default();
+        let mut frame_output = egui_context.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
                 ..RawInput::default()
@@ -543,27 +595,30 @@ mod tests {
                 show(ui, &progress);
             },
         );
-        let text = output
+        let painted_message = frame_output
             .shapes
             .iter()
-            .find_map(|clipped| match &clipped.shape {
+            .find_map(|clipped_shape| match &clipped_shape.shape {
                 egui::Shape::Text(text) => Some((text.pos, text.galley.size(), text.galley.text())),
                 _ => None,
             })
             .expect("the splash paints its message");
-        assert_eq!(text.2, "building pill_renderer module");
-        assert!(text.1.x > 0.0 && text.1.y > 0.0, "the line has real size");
+        assert_eq!(painted_message.2, "building pill_renderer module");
         assert!(
-            text.0.y > 300.0 && text.0.y < 600.0,
+            painted_message.1.x > 0.0 && painted_message.1.y > 0.0,
+            "the line has real size"
+        );
+        assert!(
+            painted_message.0.y > 300.0 && painted_message.0.y < 600.0,
             "the message sits under the middle of the window, not off it: {:?}",
-            text.0
+            painted_message.0
         );
         // The line is laid out inside the window, so nothing of it is clipped.
-        for clipped in &output.shapes {
-            assert!(clipped
+        for clipped_shape in &frame_output.shapes {
+            assert!(clipped_shape
                 .clip_rect
-                .contains_rect(Rect::from_min_size(text.0, text.1)));
+                .contains_rect(Rect::from_min_size(painted_message.0, painted_message.1)));
         }
-        output.textures_delta.clear();
+        frame_output.textures_delta.clear();
     }
 }

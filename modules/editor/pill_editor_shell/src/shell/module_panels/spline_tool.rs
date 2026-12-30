@@ -2,13 +2,13 @@
 //!
 //! # Responsibilities
 //!
-//! - [`spline_tool_panel`]: list the entities that carry a spline, select one,
-//!   show its values, and edit them through the same recorded commands the
-//!   Inspector uses.
-//! - [`reseed_window`]: the re-seed confirmation, a modal the shell owns and
-//!   this panel draws.
-//! - [`reseed_command`]: the write the confirmation applies when the person
-//!   accepts the re-seed.
+//! - [`draw_spline_tool_panel`]: list the entities that carry a spline, select
+//!   one, show its values, and edit them through the same recorded commands
+//!   the Inspector uses.
+//! - [`build_reseed_window_request`]: the re-seed confirmation, a modal the
+//!   shell owns and this panel draws.
+//! - [`build_reseed_write`]: the write the confirmation applies when the
+//!   person accepts the re-seed.
 //!
 //! # Design
 //!
@@ -29,20 +29,19 @@ use pill_editor_shell::shell::*;
 
 /// The panel's registry id.
 pub const SPLINE_PANEL_ID: &str = "shell.spline_tool";
-/// The spline component's short type name: the end of the name it registers
-/// under.
+/// The end of the spline component's registered type name.
 pub const SPLINE_COMPONENT: &str = "Spline";
 /// The re-seed confirmation's window id.
-pub const RESEED_WINDOW: &str = "spline.reseed";
+pub const RESEED_WINDOW_ID: &str = "spline.reseed";
 /// How many control points a re-seed leaves in use.
-pub const RESEED_POINTS: usize = 4;
+pub const RESEED_POINT_COUNT: usize = 4;
 
 /// The component field the control points live in.
 pub const SPLINE_POINTS_FIELD: &str = "control_points";
 
 /// How many control-point rows the panel draws. A spline can hold more points
 /// than fit on screen; the rest stay reachable in the Inspector.
-pub const POINTS_SHOWN: usize = 8;
+pub const SHOWN_POINT_COUNT: usize = 8;
 
 // =============================================================================
 // Types
@@ -50,21 +49,21 @@ pub const POINTS_SHOWN: usize = 8;
 
 /// The data behind the re-seed write: the entity it edits and the
 /// control-point count it sets.
-pub struct Reseed {
+pub struct ReseedWrite {
     /// The entity the spline belongs to.
     pub entity: Entity,
     /// The control-point count the write sets.
-    pub value: usize,
+    pub point_count: usize,
 }
 
-impl Reseed {
+impl ReseedWrite {
     /// Turns the confirmation into the recorded panel command that applies it.
     pub fn into_command(self) -> PanelCommand {
         PanelCommand::SetField {
             entity: self.entity,
             component: SPLINE_COMPONENT.to_string(),
             field: "control_point_count".to_string(),
-            value: self.value.to_string(),
+            value: self.point_count.to_string(),
         }
     }
 }
@@ -73,21 +72,22 @@ impl Reseed {
 // Free Functions
 // =============================================================================
 
-/// Draws the panel: the docked tab and the re-seed modal it opens.
-pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
+/// Draws the panel's tab, or the re-seed confirmation's body when the draw is
+/// for that window.
+pub fn draw_spline_tool_panel(ui: &mut egui::Ui, panel_context: &mut PanelContext<'_>) {
     // Step 1: the re-seed confirmation draws its own body and nothing else.
-    if context.window == Some(RESEED_WINDOW) {
-        reseed_body(ui, context);
+    if panel_context.window_id == Some(RESEED_WINDOW_ID) {
+        draw_reseed_body(ui, panel_context);
         return;
     }
     // Step 2: list the entities that carry a spline; a row selects one.
     ui.heading("Spline Tool");
     ui.label("Edits a spline through the editor's recorded commands.");
     ui.separator();
-    let spline_rows: Vec<PanelEntityRow> = context
+    let spline_rows: Vec<PanelEntityRow> = panel_context
         .entities
         .iter()
-        .filter(|row| row.archetype.contains(SPLINE_COMPONENT))
+        .filter(|row| row.archetype_label.contains(SPLINE_COMPONENT))
         .cloned()
         .collect();
     if spline_rows.is_empty() {
@@ -95,8 +95,8 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
         return;
     }
     for row in &spline_rows {
-        let selected = context.selected_entity == Some(row.entity);
-        let row_label = format!("{} ({})", row.display, row.entity);
+        let selected = panel_context.selected_entity == Some(row.entity);
+        let row_label = format!("{} ({})", row.display_label, row.entity);
         if widgets::record_response(
             ElementRole::ListRow,
             Some(row_label.as_str()),
@@ -104,12 +104,12 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
         )
         .clicked()
         {
-            context
+            panel_context
                 .commands
                 .push(PanelCommand::SelectEntity(row.entity));
         }
     }
-    let Some(detail) = context.detail else {
+    let Some(detail) = panel_context.selected_entity_detail else {
         ui.separator();
         ui.label("Select a spline to edit it.");
         return;
@@ -117,7 +117,7 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
     let Some(component) = detail
         .components
         .iter()
-        .find(|component| component.component == SPLINE_COMPONENT)
+        .find(|component| component.type_name == SPLINE_COMPONENT)
     else {
         ui.separator();
         ui.label("The selected entity carries no spline.");
@@ -131,10 +131,10 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
     let point_count = spline_point_count(component);
     if point_count > 0 {
         ui.label(format!("{point_count} control points"));
-        for point_index in 0..point_count.min(POINTS_SHOWN) {
-            row(ui, &format!("point {point_index}"), None, &mut |ui| {
-                // The three coordinates share the column in equal slots, each
-                // the shared number field the Inspector draws a float with.
+        for point_index in 0..point_count.min(SHOWN_POINT_COUNT) {
+            draw_row(ui, &format!("point {point_index}"), None, &mut |ui| {
+                // The three coordinates share the column in equal slots. Each
+                // is the shared number field the Inspector draws a float with.
                 let item_gap = ui.spacing().item_spacing.x;
                 let slot_width = ((ui.available_width() - 2.0 * item_gap) / 3.0).max(0.0);
                 let slot_height = ui.spacing().interact_size.y;
@@ -144,23 +144,29 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
                     };
                     // The row holds its value as text, in the Inspector's form.
                     // A leaf that is not a float has no number field.
-                    let Ok(coordinate) = field.value.parse::<f64>() else {
+                    let Ok(coordinate) = field.value_text.parse::<f64>() else {
                         continue;
                     };
                     let field_name = field.name.clone();
-                    let mut edited = coordinate;
+                    let mut edited_coordinate = coordinate;
                     let phase = ui
                         .allocate_ui_with_layout(
                             egui::vec2(slot_width, slot_height),
                             egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| value_field::draw_number_field(ui, &mut edited, &SINGLE_PRECISION),
+                            |ui| {
+                                value_field::draw_number_field(
+                                    ui,
+                                    &mut edited_coordinate,
+                                    &SINGLE_PRECISION,
+                                )
+                            },
                         )
                         .inner;
-                    if phase.is_some() && edited != coordinate {
-                        context.commands.push(point_write(
+                    if phase.is_some() && edited_coordinate != coordinate {
+                        panel_context.commands.push(build_point_write_command(
                             detail.entity,
                             field_name.as_str(),
-                            edited as f32,
+                            edited_coordinate as f32,
                         ));
                     }
                 }
@@ -176,15 +182,15 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
     )
     .clicked()
     {
-        context
+        panel_context
             .commands
-            .push(PanelCommand::OpenWindow(reseed_window()));
+            .push(PanelCommand::OpenWindow(build_reseed_window_request()));
     }
-    if let Some(answer) = context.answer {
-        if answer.window == RESEED_WINDOW && answer.accepted {
-            context
+    if let Some(answer) = panel_context.window_answer {
+        if answer.window_id == RESEED_WINDOW_ID && answer.accepted {
+            panel_context
                 .commands
-                .push(reseed_command(detail.entity).into_command());
+                .push(build_reseed_write(detail.entity).into_command());
         }
     }
 }
@@ -222,7 +228,11 @@ pub fn point_leaf(
 ///
 /// `field_name` is the row's name (`control_points[0].x`), so the write is an
 /// ordinary recorded scalar edit - the same one an Inspector row queues.
-pub fn point_write(entity: Entity, field_name: &str, coordinate: f32) -> PanelCommand {
+pub fn build_point_write_command(
+    entity: Entity,
+    field_name: &str,
+    coordinate: f32,
+) -> PanelCommand {
     PanelCommand::SetField {
         entity,
         component: SPLINE_COMPONENT.to_string(),
@@ -248,12 +258,12 @@ pub fn field_element_index(field_name: &str) -> Option<usize> {
 ///
 /// The shell draws the window's buttons and reads Enter and Escape. This body
 /// states the question and the entity it applies to.
-pub fn reseed_body(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
+pub fn draw_reseed_body(ui: &mut egui::Ui, panel_context: &mut PanelContext<'_>) {
     ui.label(format!(
         "Re-seed the spline to {} control points?",
-        RESEED_POINTS
+        RESEED_POINT_COUNT
     ));
-    match context.selected_entity {
+    match panel_context.selected_entity {
         Some(entity) => ui.monospace(format!("entity {entity}")),
         None => ui.label("no spline selected"),
     };
@@ -261,9 +271,9 @@ pub fn reseed_body(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
 
 /// Builds the request for the re-seed window. It is a modal, so the editor
 /// waits for an answer.
-pub fn reseed_window() -> PanelWindowRequest {
+pub fn build_reseed_window_request() -> PanelWindowRequest {
     PanelWindowRequest {
-        id: RESEED_WINDOW.to_string(),
+        id: RESEED_WINDOW_ID.to_string(),
         title: "Re-seed spline".to_string(),
         width: 360.0,
         height: 140.0,
@@ -272,10 +282,10 @@ pub fn reseed_window() -> PanelWindowRequest {
 }
 
 /// Builds the re-seed write for one entity.
-pub fn reseed_command(entity: Entity) -> Reseed {
-    Reseed {
+pub fn build_reseed_write(entity: Entity) -> ReseedWrite {
+    ReseedWrite {
         entity,
-        value: RESEED_POINTS,
+        point_count: RESEED_POINT_COUNT,
     }
 }
 
@@ -291,18 +301,18 @@ mod tests {
     fn points_component() -> PanelComponentValues {
         let mut fields = vec![PanelFieldValue {
             name: "control_point_count".to_string(),
-            value: "2".to_string(),
+            value_text: "2".to_string(),
         }];
         for index in 0..2 {
             for axis in ["x", "y", "z"] {
                 fields.push(PanelFieldValue {
                     name: format!("control_points[{index}].{axis}"),
-                    value: format!("{}.{}", index + 1, axis.len()),
+                    value_text: format!("{}.{}", index + 1, axis.len()),
                 });
             }
         }
         PanelComponentValues {
-            component: SPLINE_COMPONENT.to_string(),
+            type_name: SPLINE_COMPONENT.to_string(),
             fields,
         }
     }
@@ -323,7 +333,7 @@ mod tests {
     #[test]
     fn a_control_point_row_queues_a_recorded_field_write() {
         let entity = Entity::from_raw(7, 0);
-        match point_write(entity, "control_points[0].x", 2.5) {
+        match build_point_write_command(entity, "control_points[0].x", 2.5) {
             PanelCommand::SetField {
                 entity: written,
                 component,

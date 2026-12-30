@@ -1,6 +1,4 @@
-//! The world family's applier.
-//!
-//! This module applies the world commands: component fields, array elements,
+//! Applies the world command family: component fields, array elements,
 //! entity and component lifecycle, resource fields, and the element transforms
 //! a tool writes back.
 //!
@@ -16,8 +14,9 @@
 //!
 //! One `match` over the family's own variants, called from
 //! [`EditorCommand::apply_one`](super::EditorCommand). Every successful arm
-//! returns a [`CommandOutcome`]: the inverse the history records, or
-//! `plain()` for a command that cannot be undone.
+//! returns a [`CommandOutcome`]: the inverse the history records, or no
+//! inverse for a command that cannot be undone. The restore-entity arm also
+//! reports the handle the re-created entity got.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -32,13 +31,14 @@ use super::*;
 // Free Functions
 // =============================================================================
 
-/// The origin an editor change reports.
+/// Returns the change origin an editor command reports.
 ///
-/// An enclosing scope wins: an undo or a redo replays a batch inside a
-/// `HistoryRestore` scope, and the arms it delegates to must not relabel that
-/// as an authored change. With no enclosing scope the editor's own value is
-/// used, which is what a change a person made reports.
-fn editor_origin(engine: &Engine, editor_default: ChangeOrigin) -> ChangeOrigin {
+/// A scope already open wins: the restore-entity and restore-component arms
+/// replay their create and add commands inside a `HistoryRestore` scope, and
+/// the commands they delegate to must not report that as an authored change.
+/// With no scope open the world's origin is `Simulation` (the default), so
+/// `editor_default` is used; every caller passes `ChangeOrigin::Authoring`.
+fn resolve_editor_origin(engine: &Engine, editor_default: ChangeOrigin) -> ChangeOrigin {
     match engine.world().change_origin() {
         ChangeOrigin::Simulation => editor_default,
         enclosing => enclosing,
@@ -49,11 +49,20 @@ fn editor_origin(engine: &Engine, editor_default: ChangeOrigin) -> ChangeOrigin 
 ///
 /// # Errors
 ///
-/// Returns a message naming the command and the reason when a component name
-/// is unknown or ambiguous, a component has no field layout, a field is
-/// missing or its value is refused, the entity or the entity reference is
-/// gone, the resource or its field is not editable, an element move arrives
-/// with no tool to write it, or the queued world commands cannot be applied.
+/// Returns a message naming the command and the reason when:
+///
+/// - a component name is unknown or ambiguous, or a component has no field
+///   layout;
+/// - a field is missing, is not the kind of field the command needs, or its
+///   value is refused (including an array index outside the array);
+/// - the component is already on the entity, or not on it;
+/// - the entity is gone, or an entity reference names no live entity;
+/// - the resource or its field is not editable, or the gizmo state could not
+///   be claimed;
+/// - the active tool refuses an element move, insert or remove;
+/// - a restore re-runs an add or a field edit that fails, or produces no
+///   handle for its entity; or
+/// - the queued world commands cannot be applied when the queue is flushed.
 ///
 /// # Panics
 ///
@@ -105,7 +114,7 @@ pub(super) fn apply(
             // The inverse can then name it directly: no shared cell, no
             // lock, and no lookup that could fail.
             let assigned = engine.world_mut().reserve_entity();
-            let origin = editor_origin(engine, ChangeOrigin::Authoring);
+            let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
             engine
                 .with_change_origin(origin, move |engine| {
                     engine.queue_deferred_commands(move |_world, queue| {
@@ -118,7 +127,7 @@ pub(super) fn apply(
                     engine.flush_deferred_commands()
                 })
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::DestroyEntity {
+            Ok(CommandOutcome::with_inverse(EditorCommand::DestroyEntity {
                 entity: assigned,
             }))
         }
@@ -131,7 +140,7 @@ pub(super) fn apply(
             // entity hear that it stops existing before it goes. A capture
             // above already refused an entity that was gone.
             let destroyed_entity = *entity;
-            let origin = editor_origin(engine, ChangeOrigin::Authoring);
+            let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
             engine
                 .with_change_origin(origin, move |engine| {
                     engine.queue_deferred_commands(move |_world, queue| {
@@ -140,7 +149,7 @@ pub(super) fn apply(
                     engine.flush_deferred_commands()
                 })
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::RestoreEntity {
+            Ok(CommandOutcome::with_inverse(EditorCommand::RestoreEntity {
                 previous: destroyed_entity,
                 components: seeds,
             }))
@@ -148,9 +157,10 @@ pub(super) fn apply(
 
         EditorCommand::AddComponent { entity, component } => {
             // Adding needs a registered, non-empty field layout, because the
-            // new component starts zero-initialised and without a layout
-            // there is no size to fill. The entity must not carry the
-            // component yet: attaching it twice is an error, not a no-op.
+            // new component starts from its registered default value (or
+            // zeros) and without a layout there is no size to fill. The entity
+            // must not carry the component yet: attaching it twice is an
+            // error, not a no-op.
             if engine
                 .world()
                 .resolve_entity_component_id(*entity, component)
@@ -169,7 +179,7 @@ pub(super) fn apply(
                 .resolve_component_id_by_name_any(component)
                 .map_err(|error| format!("{command:?}: {error}"))?
                 .ok_or_else(|| format!("{command:?}: `{component}` is not registered"))?;
-            let origin = editor_origin(engine, ChangeOrigin::Authoring);
+            let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
             engine
                 .with_change_origin(origin, move |engine| {
                     engine.queue_deferred_commands(move |_world, queue| {
@@ -192,10 +202,12 @@ pub(super) fn apply(
                     engine.flush_deferred_commands()
                 })
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::RemoveComponent {
-                entity: *entity,
-                component: component.clone(),
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::RemoveComponent {
+                    entity: *entity,
+                    component: component.clone(),
+                },
+            ))
         }
 
         EditorCommand::RemoveComponent { entity, component } => {
@@ -231,7 +243,7 @@ pub(super) fn apply(
                 )
             };
             let removing_entity = *entity;
-            let origin = editor_origin(engine, ChangeOrigin::Authoring);
+            let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
             engine
                 .with_change_origin(origin, move |engine| {
                     engine.queue_deferred_commands(move |_world, queue| {
@@ -241,7 +253,7 @@ pub(super) fn apply(
                 })
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
             Ok(match captured_fields {
-                Some(fields) => CommandOutcome::inverse(EditorCommand::RestoreComponent {
+                Some(fields) => CommandOutcome::with_inverse(EditorCommand::RestoreComponent {
                     entity: *entity,
                     component: component.clone(),
                     fields,
@@ -271,7 +283,7 @@ pub(super) fn apply(
             };
             Ok(CommandOutcome {
                 inverse: None,
-                remap: Some((*previous, assigned)),
+                entity_remap: Some((*previous, assigned)),
             })
         }
 
@@ -280,9 +292,9 @@ pub(super) fn apply(
             component,
             fields,
         } => {
-            // Attach the component zero-initialised first, then write the
-            // captured values, so a restore is validated exactly like the
-            // add and field edits the UI queues.
+            // Attach the component first, then write the captured values, so a
+            // restore is validated exactly like the add and field edits the UI
+            // queues.
             let add_component_command = EditorCommand::AddComponent {
                 entity: *entity,
                 component: component.clone(),
@@ -291,7 +303,7 @@ pub(super) fn apply(
                 super::EditorCommand::apply_one(engine, &add_component_command)
             })?;
             for (field, value) in fields {
-                let set_field_command = EditorCommand::SetField {
+                let set_field_command = EditorCommand::SetComponentField {
                     entity: *entity,
                     component: component.clone(),
                     field: field.clone(),
@@ -301,7 +313,7 @@ pub(super) fn apply(
             }
             Ok(CommandOutcome::plain())
         }
-        EditorCommand::SetField {
+        EditorCommand::SetComponentField {
             entity,
             component,
             field,
@@ -318,12 +330,14 @@ pub(super) fn apply(
                 .world_mut()
                 .write_component_field(*entity, component, field, value.clone())
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::SetField {
-                entity: *entity,
-                component: component.clone(),
-                field: field.clone(),
-                value: previous,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::SetComponentField {
+                    entity: *entity,
+                    component: component.clone(),
+                    field: field.clone(),
+                    value: previous,
+                },
+            ))
         }
 
         EditorCommand::SetFieldAsset {
@@ -339,7 +353,7 @@ pub(super) fn apply(
             let FieldValue::Asset { asset_type, .. } = &previous else {
                 return Err(format!("{command:?}: `{field}` is not an asset reference"));
             };
-            let value = match reference {
+            let field_value = match reference {
                 None => FieldValue::Asset {
                     asset_type: asset_type.clone(),
                     index: u32::MAX,
@@ -350,7 +364,7 @@ pub(super) fn apply(
             };
             engine
                 .world_mut()
-                .write_component_field(*entity, component, field, value)
+                .write_component_field(*entity, component, field, field_value)
                 .map_err(|error| format!("{command:?}: {error}"))?;
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
@@ -359,12 +373,14 @@ pub(super) fn apply(
                 asset = reference.as_deref().unwrap_or("none"),
                 "asset reference set"
             );
-            Ok(CommandOutcome::inverse(EditorCommand::SetField {
-                entity: *entity,
-                component: component.clone(),
-                field: field.clone(),
-                value: previous,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::SetComponentField {
+                    entity: *entity,
+                    component: component.clone(),
+                    field: field.clone(),
+                    value: previous,
+                },
+            ))
         }
 
         EditorCommand::SetFieldEntity {
@@ -380,7 +396,7 @@ pub(super) fn apply(
             if !matches!(previous, FieldValue::Entity { .. }) {
                 return Err(format!("{command:?}: `{field}` is not an entity reference"));
             }
-            let value = match reference {
+            let field_value = match reference {
                 None => FieldValue::Entity {
                     id: Entity::NULL.id(),
                     generation: Entity::NULL.generation(),
@@ -394,7 +410,7 @@ pub(super) fn apply(
                     if !engine.world().is_entity_valid(*target) {
                         return Err(format!(
                             "{command:?}: no live entity carries the reference {}",
-                            EntityListEntry::display_of(*target)
+                            EntityListEntry::display_label_of(*target)
                         ));
                     }
                     FieldValue::Entity {
@@ -405,23 +421,25 @@ pub(super) fn apply(
             };
             engine
                 .world_mut()
-                .write_component_field(*entity, component, field, value)
+                .write_component_field(*entity, component, field, field_value)
                 .map_err(|error| format!("{command:?}: {error}"))?;
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 component = component.as_str(),
                 field = field.as_str(),
                 reference = reference
-                    .map(EntityListEntry::display_of)
+                    .map(EntityListEntry::display_label_of)
                     .unwrap_or_else(|| "none".to_owned()),
                 "entity reference set"
             );
-            Ok(CommandOutcome::inverse(EditorCommand::SetField {
-                entity: *entity,
-                component: component.clone(),
-                field: field.clone(),
-                value: previous,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::SetComponentField {
+                    entity: *entity,
+                    component: component.clone(),
+                    field: field.clone(),
+                    value: previous,
+                },
+            ))
         }
 
         EditorCommand::SetArrayElement {
@@ -448,13 +466,15 @@ pub(super) fn apply(
                 .world_mut()
                 .write_component_array_element(*entity, component, field, *index, value.clone())
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::SetArrayElement {
-                entity: *entity,
-                component: component.clone(),
-                field: field.clone(),
-                index: *index,
-                value: previous,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::SetArrayElement {
+                    entity: *entity,
+                    component: component.clone(),
+                    field: field.clone(),
+                    index: *index,
+                    value: previous,
+                },
+            ))
         }
 
         EditorCommand::SetResourceField {
@@ -470,11 +490,13 @@ pub(super) fn apply(
             let previous =
                 crate::gizmo::set_resource_field(&mut gizmo_state.settings, resource, field, value)
                     .map_err(|message| format!("{command:?}: {message}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::SetResourceField {
-                resource: resource.clone(),
-                field: field.clone(),
-                value: previous,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::SetResourceField {
+                    resource: resource.clone(),
+                    field: field.clone(),
+                    value: previous,
+                },
+            ))
         }
 
         EditorCommand::SetElementTransforms {
@@ -483,20 +505,21 @@ pub(super) fn apply(
             moves,
         } => {
             let world = engine.world_mut();
-            // A copy of the registry, so the report and the write can read it
-            // while the tool sees the world mutably.
+            // A copy of the registry, so the report and the write-back calls
+            // can use it while the tool gets a mutable borrow of the world.
             let registry = crate::tools::tool_registry_mut(world).clone();
             // Step 1: Read what the tool reports for the moved elements now.
-            // That is what this command replaces, so it is also its inverse -
-            // and it is read before the write, so a tool that answers the
-            // report from its own state sees the older value.
-            let moved: Vec<u64> = moves.iter().map(|movement| movement.element).collect();
+            // These are the values this command replaces, so they become its
+            // inverse. Reading happens before the write, so a tool that
+            // answers the report from its own state still returns the values
+            // from before this write.
+            let moved: Vec<u64> = moves.iter().map(|movement| movement.element_id).collect();
             let previous = registry
-                .active_elements(*entity, world)
+                .collect_active_elements(*entity, world)
                 .into_iter()
                 .filter(|element| moved.contains(&element.id))
                 .map(|element| crate::tools::ElementMove {
-                    element: element.id,
+                    element_id: element.id,
                     transform: element.transform,
                 })
                 .collect::<Vec<_>>();
@@ -504,7 +527,7 @@ pub(super) fn apply(
             // they live in. The editor never guesses that component, so a tool
             // that stopped taking moves refuses the step instead of writing
             // somewhere nobody asked.
-            if !registry.active_set_transforms(*entity, moves, world) {
+            if !registry.set_element_transforms(*entity, moves, world) {
                 return Err(format!(
                     "{command:?}: no active tool writes element transforms"
                 ));
@@ -516,7 +539,7 @@ pub(super) fn apply(
                 elements = moves.len(),
                 "element transforms written"
             );
-            Ok(CommandOutcome::inverse(
+            Ok(CommandOutcome::with_inverse(
                 EditorCommand::SetElementTransforms {
                     entity: *entity,
                     kind: kind.clone(),
@@ -532,30 +555,30 @@ pub(super) fn apply(
         } => {
             let world = engine.world_mut();
             let registry = crate::tools::tool_registry_mut(world).clone();
-            let mut inserted: Vec<u64> = Vec::with_capacity(elements.len());
-            let mut refused = None;
+            let mut inserted_element_ids: Vec<u64> = Vec::with_capacity(elements.len());
+            let mut refused_element_id = None;
             // Step 1: ask the tool for each element, keeping the ids it
             // answers so the inverse can take exactly those away again.
             for element in elements {
-                match registry.active_insert(
+                match registry.insert_element(
                     *entity,
                     kind,
-                    Some(element.element),
+                    Some(element.element_id),
                     element.transform,
                     world,
                 ) {
-                    Some(id) => inserted.push(id),
+                    Some(id) => inserted_element_ids.push(id),
                     None => {
-                        refused = Some(element.element);
+                        refused_element_id = Some(element.element_id);
                         break;
                     }
                 }
             }
             // Step 2: an insert the tool refused puts back what this command
             // already added, so a refused edit changes nothing.
-            if let Some(element) = refused {
-                if !inserted.is_empty() {
-                    registry.active_remove(*entity, kind, &inserted, world);
+            if let Some(element) = refused_element_id {
+                if !inserted_element_ids.is_empty() {
+                    registry.remove_elements(*entity, kind, &inserted_element_ids, world);
                 }
                 return Err(format!(
                     "{command:?}: the tool could not insert element {element}"
@@ -565,14 +588,16 @@ pub(super) fn apply(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 kind = kind.as_str(),
-                elements = inserted.len(),
+                elements = inserted_element_ids.len(),
                 "elements inserted"
             );
-            Ok(CommandOutcome::inverse(EditorCommand::RemoveElements {
-                entity: *entity,
-                kind: kind.clone(),
-                elements: inserted,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::RemoveElements {
+                    entity: *entity,
+                    kind: kind.clone(),
+                    elements: inserted_element_ids,
+                },
+            ))
         }
 
         EditorCommand::RemoveElements {
@@ -584,44 +609,51 @@ pub(super) fn apply(
             let registry = crate::tools::tool_registry_mut(world).clone();
             // Step 1: read where the named elements are now, so the undo can
             // put the same elements back under the same ids.
-            let reported = registry.active_elements(*entity, world);
-            let removed: Vec<crate::tools::ElementMove> = elements
+            let reported = registry.collect_active_elements(*entity, world);
+            let removed_elements: Vec<crate::tools::ElementMove> = elements
                 .iter()
                 .filter_map(|id| {
                     reported
                         .iter()
                         .find(|element| element.id == *id)
                         .map(|element| crate::tools::ElementMove {
-                            element: element.id,
+                            element_id: element.id,
                             transform: element.transform,
                         })
                 })
                 .collect();
-            if removed.is_empty() {
+            if removed_elements.is_empty() {
                 return Err(format!(
                     "{command:?}: the tool reports none of the named elements"
                 ));
             }
             // Step 2: hand the ids to the tool, which owns the component.
-            let ids: Vec<u64> = removed.iter().map(|element| element.element).collect();
-            let Some(count) = registry.active_remove(*entity, kind, &ids, world) else {
+            let removed_element_ids: Vec<u64> = removed_elements
+                .iter()
+                .map(|element| element.element_id)
+                .collect();
+            let Some(removed_element_count) =
+                registry.remove_elements(*entity, kind, &removed_element_ids, world)
+            else {
                 return Err(format!("{command:?}: the active tool removes no elements"));
             };
-            if count == 0 {
+            if removed_element_count == 0 {
                 return Err(format!("{command:?}: the tool removed no element"));
             }
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 kind = kind.as_str(),
-                elements = count,
+                elements = removed_element_count,
                 "elements removed"
             );
-            Ok(CommandOutcome::inverse(EditorCommand::InsertElements {
-                entity: *entity,
-                kind: kind.clone(),
-                elements: removed,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::InsertElements {
+                    entity: *entity,
+                    kind: kind.clone(),
+                    elements: removed_elements,
+                },
+            ))
         }
 
         other => unreachable!("{:?} is not a world command", other.family()),

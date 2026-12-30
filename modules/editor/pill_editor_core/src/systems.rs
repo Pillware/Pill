@@ -4,23 +4,23 @@
 //!
 //! # Responsibilities
 //!
-//! - [`SystemSection`] and [`find_system_section`]: the two sections the tab draws,
-//!   and which one a system's owner puts it in.
-//! - [`collect_systems_by_phase`] and [`build_phase_heading`]: a section's systems in run
-//!   order under their phase headings.
+//! - [`SystemSection`] and [`find_system_section`]: the two sections the tab
+//!   draws, and which one a system's owner puts it in.
+//! - [`collect_systems_by_phase`] and [`build_phase_heading`]: a section's
+//!   systems in run order under their phase headings.
 //! - [`build_system_row_key`] and [`collect_system_tags`]: the row's fold
 //!   key and its tags, one of which says that another system has the same name.
-//! - [`system_state_label`] and [`system_toggle`]: the `on`/`off` button text
-//!   and the recorded `SetSystemEnabled` edit it queues, under the history
-//!   label `system {index} on|off`.
-//! - [`pause_button_label`] and [`pause_toggle_command`]: the Pause/Resume
-//!   control. Its button, the View menu's row and the scripted channel all
-//!   read the engine's current pause state and queue the opposite.
+//! - [`build_system_state_label`] and [`build_system_toggle`]: the `on`/`off`
+//!   word for a system's state and the recorded `SetSystemEnabled` edit its
+//!   switch queues, under the history label `system {system_index} on|off`.
+//! - [`build_pause_button_label`] and [`build_pause_toggle_command`]: the
+//!   Pause/Resume control. Its button, the View menu's row and the scripted
+//!   channel all read the engine's current pause state and queue the opposite.
 //!
 //! # Design
 //!
 //! The tab's widgets and the scripted channel call these same helpers. A
-//! state button's click and a scripted `edit system` therefore record the
+//! click on a system's switch and a scripted `edit system` therefore record the
 //! same undo entry, under the same label. The pause control likewise changes
 //! the same pause flag whichever entry point asked. The commands ride the
 //! shared [`PendingEditorCommands`](crate::commands::PendingEditorCommands)
@@ -98,7 +98,7 @@ pub fn collect_systems_by_phase(
     RunPhase::ALL
         .into_iter()
         .filter_map(|phase| {
-            let indices: Vec<usize> = systems
+            let system_indices: Vec<usize> = systems
                 .iter()
                 .enumerate()
                 .filter(|(_, system)| {
@@ -106,10 +106,10 @@ pub fn collect_systems_by_phase(
                 })
                 .map(|(index, _)| index)
                 .collect();
-            if indices.is_empty() {
+            if system_indices.is_empty() {
                 None
             } else {
-                Some((phase, indices))
+                Some((phase, system_indices))
             }
         })
         .collect()
@@ -126,9 +126,9 @@ pub fn build_phase_heading(phase: RunPhase) -> &'static str {
 }
 
 /// The fold-session and UI-debugger key of one system's row:
-/// `systems.system.{index}`.
-pub fn build_system_row_key(index: usize) -> String {
-    format!("systems.system.{index}")
+/// `systems.system.{system_index}`.
+pub fn build_system_row_key(system_index: usize) -> String {
+    format!("systems.system.{system_index}")
 }
 
 /// The tags a system's row shows after its name: `Play` when it runs only
@@ -145,8 +145,8 @@ pub fn collect_system_tags(system: &SystemSummary) -> Vec<Tag<'static>> {
     play_tag.into_iter().chain(ambiguous_tag).collect()
 }
 
-/// The state button's text for a system: `on` or `off`.
-pub fn system_state_label(enabled: bool) -> &'static str {
+/// The word for a system's state in its undo label: `on` or `off`.
+pub fn build_system_state_label(enabled: bool) -> &'static str {
     if enabled {
         "on"
     } else {
@@ -154,17 +154,23 @@ pub fn system_state_label(enabled: bool) -> &'static str {
     }
 }
 
-/// The recorded toggle a state button queues: a `SetSystemEnabled` edit
+/// The recorded toggle a system's switch queues: a `SetSystemEnabled` edit
 /// paired with the label its undo entry takes.
-pub fn system_toggle(index: usize, enabled: bool) -> (EditorCommand, String) {
+pub fn build_system_toggle(system_index: usize, enabled: bool) -> (EditorCommand, String) {
     (
-        EditorCommand::SetSystemEnabled { index, enabled },
-        format!("system {index} {}", system_state_label(enabled)),
+        EditorCommand::SetSystemEnabled {
+            index: system_index,
+            enabled,
+        },
+        format!(
+            "system {system_index} {}",
+            build_system_state_label(enabled)
+        ),
     )
 }
 
 /// The Pause/Resume button's text for the engine's current pause state.
-pub fn pause_button_label(paused: bool) -> &'static str {
+pub fn build_pause_button_label(paused: bool) -> &'static str {
     if paused {
         "Resume"
     } else {
@@ -175,7 +181,7 @@ pub fn pause_button_label(paused: bool) -> &'static str {
 /// The pause toggle the Pause/Resume control queues: a `SetPaused` edit that
 /// flips the engine's pause flag. It applies without being recorded, so
 /// pausing never becomes an undo entry.
-pub fn pause_toggle_command(paused: bool) -> EditorCommand {
+pub fn build_pause_toggle_command(paused: bool) -> EditorCommand {
     EditorCommand::SetPaused { paused: !paused }
 }
 
@@ -188,15 +194,15 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn build_summary(
+    fn build_system_summary(
         index: usize,
-        name: &str,
+        system_name: &str,
         system_owner: SystemOwner,
         phase: RunPhase,
     ) -> SystemSummary {
         SystemSummary {
             index,
-            name: name.to_string(),
+            name: system_name.to_string(),
             owner_label: system_owner.to_string(),
             system_owner,
             enabled: true,
@@ -216,11 +222,11 @@ mod tests {
     #[test]
     fn the_row_tags_name_play_only_and_ambiguous_systems() {
         assert_eq!(build_system_row_key(3), "systems.system.3");
-        let plain_system = build_summary(0, "tick", SystemOwner::PROJECT, RunPhase::Project);
+        let plain_system = build_system_summary(0, "tick", SystemOwner::PROJECT, RunPhase::Project);
         let ambiguous_tag = Tag::new("Ambiguous").with_look(TagLook::Warning);
         assert!(!collect_system_tags(&plain_system).contains(&ambiguous_tag));
         let mut ambiguous_system =
-            build_summary(0, "tick", SystemOwner::PROJECT_EDITOR, RunPhase::Project);
+            build_system_summary(0, "tick", SystemOwner::PROJECT_EDITOR, RunPhase::Project);
         ambiguous_system.name_is_ambiguous = true;
         ambiguous_system.run_in_edit_mode = true;
         assert_eq!(collect_system_tags(&ambiguous_system), [ambiguous_tag]);
@@ -255,21 +261,21 @@ mod tests {
     #[test]
     fn the_systems_are_grouped_by_section_then_phase_in_run_order() {
         let systems = [
-            build_summary(0, "engine_pre", SystemOwner::ENGINE, RunPhase::PreProject),
-            build_summary(1, "project_frame", SystemOwner::PROJECT, RunPhase::Project),
-            build_summary(
+            build_system_summary(0, "engine_pre", SystemOwner::ENGINE, RunPhase::PreProject),
+            build_system_summary(1, "project_frame", SystemOwner::PROJECT, RunPhase::Project),
+            build_system_summary(
                 2,
                 "extension_frame",
                 SystemOwner::extension(0),
                 RunPhase::Project,
             ),
-            build_summary(
+            build_system_summary(
                 3,
                 "project_editor_frame",
                 SystemOwner::PROJECT_EDITOR,
                 RunPhase::Project,
             ),
-            build_summary(4, "engine_post", SystemOwner::ENGINE, RunPhase::PostProject),
+            build_system_summary(4, "engine_post", SystemOwner::ENGINE, RunPhase::PostProject),
         ];
 
         assert_eq!(
@@ -301,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_toggle_records_the_native_label() {
-        let (command, label) = system_toggle(2, false);
+        let (command, label) = build_system_toggle(2, false);
         assert_eq!(
             command,
             EditorCommand::SetSystemEnabled {
@@ -310,21 +316,21 @@ mod tests {
             }
         );
         assert_eq!(label, "system 2 off");
-        let (_, label) = system_toggle(0, true);
-        assert_eq!(label, "system 0 on");
+        let (_, enable_label) = build_system_toggle(0, true);
+        assert_eq!(enable_label, "system 0 on");
     }
 
     #[test]
     fn the_pause_control_flips_the_state_it_reads() {
         assert_eq!(
-            pause_toggle_command(false),
+            build_pause_toggle_command(false),
             EditorCommand::SetPaused { paused: true }
         );
         assert_eq!(
-            pause_toggle_command(true),
+            build_pause_toggle_command(true),
             EditorCommand::SetPaused { paused: false }
         );
-        assert_eq!(pause_button_label(false), "Pause");
-        assert_eq!(pause_button_label(true), "Resume");
+        assert_eq!(build_pause_button_label(false), "Pause");
+        assert_eq!(build_pause_button_label(true), "Resume");
     }
 }

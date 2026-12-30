@@ -12,9 +12,11 @@
 //! # Design
 //!
 //! Each resource's field table is the single source of the row order, the
-//! labels and the field names a write goes through, so the tab cannot offer a
-//! field the write path would refuse. Adding a resource is one entry here
-//! plus its own read/write table, the same shape the gizmo's table has.
+//! labels and the field names a write goes through, so the Inspector cannot
+//! offer a field the write path would refuse. The gizmo settings are the only
+//! resource today: a [`gizmo::ResourceField`] reads and writes
+//! [`gizmo::GizmoSettings`] alone, so a second resource needs a field type and
+//! a write path that cover it, as well as an entry here.
 
 // Current crate
 use crate::gizmo;
@@ -22,7 +24,8 @@ use crate::gizmo;
 /// One editable world resource.
 #[derive(Clone, Copy, Debug)]
 pub struct ResourceEntry {
-    /// The stable name a command addresses the resource by - its type path.
+    /// The stable name a command addresses the resource by: the
+    /// `<crate>::<Type>` name it registers under.
     pub name: &'static str,
     /// The label the Inspector's section shows.
     pub label: &'static str,
@@ -38,7 +41,10 @@ pub const EDITABLE_RESOURCES: &[ResourceEntry] = &[ResourceEntry {
     fields: gizmo::RESOURCE_FIELDS,
 }];
 
-/// The entry for the resource called `name`, when the list holds one.
-pub fn entry(name: &str) -> Option<&'static ResourceEntry> {
-    EDITABLE_RESOURCES.iter().find(|entry| entry.name == name)
+/// Returns the entry for the resource called `resource_name`, when the list
+/// holds one.
+pub fn find_editable_resource(resource_name: &str) -> Option<&'static ResourceEntry> {
+    EDITABLE_RESOURCES
+        .iter()
+        .find(|entry| entry.name == resource_name)
 }

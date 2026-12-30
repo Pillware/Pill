@@ -4,10 +4,9 @@
 //!
 //! - Collect the commands a place offers, and draw a menu section from them
 //!   with its separator.
-//! - Draw one command a module placed in a surface whose look no data
-//!   describes: an icon button from the command's title, icon and the state
-//!   published for its target, or the module's own draw function when it
-//!   registered one for that command and place.
+//! - Draw one placed command: an icon button from the command's title, icon
+//!   and the state published for its target, or the module's own draw
+//!   function when it registered one for that command and place.
 //! - Report the invocation a click produces, into the pass's request list, so
 //!   the executable hands it to the module that owns the id.
 //!
@@ -16,7 +15,7 @@
 //! The data path is the default: the button is drawn here, in the editor's own
 //! look, with the hover fill, the icon, the published dots and the hover text.
 //! A module draw function is the exception, for a command whose look no data
-//! describes (the Blender logo); its click reports through the same invocation
+//! describes (the Blender logo). Its click reports through the same invocation
 //! path, so a place never learns which of the two drew it.
 //!
 //! The button reports the rectangle it drew at, so the caller can log where a
@@ -38,7 +37,7 @@ use pill_editor_shell::shell::*;
 
 /// What a place needs to draw the commands modules put there: the registered
 /// commands, the state published for each target, the draw functions, and the
-/// queue a click joins.
+/// list a click adds its invocation to.
 pub struct PlacementHost<'a> {
     /// Every registered command, as the frame's snapshot carries it.
     pub commands: &'a [CommandView],
@@ -51,17 +50,17 @@ pub struct PlacementHost<'a> {
 }
 
 impl PlacementHost<'_> {
-    /// Collects the commands `matches` accepts on `target`, adds a separator
-    /// when there is at least one, draws each as a menu row, and answers
-    /// whether any row was drawn.
+    /// Collects the commands `matches_slot` accepts on `target`, adds a
+    /// separator when there is at least one, draws each as a menu row, and
+    /// answers whether any row was drawn.
     pub fn draw_menu_section(
         &mut self,
         ui: &mut egui::Ui,
         slot: &UiSlot,
         target: &CommandTarget,
-        matches: &dyn Fn(&UiSlot) -> bool,
+        matches_slot: &dyn Fn(&UiSlot) -> bool,
     ) -> bool {
-        let rows = rows_for_slot(self.commands, self.states, matches, target);
+        let rows = rows_for_slot(self.commands, self.states, matches_slot, target);
         if rows.is_empty() {
             return false;
         }
@@ -74,7 +73,7 @@ impl PlacementHost<'_> {
 
     /// Draws one placed command with [`draw_placed_command`], through this
     /// host's data and queues.
-    pub fn draw(
+    pub fn draw_button(
         &mut self,
         ui: &mut egui::Ui,
         command: &CommandView,
@@ -116,26 +115,27 @@ impl PlacementHost<'_> {
 // Free Functions
 // =============================================================================
 
-/// The commands that place something in the slots `matches` accepts and are
-/// visible on `target`, in registration order.
+/// Returns the commands that place something in the slots `matches_slot`
+/// accepts and are visible on `target`, in registration order.
 ///
 /// A place collects its rows first and draws them second, so a hidden command
 /// takes no row at all - no separator and no gap left behind it.
 pub fn rows_for_slot(
     commands: &[CommandView],
     states: &CommandStates,
-    matches: &dyn Fn(&UiSlot) -> bool,
+    matches_slot: &dyn Fn(&UiSlot) -> bool,
     target: &CommandTarget,
 ) -> Vec<CommandView> {
     commands
         .iter()
-        .filter(|command| command.placements.iter().any(matches))
+        .filter(|command| command.placements.iter().any(matches_slot))
         .filter(|command| states.is_visible(&command.id, target))
         .cloned()
         .collect()
 }
 
-/// The rows the viewport toolbar offers: the `ViewportToolbox` placements.
+/// Returns the rows the viewport toolbar offers: the `ViewportToolbox`
+/// placements.
 pub fn collect_viewport_toolbar_rows(
     commands: &[CommandView],
     states: &CommandStates,
@@ -149,19 +149,19 @@ pub fn collect_viewport_toolbar_rows(
     )
 }
 
-/// The hover text a placed command shows: its published tooltip lines when
-/// there are any, the command's title otherwise.
+/// Returns the hover text a placed command shows: its published tooltip lines
+/// when there are any, the command's title otherwise.
 pub fn format_placed_command_tooltip(
     published_state: Option<&CommandState>,
-    title: &str,
+    command_title: &str,
 ) -> String {
     published_state
-        .and_then(|published_state| published_state.tooltip.as_ref())
+        .and_then(|published_state| published_state.tooltip_lines.as_ref())
         .map(|lines| lines.join("\n"))
-        .unwrap_or_else(|| title.to_string())
+        .unwrap_or_else(|| command_title.to_string())
 }
 
-/// Whether a placed command draws as a toggle in its checked state.
+/// Returns whether a placed command is in its checked state.
 pub fn is_placed_command_checked(published_state: Option<&CommandState>) -> bool {
     published_state
         .and_then(|published_state| published_state.checked)
@@ -199,41 +199,41 @@ pub fn draw_placed_command(
     if !states.is_visible(&command.id, target) {
         return None;
     }
-    let state = states.state(&command.id, target);
+    let published_state = states.find_state(&command.id, target);
     let enabled = states.is_enabled(&command.id, target);
     // Step 2: a module's own draw is the exception, and reports its own click.
-    if let Some(draw) = draws.draw_for(&command.id, slot) {
-        let mut context = CommandDrawContext {
-            id: &command.id,
+    if let Some(draw) = draws.find_draw_function(&command.id, slot) {
+        let mut command_draw_context = CommandDrawContext {
+            command_id: &command.id,
             target,
-            state,
+            published_state,
             invocations,
         };
         ui.push_id((command.id.as_str(), slot.name()), |ui| {
-            draw(ui, &mut context);
+            draw(ui, &mut command_draw_context);
         });
         return None;
     }
     // Step 3: from data. The icon is the usual look; a command with no icon
     // draws its label instead.
-    let label = state
-        .and_then(|state| state.label.clone())
+    let command_label = published_state
+        .and_then(|published_state| published_state.label.clone())
         .unwrap_or_else(|| command.title.clone());
-    let hover_text = format_placed_command_tooltip(state, &command.title);
-    let rect = match command.icon {
+    let hover_text = format_placed_command_tooltip(published_state, &command.title);
+    let button_rect = match command.icon {
         Some(icon) => {
-            let (rect, response) = ui.allocate_exact_size(
+            let (button_rect, response) = ui.allocate_exact_size(
                 egui::vec2(placed_metrics.size, placed_metrics.size),
                 egui::Sense::click(),
             );
             if response.hovered() && enabled {
                 ui.painter().rect_filled(
-                    rect,
+                    button_rect,
                     placed_metrics.hover_corner_radius,
                     ui.visuals().widgets.hovered.weak_bg_fill,
                 );
             }
-            let checked = is_placed_command_checked(state);
+            let checked = is_placed_command_checked(published_state);
             let color = if !enabled {
                 style::text_muted()
             } else if checked {
@@ -243,25 +243,25 @@ pub fn draw_placed_command(
             };
             icons::paint_duotone(
                 ui.painter(),
-                rect.shrink(placed_metrics.icon_inset),
+                button_rect.shrink(placed_metrics.icon_inset),
                 icon,
                 color,
             );
-            if let Some(state) = state {
-                paint_state_dots(ui.painter(), rect, state);
+            if let Some(published_state) = published_state {
+                paint_state_dots(ui.painter(), button_rect, published_state);
             }
-            let response = hover_with(response, enabled, &hover_text);
+            let response = add_hover_feedback(response, enabled, &hover_text);
             if response.clicked() && enabled {
                 push_placed_invocation(invocations, &command.id, target);
             }
-            rect
+            button_rect
         }
         None => {
             let button_response = tooltip::on_hover_text(
                 widgets::record_response(
                     ElementRole::Button,
-                    Some(label.as_str()),
-                    ui.add_enabled(enabled, egui::Button::new(label.as_str())),
+                    Some(command_label.as_str()),
+                    ui.add_enabled(enabled, egui::Button::new(command_label.as_str())),
                 ),
                 hover_text.as_str(),
             );
@@ -271,15 +271,15 @@ pub fn draw_placed_command(
             button_response.rect
         }
     };
-    Some(rect)
+    Some(button_rect)
 }
 
 /// Draws one placed command as a menu row and reports a click on it.
 ///
-/// A row from data is the shared [`MenuRow`]; a command
-/// whose module registered a draw function for this place draws its own row
-/// instead. Returns whether a row was drawn, so a caller can add a separator
-/// only when something follows it.
+/// A row from data is the shared [`MenuRow`]. A command whose module
+/// registered a draw function for this place draws its own row instead.
+/// Returns whether a row was drawn: false when the command is hidden for its
+/// target.
 pub fn draw_placed_menu_row(
     ui: &mut egui::Ui,
     command: &CommandView,
@@ -292,28 +292,28 @@ pub fn draw_placed_menu_row(
     if !states.is_visible(&command.id, target) {
         return false;
     }
-    let state = states.state(&command.id, target);
+    let published_state = states.find_state(&command.id, target);
     let enabled = states.is_enabled(&command.id, target);
-    if let Some(draw) = draws.draw_for(&command.id, slot) {
-        let mut context = CommandDrawContext {
-            id: &command.id,
+    if let Some(draw) = draws.find_draw_function(&command.id, slot) {
+        let mut command_draw_context = CommandDrawContext {
+            command_id: &command.id,
             target,
-            state,
+            published_state,
             invocations,
         };
         ui.push_id((command.id.as_str(), slot.name()), |ui| {
-            draw(ui, &mut context);
+            draw(ui, &mut command_draw_context);
         });
         return true;
     }
-    let label = state
-        .and_then(|state| state.label.clone())
+    let command_label = published_state
+        .and_then(|published_state| published_state.label.clone())
         .unwrap_or_else(|| command.title.clone());
-    let hover_text = format_placed_command_tooltip(state, &command.title);
+    let hover_text = format_placed_command_tooltip(published_state, &command.title);
     let icon = command.icon.unwrap_or(icons::Icon::Plus);
-    let row = MenuRow::new(&label)
+    let row = MenuRow::new(&command_label)
         .with_icon(icon)
-        .with_check(is_placed_command_checked(state))
+        .with_check(is_placed_command_checked(published_state))
         .with_shortcut(command.shortcut.as_deref())
         .with_enabled(enabled);
     let response = tooltip::on_hover_text(add_menu_row(ui, row), hover_text.as_str());
@@ -324,26 +324,35 @@ pub fn draw_placed_menu_row(
     true
 }
 
-/// Paints a state's dots: the status in the lower-right corner and unsaved
-/// work in the upper-right one.
-pub fn paint_state_dots(painter: &egui::Painter, rect: egui::Rect, state: &CommandState) {
+/// Paints a state's dots: the status dot in the lower-right corner and the
+/// attention dot in the upper-right one.
+pub fn paint_state_dots(
+    painter: &egui::Painter,
+    button_rect: egui::Rect,
+    published_state: &CommandState,
+) {
     let placed_metrics = style::editor_tokens().placed_command;
     let ring_color = style::panel();
     let paint_dot = |center: egui::Pos2, rgba: [u8; 4]| {
         painter.circle_filled(center, placed_metrics.dot_radius + 1.0, ring_color);
-        painter.circle_filled(center, placed_metrics.dot_radius, style::published(rgba));
+        painter.circle_filled(
+            center,
+            placed_metrics.dot_radius,
+            style::build_published_color(rgba),
+        );
     };
-    if let Some(indicator) = state.indicator {
+    if let Some(indicator) = published_state.indicator_color {
         paint_dot(
-            rect.right_bottom() - egui::vec2(placed_metrics.dot_radius, placed_metrics.dot_radius),
+            button_rect.right_bottom()
+                - egui::vec2(placed_metrics.dot_radius, placed_metrics.dot_radius),
             indicator,
         );
     }
-    if let Some(attention) = state.attention {
+    if let Some(attention) = published_state.attention_color {
         paint_dot(
             egui::pos2(
-                rect.max.x - placed_metrics.dot_radius,
-                rect.min.y + placed_metrics.dot_radius,
+                button_rect.max.x - placed_metrics.dot_radius,
+                button_rect.min.y + placed_metrics.dot_radius,
             ),
             attention,
         );
@@ -351,38 +360,53 @@ pub fn paint_state_dots(painter: &egui::Painter, rect: egui::Rect, state: &Comma
 }
 
 /// Adds the hover text and, when the command can act, the pointing cursor.
-pub fn hover_with(response: egui::Response, enabled: bool, text: &str) -> egui::Response {
+pub fn add_hover_feedback(
+    response: egui::Response,
+    enabled: bool,
+    hover_text: &str,
+) -> egui::Response {
     let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
     };
-    tooltip::on_hover_text(response, text)
+    tooltip::on_hover_text(response, hover_text)
 }
 
 /// Logs one placed command's button when it moved, so a suite can click it.
 ///
-/// `key` names the place and the command (`MeshRendererComponent@gadget.snap`);
-/// `rects` is the session's memory, so a button that stays put logs once.
+/// `rect_key` names the place and the command
+/// (`MeshRendererComponent@gadget.snap`), and `command_rects` is the session's
+/// memory of the logged rectangles, so a button that stays put logs once. When
+/// `log_rects` is off, the rectangle is still remembered and only the line is
+/// skipped.
 pub fn remember_command_rect(
-    rects: &mut LoggedRects<String>,
+    command_rects: &mut LoggedRects<String>,
     log_rects: bool,
-    key: &str,
+    rect_key: &str,
     command: &str,
     slot: &UiSlot,
-    rect: egui::Rect,
+    command_rect: egui::Rect,
 ) {
-    if log_rect_once(rects, log_rects, key.to_string(), rect, false).is_none() {
+    if log_rect_once(
+        command_rects,
+        log_rects,
+        rect_key.to_string(),
+        command_rect,
+        false,
+    )
+    .is_none()
+    {
         return;
     }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         command,
         slot = slot.name(),
-        x = rect.min.x,
-        y = rect.min.y,
-        width = rect.width(),
-        height = rect.height(),
+        x = command_rect.min.x,
+        y = command_rect.min.y,
+        width = command_rect.width(),
+        height = command_rect.height(),
         "command button rect"
     );
 }
@@ -399,13 +423,13 @@ mod tests {
     /// One registered command carrying the placements named, as the frame's
     /// snapshot carries it.
     #[cfg(test)]
-    fn placed_command_view(id: &str, placements: Vec<UiSlot>) -> CommandView {
+    fn build_placed_command_view(id: &str, placements: Vec<UiSlot>) -> CommandView {
         CommandView {
             id: id.to_string(),
             title: "Placed".to_string(),
             menu_path: Vec::new(),
-            separator_before: false,
-            owner: "test_editor".to_string(),
+            has_separator_before: false,
+            command_owner: "test_editor".to_string(),
             icon: Some(icons::Icon::CheckCircle),
             shortcut: None,
             placements,
@@ -419,15 +443,15 @@ mod tests {
     }
 
     /// How many times the test draw function below ran.
-    static DRAWN_COMMAND_CALLS: std::sync::atomic::AtomicUsize =
+    static DRAWN_COMMAND_CALL_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
     /// A command a module placed on a component header draws from data, follows
     /// the state published for its target, and reports that target on a click.
     #[test]
     fn a_placed_command_draws_from_data_and_reports_its_target() {
-        let context = egui::Context::default();
-        style::apply(&context);
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
         let entity = Entity::from_raw(3, 0);
         let slot = UiSlot::inspector_component_header("ModuleTest");
         let target = CommandTarget::Entity {
@@ -438,8 +462,8 @@ mod tests {
             id: "test_editor.open".to_string(),
             title: "Open".to_string(),
             menu_path: Vec::new(),
-            separator_before: false,
-            owner: "test_editor".to_string(),
+            has_separator_before: false,
+            command_owner: "test_editor".to_string(),
             icon: Some(icons::Icon::CheckCircle),
             shortcut: None,
             placements: vec![slot.clone()],
@@ -450,7 +474,7 @@ mod tests {
 
         // Step 1: the button draws, and its rectangle is what a click aims at.
         let mut drawn_rect = None;
-        run_pass(&context, &mut |ui| {
+        run_pass(&egui_context, &mut |ui| {
             drawn_rect = draw_placed_command(
                 ui,
                 &command,
@@ -467,7 +491,7 @@ mod tests {
         assert!(invocations.is_empty(), "drawing reports no click");
 
         // Step 2: a click reports the command and the target it was drawn for.
-        let click = vec![
+        let click_events = vec![
             egui::Event::PointerMoved(center),
             egui::Event::PointerButton {
                 pos: center,
@@ -482,7 +506,7 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             },
         ];
-        run_pass_with(&context, click, &mut |ui| {
+        run_pass_with(&egui_context, click_events, &mut |ui| {
             draw_placed_command(
                 ui,
                 &command,
@@ -509,7 +533,7 @@ mod tests {
         );
         invocations.clear();
         let mut drawn_rect = None;
-        run_pass(&context, &mut |ui| {
+        run_pass(&egui_context, &mut |ui| {
             drawn_rect = draw_placed_command(
                 ui,
                 &command,
@@ -527,8 +551,8 @@ mod tests {
     /// data button, and its click reports through the same invocation path.
     #[test]
     fn a_registered_draw_function_replaces_the_data_button() {
-        let context = egui::Context::default();
-        style::apply(&context);
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
         let entity = Entity::from_raw(4, 0);
         let slot = UiSlot::inspector_component_header("ModuleTest");
         let target = CommandTarget::Entity {
@@ -539,8 +563,8 @@ mod tests {
             id: "test_editor.drawn".to_string(),
             title: "Drawn".to_string(),
             menu_path: Vec::new(),
-            separator_before: false,
-            owner: "test_editor".to_string(),
+            has_separator_before: false,
+            command_owner: "test_editor".to_string(),
             icon: Some(icons::Icon::CheckCircle),
             shortcut: None,
             placements: vec![slot.clone()],
@@ -548,7 +572,7 @@ mod tests {
         // A closure that touches only a static captures nothing, so it can be
         // the fn pointer the registry stores.
         let test_drawer: fn(&mut egui::Ui, &mut CommandDrawContext<'_>) = |ui, context| {
-            DRAWN_COMMAND_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DRAWN_COMMAND_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if ui.button("drawn").clicked() {
                 context.invoke();
             }
@@ -558,7 +582,7 @@ mod tests {
             std::sync::Arc::new(pill_editor_core::panels::ModuleLiveness::default());
         draws.register(
             &pill_editor_core::placements::CommandDrawRequest {
-                id: "test_editor.drawn",
+                command_id: "test_editor.drawn",
                 slot: slot.clone(),
                 source: "test_editor",
                 draw: test_drawer,
@@ -567,11 +591,11 @@ mod tests {
         );
         let states = CommandStates::default();
         let mut invocations: Vec<CommandInvocation> = Vec::new();
-        let calls_before = DRAWN_COMMAND_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let call_count_before = DRAWN_COMMAND_CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed);
 
         // Step 1: the module drew it, so the place reports no rectangle of its own.
         let mut drawn_rect = Some(egui::Rect::NOTHING);
-        run_pass(&context, &mut |ui| {
+        run_pass(&egui_context, &mut |ui| {
             drawn_rect = draw_placed_command(
                 ui,
                 &command,
@@ -584,14 +608,14 @@ mod tests {
         });
         assert!(drawn_rect.is_none(), "a module draw reports no rectangle");
         assert_eq!(
-            DRAWN_COMMAND_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            calls_before + 1,
+            DRAWN_COMMAND_CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            call_count_before + 1,
             "the registered draw ran instead of the data button"
         );
         assert!(invocations.is_empty(), "drawing reports no click");
 
         // Step 2: its own button reports the click through the same path.
-        let click = vec![
+        let click_events = vec![
             egui::Event::PointerMoved(egui::pos2(10.0, 10.0)),
             egui::Event::PointerButton {
                 pos: egui::pos2(10.0, 10.0),
@@ -606,7 +630,7 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             },
         ];
-        run_pass_with(&context, click, &mut |ui| {
+        run_pass_with(&egui_context, click_events, &mut |ui| {
             draw_placed_command(
                 ui,
                 &command,
@@ -630,15 +654,15 @@ mod tests {
     /// target, and the published state can grey it out or take it away.
     #[test]
     fn a_menu_row_invokes_with_its_target_and_a_state_can_disable_or_hide_it() {
-        let context = egui::Context::default();
-        style::apply(&context);
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
         let entity = Entity::from_raw(7, 0);
         let slot = UiSlot::component_context_menu("ModuleTest");
         let target = CommandTarget::Entity {
             entity,
             component: Some("pill_test::ModuleTest".to_string()),
         };
-        let command = placed_command_view("test_editor.menu", vec![slot.clone()]);
+        let command = build_placed_command_view("test_editor.menu", vec![slot.clone()]);
         let draws = CommandDraws::default();
         let states = CommandStates::default();
         let mut invocations = Vec::new();
@@ -646,7 +670,7 @@ mod tests {
         // Step 1: the row draws, and the rectangle it drew is where a click lands.
         let mut drawn = false;
         let mut row_rect = egui::Rect::NOTHING;
-        run_pass(&context, &mut |ui| {
+        run_pass(&egui_context, &mut |ui| {
             drawn = draw_placed_menu_row(
                 ui,
                 &command,
@@ -660,17 +684,21 @@ mod tests {
         });
         assert!(drawn, "a visible command draws a row");
         assert!(invocations.is_empty(), "drawing reports no click");
-        run_pass_with(&context, click_at(row_rect.center()), &mut |ui| {
-            draw_placed_menu_row(
-                ui,
-                &command,
-                &slot,
-                &target,
-                &states,
-                &draws,
-                &mut invocations,
-            );
-        });
+        run_pass_with(
+            &egui_context,
+            click_events_at(row_rect.center()),
+            &mut |ui| {
+                draw_placed_menu_row(
+                    ui,
+                    &command,
+                    &slot,
+                    &target,
+                    &states,
+                    &draws,
+                    &mut invocations,
+                );
+            },
+        );
         assert_eq!(
             invocations,
             vec![CommandInvocation {
@@ -687,7 +715,7 @@ mod tests {
         );
         invocations.clear();
         let mut row_rect = egui::Rect::NOTHING;
-        run_pass(&context, &mut |ui| {
+        run_pass(&egui_context, &mut |ui| {
             drawn = draw_placed_menu_row(
                 ui,
                 &command,
@@ -700,17 +728,21 @@ mod tests {
             row_rect = ui.min_rect();
         });
         assert!(drawn, "a disabled command still takes its row");
-        run_pass_with(&context, click_at(row_rect.center()), &mut |ui| {
-            draw_placed_menu_row(
-                ui,
-                &command,
-                &slot,
-                &target,
-                &disabled,
-                &draws,
-                &mut invocations,
-            );
-        });
+        run_pass_with(
+            &egui_context,
+            click_events_at(row_rect.center()),
+            &mut |ui| {
+                draw_placed_menu_row(
+                    ui,
+                    &command,
+                    &slot,
+                    &target,
+                    &disabled,
+                    &draws,
+                    &mut invocations,
+                );
+            },
+        );
         assert!(invocations.is_empty(), "a disabled row reports no click");
 
         // Step 3: a hidden row takes no place at all.
@@ -720,7 +752,7 @@ mod tests {
             std::collections::HashMap::from([(target.clone(), CommandState::hidden())]),
         );
         let mut drawn = true;
-        run_pass(&context, &mut |ui| {
+        run_pass(&egui_context, &mut |ui| {
             drawn = draw_placed_menu_row(
                 ui,
                 &command,
@@ -750,27 +782,27 @@ mod tests {
         let asset_target = CommandTarget::Asset("scenes/main.scene".to_string());
         let view_target = CommandTarget::View(0);
         let commands = vec![
-            placed_command_view(
+            build_placed_command_view(
                 "menu.bar",
                 vec![UiSlot::MenuBar {
                     path: vec!["Edit".to_string()],
                 }],
             ),
-            placed_command_view(
+            build_placed_command_view(
                 "header",
                 vec![UiSlot::inspector_component_header("ModuleTest")],
             ),
-            placed_command_view(
+            build_placed_command_view(
                 "component.menu",
                 vec![UiSlot::component_context_menu("ModuleTest")],
             ),
-            placed_command_view(
+            build_placed_command_view(
                 "component.menu.late",
                 vec![UiSlot::component_context_menu("ModuleTest")],
             ),
-            placed_command_view("entity.menu", vec![UiSlot::entity_context_menu()]),
-            placed_command_view("asset.menu", vec![UiSlot::asset_context_menu(".scene")]),
-            placed_command_view("toolbox", vec![UiSlot::ViewportToolbox]),
+            build_placed_command_view("entity.menu", vec![UiSlot::entity_context_menu()]),
+            build_placed_command_view("asset.menu", vec![UiSlot::asset_context_menu(".scene")]),
+            build_placed_command_view("toolbox", vec![UiSlot::ViewportToolbox]),
         ];
         let states = CommandStates::default();
         assert_eq!(

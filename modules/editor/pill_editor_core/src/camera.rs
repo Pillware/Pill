@@ -12,7 +12,7 @@
 //! - Free-fly motion: [`OrbitCamera::move_in_flight`] moves the camera along its own axes
 //!   scaled by the orbit distance, [`OrbitCamera::change_view_in_flight`] turns it in place,
 //!   and [`apply_shift_boost`] and [`compute_tuned_fly_speed`] shape the speed multiplier.
-//! - [`navigation_binding`]: which gesture a mouse button and the keyboard
+//! - [`find_navigation_binding`]: which gesture a mouse button and the keyboard
 //!   modifiers mean under a keymap preset. The default preset is Blender's.
 //! - The projection a view draws with: [`OrbitCamera::orthographic`] with the
 //!   world height it covers, which dolly and zoom scale instead of the distance.
@@ -23,8 +23,10 @@
 //! the surface, so a camera's numbers are testable with no window. The chords
 //! live in this module instead of inside the event handlers, and the
 //! preferences file only names the preset it wants. A viewport's camera lives
-//! beside its window, so the scene views navigate independently, and only the
-//! *active* viewport's camera receives a gesture.
+//! beside its window, so the scene views navigate independently. A mouse press
+//! makes its viewport the active one, so a drag moves that viewport's camera.
+//! The wheel and the navigation gizmo move the camera of the viewport they are
+//! used over, active or not.
 
 // Current crate
 use crate::commands::KeymapPreset;
@@ -37,10 +39,10 @@ use crate::gizmo::quaternion_product;
 /// The closest the eye may come to its pivot, in world units. The scene
 /// camera's near clip plane is 0.1 away, so this limit keeps the point being
 /// orbited in front of it.
-pub const MIN_DISTANCE: f32 = 0.25;
+pub const MIN_ORBIT_DISTANCE: f32 = 0.25;
 
 /// The farthest the eye may go from its pivot, in world units.
-pub const MAX_DISTANCE: f32 = 2_000.0;
+pub const MAX_ORBIT_DISTANCE: f32 = 2_000.0;
 
 /// The pitch stops just short of the poles. At exactly +-90 degrees the
 /// camera looks straight down or up, the look direction has no horizontal
@@ -75,7 +77,7 @@ pub const FLY_SHIFT_BOOST: f32 = 3.0;
 pub const FLY_SPEED_RATIO_PER_LINE: f32 = 1.15;
 
 /// The distance a new camera keeps from its pivot, in world units.
-const DEFAULT_DISTANCE: f32 = 16.0;
+const DEFAULT_ORBIT_DISTANCE: f32 = 16.0;
 
 /// The world height an orthographic view covers when it starts, in world units.
 const DEFAULT_ORTHOGRAPHIC_HEIGHT: f32 = 10.0;
@@ -95,8 +97,8 @@ pub const MAX_ORTHOGRAPHIC_HEIGHT: f32 = 100_000.0;
 ///
 /// The camera is not a world entity. The executable publishes it to the scene
 /// surface as a view camera, so project systems can neither see nor move it.
-/// Each scene view keeps its own, which is what makes navigation "the active
-/// viewport's" rather than the editor's.
+/// Each scene view keeps its own, so navigating one view leaves the others
+/// where they are.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrbitCamera {
     /// The point the camera looks at and orbits around.
@@ -129,11 +131,15 @@ impl OrbitCamera {
     /// builds its screen-space rays from it.
     pub fn right(&self) -> [f32; 3] {
         let forward = self.forward();
-        let horizontal = (forward[0] * forward[0] + forward[2] * forward[2]).sqrt();
-        if horizontal <= f32::EPSILON {
+        let horizontal_length = (forward[0] * forward[0] + forward[2] * forward[2]).sqrt();
+        if horizontal_length <= f32::EPSILON {
             return [1.0, 0.0, 0.0];
         }
-        [-forward[2] / horizontal, 0.0, forward[0] / horizontal]
+        [
+            -forward[2] / horizontal_length,
+            0.0,
+            forward[0] / horizontal_length,
+        ]
     }
 
     /// The camera's up direction. It is perpendicular to the look and right
@@ -170,21 +176,24 @@ impl OrbitCamera {
     /// Turns the camera around the pivot by a drag's pixel delta. Dragging
     /// right turns the view right, and dragging down raises the eye so it
     /// looks more steeply down at the pivot.
-    pub fn orbit(&mut self, delta_x: f32, delta_y: f32) {
-        self.yaw -= delta_x * ORBIT_RADIANS_PER_PIXEL;
-        self.pitch = (self.pitch + delta_y * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
+    pub fn orbit(&mut self, delta_x_pixels: f32, delta_y_pixels: f32) {
+        self.yaw -= delta_x_pixels * ORBIT_RADIANS_PER_PIXEL;
+        self.pitch =
+            (self.pitch + delta_y_pixels * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
     /// Moves the pivot so the world follows the drag, which means the pivot
     /// moves the opposite way. `world_per_pixel` is the world height of one
-    /// screen pixel at the pivot's depth; the caller computes it from the
-    /// distance and the field of view.
-    pub fn pan(&mut self, delta_x: f32, delta_y: f32, world_per_pixel: f32) {
+    /// screen pixel at the pivot's depth. The caller computes it from the
+    /// distance and the field of view, or from the covered height for an
+    /// orthographic view.
+    pub fn pan(&mut self, delta_x_pixels: f32, delta_y_pixels: f32, world_per_pixel: f32) {
         let right = self.right();
         let up_direction = self.up();
-        for index in 0..3 {
-            self.pivot[index] +=
-                (up_direction[index] * delta_y - right[index] * delta_x) * world_per_pixel;
+        for axis_index in 0..3 {
+            self.pivot[axis_index] += (up_direction[axis_index] * delta_y_pixels
+                - right[axis_index] * delta_x_pixels)
+                * world_per_pixel;
         }
     }
 
@@ -196,29 +205,30 @@ impl OrbitCamera {
     /// it covers is what changes - so the drag scales
     /// [`Self::orthographic_height`] instead, keeping the distance for the
     /// switch back.
-    pub fn dolly(&mut self, delta_y: f32) {
-        let factor = 2.0f32.powf(delta_y * DOLLY_EXPONENT_PER_PIXEL);
-        self.scale(factor);
+    pub fn dolly(&mut self, delta_y_pixels: f32) {
+        let zoom_factor = 2.0f32.powf(delta_y_pixels * DOLLY_EXPONENT_PER_PIXEL);
+        self.scale_view_size(zoom_factor);
     }
 
     /// Zooms by a wheel's line count. A positive count (wheel up) moves the
     /// eye closer and a negative one moves it farther.
     ///
     /// An orthographic view scales what it covers, like [`Self::dolly`] does.
-    pub fn zoom(&mut self, lines: f32) {
-        let factor = ZOOM_RATIO_PER_LINE.powf(-lines);
-        self.scale(factor);
+    pub fn zoom(&mut self, wheel_lines: f32) {
+        let zoom_factor = ZOOM_RATIO_PER_LINE.powf(-wheel_lines);
+        self.scale_view_size(zoom_factor);
     }
 
     /// Applies one zoom step to whichever size the projection uses: the
     /// distance for a perspective view, the covered height for an orthographic
     /// one.
-    fn scale(&mut self, factor: f32) {
+    fn scale_view_size(&mut self, zoom_factor: f32) {
         if self.orthographic {
-            self.orthographic_height = (self.orthographic_height * factor)
+            self.orthographic_height = (self.orthographic_height * zoom_factor)
                 .clamp(MIN_ORTHOGRAPHIC_HEIGHT, MAX_ORTHOGRAPHIC_HEIGHT);
         } else {
-            self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+            self.distance =
+                (self.distance * zoom_factor).clamp(MIN_ORBIT_DISTANCE, MAX_ORBIT_DISTANCE);
         }
     }
 
@@ -228,19 +238,20 @@ impl OrbitCamera {
     /// distances per second, so a flight feels the same at every distance. The
     /// pivot travels with the eye, so the distance and the look direction stay
     /// put; an orthographic view moves the same way and keeps its height.
-    pub fn move_in_flight(&mut self, axes: FlyAxes, delta_seconds: f32, fly_speed: f32) {
-        let distance = self.distance * FLY_DISTANCE_PER_SECOND * fly_speed * delta_seconds.max(0.0);
-        if distance == 0.0 {
+    pub fn move_in_flight(&mut self, flight_axes: FlyAxes, delta_seconds: f32, fly_speed: f32) {
+        let flight_distance =
+            self.distance * FLY_DISTANCE_PER_SECOND * fly_speed * delta_seconds.max(0.0);
+        if flight_distance == 0.0 {
             return;
         }
         let forward = self.forward();
         let right = self.right();
         let up_direction = self.up();
-        for axis in 0..3 {
-            let displacement = forward[axis] * axes.forward_axis
-                + right[axis] * axes.right_axis
-                + up_direction[axis] * axes.up_axis;
-            self.pivot[axis] += displacement * distance;
+        for axis_index in 0..3 {
+            let displacement = forward[axis_index] * flight_axes.forward_axis
+                + right[axis_index] * flight_axes.right_axis
+                + up_direction[axis_index] * flight_axes.up_axis;
+            self.pivot[axis_index] += displacement * flight_distance;
         }
     }
 
@@ -249,13 +260,14 @@ impl OrbitCamera {
     /// The eye stays where it is and the pivot swings around it, so looking
     /// around never orbits the view. Dragging right turns the view right and
     /// dragging down tilts it down, under the same pitch clamp as [`Self::orbit`].
-    pub fn change_view_in_flight(&mut self, delta_x: f32, delta_y: f32) {
+    pub fn change_view_in_flight(&mut self, delta_x_pixels: f32, delta_y_pixels: f32) {
         let eye = self.eye();
-        self.yaw -= delta_x * ORBIT_RADIANS_PER_PIXEL;
-        self.pitch = (self.pitch + delta_y * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
+        self.yaw -= delta_x_pixels * ORBIT_RADIANS_PER_PIXEL;
+        self.pitch =
+            (self.pitch + delta_y_pixels * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
         let forward = self.forward();
-        for axis in 0..3 {
-            self.pivot[axis] = eye[axis] + forward[axis] * self.distance;
+        for axis_index in 0..3 {
+            self.pivot[axis_index] = eye[axis_index] + forward[axis_index] * self.distance;
         }
     }
 }
@@ -266,7 +278,7 @@ impl Default for OrbitCamera {
             pivot: [0.0, 0.0, 0.0],
             yaw: 0.0,
             pitch: DEFAULT_PITCH,
-            distance: DEFAULT_DISTANCE,
+            distance: DEFAULT_ORBIT_DISTANCE,
             orthographic: false,
             orthographic_height: DEFAULT_ORTHOGRAPHIC_HEIGHT,
         }
@@ -288,13 +300,13 @@ pub enum CameraButton {
 /// handler converts winit's modifier state into this, because the navigation
 /// rules compare booleans.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Modifiers {
+pub struct KeyboardModifiers {
     /// Shift held.
-    pub shift: bool,
+    pub shift_held: bool,
     /// Control held.
-    pub control: bool,
+    pub control_held: bool,
     /// Alt held.
-    pub alt: bool,
+    pub alt_held: bool,
 }
 
 /// One camera navigation gesture.
@@ -333,19 +345,19 @@ pub struct FlyAxes {
 /// Shift+middle and dolly with Ctrl+middle. Unity and Unreal orbit with Alt
 /// and the left button, pan with Alt and the middle button, and dolly with Alt
 /// and the right button.
-pub fn navigation_binding(
+pub fn find_navigation_binding(
     preset: KeymapPreset,
     button: CameraButton,
-    modifiers: Modifiers,
+    modifiers: KeyboardModifiers,
 ) -> Option<CameraNavigation> {
     match preset {
-        KeymapPreset::Unity | KeymapPreset::Unreal => match (button, modifiers.alt) {
+        KeymapPreset::Unity | KeymapPreset::Unreal => match (button, modifiers.alt_held) {
             (CameraButton::Left, true) => Some(CameraNavigation::Orbit),
             (CameraButton::Middle, true) => Some(CameraNavigation::Pan),
             (CameraButton::Right, true) => Some(CameraNavigation::Dolly),
             _ => None,
         },
-        _ => middle_button_table(button, modifiers),
+        _ => find_middle_button_navigation(button, modifiers),
     }
 }
 
@@ -358,12 +370,12 @@ pub fn apply_shift_boost(fly_speed: f32, shift_held: bool) -> f32 {
     }
 }
 
-/// Returns the fly-speed multiplier after `lines` wheel lines.
+/// Returns the fly-speed multiplier after `wheel_lines` wheel lines.
 ///
 /// A positive count speeds the flight up and a negative one slows it down; the
 /// result stays inside the preference's [`crate::preferences::FLY_SPEED_RANGE`].
-pub fn compute_tuned_fly_speed(fly_speed: f32, lines: f32) -> f32 {
-    (fly_speed * FLY_SPEED_RATIO_PER_LINE.powf(lines)).clamp(
+pub fn compute_tuned_fly_speed(fly_speed: f32, wheel_lines: f32) -> f32 {
+    (fly_speed * FLY_SPEED_RATIO_PER_LINE.powf(wheel_lines)).clamp(
         crate::preferences::FLY_SPEED_RANGE.0,
         crate::preferences::FLY_SPEED_RANGE.1,
     )
@@ -371,11 +383,14 @@ pub fn compute_tuned_fly_speed(fly_speed: f32, lines: f32) -> f32 {
 
 /// The middle-button navigation Blender and Godot share: a plain drag orbits,
 /// Shift+drag pans and Ctrl+drag dollies.
-fn middle_button_table(button: CameraButton, modifiers: Modifiers) -> Option<CameraNavigation> {
-    if button != CameraButton::Middle || modifiers.alt {
+fn find_middle_button_navigation(
+    button: CameraButton,
+    modifiers: KeyboardModifiers,
+) -> Option<CameraNavigation> {
+    if button != CameraButton::Middle || modifiers.alt_held {
         return None;
     }
-    match (modifiers.shift, modifiers.control) {
+    match (modifiers.shift_held, modifiers.control_held) {
         (false, false) => Some(CameraNavigation::Orbit),
         (true, false) => Some(CameraNavigation::Pan),
         (false, true) => Some(CameraNavigation::Dolly),
@@ -392,7 +407,7 @@ fn middle_button_table(button: CameraButton, modifiers: Modifiers) -> Option<Cam
 mod tests {
     use super::*;
 
-    fn close(left: f32, right: f32) -> bool {
+    fn is_close(left: f32, right: f32) -> bool {
         (left - right).abs() < 1e-5
     }
 
@@ -401,7 +416,7 @@ mod tests {
         let camera = OrbitCamera::default();
         let forward = camera.forward();
         assert!(forward[1] < 0.0, "the default looks down: {forward:?}");
-        assert!(close(
+        assert!(is_close(
             camera.eye()[1] - camera.pivot[1],
             DEFAULT_PITCH.sin() * camera.distance
         ));
@@ -412,16 +427,23 @@ mod tests {
             camera.eye()[1] - camera.pivot[1],
             camera.eye()[2] - camera.pivot[2],
         ];
-        let length = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
-        assert!(close(length, camera.distance), "eye distance {length}");
+        let eye_distance =
+            (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+        assert!(
+            is_close(eye_distance, camera.distance),
+            "eye distance {eye_distance}"
+        );
     }
 
     #[test]
     fn orbiting_turns_the_view_and_stops_at_the_poles() {
         let mut camera = OrbitCamera::default();
-        let before = camera.forward();
+        let forward_before = camera.forward();
         camera.orbit(40.0, 0.0);
-        assert!(!close(camera.forward()[0], before[0]), "yaw moved the view");
+        assert!(
+            !is_close(camera.forward()[0], forward_before[0]),
+            "yaw moved the view"
+        );
         // A horizontal drag turns the view, and its direction is part of the
         // contract: a drag to the right turns the view to the right. From a
         // camera looking down -Z, that swings the forward vector toward +X.
@@ -433,9 +455,9 @@ mod tests {
         // A drag far past the pole clamps the pitch instead of flipping it
         // over.
         camera.orbit(0.0, 100_000.0);
-        assert!(close(camera.pitch, MAX_PITCH));
+        assert!(is_close(camera.pitch, MAX_PITCH));
         camera.orbit(0.0, -1_000_000.0);
-        assert!(close(camera.pitch, -MAX_PITCH));
+        assert!(is_close(camera.pitch, -MAX_PITCH));
     }
 
     #[test]
@@ -448,17 +470,20 @@ mod tests {
         // At pitch 0 the view looks along -Z, so right is +X and up is +Y.
         camera.pan(10.0, 0.0, 0.5);
         assert!(
-            close(camera.pivot[0], -5.0),
+            is_close(camera.pivot[0], -5.0),
             "drag right moves left: {:?}",
             camera.pivot
         );
         camera.pan(0.0, 10.0, 0.5);
         assert!(
-            close(camera.pivot[1], 5.0),
+            is_close(camera.pivot[1], 5.0),
             "drag down moves up: {:?}",
             camera.pivot
         );
-        assert!(close(camera.pivot[2], 0.0), "pan stays in the view plane");
+        assert!(
+            is_close(camera.pivot[2], 0.0),
+            "pan stays in the view plane"
+        );
     }
 
     #[test]
@@ -467,43 +492,43 @@ mod tests {
         camera.dolly(100.0);
         assert!(camera.distance > 16.0, "dragging down backs off");
         camera.dolly(1_000_000.0);
-        assert!(close(camera.distance, MAX_DISTANCE));
+        assert!(is_close(camera.distance, MAX_ORBIT_DISTANCE));
         camera.dolly(-1_000_000.0);
-        assert!(close(camera.distance, MIN_DISTANCE));
+        assert!(is_close(camera.distance, MIN_ORBIT_DISTANCE));
         camera.zoom(1.0);
         assert!(
-            camera.distance < MIN_DISTANCE * 1.5,
+            camera.distance < MIN_ORBIT_DISTANCE * 1.5,
             "wheel up comes closer"
         );
         camera.zoom(-100.0);
-        assert!(close(camera.distance, MAX_DISTANCE));
+        assert!(is_close(camera.distance, MAX_ORBIT_DISTANCE));
     }
 
     #[test]
     fn blender_navigation_is_the_default_table() {
-        let modifiers = Modifiers::default();
+        let no_modifiers = KeyboardModifiers::default();
         assert_eq!(
-            navigation_binding(KeymapPreset::Blender, CameraButton::Middle, modifiers),
+            find_navigation_binding(KeymapPreset::Blender, CameraButton::Middle, no_modifiers),
             Some(CameraNavigation::Orbit)
         );
         assert_eq!(
-            navigation_binding(
+            find_navigation_binding(
                 KeymapPreset::Blender,
                 CameraButton::Middle,
-                Modifiers {
-                    shift: true,
-                    ..Modifiers::default()
+                KeyboardModifiers {
+                    shift_held: true,
+                    ..KeyboardModifiers::default()
                 }
             ),
             Some(CameraNavigation::Pan)
         );
         assert_eq!(
-            navigation_binding(
+            find_navigation_binding(
                 KeymapPreset::Blender,
                 CameraButton::Middle,
-                Modifiers {
-                    control: true,
-                    ..Modifiers::default()
+                KeyboardModifiers {
+                    control_held: true,
+                    ..KeyboardModifiers::default()
                 }
             ),
             Some(CameraNavigation::Dolly)
@@ -511,12 +536,12 @@ mod tests {
         // Unity and Unreal navigate on Alt chords, so Blender's table treats a
         // middle-button drag with Alt held as no gesture at all.
         assert_eq!(
-            navigation_binding(
+            find_navigation_binding(
                 KeymapPreset::Blender,
                 CameraButton::Middle,
-                Modifiers {
-                    alt: true,
-                    ..Modifiers::default()
+                KeyboardModifiers {
+                    alt_held: true,
+                    ..KeyboardModifiers::default()
                 }
             ),
             None
@@ -524,39 +549,39 @@ mod tests {
         // In Blender's table the left button belongs to selection, whatever
         // the modifiers.
         assert_eq!(
-            navigation_binding(KeymapPreset::Blender, CameraButton::Left, modifiers),
+            find_navigation_binding(KeymapPreset::Blender, CameraButton::Left, no_modifiers),
             None
         );
         // Godot uses the same middle-button table as Blender.
         assert_eq!(
-            navigation_binding(KeymapPreset::Godot, CameraButton::Middle, modifiers),
+            find_navigation_binding(KeymapPreset::Godot, CameraButton::Middle, no_modifiers),
             Some(CameraNavigation::Orbit)
         );
     }
 
     #[test]
     fn unity_navigation_uses_alt_and_the_left_button() {
-        let alt = Modifiers {
-            alt: true,
-            ..Modifiers::default()
+        let alt_modifiers = KeyboardModifiers {
+            alt_held: true,
+            ..KeyboardModifiers::default()
         };
         assert_eq!(
-            navigation_binding(KeymapPreset::Unity, CameraButton::Left, alt),
+            find_navigation_binding(KeymapPreset::Unity, CameraButton::Left, alt_modifiers),
             Some(CameraNavigation::Orbit)
         );
         assert_eq!(
-            navigation_binding(KeymapPreset::Unity, CameraButton::Middle, alt),
+            find_navigation_binding(KeymapPreset::Unity, CameraButton::Middle, alt_modifiers),
             Some(CameraNavigation::Pan)
         );
         assert_eq!(
-            navigation_binding(KeymapPreset::Unity, CameraButton::Right, alt),
+            find_navigation_binding(KeymapPreset::Unity, CameraButton::Right, alt_modifiers),
             Some(CameraNavigation::Dolly)
         );
         assert_eq!(
-            navigation_binding(
+            find_navigation_binding(
                 KeymapPreset::Unity,
                 CameraButton::Middle,
-                Modifiers::default()
+                KeyboardModifiers::default()
             ),
             None
         );
@@ -579,13 +604,20 @@ mod tests {
             0.5,
             1.0,
         );
-        assert!(close(camera.pivot[2], -5.0), "forward: {:?}", camera.pivot);
-        assert!(close(camera.distance, 10.0), "forward keeps the distance");
+        assert!(
+            is_close(camera.pivot[2], -5.0),
+            "forward: {:?}",
+            camera.pivot
+        );
+        assert!(
+            is_close(camera.distance, 10.0),
+            "forward keeps the distance"
+        );
         let moved_eye = camera.eye();
-        for axis in 0..3 {
-            assert!(close(
-                moved_eye[axis] - eye_before[axis],
-                camera.pivot[axis]
+        for axis_index in 0..3 {
+            assert!(is_close(
+                moved_eye[axis_index] - eye_before[axis_index],
+                camera.pivot[axis_index]
             ));
         }
         camera.move_in_flight(
@@ -596,7 +628,7 @@ mod tests {
             0.5,
             1.0,
         );
-        assert!(close(camera.pivot[0], 5.0), "right: {:?}", camera.pivot);
+        assert!(is_close(camera.pivot[0], 5.0), "right: {:?}", camera.pivot);
         camera.move_in_flight(
             FlyAxes {
                 up_axis: 1.0,
@@ -605,8 +637,8 @@ mod tests {
             0.5,
             1.0,
         );
-        assert!(close(camera.pivot[1], 5.0), "up: {:?}", camera.pivot);
-        assert!(close(camera.distance, 10.0), "flying keeps the distance");
+        assert!(is_close(camera.pivot[1], 5.0), "up: {:?}", camera.pivot);
+        assert!(is_close(camera.distance, 10.0), "flying keeps the distance");
     }
 
     #[test]
@@ -626,7 +658,7 @@ mod tests {
             2.0,
         );
         assert!(
-            close(camera.pivot[2], -10.0),
+            is_close(camera.pivot[2], -10.0),
             "distance 20 at multiplier 2 for a quarter second should travel 10: {:?}",
             camera.pivot
         );
@@ -645,17 +677,20 @@ mod tests {
         assert!(camera.yaw < 0.0, "a rightward turn turns the view right");
         assert!(camera.pitch > 0.0, "a downward drag tilts the view down");
         let eye_after = camera.eye();
-        for axis in 0..3 {
+        for axis_index in 0..3 {
             assert!(
-                close(eye_after[axis], eye_before[axis]),
-                "looking around moved the eye on axis {axis}: {eye_after:?} from {eye_before:?}"
+                is_close(eye_after[axis_index], eye_before[axis_index]),
+                "looking around moved the eye on axis {axis_index}: {eye_after:?} from {eye_before:?}"
             );
         }
-        assert!(close(camera.distance, 16.0), "looking keeps the distance");
+        assert!(
+            is_close(camera.distance, 16.0),
+            "looking keeps the distance"
+        );
         camera.change_view_in_flight(0.0, 1_000_000.0);
-        assert!(close(camera.pitch, MAX_PITCH));
+        assert!(is_close(camera.pitch, MAX_PITCH));
         camera.change_view_in_flight(0.0, -1_000_000.0);
-        assert!(close(camera.pitch, -MAX_PITCH));
+        assert!(is_close(camera.pitch, -MAX_PITCH));
     }
 
     #[test]
@@ -677,13 +712,16 @@ mod tests {
             0.5,
             1.0,
         );
-        assert!(close(camera.pivot[2], -4.0), "pivot: {:?}", camera.pivot);
+        assert!(is_close(camera.pivot[2], -4.0), "pivot: {:?}", camera.pivot);
         let eye_before = camera.eye();
         camera.change_view_in_flight(40.0, 10.0);
-        assert!(close(camera.orthographic_height, height_before));
+        assert!(is_close(camera.orthographic_height, height_before));
         let eye_after = camera.eye();
-        for axis in 0..3 {
-            assert!(close(eye_after[axis], eye_before[axis]), "axis {axis}");
+        for axis_index in 0..3 {
+            assert!(
+                is_close(eye_after[axis_index], eye_before[axis_index]),
+                "axis {axis_index}"
+            );
         }
         assert!(camera.yaw < 0.0, "the orthographic view turns too");
     }
@@ -692,10 +730,10 @@ mod tests {
     fn the_fly_speed_boosts_and_tunes_within_its_range() {
         assert_eq!(apply_shift_boost(1.0, true), FLY_SHIFT_BOOST);
         assert_eq!(apply_shift_boost(2.0, false), 2.0);
-        let tuned_upward = compute_tuned_fly_speed(1.0, 1.0);
+        let raised_fly_speed = compute_tuned_fly_speed(1.0, 1.0);
         assert!(
-            close(tuned_upward, FLY_SPEED_RATIO_PER_LINE),
-            "a wheel line up speeds the flight: {tuned_upward}"
+            is_close(raised_fly_speed, FLY_SPEED_RATIO_PER_LINE),
+            "a wheel line up speeds the flight: {raised_fly_speed}"
         );
         assert!(
             compute_tuned_fly_speed(1.0, -1.0) < 1.0,

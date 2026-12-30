@@ -13,6 +13,7 @@
 use egui::{Color32, Pos2, Rect, Response, Sense, Ui, Vec2, Widget, WidgetInfo, WidgetType};
 
 // Current crate
+use crate::preview::{apply_preview_state, PreviewState};
 use crate::style;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
@@ -26,12 +27,26 @@ use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 pub struct Switch<'a> {
     /// The boolean the switch reads and writes.
     is_on: &'a mut bool,
+    /// A fixed preview state the widgets gallery draws the switch in instead
+    /// of the pointer's state.
+    preview_state: Option<PreviewState>,
 }
 
 impl<'a> Switch<'a> {
     /// Creates a switch that reads and writes `is_on`.
     pub fn new(is_on: &'a mut bool) -> Self {
-        Self { is_on }
+        Self {
+            is_on,
+            preview_state: None,
+        }
+    }
+
+    /// Draws the switch in the fixed `preview_state` instead of from the
+    /// pointer: `Hovered` shows the hover colour of a switch that is on, and
+    /// `On` shows the on look whatever the bool holds.
+    pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
+        self.preview_state = Some(preview_state);
+        self
     }
 }
 
@@ -43,7 +58,10 @@ impl Widget for Switch<'_> {
             *self.is_on = !*self.is_on;
             response.mark_changed();
         }
-        let is_on = *self.is_on;
+        if let Some(preview_state) = self.preview_state {
+            apply_preview_state(&mut response, preview_state);
+        }
+        let is_on = *self.is_on || self.preview_state.is_some_and(PreviewState::is_on);
         response
             .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), is_on, ""));
         let (track_color, knob_color) = select_switch_colors(is_on, response.hovered());
@@ -107,6 +125,22 @@ pub fn add_switch(ui: &mut Ui, is_on: &mut bool) -> Response {
     response
 }
 
+/// Adds a switch in the fixed preview `preview_state` and records it for the
+/// editor UI debugger under the state it shows, `on` or `off`.
+#[track_caller]
+pub fn add_switch_in_state(ui: &mut Ui, is_on: &mut bool, preview_state: PreviewState) -> Response {
+    let response = ui.add(Switch::new(is_on).with_preview_state(preview_state));
+    let is_shown_on = *is_on || preview_state.is_on();
+    record_element(
+        ElementRole::Switch,
+        Some(if is_shown_on { "on" } else { "off" }),
+        response.rect,
+        std::panic::Location::caller(),
+        HelperOrigin::new("add_switch_in_state", file!(), line!()),
+    );
+    response
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -147,11 +181,11 @@ mod tests {
     fn the_knob_sits_at_the_end_of_its_state() {
         let track_rect = Rect::from_min_size(pos2(10.0, 20.0), measure_switch_size());
         assert_eq!(track_rect.size(), Vec2::new(30.0, 16.0));
-        let off_rect = locate_knob(track_rect, false);
-        let on_rect = locate_knob(track_rect, true);
-        assert_eq!(off_rect.size(), Vec2::splat(12.0));
-        assert_eq!(off_rect.min, pos2(12.0, 22.0));
-        assert_eq!(on_rect.max, pos2(38.0, 34.0));
+        let off_knob_rect = locate_knob(track_rect, false);
+        let on_knob_rect = locate_knob(track_rect, true);
+        assert_eq!(off_knob_rect.size(), Vec2::splat(12.0));
+        assert_eq!(off_knob_rect.min, pos2(12.0, 22.0));
+        assert_eq!(on_knob_rect.max, pos2(38.0, 34.0));
     }
 
     #[test]
@@ -201,7 +235,72 @@ mod tests {
                 Some(if is_on { "on" } else { "off" })
             );
         }
-        let (_, is_changed) = draw_switch_pass(&egui_context, &mut is_on, Vec::new());
-        assert!(!is_changed);
+        let (_, is_changed_without_events) =
+            draw_switch_pass(&egui_context, &mut is_on, Vec::new());
+        assert!(!is_changed_without_events);
+    }
+
+    /// Draws one switch in the fixed preview `preview_state` for `is_on` in
+    /// one pass and returns the colour its track painted.
+    fn draw_switch_track_colour(
+        egui_context: &Context,
+        is_on: &mut bool,
+        preview_state: PreviewState,
+    ) -> Color32 {
+        let mut switch_rect = Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                ..RawInput::default()
+            },
+            |ui| {
+                switch_rect = ui
+                    .add(Switch::new(is_on).with_preview_state(preview_state))
+                    .rect;
+            },
+        );
+        frame_output.textures_delta.clear();
+        frame_output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.rect == switch_rect => {
+                    Some(rect_shape.fill)
+                }
+                _ => None,
+            })
+            .expect("the switch painted its track")
+    }
+
+    /// The preview states pick the same colours a live pointer does: an on
+    /// switch with the `Hovered` preview paints the hover colour, an off switch
+    /// with the `On` preview paints the on colour, and the `Active` preview,
+    /// which the switch has no look for, paints the off colour.
+    #[test]
+    fn the_preview_states_pick_the_live_roles() {
+        let egui_context = Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let mut is_on = true;
+        assert_eq!(
+            draw_switch_track_colour(&egui_context, &mut is_on, PreviewState::Idle),
+            style::switch_on()
+        );
+        assert_eq!(
+            draw_switch_track_colour(&egui_context, &mut is_on, PreviewState::Hovered),
+            style::switch_on_hover()
+        );
+        let mut is_second_switch_on = false;
+        assert_eq!(
+            draw_switch_track_colour(&egui_context, &mut is_second_switch_on, PreviewState::On),
+            style::switch_on()
+        );
+        assert_eq!(
+            draw_switch_track_colour(
+                &egui_context,
+                &mut is_second_switch_on,
+                PreviewState::Active
+            ),
+            style::line()
+        );
     }
 }

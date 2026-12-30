@@ -12,10 +12,13 @@
 //! # Design
 //!
 //! A view's window and its renderer surface are handled together, because a
-//! surface only draws into the window it is bound to. Drawing the UI is best
-//! effort: the composition overlay is the normal posture, the window's own
-//! surface is the fallback, and when the platform refuses both, creating the
-//! composition overlay is retried every 120 frames instead of failing.
+//! surface only draws into the window it is bound to.
+//!
+//! Drawing the UI is best effort. An overlay above the scene is the normal
+//! posture: a composition visual on Windows, and a floating window on Linux
+//! and the BSDs. The window's own surface is the fallback, and macOS always
+//! draws there. On Windows, creating the composition overlay is retried every
+//! 120 frames instead of giving up on it.
 
 // Current crate
 use super::*;
@@ -57,13 +60,13 @@ impl EditorWindow {
             return;
         };
         // Step 1: the client area's screen origin. A window manager that has
-        // not placed the editor yet reports no inner position, and the frames
-        // before that are drawn at the placement that is still unknown.
+        // not placed the editor yet reports no inner position, and those
+        // frames return here without moving the overlay.
         let Some(origin) = self.window.inner_position().ok() else {
             return;
         };
         // Step 2: move and resize only when something changed, so a still
-        // frame costs nothing beyond the two getters above.
+        // frame costs nothing beyond reading the origin and the size.
         let placement = (origin.x, origin.y, self.size.0, self.size.1);
         if self.overlay_placement != Some(placement) {
             window.set_outer_position(PhysicalPosition::new(origin.x, origin.y));
@@ -82,7 +85,7 @@ impl EditorWindow {
     /// to the surfaces on the frame that draws at it, so a burst of size events
     /// costs one reconfiguration and the frame that follows places the scene
     /// views from the shell's own rectangles.
-    pub(super) fn resize(&mut self, width: u32, height: u32) {
+    pub(super) fn resize_main_window(&mut self, width: u32, height: u32) {
         self.size = (width.max(1), height.max(1));
     }
 
@@ -124,7 +127,7 @@ impl EditorWindow {
             return;
         };
         let size = self.window.outer_size();
-        let press_pointer = (
+        let pointer = (
             position.x + press.x.round() as i32,
             position.y + press.y.round() as i32,
         );
@@ -137,12 +140,12 @@ impl EditorWindow {
         self.resize_drag = Some(pill_editor_core::window_resize::ResizeDrag::new(
             edge,
             rect,
-            press_pointer,
-            min_window_size(self.scale_factor),
+            pointer,
+            scaled_minimum_window_size(self.scale_factor),
         ));
         debug!(
             target: telemetry_target::EDITOR,
-            edge = edge.name(),
+            edge = edge.wire_name(),
             "window resize drag started"
         );
     }
@@ -150,9 +153,9 @@ impl EditorWindow {
     /// Moves the window with the pointer while a border-band drag is held.
     ///
     /// The pointer arrives in the client area's pixels, so the screen point is
-    /// rebuilt from the window's own origin every frame: a west or north drag
-    /// moves that origin, and a point carried over from the previous frame
-    /// would make the dragged edge run away from the pointer. A drag whose
+    /// rebuilt from the window's own origin every frame. A drag on the west or
+    /// north edge moves that origin, so a point kept from the previous frame
+    /// would make the dragged edge drift away from the pointer. A drag whose
     /// button is no longer held ends here, because the release can arrive
     /// between two frames.
     pub(super) fn step_resize_drag(&mut self) {
@@ -176,9 +179,9 @@ impl EditorWindow {
             position.x + cursor.x.round() as i32,
             position.y + cursor.y.round() as i32,
         );
-        let target = drag.rect_at(pointer);
+        let target = drag.compute_rect_at(pointer);
         // Step 1: the position, for the edges that move the window. It goes
-        // first so the size request lands on the rectangle meant here.
+        // first, so the size request below applies to the moved window.
         if position.x != target.x || position.y != target.y {
             self.window
                 .set_outer_position(PhysicalPosition::new(target.x, target.y));
@@ -201,7 +204,7 @@ impl EditorWindow {
         let size = self.window.inner_size();
         debug!(
             target: telemetry_target::EDITOR,
-            edge = drag.edge().name(),
+            edge = drag.edge().wire_name(),
             reason,
             width = size.width,
             height = size.height,
@@ -211,12 +214,12 @@ impl EditorWindow {
 
     /// Records where the left button went down, and whether it is still held.
     ///
-    /// A border-band resize anchors on the press point: the shell reports the
+    /// A border-band resize anchors on the press point. The shell reports the
     /// band's drag only once the pointer has travelled past its own drag
-    /// threshold, so the window has to follow from where the button went down
-    /// rather than from where the pointer already is.
-    pub(super) fn track_left_button(&mut self, state: ButtonState) {
-        match state {
+    /// threshold, so the window has to follow from where the button went down,
+    /// not from where the pointer already is.
+    pub(super) fn track_left_button(&mut self, button_state: ButtonState) {
+        match button_state {
             ButtonState::Pressed => {
                 self.left_button_down = true;
                 self.press_pointer = self.shell_cursor;
@@ -228,15 +231,15 @@ impl EditorWindow {
         }
     }
 
-    /// Returns one scene view's client-area origin, in the main window's
-    /// client coordinates and in physical pixels: the position its last
-    /// placement applied.
+    /// Returns one scene view's client-area origin in physical pixels: a
+    /// docked view's position in the main window's client coordinates, or a
+    /// popped-out view's position on screen.
     ///
     /// A resize never moves the window, so the origin stays valid even after
     /// the layout clears the placement cache. A drag across a separator
     /// therefore never makes the pointer jump.
-    pub(super) fn view_origin(&self, view: usize) -> (f32, f32) {
-        match &self.views[view] {
+    pub(super) fn view_origin(&self, view_index: usize) -> (f32, f32) {
+        match &self.views[view_index] {
             Some(scene) => (scene.window.origin.0 as f32, scene.window.origin.1 as f32),
             None => (0.0, 0.0),
         }
@@ -247,18 +250,18 @@ impl EditorWindow {
     /// The view's surface reconfigures with the window; without that, the
     /// scene would be drawn at the old size inside the tab. The placement cache
     /// is cleared, so the next layout pass re-applies the dock's rectangle.
-    pub(super) fn resize_scene(&mut self, view: usize, width: u32, height: u32) {
-        let Some(scene) = &mut self.views[view] else {
+    pub(super) fn resize_scene(&mut self, view_index: usize, width: u32, height: u32) {
+        let Some(scene) = &mut self.views[view_index] else {
             return;
         };
-        scene.window.placed = None;
+        scene.window.placed_rect = None;
         let (width, height) = (width.max(1), height.max(1));
         self.host.resize_surface(scene.surface_id, width, height);
         debug!(
             target: telemetry_target::EDITOR,
             width,
             height,
-            view,
+            view = view_index,
             "scene surface resized"
         );
     }
@@ -273,7 +276,7 @@ impl EditorWindow {
         let Some(game) = &mut self.game_surface else {
             return;
         };
-        game.placed = None;
+        game.placed_rect = None;
         let (width, height) = (width.max(1), height.max(1));
         self.host.resize_surface(SurfaceId::PRIMARY, width, height);
         debug!(
@@ -284,9 +287,9 @@ impl EditorWindow {
         );
     }
 
-    /// Returns the game window's client-area origin, in the main window's
-    /// client coordinates and in physical pixels: the same bridge the scene
-    /// views use for pointer positions.
+    /// Returns the game window's client-area origin, in physical pixels: the
+    /// point a pointer event from the game window is offset by into the main
+    /// window's client coordinates.
     pub(super) fn game_origin(&self) -> (f32, f32) {
         match &self.game_surface {
             Some(game) => (game.origin.0 as f32, game.origin.1 as f32),
@@ -341,9 +344,9 @@ impl EditorWindow {
     /// This is the fallback posture's placement, used while no shell module is
     /// loaded: nothing reports the dock's rectangles then, and the scene has to
     /// show somewhere behind the safe-mode panel. A loaded shell always reports
-    /// them, and its rectangles are the only other placement this editor makes,
-    /// so a view is never put at a guessed rectangle and then moved off it on
-    /// the next frame - which is what made a resize look like the view jumping.
+    /// them, and those rectangles are the only other placement this editor
+    /// makes, so a view is never put at a guessed rectangle and then moved on
+    /// the next frame; that would make a resize look like the view jumping.
     /// The other views stay hidden until their tabs show.
     fn place_default_view(&mut self) {
         let screen_offset = self.child_screen_offset();
@@ -351,16 +354,16 @@ impl EditorWindow {
             return;
         };
         let (width, height) = (self.size.0 as i32, self.size.1 as i32);
-        let margin = (SCENE_DEFAULT_MARGIN * self.scale_factor as f64) as i32;
+        let margin = (SCENE_DEFAULT_MARGIN_POINTS * self.scale_factor as f64) as i32;
         let side = (width as f64 * SIDE_COLUMN_FRACTION as f64) as i32;
-        let top = (SCENE_DEFAULT_TOP_MARGIN * self.scale_factor as f64) as i32 + margin;
+        let top = (SCENE_DEFAULT_TOP_MARGIN_POINTS * self.scale_factor as f64) as i32 + margin;
         let bottom = (height as f64 * BOTTOM_ROW_FRACTION as f64) as i32;
         let left = side + margin;
         let width = (width - 2 * side - 2 * margin).max(1) as u32;
         let height = (height - top - bottom - margin).max(1) as u32;
         // Logged when it moves, not per frame: the fallback posture places the
         // view on every frame it draws.
-        if scene.window.placed != Some((left, top, width, height)) {
+        if scene.window.placed_rect != Some((left, top, width, height)) {
             debug!(
                 target: telemetry_target::EDITOR,
                 x = left,
@@ -384,7 +387,7 @@ impl EditorWindow {
     pub(super) fn pop_view_window(
         &mut self,
         event_loop: &ActiveEventLoop,
-        view: usize,
+        view_index: usize,
         x: i32,
         y: i32,
         width: u32,
@@ -392,16 +395,16 @@ impl EditorWindow {
     ) {
         let needs_window = self
             .views
-            .get(view)
+            .get(view_index)
             .and_then(|scene| scene.as_ref())
             .is_some_and(|scene| !scene.popped);
         if needs_window {
-            let title = format!("Pill Editor Scene {} (popped out)", view + 1);
+            let title = format!("Pill Editor Scene {} (popped out)", view_index + 1);
             match SurfaceWindow::open_top_level(event_loop, &title) {
                 Ok(window) => {
                     let host = &mut self.host;
-                    let camera = self.cameras[view];
-                    if let Some(Some(scene)) = self.views.get_mut(view) {
+                    let camera = self.cameras[view_index];
+                    if let Some(Some(scene)) = self.views.get_mut(view_index) {
                         scene.rebind_window(
                             host,
                             window,
@@ -414,7 +417,7 @@ impl EditorWindow {
                 Err(error) => {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        view,
+                        view = view_index,
                         error = %error,
                         "popped-out scene window refused"
                     );
@@ -422,7 +425,7 @@ impl EditorWindow {
                 }
             }
         }
-        if let Some(Some(scene)) = self.views.get_mut(view) {
+        if let Some(Some(scene)) = self.views.get_mut(view_index) {
             scene.window.place(x, y, width, height, true, (0, 0));
         }
     }
@@ -432,27 +435,27 @@ impl EditorWindow {
     ///
     /// A view the platform forced onto a detached window is left alone: that
     /// window is the view's dock window, not a pop-out's.
-    pub(super) fn ensure_view_docked(&mut self, event_loop: &ActiveEventLoop, view: usize) {
+    pub(super) fn ensure_view_docked(&mut self, event_loop: &ActiveEventLoop, view_index: usize) {
         let popped = self
             .views
-            .get(view)
+            .get(view_index)
             .and_then(|scene| scene.as_ref())
             .is_some_and(|scene| scene.popped);
         if !popped {
             return;
         }
-        let title = format!("Pill Editor Scene {}", view + 1);
+        let title = format!("Pill Editor Scene {}", view_index + 1);
         match SurfaceWindow::open(event_loop, &self.window, &title, "scene") {
             Ok(window) => {
                 let host = &mut self.host;
-                let camera = self.cameras[view];
-                if let Some(Some(scene)) = self.views.get_mut(view) {
+                let camera = self.cameras[view_index];
+                if let Some(Some(scene)) = self.views.get_mut(view_index) {
                     scene.rebind_window(host, window, false, &camera, self.viewport_settings.fov);
                 }
             }
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
-                view,
+                view = view_index,
                 error = %error,
                 "scene view redock refused"
             ),
@@ -463,13 +466,13 @@ impl EditorWindow {
     /// logical points to the client area's physical pixels.
     pub(super) fn place_view_rect(
         &mut self,
-        view: usize,
+        view_index: usize,
         rect: ShellRect,
         viewport_rects: &[ShellRect],
     ) {
         let (x, y, width, height) = self.view_rect_pixels(rect, viewport_rects);
         let screen_offset = self.child_screen_offset();
-        let Some(scene) = &mut self.views[view] else {
+        let Some(scene) = &mut self.views[view_index] else {
             return;
         };
         scene.body_rect = Some(rect);
@@ -496,31 +499,36 @@ impl EditorWindow {
     /// The dock's rectangle can overshoot the window while a split is being
     /// dragged.
     ///
-    /// A view's window is grown by [`COMPOSITION_VIEW_OVERSHOOT`] only while
-    /// the composition overlay draws the UI above it. Without that overlay the
-    /// view window is above the UI, so a grown window hides the tab bar and the
-    /// edge of the panel next to it - the view looks too large and slightly out
-    /// of place. A side that borders another viewport in `viewport_rects`
-    /// grows only halfway across the gap (`grow_view_rect`), so two views side
-    /// by side never paint over each other.
+    /// A view's window is grown by [`COMPOSITION_VIEW_OVERSHOOT_POINTS`] only
+    /// while the composition overlay draws the UI above it. In the
+    /// window-surface posture the view window is above the UI, so a grown
+    /// window hides the tab bar and the edge of the panel next to it - the view
+    /// looks too large and slightly out of place. A side that borders another
+    /// viewport in `viewport_rects` grows only halfway across the gap
+    /// (`grow_view_rect`), so two views side by side never paint over each
+    /// other.
     pub(super) fn view_rect_pixels(
         &self,
         rect: ShellRect,
         viewport_rects: &[ShellRect],
     ) -> (i32, i32, u32, u32) {
         let rect = if self.overlay_is_composition() {
-            grow_view_rect(rect, COMPOSITION_VIEW_OVERSHOOT as f32, viewport_rects)
+            grow_view_rect(
+                rect,
+                COMPOSITION_VIEW_OVERSHOOT_POINTS as f32,
+                viewport_rects,
+            )
         } else {
             rect
         };
-        scaled_view_rect(rect, self.scale_factor, self.size)
+        scale_view_rect_to_client_pixels(rect, self.scale_factor, self.size)
     }
 
-    /// Whether the UI is drawn above the scene and game windows.
+    /// Whether the overlay in use is the composition visual.
     ///
-    /// Only the composition overlay is: it is a visual over the whole window,
-    /// while the window surface is the main window itself, which a child window
-    /// covers.
+    /// The composition visual is drawn over the whole window, above the scene
+    /// and game windows. The window surface is the main window itself, which a
+    /// child window covers.
     pub(super) fn overlay_is_composition(&self) -> bool {
         matches!(
             self.overlay.as_ref().map(OverlaySurface::mode),
@@ -530,8 +538,8 @@ impl EditorWindow {
 
     /// Hides one scene view's window because its tab is not shown this pass:
     /// another tab of its group is active, or the tab was closed.
-    pub(super) fn hide_view(&mut self, view: usize) {
-        if let Some(scene) = &mut self.views[view] {
+    pub(super) fn hide_view(&mut self, view_index: usize) {
+        if let Some(scene) = &mut self.views[view_index] {
             scene.window.hide();
         }
     }
@@ -544,20 +552,24 @@ impl EditorWindow {
         }
     }
 
-    /// Routes one scene window's event: activates the viewport on a press that
-    /// is not over the UI's chips, starts camera navigation on its chord,
-    /// starts a gizmo drag or asks for a pick on a left press, feeds a drag in
-    /// flight its moves, and ends whatever the release ends.
+    /// Routes one scene window's event.
+    ///
+    /// A press over the shell's own UI (an overlay chip, or the margin the
+    /// composition overlay grows the window by) belongs to the shell. Any
+    /// other press activates the viewport, then starts camera navigation on
+    /// its chord or presses the scene: a gizmo drag, an element click, a
+    /// marquee or a pick. A move routes to [`Self::scene_pointer_moved`], and
+    /// a release ends whatever it started.
     ///
     /// The viewport that owns an interaction keeps it: winit reports a drag's
     /// moves to the window whose press started it, even when the pointer
-    /// leaves that window, so a gizmo drag or a navigation that crosses the
-    /// viewport's edge carries on and no other viewport takes the pointer
-    /// mid-drag.
-    pub(super) fn scene_window_event(&mut self, view: usize, event: &WindowEvent) {
+    /// leaves that window. A gizmo drag or a navigation that crosses a
+    /// viewport's edge therefore carries on, and no other viewport takes the
+    /// pointer mid-drag.
+    pub(super) fn scene_window_event(&mut self, view_index: usize, event: &WindowEvent) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                self.scene_pointer_moved(view, (position.x as f32, position.y as f32));
+                self.scene_pointer_moved(view_index, (position.x as f32, position.y as f32));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == winit::event::ElementState::Pressed;
@@ -569,42 +581,44 @@ impl EditorWindow {
                 };
                 if !pressed {
                     if button == CameraButton::Left {
-                        self.release_scene(view);
+                        self.release_scene(view_index);
                     }
                     if self
                         .camera_drag
                         .as_ref()
-                        .is_some_and(|drag| drag.view == view)
+                        .is_some_and(|drag| drag.view_index == view_index)
                     {
                         self.end_camera_navigation();
                     }
                     if button == CameraButton::Right
                         && self
-                            .flight
+                            .camera_flight
                             .as_ref()
-                            .is_some_and(|flight| flight.view == view)
+                            .is_some_and(|flight| flight.view_index == view_index)
                     {
                         self.finish_flight();
                     }
                     return;
                 }
-                // A press over one of the overlay's chips belongs to the UI:
-                // it neither activates the viewport nor reaches the scene.
-                if self.scene_point_is_ui(view) {
+                // A press over the shell's own UI belongs to the shell: one of
+                // the overlay's chips, or the margin the composition overlay
+                // grows the view's window by. It neither activates the viewport
+                // nor reaches the scene.
+                if self.scene_point_is_ui(view_index) {
                     return;
                 }
-                self.activate_view(view);
-                let Some(point) = self.scene_cursor[view] else {
+                self.activate_view(view_index);
+                let Some(point) = self.scene_cursor[view_index] else {
                     return;
                 };
                 if let Some(navigation) = self.navigation_for(button) {
-                    self.begin_camera_navigation(view, navigation, point);
+                    self.begin_camera_navigation(view_index, navigation, point);
                     return;
                 }
                 if button == CameraButton::Left {
-                    self.press_scene(view, point.0, point.1);
+                    self.press_scene(view_index, point.0, point.1);
                 } else if button == CameraButton::Right {
-                    self.begin_flight_press(view, point);
+                    self.begin_flight_press(view_index, point);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -617,11 +631,11 @@ impl EditorWindow {
                 if lines == 0.0 {
                     return;
                 }
-                // While RMB is held the wheel tunes the free-fly speed; the
-                // wheel otherwise zooms the viewport it arrived over without
-                // making it the active one: only a click activates.
-                if !self.change_flight_speed(view, lines) {
-                    self.zoom_camera(view, lines);
+                // While RMB is held the wheel tunes the free-fly speed. Without
+                // it, the wheel zooms the viewport it arrived over; it does not
+                // make that viewport active, because only a click does.
+                if !self.change_flight_speed(view_index, lines) {
+                    self.zoom_camera(view_index, lines);
                 }
             }
             _ => {}
@@ -636,43 +650,47 @@ impl EditorWindow {
     /// The gesture's owner keeps the pointer: winit reports a drag's moves to
     /// the window whose press started it, and the scripted channel drives the
     /// same methods, so a drag that crosses the viewport's edge carries on.
-    pub(super) fn scene_pointer_moved(&mut self, view: usize, point: (f32, f32)) {
-        self.scene_cursor[view] = Some(point);
-        if self.update_flight_pointer(view, point) {
+    pub(super) fn scene_pointer_moved(&mut self, view_index: usize, point: (f32, f32)) {
+        self.scene_cursor[view_index] = Some(point);
+        if self.update_flight_pointer(view_index, point) {
             return;
         }
         if let Some(drag) = &self.camera_drag {
-            if drag.view == view {
+            if drag.view_index == view_index {
                 self.update_camera_navigation(point);
                 return;
             }
         }
         if let Some(drag) = &self.gizmo_drag {
-            if drag.view == view {
+            if drag.view_index == view_index {
                 self.update_gizmo_drag(point.0, point.1);
             }
             return;
         }
-        if self.marquee.as_ref().is_some_and(|drag| drag.view == view) {
-            self.update_marquee(view, point);
+        if self
+            .marquee
+            .as_ref()
+            .is_some_and(|drag| drag.view_index == view_index)
+        {
+            self.update_marquee(view_index, point);
             return;
         }
-        self.update_hover(view, point);
+        self.update_hover(view_index, point);
     }
 
-    /// Makes `view` the active viewport: the one that camera navigation, the
-    /// gizmo's handle length and the scripted viewport commands address.
+    /// Makes `view_index` the active viewport: the one that camera navigation,
+    /// the gizmo's handle length and the scripted viewport commands address.
     ///
     /// Only a press inside a scene view reaches here, so a click on the
     /// editor's own UI never activates a viewport.
-    pub(super) fn activate_view(&mut self, view: usize) {
-        if self.active_view == view {
+    pub(super) fn activate_view(&mut self, view_index: usize) {
+        if self.active_view_index == view_index {
             return;
         }
-        self.active_view = view;
+        self.active_view_index = view_index;
         debug!(
             target: telemetry_target::EDITOR,
-            view,
+            view = view_index,
             "active viewport"
         );
     }
@@ -681,7 +699,7 @@ impl EditorWindow {
     /// them.
     ///
     /// The shell reports one frame per popped-out tab, so those frames are the
-    /// windows: a tab that appears gets a window, a tab that disappears has its
+    /// windows. A tab that appears gets a window, a tab that disappears has its
     /// window closed, and every other frame is painted into its own window
     /// through its own renderer. The pass itself already ran in the shell, so
     /// nothing here reads egui's context.
@@ -691,13 +709,16 @@ impl EditorWindow {
         frames: &mut [pill_editor_core::boundary::PopoutFrame],
     ) {
         for frame in frames.iter() {
-            if self.popouts.contains_key(&frame.panel) {
+            if self.popouts.contains_key(&frame.panel_name) {
                 continue;
             }
-            self.open_popout(event_loop, &frame.panel, &frame.title);
+            self.open_popout(event_loop, &frame.panel_name, &frame.title);
         }
         // A tab that redocked (or was closed) loses its window.
-        let live_panels: Vec<String> = frames.iter().map(|frame| frame.panel.clone()).collect();
+        let live_panels: Vec<String> = frames
+            .iter()
+            .map(|frame| frame.panel_name.clone())
+            .collect();
         let stale_panels: Vec<String> = self
             .popouts
             .keys()
@@ -714,7 +735,7 @@ impl EditorWindow {
             }
         }
         for frame in frames.iter() {
-            let Some(popout) = self.popouts.get(&frame.panel) else {
+            let Some(popout) = self.popouts.get(&frame.panel_name) else {
                 continue;
             };
             // A popped-out Scene tab reports its viewport in the pop-out's own
@@ -749,10 +770,10 @@ impl EditorWindow {
             }
         }
         for frame in frames.iter_mut() {
-            let Some(popout) = self.popouts.get_mut(&frame.panel) else {
+            let Some(popout) = self.popouts.get_mut(&frame.panel_name) else {
                 continue;
             };
-            let textures = std::mem::take(&mut frame.frame.textures);
+            let textures = std::mem::take(&mut frame.frame.textures_delta);
             match popout.surface.render(
                 &self.device,
                 &self.queue,
@@ -769,14 +790,14 @@ impl EditorWindow {
                         popout.presented = true;
                         debug!(
                             target: telemetry_target::EDITOR,
-                            panel = frame.panel.as_str(),
+                            panel = frame.panel_name.as_str(),
                             "popout presented"
                         );
                     }
                 }
                 Err(error) => warn!(
                     target: telemetry_target::EDITOR,
-                    panel = frame.panel.as_str(),
+                    panel = frame.panel_name.as_str(),
                     error = %error,
                     "popout frame failed"
                 ),
@@ -786,16 +807,21 @@ impl EditorWindow {
 
     /// Opens one popped-out tab's window, a plain top-level window with its own
     /// swapchain and its own egui renderer.
-    pub(super) fn open_popout(&mut self, event_loop: &ActiveEventLoop, tab: &str, title: &str) {
-        let attributes = Window::default_attributes()
+    pub(super) fn open_popout(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        panel_name: &str,
+        title: &str,
+    ) {
+        let window_attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(POPOUT_INITIAL_SIZE);
-        let window = match event_loop.create_window(attributes) {
+        let window = match event_loop.create_window(window_attributes) {
             Ok(window) => window,
             Err(error) => {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    panel = tab,
+                    panel = panel_name,
                     error = %error,
                     "popout window refused"
                 );
@@ -804,7 +830,7 @@ impl EditorWindow {
         };
         let window = Arc::new(window);
         let size = window.inner_size();
-        let surface = match OverlaySurface::new_window(
+        let surface = match OverlaySurface::new_window_surface(
             &self.instance,
             &self.adapter,
             &self.device,
@@ -816,7 +842,7 @@ impl EditorWindow {
             Err(error) => {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    panel = tab,
+                    panel = panel_name,
                     error = %error,
                     "popout surface refused"
                 );
@@ -830,13 +856,13 @@ impl EditorWindow {
         );
         debug!(
             target: telemetry_target::EDITOR,
-            panel = tab,
+            panel = panel_name,
             width = size.width,
             height = size.height,
             "popout opened"
         );
         self.popouts.insert(
-            tab.to_string(),
+            panel_name.to_string(),
             PopoutWindow {
                 window,
                 surface,
@@ -853,7 +879,7 @@ impl EditorWindow {
         if self.popouts.is_empty() {
             return;
         }
-        let geometry: Vec<(String, f32, f32, f32, bool)> = self
+        let popout_geometries: Vec<(String, f32, f32, f32, bool)> = self
             .popouts
             .iter()
             .map(|(tab, popout)| {
@@ -868,63 +894,66 @@ impl EditorWindow {
                 )
             })
             .collect();
-        let elapsed_seconds = self.started.elapsed().as_secs_f64();
+        let elapsed_seconds = self.started_at.elapsed().as_secs_f64();
         let frames_per_second = self.fps;
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(inputs) = world.get_resource_mut::<EguiPopoutInputs>() else {
+        let Some(popout_inputs) = world.get_resource_mut::<EguiPopoutInputs>() else {
             return;
         };
-        for (tab, width, height, scale_factor, focused) in geometry {
-            let record = inputs.by_panel.entry(tab).or_default();
-            record.screen_size = pill_core::math::Vector2f::new(width.max(1.0), height.max(1.0));
+        for (tab, width, height, scale_factor, focused) in popout_geometries {
+            let record = popout_inputs.inputs_by_panel.entry(tab).or_default();
+            record.window_size = pill_core::math::Vector2f::new(width.max(1.0), height.max(1.0));
             record.scale_factor = scale_factor;
             record.focused = focused;
-            record.time = elapsed_seconds;
+            record.elapsed_seconds = elapsed_seconds;
             record.frames_per_second = frames_per_second;
         }
     }
 
-    /// Closes `tab`'s window and redocks its tab. Closing a window is a
+    /// Closes `panel_name`'s window and redocks its tab. Closing a window is a
     /// redock, so the tab is never lost that way.
-    pub(super) fn close_popout(&mut self, tab: &str) {
-        if self.popouts.remove(tab).is_none() {
+    pub(super) fn close_popout(&mut self, panel_name: &str) {
+        if self.popouts.remove(panel_name).is_none() {
             return;
         }
         // The tab comes back through the dock's own redock rule, matched by
-        // wire name. The shell owns the tab enum, so this side only knows the
-        // name.
+        // wire name: a popout window is keyed by its tab's wire name, so this
+        // side turns the name back into the tab.
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-            if let Some(editor_panel) = EditorPanel::from_wire(tab) {
+            if let Some(editor_panel) = EditorPanel::from_wire_name(panel_name) {
                 state.dock.redock(editor_panel);
             }
         }
         debug!(
             target: telemetry_target::EDITOR,
-            panel = tab,
+            panel = panel_name,
             "popout closed"
         );
     }
 
-    /// Appends one event to `tab`'s input record, and keeps the window's own
-    /// cursor position alongside it.
-    pub(super) fn popout_event(&mut self, tab: &str, event: InputEvent) {
+    /// Appends one event to `panel_name`'s input record, and keeps the window's
+    /// own cursor position alongside it.
+    pub(super) fn popout_event(&mut self, panel_name: &str, event: InputEvent) {
         let cursor = match &event {
             InputEvent::CursorMoved { position } => Some(*position),
             InputEvent::CursorLeft => None,
             _ => None,
         };
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(inputs) = world.get_resource_mut::<EguiPopoutInputs>() else {
+        let Some(popout_inputs) = world.get_resource_mut::<EguiPopoutInputs>() else {
             return;
         };
-        let record = inputs.by_panel.entry(tab.to_string()).or_default();
+        let record = popout_inputs
+            .inputs_by_panel
+            .entry(panel_name.to_string())
+            .or_default();
         match &event {
-            InputEvent::CursorMoved { .. } => record.cursor = cursor,
-            InputEvent::CursorLeft => record.cursor = None,
+            InputEvent::CursorMoved { .. } => record.cursor_position = cursor,
+            InputEvent::CursorLeft => record.cursor_position = None,
             _ => {}
         }
-        record.events.push(event);
+        record.input_events.push(event);
     }
 
     /// Clears every popped-out window's event list once the frame that read it
@@ -935,8 +964,8 @@ impl EditorWindow {
         }
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(inputs) = world.get_resource_mut::<EguiPopoutInputs>() {
-            for record in inputs.by_panel.values_mut() {
-                record.events.clear();
+            for record in inputs.inputs_by_panel.values_mut() {
+                record.input_events.clear();
             }
         }
     }
@@ -964,7 +993,7 @@ impl EditorWindow {
         };
         let EditorShellFrame {
             meshes,
-            textures,
+            textures_delta: textures,
             pixels_per_point,
             wants_pointer,
             wants_keyboard,
@@ -976,10 +1005,10 @@ impl EditorWindow {
             ime_allowed,
             ime_rect,
             drag_out,
-            // The pass's asks are drained at the frame boundary (Step 7b), not
+            // The pass's asks are drained at the frame boundary (Step 7c), not
             // while the frame is presented.
             requests: _,
-            // The menu bar's quit is drained at the frame boundary (Step 7b),
+            // The menu bar's quit is drained at the frame boundary (Step 7c),
             // not while the frame is presented.
             quit_requested: _,
             // egui's repaint request: the redraw decision at the end of the
@@ -1025,15 +1054,15 @@ impl EditorWindow {
             .chain(game_rect)
             .collect();
         if dock_reported_rects {
-            for view in 0..self.views.len() {
-                match scene_rects.get(view).copied().flatten() {
+            for view_index in 0..self.views.len() {
+                match scene_rects.get(view_index).copied().flatten() {
                     Some(rect) => {
                         // A view whose tab is back in the dock needs its child
                         // window again.
-                        self.ensure_view_docked(event_loop, view);
-                        self.place_view_rect(view, rect, &viewport_rects);
+                        self.ensure_view_docked(event_loop, view_index);
+                        self.place_view_rect(view_index, rect, &viewport_rects);
                     }
-                    None => self.hide_view(view),
+                    None => self.hide_view(view_index),
                 }
             }
         } else {
@@ -1065,13 +1094,14 @@ impl EditorWindow {
             self.claimed_keyboard = wants_keyboard;
         }
         self.apply_cursor_icon(cursor_icon);
-        // An IME the shell asked for: the window takes the candidate window,
-        // and the caret's rectangle places it. A text field that loses focus
-        // turns it off again.
+        // An IME (input method editor) the shell asked for: the window takes
+        // the candidate window, and the caret's rectangle places it. A text
+        // field that loses focus turns it off again.
         self.apply_ime(ime_allowed, ime_rect);
-        // A tile dragged past the window edge: the OS gets the file through
-        // an OLE drag, and the editor's thread runs the modal loop until the
-        // drop ends.
+        // A tile dragged past the window edge goes to the OS as a file drag
+        // (an OLE drag). The drag's modal loop runs on the editor's thread
+        // until the person drops or cancels it, so nothing else happens there
+        // until then.
         if let Some(path) = drag_out {
             self.start_drag_out(&path, true);
         }
@@ -1085,7 +1115,7 @@ impl EditorWindow {
         // each frame into its own window.
         self.present_popouts(event_loop, &mut popout_frames);
         // Step 3: draw through the overlay; retry a missing overlay rarely,
-        // so a transient compositor failure heals.
+        // so a transient compositor failure recovers.
         if self.overlay.is_none() {
             self.retry_overlay();
         }
@@ -1146,7 +1176,7 @@ impl EditorWindow {
                 egui::Pos2::ZERO,
                 egui::vec2(logical_width, logical_height),
             )),
-            viewports: pill_editor_core::input::root_viewport(self.scale_factor),
+            viewports: pill_editor_core::input::build_root_viewport(self.scale_factor),
             ..Default::default()
         };
         let fallback_context = self.fallback_context.clone();
@@ -1156,19 +1186,19 @@ impl EditorWindow {
             .problems
             .iter()
             .map(|row| {
-                let location = match (&row.problem.file, row.problem.line) {
+                let source_location = match (&row.problem.file_path, row.problem.line) {
                     (Some(file), Some(line)) => format!("{file}:{line}"),
                     (Some(file), None) => file.clone(),
                     _ => "-".to_string(),
                 };
                 (
                     row.reporter_name.clone(),
-                    location,
+                    source_location,
                     format!("{} {}", row.problem.severity.name(), row.problem.message),
                 )
             })
             .collect();
-        let output = fallback_context.run_ui(raw_input, |ui| {
+        let egui_output = fallback_context.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.heading("Pill Editor - safe mode");
                 ui.label(format!(
@@ -1206,17 +1236,17 @@ impl EditorWindow {
         if retry_requested {
             self.retry_shell_module();
         }
-        frame_from_output(&fallback_context, output)
+        build_shell_frame(&fallback_context, egui_output)
     }
 
     /// Tries to create the composition overlay again, at most once every 120
     /// frames.
     ///
-    /// The window-surface posture is never retried: either
-    /// `editor.ui_overlay: false` asked for it, or it was already taken as the
-    /// fallback. The composition overlay is the posture that failed, so it is
-    /// the one worth another attempt - and it only exists where
-    /// DirectComposition does, which is Windows.
+    /// The window-surface posture is never retried: it is used when
+    /// `editor.ui_overlay: false` asks for it or when the composition overlay
+    /// is refused, and macOS always uses it. The composition overlay is the
+    /// posture that failed, so it is the one worth another attempt - and it
+    /// only exists where DirectComposition does, which is Windows.
     pub(super) fn retry_overlay(&mut self) {
         #[cfg(windows)]
         self.retry_composition_overlay();
@@ -1225,11 +1255,11 @@ impl EditorWindow {
     /// One attempt at the composition overlay, on the retry schedule.
     #[cfg(windows)]
     fn retry_composition_overlay(&mut self) {
-        if self.frame_index < self.overlay_retry_frame + 120 {
+        if self.frame_index < self.overlay_retry_frame_index + 120 {
             return;
         }
-        self.overlay_retry_frame = self.frame_index;
-        match OverlaySurface::new(
+        self.overlay_retry_frame_index = self.frame_index;
+        match OverlaySurface::new_composition(
             &self.instance,
             &self.adapter,
             &self.device,
@@ -1328,7 +1358,7 @@ impl EditorWindow {
         }
     }
 
-    /// Applies the shell's IME state to the main window.
+    /// Applies the shell's IME (input method editor) state to the main window.
     ///
     /// egui decides when a text field wants the input method, and where its
     /// caret is. This executable owns the window, so it is the only place that
@@ -1336,23 +1366,23 @@ impl EditorWindow {
     /// points, the unit the window's IME cursor area takes.
     pub(super) fn apply_ime(
         &mut self,
-        allowed: bool,
-        rect: Option<pill_editor_core::boundary::ShellRect>,
+        ime_allowed: bool,
+        ime_rect: Option<pill_editor_core::boundary::ShellRect>,
     ) {
         let window = self.window.clone();
-        if allowed != self.ime_allowed {
-            window.set_ime_allowed(allowed);
-            self.ime_allowed = allowed;
+        if ime_allowed != self.ime_allowed {
+            window.set_ime_allowed(ime_allowed);
+            self.ime_allowed = ime_allowed;
             debug!(
                 target: telemetry_target::EDITOR,
-                allowed,
+                allowed = ime_allowed,
                 "ime allowed changed"
             );
         }
-        if !allowed {
+        if !ime_allowed {
             return;
         }
-        if let Some(rect) = rect {
+        if let Some(rect) = ime_rect {
             if self.ime_rect != Some((rect.x, rect.y, rect.width, rect.height)) {
                 self.ime_rect = Some((rect.x, rect.y, rect.width, rect.height));
                 window.set_ime_cursor_area(
@@ -1384,7 +1414,7 @@ const MIN_WINDOW_POINTS: (f32, f32) = (320.0, 240.0);
 
 /// Returns the smallest window a border-band drag may leave, in physical
 /// pixels at `scale_factor`.
-fn min_window_size(scale_factor: f32) -> (u32, u32) {
+fn scaled_minimum_window_size(scale_factor: f32) -> (u32, u32) {
     let scale = scale_factor.max(1.0);
     (
         (MIN_WINDOW_POINTS.0 * scale) as u32,

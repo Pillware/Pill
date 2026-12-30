@@ -15,9 +15,9 @@
 //!
 //! The whole figure is plain numbers over egui's `Pos2`/`Rect`, so it can be
 //! tested without a window, a world or a camera. The camera arrives as
-//! [`SceneCameraView`] - yaw, pitch and the projection - because those are the
-//! only three things the figure needs, and they are what the executable
-//! publishes on the editor's snapshot.
+//! [`SceneCameraView`], which the executable publishes on the editor's
+//! snapshot. The figure reads its yaw and pitch to place the balls and its
+//! projection to pick the toggle's icon.
 //!
 //! An axis is placed by dotting its unit direction with the camera's right and
 //! up directions: the first gives the screen x, the second the screen y (which
@@ -153,7 +153,7 @@ impl NavigationAxis {
         }
     }
 
-    /// The name a log line, a scripted command and a menu row use.
+    /// The name the log lines use for the axis.
     pub fn name(self) -> &'static str {
         match self {
             NavigationAxis::PositiveX => "x",
@@ -166,10 +166,10 @@ impl NavigationAxis {
     }
 
     /// The axis a name picks out, or `None` for a name that is not an axis.
-    pub fn from_name(name: &str) -> Option<Self> {
+    pub fn from_name(axis_name: &str) -> Option<Self> {
         NavigationAxis::ALL
             .into_iter()
-            .find(|axis| axis.name() == name.trim().to_lowercase())
+            .find(|axis| axis.name() == axis_name.trim().to_lowercase())
     }
 
     /// The letter the positive ball shows: the axis's own.
@@ -222,7 +222,7 @@ pub enum NavigationRow {
 }
 
 impl NavigationRow {
-    /// The rows, in the order the figure runs them left to right.
+    /// The rows, in the order the figure stacks them, top to bottom.
     pub const ALL: [NavigationRow; NAVIGATION_ROW_COUNT] = [
         NavigationRow::ToggleProjection,
         NavigationRow::Zoom,
@@ -238,7 +238,7 @@ impl NavigationRow {
         }
     }
 
-    /// The one word a log line and the scripted channel name the row by.
+    /// The one word the log lines and the row's widget id name it by.
     pub fn name(self) -> &'static str {
         match self {
             NavigationRow::ToggleProjection => "projection",
@@ -284,7 +284,7 @@ pub enum SceneCameraRequest {
         /// The axis the ball stands for.
         axis: NavigationAxis,
     },
-    /// Turn the camera by a pointer drag's pixel delta.
+    /// Turn the camera by a pointer drag's delta.
     Orbit {
         /// Horizontal delta, in points.
         delta_x: f32,
@@ -298,7 +298,7 @@ pub enum SceneCameraRequest {
         /// Lines of zoom; positive moves the eye closer.
         lines: f32,
     },
-    /// Slide the view by a pointer drag's pixel delta.
+    /// Slide the view by a pointer drag's delta.
     Pan {
         /// Horizontal delta, in points.
         delta_x: f32,
@@ -308,7 +308,7 @@ pub enum SceneCameraRequest {
 }
 
 impl SceneCameraRequest {
-    /// The line one request logs and the scripted channel names it by.
+    /// The text a log line names the request by.
     pub fn describe(&self) -> String {
         match self {
             SceneCameraRequest::SnapToAxis { axis } => format!("snap axis={}", axis.name()),
@@ -326,20 +326,20 @@ impl SceneCameraRequest {
 
 /// The request one click on a row queues, or `None` for a row that only
 /// answers a drag.
-pub fn row_request(row: NavigationRow) -> Option<SceneCameraRequest> {
+pub fn resolve_row_click_request(row: NavigationRow) -> Option<SceneCameraRequest> {
     match row {
         NavigationRow::ToggleProjection => Some(SceneCameraRequest::ToggleProjection),
         NavigationRow::Zoom | NavigationRow::Pan => None,
     }
 }
 
-/// The zoom lines a drag of the zoom row by `delta_y` screen points feeds the
-/// view's camera.
+/// The zoom lines a drag of the zoom row by `delta_y_points` screen points
+/// feeds the view's camera.
 ///
 /// Dragging up (a negative screen delta) zooms in, the way a wheel up does; a
-/// 40-point drag is the `zoom lines=2` step a click used to send.
-pub fn compute_zoom_drag_lines(delta_y: f32) -> f32 {
-    -delta_y * NAVIGATION_ZOOM_LINES_PER_POINT
+/// 40-point drag feeds two lines.
+pub fn compute_zoom_drag_lines(delta_y_points: f32) -> f32 {
+    -delta_y_points * NAVIGATION_ZOOM_LINES_PER_POINT
 }
 
 /// The yaw and pitch that look at the scene from `axis`, which is what a click
@@ -349,7 +349,7 @@ pub fn compute_zoom_drag_lines(delta_y: f32) -> f32 {
 /// no yaw that matters, so a caller keeps the view's own yaw for them; the pitch
 /// is the orbit limit rather than a right angle, because the camera never
 /// reaches the poles.
-pub fn axis_view(axis: NavigationAxis) -> (f32, f32) {
+pub fn compute_axis_view_angles(axis: NavigationAxis) -> (f32, f32) {
     use std::f32::consts::{FRAC_PI_2, PI};
     match axis {
         NavigationAxis::PositiveX => (FRAC_PI_2, 0.0),
@@ -406,22 +406,24 @@ pub struct NavigationLayout {
     pub balls: Vec<NavigationBall>,
     /// The rows under the figure, in the order they run top to bottom.
     pub rows: Vec<(NavigationRow, Rect)>,
-    /// The circle's square: the part of the figure that hides a pointer from the
+    /// The square around the circle. The balls on its rim reach past it, so
+    /// [`Self::overlay_rects`] lists every part that hides a pointer from the
     /// scene.
-    pub circle: Rect,
+    pub circle_rect: Rect,
 }
 
 impl NavigationLayout {
-    /// Builds the figure for `viewport`, drawn for `camera`, with its top
-    /// `top_inset` points below the viewport's edge so a toolbar drawn there
-    /// never covers it.
-    pub fn at(viewport: Rect, camera: &SceneCameraView, top_inset: f32) -> Self {
+    /// Builds the figure for `viewport`, drawn for `camera`. The circle starts
+    /// `top_inset` points plus the figure's margin below the viewport's top
+    /// edge, so a toolbar drawn there never covers it.
+    pub fn for_viewport(viewport: Rect, camera: &SceneCameraView, top_inset: f32) -> Self {
         let navigation_metrics = crate::style::editor_tokens().navigation;
         let centre = Pos2::new(
             viewport.right() - navigation_metrics.margin - navigation_metrics.radius,
             viewport.top() + top_inset + navigation_metrics.margin + navigation_metrics.radius,
         );
-        let circle = Rect::from_center_size(centre, Vec2::splat(navigation_metrics.radius * 2.0));
+        let circle_rect =
+            Rect::from_center_size(centre, Vec2::splat(navigation_metrics.radius * 2.0));
         let mut balls = place_balls(camera);
         // Farthest first, so painting them in order leaves the nearest on top.
         balls.sort_by(|left, right| {
@@ -432,7 +434,8 @@ impl NavigationLayout {
         });
         hide_covered_balls(&mut balls);
         // The rows run down one column centred under the circle.
-        let column_top = circle.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
+        let column_top =
+            circle_rect.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
         let row_step = navigation_metrics.row_size + navigation_metrics.row_gap;
         let mut rows = Vec::with_capacity(NAVIGATION_ROW_COUNT);
         for (index, row) in NavigationRow::ALL.into_iter().enumerate() {
@@ -449,12 +452,12 @@ impl NavigationLayout {
             centre,
             balls,
             rows,
-            circle,
+            circle_rect,
         }
     }
 
     /// The rectangle of one row.
-    pub fn row_rect(&self, row: NavigationRow) -> Rect {
+    pub fn find_row_rect(&self, row: NavigationRow) -> Rect {
         self.rows
             .iter()
             .find(|(candidate, _)| *candidate == row)
@@ -463,7 +466,7 @@ impl NavigationLayout {
     }
 
     /// The ball one axis draws as, when it draws at all.
-    pub fn ball(&self, axis: NavigationAxis) -> Option<NavigationBall> {
+    pub fn find_visible_ball(&self, axis: NavigationAxis) -> Option<NavigationBall> {
         self.balls
             .iter()
             .copied()
@@ -472,19 +475,19 @@ impl NavigationLayout {
 
     /// Every rectangle the figure owns, in the order a hit test reads them: the
     /// balls that draw, nearest first, then the rows.
-    pub fn parts(&self) -> Vec<Rect> {
-        let mut parts: Vec<Rect> = Vec::with_capacity(self.balls.len() + self.rows.len());
+    pub fn hit_test_rects(&self) -> Vec<Rect> {
+        let mut hit_test_rects: Vec<Rect> = Vec::with_capacity(self.balls.len() + self.rows.len());
         for ball in self.balls.iter().rev().filter(|ball| ball.visible) {
-            parts.push(self.ball_rect(ball.axis));
+            hit_test_rects.push(self.compute_ball_rect(ball.axis));
         }
         for (_, rect) in &self.rows {
-            parts.push(*rect);
+            hit_test_rects.push(*rect);
         }
-        parts
+        hit_test_rects
     }
 
     /// The rectangle one axis ball draws in.
-    pub fn ball_rect(&self, axis: NavigationAxis) -> Rect {
+    pub fn compute_ball_rect(&self, axis: NavigationAxis) -> Rect {
         let navigation_metrics = crate::style::editor_tokens().navigation;
         let offset = self
             .balls
@@ -505,9 +508,9 @@ impl NavigationLayout {
     /// past the circle itself. A press inside it is the figure's even in the gap
     /// between two balls, which is what Blender does too.
     pub fn bounds(&self) -> Rect {
-        let mut bounds = self.circle;
+        let mut bounds = self.circle_rect;
         for ball in self.balls.iter().filter(|ball| ball.visible) {
-            bounds = bounds.union(self.ball_rect(ball.axis));
+            bounds = bounds.union(self.compute_ball_rect(ball.axis));
         }
         for (_, rect) in &self.rows {
             bounds = bounds.union(*rect);
@@ -516,11 +519,11 @@ impl NavigationLayout {
     }
 
     /// What `point` names.
-    pub fn hit(&self, point: Pos2) -> NavigationHit {
+    pub fn find_hit(&self, point: Pos2) -> NavigationHit {
         // Step 1: The balls, nearest first, so a click where two overlap takes
         // the one drawn on top.
         for ball in self.balls.iter().rev().filter(|ball| ball.visible) {
-            if self.ball_rect(ball.axis).contains(point) {
+            if self.compute_ball_rect(ball.axis).contains(point) {
                 return NavigationHit::Ball(ball.axis);
             }
         }
@@ -537,9 +540,9 @@ impl NavigationLayout {
     /// ball on it and every row under it.
     pub fn overlay_rects(&self) -> Vec<Rect> {
         let mut rects = Vec::with_capacity(2 + self.balls.len() + self.rows.len());
-        rects.push(self.circle);
+        rects.push(self.circle_rect);
         for ball in self.balls.iter().filter(|ball| ball.visible) {
-            rects.push(self.ball_rect(ball.axis));
+            rects.push(self.compute_ball_rect(ball.axis));
         }
         for (_, rect) in &self.rows {
             rects.push(*rect);
@@ -576,18 +579,18 @@ fn place_balls(camera: &SceneCameraView) -> Vec<NavigationBall> {
 /// like: the axis pointing away sits under the one pointing at the viewer.
 fn hide_covered_balls(balls: &mut [NavigationBall]) {
     let navigation_metrics = crate::style::editor_tokens().navigation;
-    for index in 0..balls.len() {
-        if !balls[index].visible {
+    for ball_index in 0..balls.len() {
+        if !balls[ball_index].visible {
             continue;
         }
-        for other in index + 1..balls.len() {
-            if !balls[other].visible {
+        for nearer_ball_index in ball_index + 1..balls.len() {
+            if !balls[nearer_ball_index].visible {
                 continue;
             }
             // `balls` is sorted farthest first, so a later ball is nearer.
-            let distance = (balls[index].offset - balls[other].offset).length();
+            let distance = (balls[ball_index].offset - balls[nearer_ball_index].offset).length();
             if distance < navigation_metrics.min_separation {
-                balls[index].visible = false;
+                balls[ball_index].visible = false;
                 break;
             }
         }
@@ -598,9 +601,9 @@ fn hide_covered_balls(balls: &mut [NavigationBall]) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraSnap {
     /// The camera the snap started from.
-    pub from: OrbitCamera,
+    pub start_camera: OrbitCamera,
     /// The camera it lands on.
-    pub to: OrbitCamera,
+    pub target_camera: OrbitCamera,
     /// How much of the smooth view has run, from 0 to 1.
     pub progress: f32,
 }
@@ -612,11 +615,11 @@ pub struct CameraSnap {
 pub const SMOOTH_VIEW_SECONDS: f32 = 0.2;
 
 impl CameraSnap {
-    /// Starts a snap from `from` to `to`.
-    pub fn new(from: OrbitCamera, to: OrbitCamera) -> Self {
+    /// Starts a snap from `start_camera` to `target_camera`.
+    pub fn new(start_camera: OrbitCamera, target_camera: OrbitCamera) -> Self {
         Self {
-            from,
-            to,
+            start_camera,
+            target_camera,
             progress: 0.0,
         }
     }
@@ -625,43 +628,62 @@ impl CameraSnap {
     pub fn sample(&self) -> (OrbitCamera, bool) {
         let landed = self.progress >= 1.0;
         if landed {
-            return (self.to, true);
+            return (self.target_camera, true);
         }
-        (approach(&self.from, &self.to, self.progress), false)
+        (
+            interpolate_camera(&self.start_camera, &self.target_camera, self.progress),
+            false,
+        )
     }
 }
 
-/// The camera partway from `from` to `to`, along an eased curve.
+/// The camera partway from `start_camera` to `target_camera`, along an eased
+/// curve.
 ///
 /// The yaw takes the shorter way round, so a snap from just past a half turn
-/// does not spin the long way; the pitch, the pivot, the distance and the
-/// orthographic height move linearly. The ease is the smoothstep curve, which
-/// starts and ends at rest - what makes a 200 ms move read as smooth rather
-/// than abrupt.
-pub fn approach(from: &OrbitCamera, to: &OrbitCamera, progress: f32) -> OrbitCamera {
-    let raw = progress.clamp(0.0, 1.0);
-    let eased = raw * raw * (3.0 - 2.0 * raw);
-    let yaw = from.yaw + shortest_angle_between(from.yaw, to.yaw) * eased;
+/// does not spin the long way. The pitch, the pivot, the distance and the
+/// orthographic height go straight from one value to the other, and the
+/// projection is the target's from the start. The ease is the smoothstep
+/// curve, which starts and ends at rest - what makes a 200 ms move read as
+/// smooth rather than abrupt.
+pub fn interpolate_camera(
+    start_camera: &OrbitCamera,
+    target_camera: &OrbitCamera,
+    progress: f32,
+) -> OrbitCamera {
+    let clamped_progress = progress.clamp(0.0, 1.0);
+    let eased_progress = clamped_progress * clamped_progress * (3.0 - 2.0 * clamped_progress);
+    let yaw = start_camera.yaw
+        + compute_shortest_turn(start_camera.yaw, target_camera.yaw) * eased_progress;
     OrbitCamera {
-        pivot: lerp3(from.pivot, to.pivot, eased),
+        pivot: lerp3(start_camera.pivot, target_camera.pivot, eased_progress),
         yaw,
-        pitch: lerp(from.pitch, to.pitch, eased),
-        distance: lerp(from.distance, to.distance, eased),
-        orthographic: to.orthographic,
-        orthographic_height: lerp(from.orthographic_height, to.orthographic_height, eased),
+        pitch: lerp(start_camera.pitch, target_camera.pitch, eased_progress),
+        distance: lerp(
+            start_camera.distance,
+            target_camera.distance,
+            eased_progress,
+        ),
+        orthographic: target_camera.orthographic,
+        orthographic_height: lerp(
+            start_camera.orthographic_height,
+            target_camera.orthographic_height,
+            eased_progress,
+        ),
     }
 }
 
-/// The signed turn from `from` to `to` that is no larger than half a turn.
-fn shortest_angle_between(from: f32, to: f32) -> f32 {
+/// The signed turn from the first angle to the second, in radians, that is no
+/// larger than half a turn.
+fn compute_shortest_turn(start_radians: f32, target_radians: f32) -> f32 {
     use std::f32::consts::TAU;
-    let mut delta = (to - from) % TAU;
-    if delta > TAU * 0.5 {
-        delta -= TAU;
-    } else if delta < -TAU * 0.5 {
-        delta += TAU;
+    let mut turn_radians = (target_radians - start_radians) % TAU;
+    if turn_radians > TAU * 0.5 {
+        turn_radians -= TAU;
+    } else if turn_radians < -TAU * 0.5 {
+        turn_radians += TAU;
     }
-    delta
+    turn_radians
 }
 
 /// One interpolated value.

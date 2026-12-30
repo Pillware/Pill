@@ -3,16 +3,18 @@
 //!
 //! # Responsibilities
 //!
-//! - The bar's vocabulary: the menu titles in their order, and the metrics
-//!   the shell and the tests share (the bar's height, the mark's size, and
-//!   the gaps before and after the mark).
-//! - The mark's rectangle inside a bar of a given height ([`mark_rect`]).
+//! - The menu titles in their order ([`Menu::ALL`]), and two measurements the
+//!   shell and the tests share: where the menu row starts in the bar
+//!   ([`measure_row_top`]) and the mark's width ([`measure_mark_width`]).
+//! - The mark's rectangle inside the bar's content band
+//!   ([`measure_mark_rect`]).
 //! - The menus' contents as plain data: one row per registered command whose
 //!   menu path names the menu, and the action a click asks for
 //!   ([`MenuAction`]).
 //!
-//! Nothing here draws. The shell walks [`Menu::ALL`] and egui lays the
-//! buttons out, so the bar follows the theme and the font metrics.
+//! Nothing here draws. The shell adds one button per menu in [`Menu::ALL`] and
+//! egui lays the buttons out, so the bar follows the theme and the font
+//! metrics.
 
 // External crates
 use egui::{pos2, Rect, Vec2};
@@ -45,12 +47,12 @@ pub enum Menu {
     /// The scene rows, the `.meta` sidecar write, the Preferences tab and
     /// quitting the editor.
     File,
-    /// History, the clipboard and entity deletion.
+    /// History, the clipboard, entity deletion and the Project Settings tab.
     Edit,
     /// A new entity, a new scene and a new asset.
     Create,
-    /// The gizmo's tool, space and snapping, the scene grid and the
-    /// simulation controls.
+    /// The gizmo's tool, space and snapping, the scene grid, the simulation
+    /// controls and the editor UI debugger.
     View,
     /// The dock's tabs and one more scene view.
     Window,
@@ -99,8 +101,8 @@ impl Menu {
 // Menu Model
 // =============================================================================
 
-/// The values the menus are built from: the frame's snapshot, the selection
-/// and the registry's command rows.
+/// The values the menus are built from: the frame's snapshot, the selection,
+/// the registry's command rows and whether the editor UI debugger is on.
 ///
 /// The menu model reads nothing else, and never the world, so the shell and
 /// the tests build the same rows from the same values.
@@ -115,7 +117,7 @@ pub struct MenuView<'a> {
     pub commands: &'a [CommandView],
     /// Whether the editor UI debugger is on, so its View menu row shows the
     /// state it toggles.
-    pub ui_debugger: bool,
+    pub is_ui_debugger_enabled: bool,
 }
 
 /// One row of a menu: a separator or an item a click can act on.
@@ -125,7 +127,7 @@ pub enum MenuEntry {
     /// An item the reader can click.
     Action {
         /// The row's label. It is the command's title, except on a gizmo control
-        /// row, whose label shows the current state.
+        /// row and the play row, whose labels follow the current state.
         label: String,
         /// What a click asks the editor to do.
         action: MenuAction,
@@ -173,8 +175,9 @@ pub enum MenuAction {
     ActivatePanel(EditorPanel),
     /// Dock one more scene view, with its own camera.
     NewSceneView,
-    /// Start a play session, or stop the one that is running. The toolbar's
-    /// first button and the View menu's Play row both carry it.
+    /// Start a play session, or stop the one that is running. The View menu's
+    /// play row carries it, and it queues the same command as the toolbar's
+    /// first button ([`build_play_toggle_command`]).
     TogglePlay,
     /// Open the About window.
     About,
@@ -183,7 +186,8 @@ pub enum MenuAction {
     /// Copy, cut or paste. The shell queues the request, and the executable's
     /// OS clipboard bridge carries it out.
     Clipboard(crate::clipboard::ClipboardAction),
-    /// Turn the editor UI debugger on or off, and bring its tab forward.
+    /// Turn the editor UI debugger on or off. Turning it on also brings its tab
+    /// forward.
     ToggleUiDebugger,
     /// Run a command a module registered. The click reaches the owning module
     /// through [`crate::commands::CommandInbox`].
@@ -204,19 +208,21 @@ pub fn measure_row_top(menu_bar_metrics: &MenuBarMetrics) -> f32 {
 /// wordmark are wider than they are tall, and the mark's height is the logo
 /// font's em.
 pub fn measure_mark_width(menu_bar_metrics: &MenuBarMetrics) -> f32 {
-    menu_bar_metrics.mark_height * crate::brand::MARK_ASPECT
+    menu_bar_metrics.mark_height * crate::brand::MARK_ASPECT_RATIO
 }
 
-/// Returns the mark's rectangle inside the bar's content band `band`: the
-/// logo box's own width and height, `editor.menu_bar.mark_left` in from the
-/// band's left edge, with the wordmark's baseline on the titles' baseline
-/// (`editor.menu_bar.title_baseline` below the band's top).
-pub fn mark_rect(band: Rect) -> Rect {
+/// Returns the mark's rectangle inside the bar's content band `content_band`.
+///
+/// The rectangle has the logo box's own width and height and starts
+/// `editor.menu_bar.mark_left` in from the band's left edge. The wordmark's
+/// baseline is on the titles' baseline, which is
+/// `editor.menu_bar.title_baseline` below the band's top.
+pub fn measure_mark_rect(content_band: Rect) -> Rect {
     let menu_bar_metrics = crate::style::editor_tokens().menu_bar;
-    let baseline = band.top() + menu_bar_metrics.title_baseline;
-    let top = baseline - menu_bar_metrics.mark_height * crate::brand::MARK_BASELINE_SHARE;
+    let baseline = content_band.top() + menu_bar_metrics.title_baseline;
+    let mark_top = baseline - menu_bar_metrics.mark_height * crate::brand::MARK_BASELINE_SHARE;
     Rect::from_min_size(
-        pos2(band.left() + menu_bar_metrics.mark_left, top),
+        pos2(content_band.left() + menu_bar_metrics.mark_left, mark_top),
         Vec2::new(
             measure_mark_width(&menu_bar_metrics),
             menu_bar_metrics.mark_height,
@@ -235,16 +241,16 @@ pub fn mark_rect(band: Rect) -> Rect {
 /// A command with no action here gets no row. A greyed-out item would say
 /// "not available right now", which is false for a command nothing
 /// implements.
-pub fn entries(menu: Menu, view: &MenuView<'_>) -> Vec<MenuEntry> {
+pub fn build_menu_entries(menu: Menu, menu_view: &MenuView<'_>) -> Vec<MenuEntry> {
     let mut menu_entries = Vec::new();
-    for command in view.commands {
+    for command in menu_view.commands {
         if command.menu_path.first().map(String::as_str) != Some(menu.title()) {
             continue;
         }
-        let Some(menu_entry) = menu_entry_for_command(command, view) else {
+        let Some(menu_entry) = build_command_menu_entry(command, menu_view) else {
             continue;
         };
-        if command.separator_before && !menu_entries.is_empty() {
+        if command.has_separator_before && !menu_entries.is_empty() {
             menu_entries.push(MenuEntry::Separator);
         }
         menu_entries.push(menu_entry);
@@ -258,18 +264,18 @@ pub fn entries(menu: Menu, view: &MenuView<'_>) -> Vec<MenuEntry> {
 /// run from the palette and the same command run from its menu entry reach one
 /// action. `None` means this build registers the command but has no action for
 /// it. The palette then drops the row rather than offering a no-op.
-pub fn action_for(
+pub fn build_command_action(
     command: &CommandView,
     snapshot: &EditorSnapshot,
     selection: &EditorSelection,
 ) -> Option<MenuAction> {
-    let view = MenuView {
+    let menu_view = MenuView {
         snapshot,
         selection,
         commands: std::slice::from_ref(command),
-        ui_debugger: false,
+        is_ui_debugger_enabled: false,
     };
-    match menu_entry_for_command(command, &view)? {
+    match build_command_menu_entry(command, &menu_view)? {
         MenuEntry::Action { action, .. } => Some(action),
         MenuEntry::Separator => None,
     }
@@ -277,9 +283,9 @@ pub fn action_for(
 
 /// Returns the `.scene` asset the Assets tab has selected, as the path Open
 /// Scene loads. `None` means the selection is not a scene file.
-fn selected_scene_path(selection: &EditorSelection) -> Option<String> {
+fn find_selected_scene_path(selection: &EditorSelection) -> Option<String> {
     selection
-        .asset()
+        .asset_path()
         .filter(|path| path.to_ascii_lowercase().ends_with(".scene"))
         .map(str::to_string)
 }
@@ -287,18 +293,21 @@ fn selected_scene_path(selection: &EditorSelection) -> Option<String> {
 /// Returns one row for one registered command: its label, and what a click
 /// asks the editor to do.
 ///
-/// The label is the command's title, except where the row shows the current
-/// state (the gizmo's space). Returns `None` when a built-in command's id names
-/// no action here and no dock tab. That is a gap in this model, not a disabled
-/// row, and [`entries`] and [`action_for`] both treat it that way. A command a
-/// module registered always gets a row, whose action runs it in that module.
-fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<MenuEntry> {
+/// The label is the command's title, except where the row follows the current
+/// state (the gizmo control rows and the play row).
+///
+/// Returns `None` when a built-in command's id names no action here and no dock
+/// tab. That is a gap in this model, not a disabled row, and
+/// [`build_menu_entries`] and [`build_command_action`] both treat it that way.
+/// A command a module registered always gets a row, whose action runs it in
+/// that module.
+fn build_command_menu_entry(command: &CommandView, menu_view: &MenuView<'_>) -> Option<MenuEntry> {
     let controls_state = GizmoControlsState {
-        gizmo: view.snapshot.gizmo,
-        grid: view.snapshot.viewport.is_grid_visible(),
-        grid_colour: view.snapshot.viewport.grid_colour,
-        frame: view.snapshot.gizmo_frame.as_deref(),
-        component_tools: &view.snapshot.component_tools,
+        gizmo_settings: menu_view.snapshot.gizmo,
+        is_grid_visible: menu_view.snapshot.viewport.is_grid_visible(),
+        grid_colour: menu_view.snapshot.viewport.grid_colour,
+        tool_frame_name: menu_view.snapshot.gizmo_frame.as_deref(),
+        component_tools: &menu_view.snapshot.component_tools,
     };
     if let Some(control) = find_gizmo_control(command.id.as_str()) {
         let (control_label, action, control_checked) =
@@ -317,18 +326,23 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
     let mut label = command.title.clone();
     let action = match command.id.as_str() {
         "editor.undo" => {
-            enabled = view.snapshot.undo_depth > 0;
+            enabled = menu_view.snapshot.undo_depth > 0;
             MenuAction::Undo
         }
         "editor.redo" => {
-            enabled = view.snapshot.redo_depth > 0;
+            enabled = menu_view.snapshot.redo_depth > 0;
             MenuAction::Redo
         }
-        "editor.entity_delete" => match view.selection.primary() {
+        "editor.entity_delete" => match menu_view.selection.primary_entity() {
             Some(entity) => {
-                let (commands, label) =
-                    entities::entity_delete(entity, view.selection.asset().map(str::to_string));
-                MenuAction::Queue { label, commands }
+                let (commands, step_label) = entities::build_entity_delete_step(
+                    entity,
+                    menu_view.selection.asset_path().map(str::to_string),
+                );
+                MenuAction::Queue {
+                    label: step_label,
+                    commands,
+                }
             }
             None => {
                 enabled = false;
@@ -336,10 +350,10 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
             }
         },
         "editor.entity_create" => {
-            let (step, label) = entities::entity_create();
+            let (create_command, step_label) = entities::build_entity_create_step();
             MenuAction::Queue {
-                label,
-                commands: vec![step],
+                label: step_label,
+                commands: vec![create_command],
             }
         }
         // The clipboard rows. Paste is always offered, because only the
@@ -348,13 +362,13 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         // and Cut ask the same question the copy itself asks, so an offered
         // row always has something to carry.
         "editor.copy" | "editor.cut" => {
-            let action = if command.id == "editor.copy" {
+            let clipboard_action = if command.id == "editor.copy" {
                 crate::clipboard::ClipboardAction::Copy
             } else {
                 crate::clipboard::ClipboardAction::Cut
             };
-            enabled = crate::clipboard::can_copy(view.selection, view.snapshot);
-            MenuAction::Clipboard(action)
+            enabled = crate::clipboard::can_copy(menu_view.selection, menu_view.snapshot);
+            MenuAction::Clipboard(clipboard_action)
         }
         "editor.paste" => MenuAction::Clipboard(crate::clipboard::ClipboardAction::Paste),
         // The scene document's rows. Open acts on the scene selected in the
@@ -362,7 +376,7 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         // scene file. Save As asks for a name and a folder in the create
         // dialog, the same window an asset is created in.
         "editor.scene_new" => MenuAction::CreateScene,
-        "editor.scene_open" => match selected_scene_path(view.selection) {
+        "editor.scene_open" => match find_selected_scene_path(menu_view.selection) {
             Some(path) => MenuAction::Queue {
                 label: format!("open scene {path}"),
                 commands: vec![EditorCommand::SceneOpen { path }],
@@ -373,7 +387,7 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
             }
         },
         "editor.scene_save" => {
-            enabled = view.snapshot.scene_open;
+            enabled = menu_view.snapshot.scene_open;
             MenuAction::Queue {
                 label: "save scene".to_string(),
                 commands: vec![EditorCommand::SceneSave],
@@ -382,13 +396,16 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         "editor.scene_save_as" => MenuAction::SaveSceneAs,
         "editor.asset.create" => MenuAction::CreateAsset,
         "editor.asset_write_meta" => {
-            enabled = assets::can_write_meta(view.selection, &view.snapshot.assets);
+            enabled = assets::can_write_selected_asset_meta(
+                menu_view.selection,
+                &menu_view.snapshot.assets,
+            );
             MenuAction::WriteAssetMeta
         }
         "editor.preferences_open" => MenuAction::ActivatePanel(EditorPanel::Preferences),
         "editor.project_settings_open" => MenuAction::ActivatePanel(EditorPanel::ProjectSettings),
         "editor.ui_debugger_toggle" => {
-            checked = Some(view.ui_debugger);
+            checked = Some(menu_view.is_ui_debugger_enabled);
             MenuAction::ToggleUiDebugger
         }
         "editor.scene_new_view" => MenuAction::NewSceneView,
@@ -397,14 +414,14 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         // The play row shows the action a press takes, so it reads `Play`
         // while the editor is being edited and `Stop` while a game runs.
         "editor.play_toggle" => {
-            label = play_title(view.snapshot.run_mode).to_string();
+            label = select_play_title(menu_view.snapshot.run_mode).to_string();
             MenuAction::TogglePlay
         }
         "editor.pause_toggle" => {
-            let paused = view.snapshot.paused;
+            let paused = menu_view.snapshot.paused;
             MenuAction::Queue {
                 label: "pause toggle".to_string(),
-                commands: vec![systems::pause_toggle_command(paused)],
+                commands: vec![systems::build_pause_toggle_command(paused)],
             }
         }
         "editor.step" => MenuAction::Queue {
@@ -415,13 +432,14 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         // `editor.window_<name>`. Anything else is a module's own command: its
         // row runs it in that module, and the click travels through the
         // command inbox. A built-in with no action keeps no row.
-        id => match id
-            .strip_prefix("editor.window_")
-            .and_then(|name| EditorPanel::ALL.into_iter().find(|tab| tab.name() == name))
-        {
+        id => match id.strip_prefix("editor.window_").and_then(|name| {
+            EditorPanel::ALL
+                .into_iter()
+                .find(|tab| tab.wire_name() == name)
+        }) {
             Some(tab) => MenuAction::ActivatePanel(tab),
             None if !command.is_builtin() => {
-                MenuAction::Invoke(CommandInvocation::plain(command.id.clone()))
+                MenuAction::Invoke(CommandInvocation::without_target(command.id.clone()))
             }
             None => return None,
         },
@@ -440,7 +458,7 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
 ///
 /// The toolbar's first button and the View menu's row share it, so both read
 /// `Play` while the editor is being edited and `Stop` while a game runs.
-pub fn play_title(run_mode: RunMode) -> &'static str {
+pub fn select_play_title(run_mode: RunMode) -> &'static str {
     match run_mode {
         RunMode::Editing => "Play",
         RunMode::Playing => "Stop",
@@ -449,7 +467,7 @@ pub fn play_title(run_mode: RunMode) -> &'static str {
 
 /// The command the play control queues: start a session or stop the one that
 /// runs. Neither is recorded, so a session never becomes an undo step.
-pub fn play_toggle_command(run_mode: RunMode) -> EditorCommand {
+pub fn build_play_toggle_command(run_mode: RunMode) -> EditorCommand {
     match run_mode {
         RunMode::Editing => EditorCommand::EnterPlay,
         RunMode::Playing => EditorCommand::ExitPlay,
@@ -479,9 +497,9 @@ fn build_gizmo_control_menu_row(
     let label = control.label(controls_state).to_string();
     let action = MenuAction::Queue {
         label: label.clone(),
-        commands: vec![control.command(controls_state)],
+        commands: vec![control.build_command(controls_state)],
     };
-    (label, action, Some(control.active(controls_state)))
+    (label, action, Some(control.is_active(controls_state)))
 }
 
 // =============================================================================
@@ -512,17 +530,19 @@ mod tests {
     #[test]
     fn the_mark_sits_left_in_the_band_and_stands_on_the_title_baseline() {
         let menu_bar_metrics = crate::style::editor_tokens().menu_bar;
-        let band = Rect::from_min_size(
+        let content_band = Rect::from_min_size(
             pos2(0.0, measure_row_top(&menu_bar_metrics)),
             Vec2::new(1280.0, menu_bar_metrics.row_height),
         );
-        let rect = mark_rect(band);
-        assert!((rect.width() - measure_mark_width(&menu_bar_metrics)).abs() < 0.01);
-        assert!((rect.height() - menu_bar_metrics.mark_height).abs() < 0.01);
-        assert!((rect.min.x - (band.left() + menu_bar_metrics.mark_left)).abs() < 0.01);
+        let mark_rect = measure_mark_rect(content_band);
+        assert!((mark_rect.width() - measure_mark_width(&menu_bar_metrics)).abs() < 0.01);
+        assert!((mark_rect.height() - menu_bar_metrics.mark_height).abs() < 0.01);
+        assert!(
+            (mark_rect.min.x - (content_band.left() + menu_bar_metrics.mark_left)).abs() < 0.01
+        );
         let baseline =
-            rect.top() + menu_bar_metrics.mark_height * crate::brand::MARK_BASELINE_SHARE;
-        assert!((baseline - (band.top() + menu_bar_metrics.title_baseline)).abs() < 0.01);
+            mark_rect.top() + menu_bar_metrics.mark_height * crate::brand::MARK_BASELINE_SHARE;
+        assert!((baseline - (content_band.top() + menu_bar_metrics.title_baseline)).abs() < 0.01);
     }
 
     #[test]
@@ -530,29 +550,29 @@ mod tests {
         let menu_bar_metrics = crate::style::editor_tokens().menu_bar;
         // The band the shell lays the titles out in: the bar minus the frame
         // margins that centre the band in it.
-        let band = Rect::from_min_size(
+        let content_band = Rect::from_min_size(
             pos2(0.0, measure_row_top(&menu_bar_metrics)),
             Vec2::new(1280.0, menu_bar_metrics.row_height),
         );
         assert!(
-            (band.center().y - menu_bar_metrics.height * 0.5).abs() < 0.01,
+            (content_band.center().y - menu_bar_metrics.height * 0.5).abs() < 0.01,
             "the band is centred in the bar"
         );
-        let rect = mark_rect(band);
+        let mark_rect = measure_mark_rect(content_band);
         assert!(
-            rect.top() >= band.top(),
-            "the mark rises above the band: {rect:?} in {band:?}"
+            mark_rect.top() >= content_band.top(),
+            "the mark rises above the band: {mark_rect:?} in {content_band:?}"
         );
         // The logo's box keeps room under its baseline that reaches a little
         // past the band, so the bottom is held to the bar.
         assert!(
-            rect.bottom() <= menu_bar_metrics.height,
-            "the mark leaves the bar: {rect:?}"
+            mark_rect.bottom() <= menu_bar_metrics.height,
+            "the mark leaves the bar: {mark_rect:?}"
         );
     }
 
     /// Returns the frame's view over one snapshot, selection and command list.
-    fn view_over<'a>(
+    fn build_menu_view<'a>(
         snapshot: &'a EditorSnapshot,
         selection: &'a EditorSelection,
         commands: &'a [CommandView],
@@ -561,7 +581,7 @@ mod tests {
             snapshot,
             selection,
             commands,
-            ui_debugger: false,
+            is_ui_debugger_enabled: false,
         }
     }
 
@@ -572,7 +592,7 @@ mod tests {
 
     /// Returns the label, the enabled flag and the check state of every action
     /// row.
-    fn action_states(menu_entries: &[MenuEntry]) -> Vec<(String, bool, Option<bool>)> {
+    fn collect_action_states(menu_entries: &[MenuEntry]) -> Vec<(String, bool, Option<bool>)> {
         menu_entries
             .iter()
             .filter_map(|entry| match entry {
@@ -588,14 +608,14 @@ mod tests {
     }
 
     /// Returns the labels only, so a test can compare a menu's rows by text.
-    fn labels(menu_entries: &[MenuEntry]) -> Vec<String> {
-        action_states(menu_entries)
+    fn collect_action_labels(menu_entries: &[MenuEntry]) -> Vec<String> {
+        collect_action_states(menu_entries)
             .into_iter()
             .map(|row| row.0)
             .collect()
     }
 
-    fn separator_count(menu_entries: &[MenuEntry]) -> usize {
+    fn count_separators(menu_entries: &[MenuEntry]) -> usize {
         menu_entries
             .iter()
             .filter(|entry| matches!(entry, MenuEntry::Separator))
@@ -607,11 +627,14 @@ mod tests {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::File, &view_over(&snapshot, &selection, &commands));
+        let menu_entries = build_menu_entries(
+            Menu::File,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         // Three rules split the rows into four groups: Open and Save, Save As
         // with the sidecar write, the Preferences row and Quit.
         assert_eq!(
-            labels(&menu_entries),
+            collect_action_labels(&menu_entries),
             vec![
                 "Open Scene",
                 "Save Scene",
@@ -622,12 +645,12 @@ mod tests {
             ]
         );
         // With nothing selected, the sidecar write is greyed out.
-        assert!(!action_states(&menu_entries)[3].1);
+        assert!(!collect_action_states(&menu_entries)[3].1);
         assert!(
-            action_states(&menu_entries)[4].1,
+            collect_action_states(&menu_entries)[4].1,
             "the preferences tab always opens"
         );
-        assert_eq!(separator_count(&menu_entries), 3);
+        assert_eq!(count_separators(&menu_entries), 3);
         assert!(matches!(menu_entries[2], MenuEntry::Separator));
         assert!(matches!(menu_entries[5], MenuEntry::Separator));
         assert!(matches!(menu_entries[7], MenuEntry::Separator));
@@ -638,9 +661,12 @@ mod tests {
         let commands = commands_fixture();
         let mut snapshot = snapshot_fixture();
         let mut selection = EditorSelection::default();
-        let disabled_entries = entries(Menu::Edit, &view_over(&snapshot, &selection, &commands));
+        let disabled_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         assert_eq!(
-            labels(&disabled_entries),
+            collect_action_labels(&disabled_entries),
             vec![
                 "Undo",
                 "Redo",
@@ -651,15 +677,21 @@ mod tests {
                 "Project Settings"
             ]
         );
-        let action_rows = action_states(&disabled_entries);
-        assert!(!action_rows[0].1, "no undo history yet");
-        assert!(!action_rows[1].1, "no redo history yet");
-        assert!(!action_rows[5].1, "nothing selected to delete");
+        let disabled_action_rows = collect_action_states(&disabled_entries);
+        assert!(!disabled_action_rows[0].1, "no undo history yet");
+        assert!(!disabled_action_rows[1].1, "no redo history yet");
+        assert!(!disabled_action_rows[5].1, "nothing selected to delete");
         // Copy and Cut need something to carry. Paste is always offered,
         // because only the executable can tell whether the clipboard holds a
         // payload.
-        assert_eq!((action_rows[2].1, action_rows[3].1), (false, false));
-        assert!(action_rows[4].1, "paste is offered with nothing selected");
+        assert_eq!(
+            (disabled_action_rows[2].1, disabled_action_rows[3].1),
+            (false, false)
+        );
+        assert!(
+            disabled_action_rows[4].1,
+            "paste is offered with nothing selected"
+        );
 
         snapshot.undo_depth = 2;
         snapshot.redo_depth = 1;
@@ -670,23 +702,35 @@ mod tests {
             .build()
             .expect("entity builds");
         selection.select_only(entity);
-        let enabled_entries = entries(Menu::Edit, &view_over(&snapshot, &selection, &commands));
-        let action_rows = action_states(&enabled_entries);
-        assert!(action_rows[0].1);
-        assert!(action_rows[1].1);
-        assert!(action_rows[5].1);
+        let enabled_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        let enabled_action_rows = collect_action_states(&enabled_entries);
+        assert!(enabled_action_rows[0].1);
+        assert!(enabled_action_rows[1].1);
+        assert!(enabled_action_rows[5].1);
         // The selection names an entity the snapshot has not captured yet, so
         // there is nothing to carry and Copy and Cut stay grey. Offering them
         // would copy the asset the selection replaced, or nothing.
-        assert_eq!((action_rows[2].1, action_rows[3].1), (false, false));
-        snapshot.detail = Some(crate::editor_state::EntityDetail {
+        assert_eq!(
+            (enabled_action_rows[2].1, enabled_action_rows[3].1),
+            (false, false)
+        );
+        snapshot.primary_entity_detail = Some(crate::editor_state::EntityDetail {
             entity,
             components: Vec::new(),
         });
-        let captured_entries = entries(Menu::Edit, &view_over(&snapshot, &selection, &commands));
-        let action_rows = action_states(&captured_entries);
+        let captured_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        let captured_action_rows = collect_action_states(&captured_entries);
         // A captured detail gives Copy and Cut something to carry.
-        assert_eq!((action_rows[2].1, action_rows[3].1), (true, true));
+        assert_eq!(
+            (captured_action_rows[2].1, captured_action_rows[3].1),
+            (true, true)
+        );
         match &enabled_entries[6] {
             MenuEntry::Action {
                 action: MenuAction::Queue { label, commands },
@@ -704,11 +748,14 @@ mod tests {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::Create, &view_over(&snapshot, &selection, &commands));
+        let menu_entries = build_menu_entries(
+            Menu::Create,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         // The entity create row, then one row for a scene and one for a
         // standalone asset.
         assert_eq!(
-            labels(&menu_entries),
+            collect_action_labels(&menu_entries),
             vec!["New Entity", "Create Scene", "Create Asset..."]
         );
         match &menu_entries[0] {
@@ -733,13 +780,16 @@ mod tests {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::View, &view_over(&snapshot, &selection, &commands));
+        let menu_entries = build_menu_entries(
+            Menu::View,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         // The gizmo controls in the panel's order, then the simulation
         // controls after the last rule, and the editor UI debugger behind the
         // rule that closes them. The play row shows what a press does, so it
         // reads `Play` while the editor is being edited.
         assert_eq!(
-            labels(&menu_entries),
+            collect_action_labels(&menu_entries),
             vec![
                 "Translate",
                 "Rotate",
@@ -753,7 +803,7 @@ mod tests {
                 "Editor UI Debugger",
             ]
         );
-        let action_rows = action_states(&menu_entries);
+        let action_rows = collect_action_states(&menu_entries);
         // A fresh engine starts on the translate tool, in world space, with
         // snapping off.
         assert_eq!(action_rows[0].2, Some(true));
@@ -763,7 +813,7 @@ mod tests {
         assert_eq!(action_rows[5].2, Some(snapshot.viewport.is_grid_visible()));
         // Four rules split the rows: before the space row, before the grid
         // row, before the simulation controls and before the debugger.
-        assert_eq!(separator_count(&menu_entries), 4);
+        assert_eq!(count_separators(&menu_entries), 4);
         // The six control rows that toggle carry a check state. The three
         // simulation rows are plain actions, and the debugger row shows
         // whether the debugger is on.
@@ -771,14 +821,14 @@ mod tests {
         assert!(action_rows[6..9].iter().all(|row| row.2.is_none()));
         assert_eq!(action_rows[9].2, Some(false));
         // The debugger row toggles the debugger and shows whether it is on.
-        let mut toggled_debugger_view = view_over(&snapshot, &selection, &commands);
-        toggled_debugger_view.ui_debugger = true;
+        let mut toggled_debugger_view = build_menu_view(&snapshot, &selection, &commands);
+        toggled_debugger_view.is_ui_debugger_enabled = true;
         assert_eq!(
-            action_states(&entries(Menu::View, &toggled_debugger_view))[9].2,
+            collect_action_states(&build_menu_entries(Menu::View, &toggled_debugger_view))[9].2,
             Some(true)
         );
         assert!(matches!(
-            entries(Menu::View, &toggled_debugger_view).last(),
+            build_menu_entries(Menu::View, &toggled_debugger_view).last(),
             Some(MenuEntry::Action {
                 action: MenuAction::ToggleUiDebugger,
                 ..
@@ -791,12 +841,15 @@ mod tests {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::Window, &view_over(&snapshot, &selection, &commands));
+        let menu_entries = build_menu_entries(
+            Menu::Window,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         // The new-view row comes first, then one row per tab in the tab
         // strip's order.
-        let mut expected: Vec<String> = vec!["New Scene View".to_string()];
-        expected.extend(EditorPanel::ALL.iter().map(|tab| tab.title()));
-        assert_eq!(labels(&menu_entries), expected);
+        let mut expected_labels: Vec<String> = vec!["New Scene View".to_string()];
+        expected_labels.extend(EditorPanel::ALL.iter().map(|tab| tab.title()));
+        assert_eq!(collect_action_labels(&menu_entries), expected_labels);
         assert!(matches!(
             menu_entries[0],
             MenuEntry::Action {
@@ -820,8 +873,14 @@ mod tests {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::Help, &view_over(&snapshot, &selection, &commands));
-        assert_eq!(labels(&menu_entries), vec!["About Pill Editor"]);
+        let menu_entries = build_menu_entries(
+            Menu::Help,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        assert_eq!(
+            collect_action_labels(&menu_entries),
+            vec!["About Pill Editor"]
+        );
         assert!(matches!(
             menu_entries[0],
             MenuEntry::Action {
@@ -838,18 +897,18 @@ mod tests {
         let selection = EditorSelection::default();
         let titles: Vec<&str> = Menu::ALL.iter().map(|menu| menu.title()).collect();
         for command in &commands {
-            let Some(top) = command.menu_path.first() else {
+            let Some(menu_title) = command.menu_path.first() else {
                 continue;
             };
-            if !titles.contains(&top.as_str()) {
+            if !titles.contains(&menu_title.as_str()) {
                 continue;
             }
             assert!(
-                action_for(command, &snapshot, &selection).is_some(),
+                build_command_action(command, &snapshot, &selection).is_some(),
                 "{} is registered under the {} menu, which the bar draws, but \
                  no action answers it",
                 command.id,
-                top
+                menu_title
             );
         }
     }
@@ -858,12 +917,12 @@ mod tests {
     fn no_registered_menu_path_names_a_menu_the_bar_cannot_draw() {
         let titles: Vec<&str> = Menu::ALL.iter().map(|menu| menu.title()).collect();
         for command in commands_fixture() {
-            if let Some(top) = command.menu_path.first() {
+            if let Some(menu_title) = command.menu_path.first() {
                 assert!(
-                    titles.contains(&top.as_str()),
+                    titles.contains(&menu_title.as_str()),
                     "{} names the {} menu, which Menu::ALL does not carry",
                     command.id,
-                    top
+                    menu_title
                 );
             }
         }
@@ -876,17 +935,20 @@ mod tests {
             id: "editor.unimplemented".to_string(),
             title: "Unimplemented".to_string(),
             menu_path: vec!["Edit".to_string(), "Unimplemented".to_string()],
-            separator_before: false,
-            owner: crate::commands::BUILTIN_OWNER.to_string(),
+            has_separator_before: false,
+            command_owner: crate::commands::BUILTIN_COMMAND_OWNER.to_string(),
             icon: None,
             shortcut: None,
             placements: Vec::new(),
         });
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::Edit, &view_over(&snapshot, &selection, &commands));
+        let menu_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         assert!(
-            !labels(&menu_entries)
+            !collect_action_labels(&menu_entries)
                 .iter()
                 .any(|label| label == "Unimplemented"),
             "a command with no action must not draw as a row that does nothing"
@@ -895,7 +957,10 @@ mod tests {
             .iter()
             .find(|command| command.id == "editor.unimplemented")
             .expect("the fixture pushed it");
-        assert_eq!(action_for(unknown_command, &snapshot, &selection), None);
+        assert_eq!(
+            build_command_action(unknown_command, &snapshot, &selection),
+            None
+        );
     }
 
     #[test]
@@ -905,15 +970,18 @@ mod tests {
             id: "test_editor.run".to_string(),
             title: "Run".to_string(),
             menu_path: vec!["Edit".to_string(), "Run".to_string()],
-            separator_before: false,
-            owner: "test_editor".to_string(),
+            has_separator_before: false,
+            command_owner: "test_editor".to_string(),
             icon: None,
             shortcut: None,
             placements: Vec::new(),
         });
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::Edit, &view_over(&snapshot, &selection, &commands));
+        let menu_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
         let row = menu_entries
             .iter()
             .find_map(|entry| match entry {
@@ -932,7 +1000,9 @@ mod tests {
         );
         assert_eq!(
             row.0,
-            MenuAction::Invoke(crate::commands::CommandInvocation::plain("test_editor.run")),
+            MenuAction::Invoke(crate::commands::CommandInvocation::without_target(
+                "test_editor.run"
+            )),
             "the row must reach the module that registered it"
         );
     }
@@ -945,12 +1015,14 @@ mod tests {
             .collect();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(
+        let menu_entries = build_menu_entries(
             Menu::Edit,
-            &view_over(&snapshot, &selection, &kept_commands),
+            &build_menu_view(&snapshot, &selection, &kept_commands),
         );
         assert!(
-            !labels(&menu_entries).iter().any(|label| label == "Undo"),
+            !collect_action_labels(&menu_entries)
+                .iter()
+                .any(|label| label == "Undo"),
             "the row must follow the registry, not a table in the shell"
         );
     }
@@ -965,22 +1037,25 @@ mod tests {
         undo_command.title = "Step Back".to_string();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = entries(Menu::Edit, &view_over(&snapshot, &selection, &commands));
-        assert_eq!(labels(&menu_entries)[0], "Step Back");
+        let menu_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        assert_eq!(collect_action_labels(&menu_entries)[0], "Step Back");
     }
 
     /// The play control reads what a press does, and queues that: `Play` while
     /// the editor is being edited, `Stop` while a session runs.
     #[test]
     fn the_play_control_follows_the_run_mode() {
-        assert_eq!(play_title(RunMode::Editing), "Play");
-        assert_eq!(play_title(RunMode::Playing), "Stop");
+        assert_eq!(select_play_title(RunMode::Editing), "Play");
+        assert_eq!(select_play_title(RunMode::Playing), "Stop");
         assert_eq!(
-            play_toggle_command(RunMode::Editing),
+            build_play_toggle_command(RunMode::Editing),
             EditorCommand::EnterPlay
         );
         assert_eq!(
-            play_toggle_command(RunMode::Playing),
+            build_play_toggle_command(RunMode::Playing),
             EditorCommand::ExitPlay
         );
         // A session is not an undo step, so neither command records.
@@ -995,17 +1070,26 @@ mod tests {
         let commands = commands_fixture();
         let selection = EditorSelection::default();
         let mut snapshot = snapshot_fixture();
-        let editing = entries(Menu::View, &view_over(&snapshot, &selection, &commands));
-        assert!(labels(&editing).contains(&"Play".to_string()));
+        let editing_entries = build_menu_entries(
+            Menu::View,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        assert!(collect_action_labels(&editing_entries).contains(&"Play".to_string()));
         snapshot.run_mode = RunMode::Playing;
-        let playing = entries(Menu::View, &view_over(&snapshot, &selection, &commands));
-        assert!(labels(&playing).contains(&"Stop".to_string()));
-        let rows = action_states(&playing);
-        let play_row = rows
+        let playing_entries = build_menu_entries(
+            Menu::View,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        assert!(collect_action_labels(&playing_entries).contains(&"Stop".to_string()));
+        let action_rows = collect_action_states(&playing_entries);
+        let play_row_index = action_rows
             .iter()
             .position(|row| row.0 == "Stop")
             .expect("the play row is in the View menu");
-        assert!(rows[play_row].1, "the play row is never greyed out");
+        assert!(
+            action_rows[play_row_index].1,
+            "the play row is never greyed out"
+        );
     }
 
     /// Returns a snapshot over a fresh engine, which the entry tests take

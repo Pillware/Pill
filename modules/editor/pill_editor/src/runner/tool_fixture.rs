@@ -10,11 +10,10 @@
 //!
 //! # Design
 //!
-//! Every stage of the tools framework needs a producer to be tested at
-//! runtime, and the first real one - an extension's editor crate - arrives
-//! later than the framework parts it exercises. The fixture stands in for it:
-//! three `point` elements on a line through the entity's translation and two
-//! `tangent` elements above it, at one world unit apart, with stable ids
+//! Every part of the tools framework needs a producer to be tested at runtime,
+//! and an extension's editor crate is the first real one. The fixture stands in
+//! for it: three `point` elements on a line through the entity's translation
+//! and two `tangent` elements above it, one world unit apart, with stable ids
 //! (`0..=2` and `10..=11`).
 //!
 //! It is registered only when the scripted channel is on, like the channel
@@ -37,7 +36,7 @@ use super::*;
 // Constants
 // =============================================================================
 
-/// The name `tool fixture` activates, and the viewport toolbar row would show.
+/// The name a scripted `tool` line activates, and `dump tools` reports.
 pub(super) const FIXTURE_TOOL_NAME: &str = "fixture";
 
 /// How many `point` elements the fixture reports.
@@ -64,11 +63,11 @@ pub(super) const FIXTURE_TANGENT_KIND: &str = "tangent";
 
 /// The name of the one coordinate frame the fixture offers.
 ///
-/// It is a quarter turn around X, so the frame's Y axis is the world's Z: a
-/// drag along that handle moves the elements along world Z, while the same
-/// handle without the frame moves them along world Y. A suite can tell the two
-/// apart by one number, and the frame's own grab points sit clear of every
-/// element the fixture reports.
+/// The frame is a quarter turn around X, so its Y axis points along world Z:
+/// a drag along that handle moves the elements along world Z, while the same
+/// handle with the frame off moves them along world Y. A suite tells the two
+/// apart by one number, and the frame's handles sit clear of every element the
+/// fixture reports.
 pub(super) const FIXTURE_FRAME_NAME: &str = "Fixture";
 
 /// The menu row the notes extension adds for `point` elements.
@@ -79,8 +78,8 @@ pub(super) const FIXTURE_MENU_MARK: &str = "mark";
 
 /// The chord both fixture extensions bind.
 ///
-/// Two extensions of one base on one chord is the clash a reader is told about
-/// once: the lower `order` answers the key and the log names it the winner.
+/// Two extensions of one base on the same chord is a clash the editor reports
+/// once: the lower `order` answers the key, and the log names it the winner.
 pub(super) const FIXTURE_EXTENSION_CHORD: &str = "n";
 
 /// The component the notes extension is attached by.
@@ -88,13 +87,13 @@ pub(super) const FIXTURE_EXTENSION_CHORD: &str = "n";
 /// The scene project's rotating models carry it and the camera does not, which
 /// is what lets a suite show the same row appearing on one entity and not on
 /// the other.
-pub(super) const FIXTURE_NOTES_COMPONENT: &str = "TagAlphaComponent";
+pub(super) const FIXTURE_NOTES_COMPONENT_NAME: &str = "TagAlphaComponent";
 
 /// The notes extension's name, as `dump tools` and the conflict line spell it.
-pub(super) const FIXTURE_NOTES_EXTENSION: &str = "fixture notes";
+pub(super) const FIXTURE_NOTES_EXTENSION_NAME: &str = "fixture notes";
 
 /// The marks extension's name.
-pub(super) const FIXTURE_MARKS_EXTENSION: &str = "fixture marks";
+pub(super) const FIXTURE_MARKS_EXTENSION_NAME: &str = "fixture marks";
 
 // =============================================================================
 // Element Storage
@@ -117,20 +116,20 @@ struct FixtureElement {
 
 /// The fixture's elements, per entity.
 ///
-/// A world resource so the elements outlive a shell reload and ride the play
-/// session: the entities they belong to do.
+/// A world resource, so the elements outlive a shell reload and stay with
+/// their entities through a play session.
 #[derive(Default)]
 pub(super) struct FixtureElements {
-    by_entity: HashMap<Entity, HashMap<u64, FixtureElement>>,
+    elements_by_entity: HashMap<Entity, HashMap<u64, FixtureElement>>,
 }
 
 impl pill_engine_core::Resource for FixtureElements {
     /// The fixture is the editor's own test double, and its elements mirror
-    /// entities rather than being game state: a play session leaves this value
-    /// alone instead of copying and restoring it. Without this the default
-    /// (`Restore`) asks the engine to copy a value with no copy function, and
-    /// Play is refused by name - a refusal a person would meet in a scripted
-    /// run for a reason that has nothing to do with their game.
+    /// entities rather than being game state, so a play session leaves this
+    /// value alone instead of copying and restoring it. With the default
+    /// (`Restore`) the engine has to copy a value that has no copy function,
+    /// and Play is refused by name - a refusal a scripted run would meet for a
+    /// reason that has nothing to do with the game.
     fn play_state() -> pill_engine_core::resource::PlayState {
         pill_engine_core::resource::PlayState::Keep
     }
@@ -138,10 +137,10 @@ impl pill_engine_core::Resource for FixtureElements {
 
 impl FixtureElements {
     /// The elements of `entity`, seeded with the fixture's layout the first
-    /// time a move writes into it, so an element a drag never touched keeps
-    /// the place the layout put it in.
-    fn entities_elements(&mut self, entity: Entity) -> &mut HashMap<u64, FixtureElement> {
-        self.by_entity
+    /// time the fixture writes to this entity, so an element a drag never
+    /// touched keeps the place the layout put it in.
+    fn elements_for_entity(&mut self, entity: Entity) -> &mut HashMap<u64, FixtureElement> {
+        self.elements_by_entity
             .entry(entity)
             .or_insert_with(|| fixture_layout().into_iter().collect())
     }
@@ -195,8 +194,8 @@ pub(super) fn fixture_frame_rotation() -> [f32; 4] {
 // The Tool
 // =============================================================================
 
-/// The fixture tool itself: a component tool, offered only while it is
-/// chosen, that reports elements for whichever entity is selected.
+/// The fixture tool itself: a component tool that reports elements for
+/// whichever entity is selected while it is active.
 pub(super) struct FixtureTool;
 
 impl tools::EditorTool for FixtureTool {
@@ -218,38 +217,38 @@ impl tools::EditorTool for FixtureTool {
 /// Registers the fixture tool, with its reporting hooks, in the world's
 /// registry.
 ///
-/// A reload of any shell module re-runs nothing here: the fixture lives in
-/// this executable, which is never reloaded, and its hooks are the
+/// Reloading a shell module does not run this function again: the fixture
+/// lives in this executable, which is never reloaded, and its hooks are the
 /// executable's own functions.
 ///
 /// The two extensions are registered by [`set_extensions`] instead, so every
-/// other suite area drives the plain tool: an extension's extra menu rows would
-/// otherwise change what those areas read.
+/// other suite area drives the plain tool. An extension's extra menu rows
+/// would otherwise change what those areas read.
 pub(super) fn register(world: &mut World) {
     ensure_resource::<FixtureElements>(world);
-    tools::tool_registry_mut(world).register_plugin(
+    tools::tool_registry_mut(world).register_tool_with_hooks(
         &FixtureTool,
         tools::ToolElementHooks {
-            kinds: Some(fixture_kinds),
-            elements: Some(fixture_elements),
+            report_kinds: Some(fixture_kinds),
+            report_elements: Some(fixture_elements),
             set_transforms: Some(fixture_set_transforms),
-            frames: Some(fixture_frames),
-            menu: Some(fixture_menu),
-            menu_run: Some(fixture_menu_run),
-            insert: Some(fixture_insert),
-            remove: Some(fixture_remove),
-            press: Some(fixture_press),
-            key: Some(fixture_key),
-            selection_changed: Some(fixture_selection_changed),
+            report_frames: Some(fixture_frames),
+            report_menu_entries: Some(fixture_menu),
+            run_menu_entry: Some(fixture_menu_run),
+            insert_element: Some(fixture_insert),
+            remove_elements: Some(fixture_remove),
+            respond_to_press: Some(fixture_press),
+            respond_to_key: Some(fixture_key),
+            on_selection_changed: Some(fixture_selection_changed),
         },
     );
 }
 
 /// Registers or drops the fixture's two extensions.
 ///
-/// The component-tools steps switch them on: until then the fixture tool is
+/// The tool-extensions steps switch them on: until then the fixture tool is
 /// exactly the tool every other area drives, with two menu rows and no chords,
-/// so an area that reads the element menu elsewhere sees what it always saw.
+/// so an area that reads the element menu elsewhere sees only those rows.
 pub(super) fn set_extensions(world: &mut World, enabled: bool) {
     let registry = tools::tool_registry_mut(world);
     registry.clear_extensions();
@@ -265,26 +264,26 @@ pub(super) fn set_extensions(world: &mut World, enabled: bool) {
 // =============================================================================
 
 /// The extension that adds a row only for `point` elements, and only on an
-/// entity carrying [`FIXTURE_NOTES_COMPONENT`].
+/// entity carrying [`FIXTURE_NOTES_COMPONENT_NAME`].
 pub(super) struct FixtureNotesExtension;
 
 impl tools::ToolExtension for FixtureNotesExtension {
     fn name() -> &'static str {
-        FIXTURE_NOTES_EXTENSION
+        FIXTURE_NOTES_EXTENSION_NAME
     }
 
-    fn extends_tool() -> &'static str {
+    fn base_tool_name() -> &'static str {
         FIXTURE_TOOL_NAME
     }
 
     /// Its row belongs to the point kind alone, so a tangent selection never
     /// shows it.
-    fn for_kinds() -> &'static [&'static str] {
+    fn applicable_kinds() -> &'static [&'static str] {
         &[FIXTURE_POINT_KIND]
     }
 
-    fn requires_component() -> Option<&'static str> {
-        Some(FIXTURE_NOTES_COMPONENT)
+    fn required_component_name() -> Option<&'static str> {
+        Some(FIXTURE_NOTES_COMPONENT_NAME)
     }
 
     /// First in the chain, which is what makes it the winner of the chord both
@@ -299,9 +298,9 @@ impl tools::ToolExtension for FixtureNotesExtension {
 
     fn hooks() -> tools::ToolExtensionHooks {
         tools::ToolExtensionHooks {
-            menu: Some(notes_menu),
-            menu_run: Some(notes_menu_run),
-            key: Some(extension_key),
+            report_menu_entries: Some(notes_menu),
+            run_menu_entry: Some(notes_menu_run),
+            respond_to_key: Some(extension_key),
             ..tools::ToolExtensionHooks::default()
         }
     }
@@ -312,10 +311,10 @@ pub(super) struct FixtureMarksExtension;
 
 impl tools::ToolExtension for FixtureMarksExtension {
     fn name() -> &'static str {
-        FIXTURE_MARKS_EXTENSION
+        FIXTURE_MARKS_EXTENSION_NAME
     }
 
-    fn extends_tool() -> &'static str {
+    fn base_tool_name() -> &'static str {
         FIXTURE_TOOL_NAME
     }
 
@@ -331,9 +330,9 @@ impl tools::ToolExtension for FixtureMarksExtension {
 
     fn hooks() -> tools::ToolExtensionHooks {
         tools::ToolExtensionHooks {
-            menu: Some(marks_menu),
-            menu_run: Some(marks_menu_run),
-            key: Some(extension_key),
+            report_menu_entries: Some(marks_menu),
+            run_menu_entry: Some(marks_menu_run),
+            respond_to_key: Some(extension_key),
             ..tools::ToolExtensionHooks::default()
         }
     }
@@ -359,19 +358,19 @@ fn notes_menu(
 /// Runs the notes row.
 ///
 /// The row changes nothing: the fixture exists to prove an extension's row
-/// reaches the menu and runs as its own recorded batch, and an empty batch is
-/// the smallest honest one.
+/// reaches the menu and that the extension's own menu run answers for it, and
+/// an empty command list is the smallest honest answer.
 fn notes_menu_run(
     _entity: Entity,
     kind: &str,
     _selected: &[u64],
-    item: &str,
+    row_id: &str,
     _world: &World,
 ) -> Result<Vec<EditorCommand>, String> {
-    if kind == FIXTURE_POINT_KIND && item == FIXTURE_MENU_NOTE {
+    if kind == FIXTURE_POINT_KIND && row_id == FIXTURE_MENU_NOTE {
         return Ok(Vec::new());
     }
-    Err(format!("the notes extension adds no '{item}' row"))
+    Err(format!("the notes extension adds no '{row_id}' row"))
 }
 
 /// The marks extension's one row, offered for every kind.
@@ -393,13 +392,13 @@ fn marks_menu_run(
     _entity: Entity,
     _kind: &str,
     _selected: &[u64],
-    item: &str,
+    row_id: &str,
     _world: &World,
 ) -> Result<Vec<EditorCommand>, String> {
-    if item == FIXTURE_MENU_MARK {
+    if row_id == FIXTURE_MENU_MARK {
         return Ok(Vec::new());
     }
-    Err(format!("the marks extension adds no '{item}' row"))
+    Err(format!("the marks extension adds no '{row_id}' row"))
 }
 
 /// What the fixture's extensions make of their shared chord: they take it.
@@ -426,7 +425,7 @@ fn extension_key(
 /// The id of the menu row that adds a point after the last one.
 pub(super) const FIXTURE_MENU_INSERT: &str = "insert";
 
-/// The id of the menu row that puts every point back on its layout.
+/// The id of the menu row that puts the selected points back on their layout.
 pub(super) const FIXTURE_MENU_RESET: &str = "reset";
 
 /// The rows the fixture adds to the element context menu.
@@ -458,37 +457,38 @@ fn fixture_menu(
 /// Runs one of the fixture's menu rows, answering the commands it means.
 ///
 /// The insert row adds a point a spacing past the last one; the reset row
-/// moves every point back onto the layout. Both are plain edits the editor
-/// records, so the row undoes as one step like any other.
+/// moves the selected points back onto the layout. Both are plain edits the
+/// editor records, so the row undoes as one step like any other.
 fn fixture_menu_run(
     entity: Entity,
     kind: &str,
     selected: &[u64],
-    item: &str,
+    row_id: &str,
     world: &World,
 ) -> Result<Vec<EditorCommand>, String> {
     if kind != FIXTURE_POINT_KIND {
         return Err(format!(
-            "the fixture adds no '{item}' row for {kind} elements"
+            "the fixture adds no '{row_id}' row for {kind} elements"
         ));
     }
-    match item {
+    match row_id {
         FIXTURE_MENU_INSERT => {
             let Some(transform) = read_transform(world, entity) else {
                 return Err("the entity has no transform".to_string());
             };
             let storage = world.get_resource::<FixtureElements>();
             let next_id = storage
-                .and_then(|storage| storage.by_entity.get(&entity))
+                .and_then(|storage| storage.elements_by_entity.get(&entity))
                 .map(|elements| elements.keys().copied().max().unwrap_or(0) + 1)
                 .unwrap_or(FIXTURE_POINT_COUNT as u64);
-            let last = fixture_layout()
+            let last_point_index = fixture_layout()
                 .iter()
                 .filter(|(id, _)| *id < FIXTURE_TANGENT_ID_BASE)
                 .count() as f32
                 - 1.0;
             let offset = [
-                (last + 1.0 - (FIXTURE_POINT_COUNT as f32 - 1.0) * 0.5) * FIXTURE_ELEMENT_SPACING,
+                (last_point_index + 1.0 - (FIXTURE_POINT_COUNT as f32 - 1.0) * 0.5)
+                    * FIXTURE_ELEMENT_SPACING,
                 0.0,
                 0.0,
             ];
@@ -496,8 +496,8 @@ fn fixture_menu_run(
                 entity,
                 kind: FIXTURE_POINT_KIND.to_string(),
                 elements: vec![tools::ElementMove {
-                    element: next_id,
-                    transform: tools::ElementTransform::at(gizmo::add(
+                    element_id: next_id,
+                    transform: tools::ElementTransform::from_translation(gizmo::add(
                         transform.translation,
                         offset,
                     )),
@@ -512,10 +512,10 @@ fn fixture_menu_run(
                 .into_iter()
                 .filter(|(id, _)| selected.contains(id))
                 .map(|(id, element)| tools::ElementMove {
-                    element: id,
+                    element_id: id,
                     transform: tools::ElementTransform {
                         translation: gizmo::add(transform.translation, element.offset),
-                        ..tools::ElementTransform::at([0.0; 3])
+                        ..tools::ElementTransform::from_translation([0.0; 3])
                     },
                 })
                 .collect::<Vec<_>>();
@@ -546,21 +546,21 @@ fn fixture_insert(
     }
     let entity_transform = read_transform(world, entity)?;
     let storage = world.get_resource_mut::<FixtureElements>()?;
-    let elements = storage.entities_elements(entity);
-    let assigned = match id {
+    let elements = storage.elements_for_entity(entity);
+    let assigned_id = match id {
         Some(id) if !elements.contains_key(&id) => id,
         Some(_) => return None,
         None => elements.keys().copied().max().unwrap_or(0) + 1,
     };
     elements.insert(
-        assigned,
+        assigned_id,
         FixtureElement {
-            offset: gizmo::sub(transform.translation, entity_transform.translation),
+            offset: gizmo::subtract(transform.translation, entity_transform.translation),
             rotation: transform.rotation,
             scale: transform.scale,
         },
     );
-    Some(assigned)
+    Some(assigned_id)
 }
 
 /// Removes points from the fixture's storage, answering how many went.
@@ -571,7 +571,7 @@ fn fixture_remove(entity: Entity, kind: &str, elements: &[u64], world: &mut Worl
     let Some(storage) = world.get_resource_mut::<FixtureElements>() else {
         return 0;
     };
-    let points = storage.entities_elements(entity);
+    let points = storage.elements_for_entity(entity);
     elements
         .iter()
         .filter(|id| points.remove(id).is_some())
@@ -663,17 +663,17 @@ fn fixture_selection_changed(entity: Entity, previous: &[u64], current: &[u64], 
 /// The two kinds the fixture reports: selectable points and extendable
 /// tangents.
 ///
-/// The tangent kind allows multi-select but not box select, so a suite can
-/// prove both that an extend works inside a kind and that a marquee never
-/// takes a kind which forbids it.
+/// The tangent kind allows multi-select but not box select. A suite uses that
+/// to prove both that an extend works within a kind and that a marquee never
+/// takes a kind that forbids it.
 fn fixture_kinds(out: &mut Vec<tools::ElementKind>) {
-    let mut point = tools::ElementKind::new(FIXTURE_POINT_KIND);
-    point.color = [0.35, 0.65, 1.0, 1.0];
-    let mut tangent = tools::ElementKind::new(FIXTURE_TANGENT_KIND);
-    tangent.color = [0.40, 0.90, 0.50, 1.0];
-    tangent.box_select = false;
-    out.push(point);
-    out.push(tangent);
+    let mut point_kind = tools::ElementKind::new(FIXTURE_POINT_KIND);
+    point_kind.color = [0.35, 0.65, 1.0, 1.0];
+    let mut tangent_kind = tools::ElementKind::new(FIXTURE_TANGENT_KIND);
+    tangent_kind.color = [0.40, 0.90, 0.50, 1.0];
+    tangent_kind.allows_box_select = false;
+    out.push(point_kind);
+    out.push(tangent_kind);
 }
 
 /// The fixture's elements for `entity`, each placed at its stored offset from
@@ -689,7 +689,7 @@ fn fixture_elements(entity: Entity, world: &World, out: &mut Vec<tools::ToolElem
     // reported, so a suite can hover and click before it drags anything.
     let stored = world
         .get_resource::<FixtureElements>()
-        .and_then(|storage| storage.by_entity.get(&entity));
+        .and_then(|storage| storage.elements_by_entity.get(&entity));
     let laid_out: Vec<(u64, FixtureElement)> = match stored {
         Some(elements) => {
             let mut ids: Vec<u64> = elements.keys().copied().collect();
@@ -733,12 +733,12 @@ fn fixture_set_transforms(entity: Entity, moves: &[tools::ElementMove], world: &
         return;
     };
     let storage = ensure_resource::<FixtureElements>(world);
-    let elements = storage.entities_elements(entity);
+    let elements = storage.elements_for_entity(entity);
     for movement in moves {
-        let Some(element) = elements.get_mut(&movement.element) else {
+        let Some(element) = elements.get_mut(&movement.element_id) else {
             continue;
         };
-        element.offset = gizmo::sub(movement.transform.translation, transform.translation);
+        element.offset = gizmo::subtract(movement.transform.translation, transform.translation);
         element.rotation = movement.transform.rotation;
         element.scale = movement.transform.scale;
     }

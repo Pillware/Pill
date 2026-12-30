@@ -17,6 +17,7 @@ use std::ops::RangeInclusive;
 use egui::{Color32, FontId, Pos2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2, Widget};
 
 // Current crate
+use crate::preview::{apply_preview_state, PreviewState};
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -47,6 +48,9 @@ pub struct ValueSlider<'a> {
     should_show_value: bool,
     /// The width the track takes, or `None` for the width left in the row.
     track_width: Option<f32>,
+    /// A fixed preview state the widgets gallery draws the slider in instead
+    /// of the pointer's state.
+    preview_state: Option<PreviewState>,
 }
 
 impl<'a> ValueSlider<'a> {
@@ -60,7 +64,15 @@ impl<'a> ValueSlider<'a> {
             max_decimals: DEFAULT_MAX_DECIMALS,
             should_show_value: true,
             track_width: None,
+            preview_state: None,
         }
+    }
+
+    /// Draws the slider in the fixed `preview_state` instead of from the
+    /// pointer: `Hovered` shows the hover look and `Active` the dragged look.
+    pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
+        self.preview_state = Some(preview_state);
+        self
     }
 
     /// Sets how many digits after the decimal point the picked value keeps
@@ -126,7 +138,9 @@ impl Widget for ValueSlider<'_> {
             .text_styles
             .get(&TextStyle::Button)
             .cloned()
-            .unwrap_or_else(|| FontId::proportional(crate::style::metrics().fallback_text_size));
+            .unwrap_or_else(|| {
+                FontId::proportional(crate::style::editor_metrics().fallback_text_size)
+            });
         let text_padding = ui.style().spacing.button_padding.x;
         // Step 2: Claim the track and write the value under the pointer.
         let track_width = self
@@ -143,6 +157,9 @@ impl Widget for ValueSlider<'_> {
                 *self.current_value = picked_value;
                 response.mark_changed();
             }
+        }
+        if let Some(preview_state) = self.preview_state {
+            apply_preview_state(&mut response, preview_state);
         }
         // Step 3: Paint the track, the fill, the border, the grip and the value
         // text, in that order. The colours depend on whether the slider is
@@ -522,5 +539,66 @@ mod tests {
             debugger.elements[1].label, None,
             "a slider without the value text has no label"
         );
+    }
+
+    /// The preview states select the same looks the live pointer does:
+    /// `Hovered` paints the hover fill and grip, `Active` the dragged grip, and
+    /// `Idle` the plain fill.
+    #[test]
+    fn the_preview_states_pick_the_slider_looks() {
+        let egui_context = Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let slider_look = crate::style::editor_tokens().slider;
+        let mut painted_sliders = Vec::new();
+        let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+            for preview_state in [
+                PreviewState::Idle,
+                PreviewState::Hovered,
+                PreviewState::Active,
+            ] {
+                let mut slider_value = 1.0;
+                let response = add_value_slider(
+                    ui,
+                    ValueSlider::new(&mut slider_value, 0.0..=1.0)
+                        .with_preview_state(preview_state),
+                );
+                painted_sliders.push((preview_state, response.rect));
+            }
+        });
+        frame_output.textures_delta.clear();
+        let find_rect_fills_at = |slider_rect: Rect| {
+            frame_output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect_shape) if rect_shape.rect == slider_rect => {
+                        Some(rect_shape.fill)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let find_circle_fills_in = |slider_rect: Rect| {
+            frame_output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle) if slider_rect.contains(circle.center) => {
+                        Some(circle.fill)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let idle_fill = crate::style::to_egui_color(slider_look.fill);
+        let hover_fill = crate::style::to_egui_color(slider_look.fill_hover);
+        assert!(find_rect_fills_at(painted_sliders[0].1).contains(&idle_fill));
+        assert!(!find_rect_fills_at(painted_sliders[0].1).contains(&hover_fill));
+        assert!(find_rect_fills_at(painted_sliders[1].1).contains(&hover_fill));
+        assert!(find_rect_fills_at(painted_sliders[2].1).contains(&hover_fill));
+        assert!(find_circle_fills_in(painted_sliders[1].1)
+            .contains(&crate::style::to_egui_color(slider_look.grip_hover)));
+        assert!(find_circle_fills_in(painted_sliders[2].1)
+            .contains(&crate::style::to_egui_color(slider_look.grip_active)));
     }
 }

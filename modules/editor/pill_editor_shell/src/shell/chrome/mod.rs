@@ -9,14 +9,11 @@
 //!   installed.
 //! - [`overlay_regions`]: the rectangles the frame reports as the UI's.
 //! - [`selection`]: the selection moves the panels and the scene views make.
-//!
-//! # Design
-//!
 
 // Current crate
-// Unused in this build, but kept on purpose: a generated patch replays this
-// file's opening, and any shell sibling its body names resolves through this
-// glob.
+// Unused in this build, but kept on purpose. A generated patch replays this
+// file's opening lines, and any shell sibling its body names resolves through
+// this glob.
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
@@ -26,8 +23,8 @@ use pill_editor_shell::shell::*;
 /// redock a tab menu asks for.
 pub mod dock_chrome;
 
-pub use dock_chrome::apply_panel_redock;
 pub use dock_chrome::panel_icon;
+pub use dock_chrome::redock_floating_surface;
 
 /// The [`dock_style`] module: the `egui_dock` style built from the theme's
 /// palette and its `editor.dock` tokens.
@@ -48,9 +45,9 @@ pub use editor_theme::adjust_editor_theme;
 /// UI's, so a press on them is never a scene pick.
 pub mod overlay_regions;
 
-pub use overlay_regions::claim_pointer;
+pub use overlay_regions::claim_overlay_region;
 pub use overlay_regions::draw_floating_popup;
-pub use overlay_regions::empty_area;
+pub use overlay_regions::empty_strip_size;
 pub use overlay_regions::mark_menu_region;
 pub use overlay_regions::FloatingPopup;
 

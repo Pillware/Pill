@@ -7,7 +7,7 @@
 //!   the font definitions that [`crate::style::apply_theme`] installs through
 //!   the UI kit.
 //! - [`Icon`]: the icons the editor uses, with their codepoints in the fonts.
-//! - [`rich`]: an icon and a label as one text run.
+//! - [`build_icon_label_text`]: an icon and a label as one text run.
 //! - [`paint_duotone`] and [`IconButton`]: Phosphor's duotone form, a fill
 //!   under the line art, for the editor's buttons, menus and tool rows.
 //! - [`add_icon_button`] and [`add_icon_button_enabled`]: adding an icon
@@ -19,13 +19,15 @@
 //! the `@phosphor-icons/web` package. The duotone font holds each icon twice:
 //! the fill shape at the codepoint and the line art one codepoint further.
 //! The package's stylesheet overlays the pair at one fifth of the opacity;
-//! [`paint_duotone`] draws the fill at the theme's `editor.icons.duotone_fill_alpha` from the same
-//! origin as the line art and gets the same look with no image atlas. The
-//! icons take the theme's colour and need no texture of their own.
+//! [`paint_duotone`] draws the fill at the theme's
+//! `editor.icons.duotone_fill_alpha` from the same origin as the line art and
+//! gets the same look with no image atlas. The icons take the theme's colour
+//! and need no texture of their own.
 //!
 //! Both icon families list their Phosphor face first. The UI fonts also map
 //! this private-use range, so an icon listed behind them would draw as a
-//! stray letter. [`rich`] carries the rule for mixing an icon with letters.
+//! stray letter. [`build_icon_label_text`] explains how to mix an icon with
+//! letters.
 
 // Standard library
 use std::sync::Arc;
@@ -37,6 +39,7 @@ use egui::{
 };
 
 // Current crate
+use crate::preview::PreviewState;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -44,7 +47,7 @@ use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 // =============================================================================
 
 /// The family of the regular-weight icons, falling back to the UI font.
-pub const FAMILY: &str = "phosphor";
+pub const REGULAR_FAMILY: &str = "phosphor";
 
 /// The family of the duotone icons, falling back to the UI font.
 pub const DUOTONE_FAMILY: &str = "phosphor.duotone";
@@ -56,9 +59,9 @@ pub(crate) const REGULAR_FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
 pub(crate) const DUOTONE_FONT: &[u8] = include_bytes!("../assets/Phosphor-Duotone.ttf");
 
 /// The key the regular face is registered under.
-pub const REGULAR_KEY: &str = "phosphor";
+pub const REGULAR_FONT_KEY: &str = "phosphor";
 /// The key the duotone face is registered under.
-pub const DUOTONE_KEY: &str = "phosphor.duotone";
+pub const DUOTONE_FONT_KEY: &str = "phosphor.duotone";
 
 // =============================================================================
 // Icon
@@ -67,9 +70,9 @@ pub const DUOTONE_KEY: &str = "phosphor.duotone";
 /// One Phosphor icon, named the way the package names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
-    /// A solid cube: the first scene view.
+    /// A solid cube: a mesh or a model.
     Cube,
-    /// A wireframe cube: the second scene view.
+    /// A wireframe cube: a collider.
     CubeTransparent,
     /// A display with a play mark: the project's own view.
     MonitorPlay,
@@ -95,7 +98,8 @@ pub enum Icon {
     MapPin,
     /// A horseshoe magnet: snapping.
     Magnet,
-    /// A four-cell grid: the scene grid.
+    /// A four-cell grid: a scene view's tab, and the orthographic projection of
+    /// the navigation gizmo's projection row.
     GridFour,
     /// A plus: create.
     Plus,
@@ -115,13 +119,13 @@ pub enum Icon {
     Play,
     /// A bar and a triangle: advance one frame.
     SkipForward,
-    /// A circled plus: add an entity or a component.
+    /// A circled plus: add a component.
     PlusCircle,
     /// A circled minus: remove a component.
     MinusCircle,
     /// A tick: a menu row that is switched on.
     Check,
-    /// A circled tick: confirm.
+    /// A circled tick: a success, or a list with no problems.
     CheckCircle,
     /// A circled cross: a problem or an error.
     XCircle,
@@ -167,7 +171,7 @@ pub enum Icon {
     /// A warning triangle: the Console's warning-level toggle.
     Warning,
     /// A circled `i`: the Console's info-level toggle.
-    InfoCircle,
+    Info,
     /// A bug: the Console's debug-level toggle.
     Bug,
     /// Two arrows pointing out of two horizontal lines: the Console's wrap
@@ -231,7 +235,7 @@ impl Icon {
         Icon::X,
         Icon::Eye,
         Icon::Warning,
-        Icon::InfoCircle,
+        Icon::Info,
         Icon::Bug,
         Icon::ArrowsOutLineHorizontal,
         Icon::Broom,
@@ -290,7 +294,7 @@ impl Icon {
             Icon::X => 0xe4f6,
             Icon::Eye => 0xe220,
             Icon::Warning => 0xe4e0,
-            Icon::InfoCircle => 0xe2ce,
+            Icon::Info => 0xe2ce,
             Icon::Bug => 0xe5f4,
             Icon::ArrowsOutLineHorizontal => 0xe534,
             Icon::Broom => 0xec54,
@@ -349,7 +353,7 @@ impl Icon {
             Icon::X => "x",
             Icon::Eye => "eye",
             Icon::Warning => "warning",
-            Icon::InfoCircle => "info",
+            Icon::Info => "info",
             Icon::Bug => "bug",
             Icon::ArrowsOutLineHorizontal => "arrows-out-line-horizontal",
             Icon::Broom => "broom",
@@ -359,13 +363,16 @@ impl Icon {
 
     /// The glyph the regular font draws for the icon.
     pub fn glyph(self) -> char {
-        glyph(self.codepoint())
+        decode_codepoint(self.codepoint())
     }
 
     /// The glyphs the duotone font draws for the icon: its fill shape, and
     /// the line art one codepoint further.
-    pub fn duotone(self) -> (char, char) {
-        (glyph(self.codepoint()), glyph(self.codepoint() + 1))
+    pub fn duotone_glyphs(self) -> (char, char) {
+        (
+            decode_codepoint(self.codepoint()),
+            decode_codepoint(self.codepoint() + 1),
+        )
     }
 
     /// The icon's position in [`Self::ALL`].
@@ -385,15 +392,15 @@ impl Icon {
 // =============================================================================
 
 /// A button carrying a duotone icon and a label, drawn across the editor's
-/// menus, tab headers and toolbars.
+/// panels, toolbars and popups.
 ///
 /// A button with a label uses the theme's button visuals: the hover and press
 /// feedback, and the selected fill that marks the current choice. A button
 /// with no label is an icon button (`editor.icon_button`): it has no fill
-/// until the pointer is over it, and its icon is muted at rest and strong
-/// under the pointer or while it is on. The icon sits before the label. A row
-/// whose rectangle a panel has already fixed takes exactly that rectangle
-/// through [`IconButton::fixed_size`].
+/// until the pointer is over it or it is on, and its icon is muted at rest and
+/// strong in those two states. The icon sits before the label. A caller that
+/// has already decided the button's size sets it through
+/// [`IconButton::fixed_size`].
 pub struct IconButton<'a> {
     icon: Icon,
     label: &'a str,
@@ -408,7 +415,8 @@ pub struct IconButton<'a> {
     corner_radius_override: Option<CornerRadius>,
     icon_size_override: Option<f32>,
     rest_color_override: Option<Color32>,
-    content_shift: f32,
+    horizontal_content_shift: f32,
+    preview_state: Option<PreviewState>,
 }
 
 impl<'a> IconButton<'a> {
@@ -429,8 +437,17 @@ impl<'a> IconButton<'a> {
             corner_radius_override: None,
             icon_size_override: None,
             rest_color_override: None,
-            content_shift: 0.0,
+            horizontal_content_shift: 0.0,
+            preview_state: None,
         }
+    }
+
+    /// Draws the button in the fixed `preview_state` instead of from the
+    /// pointer: `Hovered` shows the hover look, `Active` the pressed look and
+    /// `On` the selected look.
+    pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
+        self.preview_state = Some(preview_state);
+        self
     }
 
     /// Marks the button as the current choice: a checked menu item or a tool
@@ -447,11 +464,12 @@ impl<'a> IconButton<'a> {
         self
     }
 
-    /// Draws the button as a small framed button, the size egui's
-    /// [`egui::Button::small`] gives: no vertical padding, so the button is
-    /// one text line tall, with the theme's button corners. A button with a
+    /// Draws the button as a small framed button with the theme's button
+    /// corners. A button with a label has no vertical padding, like egui's
+    /// [`egui::Button::small`], so it is one text line tall. A button with no
+    /// label is a square of `editor.icon_button.row_size`. A button with a
     /// label, or one [`Self::filled_at_rest`], also takes the small button's
-    /// fill and outline; an icon button keeps its own look.
+    /// fill and outline; an icon button keeps its own fill.
     pub fn small_framed(mut self) -> Self {
         self.small_framed = true;
         self
@@ -519,11 +537,11 @@ impl<'a> IconButton<'a> {
         self
     }
 
-    /// Moves the icon and label `content_shift` points right of the button's
-    /// centre, or left when negative, so an icon beside a rounded end looks
-    /// centred.
-    pub fn content_shift(mut self, content_shift: f32) -> Self {
-        self.content_shift = content_shift;
+    /// Moves the icon and label `horizontal_content_shift` points right of the
+    /// button's centre, or left when negative, so an icon beside a rounded end
+    /// looks centred.
+    pub fn horizontal_content_shift(mut self, horizontal_content_shift: f32) -> Self {
+        self.horizontal_content_shift = horizontal_content_shift;
         self
     }
 
@@ -540,17 +558,18 @@ impl<'a> IconButton<'a> {
     /// control fill and text; a disabled icon button keeps no fill and takes
     /// the disabled icon colour.
     fn resolve_look(&self, ui: &Ui, response: &Response) -> IconButtonLook {
-        let visuals = ui.style().interact_selectable(response, self.active);
-        let is_pointed = response.hovered() || response.is_pointer_button_down_on();
-        let is_icon_only = self.label.is_empty() && !self.is_filled_at_rest;
-        let icon_button = crate::style::editor_tokens().icon_button;
+        let is_active = self.active || self.preview_state.is_some_and(PreviewState::is_on);
+        let visuals = ui.style().interact_selectable(response, is_active);
+        let is_hovered_or_pressed = response.hovered() || response.is_pointer_button_down_on();
+        let has_icon_button_look = self.label.is_empty() && !self.is_filled_at_rest;
+        let icon_button_style = crate::style::editor_tokens().icon_button;
         let mut look = IconButtonLook {
             fill: visuals.weak_bg_fill,
             border: visuals.bg_stroke,
             corner_radius: match self.corner_radius_override {
                 Some(override_radius) => override_radius,
                 None if self.small_framed => visuals.corner_radius,
-                None if is_icon_only => CornerRadius::same(icon_button.corner_radius),
+                None if has_icon_button_look => CornerRadius::same(icon_button_style.corner_radius),
                 None => ui.style().visuals.widgets.inactive.corner_radius,
             },
             content_color: visuals.fg_stroke.color,
@@ -566,36 +585,36 @@ impl<'a> IconButton<'a> {
             } else {
                 override_fill
             };
-        } else if let (true, Some(active_fill)) = (self.active, self.active_fill_override) {
+        } else if let (true, Some(active_fill)) = (is_active, self.active_fill_override) {
             look.fill = active_fill;
-        } else if self.active {
-            look.fill = if is_pointed {
+        } else if is_active {
+            look.fill = if is_hovered_or_pressed {
                 crate::style::selection_hover()
             } else {
                 crate::style::selection()
             };
-        } else if is_icon_only {
-            look.fill = if is_pointed {
+        } else if has_icon_button_look {
+            look.fill = if is_hovered_or_pressed {
                 self.hover_fill_override
-                    .unwrap_or_else(|| crate::style::to_egui_color(icon_button.fill_hover))
+                    .unwrap_or_else(|| crate::style::to_egui_color(icon_button_style.fill_hover))
             } else {
                 Color32::TRANSPARENT
             };
             look.border = egui::Stroke::NONE;
         }
         // Step 2: The icon and text colour, and the disabled look.
-        if is_icon_only {
-            look.content_color = if self.active || is_pointed {
+        if has_icon_button_look {
+            look.content_color = if is_active || is_hovered_or_pressed {
                 crate::style::text_strong()
             } else {
                 self.rest_color_override
                     .unwrap_or_else(crate::style::text_muted)
             };
-        } else if self.active {
+        } else if is_active {
             look.content_color = crate::style::text_strong();
         }
         if !ui.is_enabled() {
-            if is_icon_only {
+            if has_icon_button_look {
                 look.fill = Color32::TRANSPARENT;
                 look.content_color = crate::style::icon_disabled();
             } else {
@@ -619,38 +638,41 @@ struct IconButtonLook {
 
 impl Widget for IconButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        // Step 1: Read the button text font, the padding and the text colour.
+        // Step 1: Read the theme's text font, padding and colour, and lay out
+        // the label and the count.
         let style = ui.style();
         let font = style
             .text_styles
             .get(&TextStyle::Button)
             .cloned()
-            .unwrap_or_else(|| FontId::proportional(crate::style::metrics().fallback_text_size));
+            .unwrap_or_else(|| {
+                FontId::proportional(crate::style::editor_metrics().fallback_text_size)
+            });
         let padding = style.spacing.button_padding;
-        let color = style.visuals.text_color();
-        let tokens = crate::style::editor_tokens();
+        let text_color = style.visuals.text_color();
+        let editor_tokens = crate::style::editor_tokens();
         let icon_size = self
             .icon_size_override
-            .unwrap_or(font.size * tokens.icons.text_ratio);
-        let label_galley = ui
-            .painter()
-            .layout_no_wrap(self.label.to_owned(), font.clone(), color);
+            .unwrap_or(font.size * editor_tokens.icons.text_ratio);
+        let label_galley =
+            ui.painter()
+                .layout_no_wrap(self.label.to_owned(), font.clone(), text_color);
         let label_width = label_galley.size().x;
-        let count_galley = self
-            .count
-            .map(|count| ui.painter().layout_no_wrap(count.to_string(), font, color));
-        let count_width = count_galley.as_ref().map_or(0.0, |galley| {
-            tokens.metrics.icon_count_gap + galley.size().x
+        let count_galley = self.count.map(|count| {
+            ui.painter()
+                .layout_no_wrap(count.to_string(), font, text_color)
         });
-        let gap = if self.label.is_empty() {
+        let count_width = count_galley.as_ref().map_or(0.0, |galley| {
+            editor_tokens.metrics.icon_count_gap + galley.size().x
+        });
+        let icon_label_gap = if self.label.is_empty() {
             0.0
         } else {
-            tokens.metrics.icon_label_gap
+            editor_tokens.metrics.icon_label_gap
         };
-        // Step 2: Measure the icon, label and count and work out the button's
-        // size.
+        // Step 2: Work out the button's size from the icon, label and count.
         let content_size = Vec2::new(
-            icon_size + gap + label_width + count_width,
+            icon_size + icon_label_gap + label_width + count_width,
             label_galley.size().y.max(icon_size),
         );
         let button_padding = if self.small_framed {
@@ -662,20 +684,23 @@ impl Widget for IconButton<'_> {
         // side - the row size inside a field or a row, the plain size
         // elsewhere - or of the icon, when the icon is larger.
         let is_icon_only = self.label.is_empty() && self.count.is_none();
-        let least_side = if self.small_framed {
-            tokens.icon_button.row_size
+        let minimum_side = if self.small_framed {
+            editor_tokens.icon_button.row_size
         } else {
-            tokens.icon_button.size
+            editor_tokens.icon_button.size
         };
         let button_size = self.fixed_size.unwrap_or_else(|| {
             if is_icon_only {
-                content_size.max(Vec2::splat(least_side))
+                content_size.max(Vec2::splat(minimum_side))
             } else {
                 content_size + button_padding * 2.0
             }
         });
         // Step 3: Allocate the rectangle and draw the button when it is visible.
-        let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
+        let (rect, mut response) = ui.allocate_exact_size(button_size, Sense::click());
+        if let Some(preview_state) = self.preview_state {
+            crate::preview::apply_preview_state(&mut response, preview_state);
+        }
         if ui.is_rect_visible(rect) {
             let look = self.resolve_look(ui, &response);
             // egui fades a disabled widget's whole painter; the disabled look
@@ -695,13 +720,14 @@ impl Widget for IconButton<'_> {
             );
             let icon_rect = Rect::from_center_size(
                 egui::pos2(
-                    rect.center().x + self.content_shift - content_size.x * 0.5 + icon_size * 0.5,
+                    rect.center().x + self.horizontal_content_shift - content_size.x * 0.5
+                        + icon_size * 0.5,
                     rect.center().y,
                 ),
                 Vec2::splat(icon_size),
             );
             paint_duotone(&painter, icon_rect, self.icon, look.content_color);
-            let text_left = icon_rect.right() + gap;
+            let text_left = icon_rect.right() + icon_label_gap;
             if !self.label.is_empty() {
                 painter.galley(
                     egui::pos2(text_left, rect.center().y - label_galley.size().y * 0.5),
@@ -712,7 +738,7 @@ impl Widget for IconButton<'_> {
             if let Some(count_galley) = count_galley {
                 painter.galley(
                     egui::pos2(
-                        text_left + label_width + tokens.metrics.icon_count_gap,
+                        text_left + label_width + editor_tokens.metrics.icon_count_gap,
                         rect.center().y - count_galley.size().y * 0.5,
                     ),
                     count_galley,
@@ -727,10 +753,11 @@ impl Widget for IconButton<'_> {
 /// Adds `button` to `ui` and records the button it drew for the editor UI
 /// debugger.
 ///
-/// [`egui::Ui::add`] is not `#[track_caller]`, so a [`Widget::ui`]
-/// implementation sees egui's own line: only a call made straight from the
-/// shell names the shell line that drew the button. The shell therefore adds
-/// icon buttons through this helper and [`add_icon_button_enabled`].
+/// [`egui::Ui::add`] is not `#[track_caller]`, so the caller line recorded
+/// inside a [`Widget::ui`] implementation is egui's own line. Only a call
+/// made straight from the shell names the shell line that drew the button,
+/// so the shell adds icon buttons through this helper and
+/// [`add_icon_button_enabled`].
 #[track_caller]
 pub fn add_icon_button(ui: &mut Ui, button: IconButton<'_>) -> Response {
     let label = button.label.to_owned();
@@ -765,7 +792,7 @@ pub fn add_icon_button_enabled(ui: &mut Ui, enabled: bool, button: IconButton<'_
 // Free Functions
 // =============================================================================
 
-/// Appends the Phosphor fonts to `fonts` as the [`FAMILY`] and
+/// Appends the Phosphor fonts to `fonts` as the [`REGULAR_FAMILY`] and
 /// [`DUOTONE_FAMILY`] families.
 ///
 /// Each family lists its icon face first and then every font of the
@@ -773,15 +800,16 @@ pub fn add_icon_button_enabled(ui: &mut Ui, enabled: bool, button: IconButton<'_
 /// The icon face goes first because the UI fonts also map the icon range, so
 /// a UI font listed first would draw an icon as a letter. The regular face
 /// cannot lead a mixed run because it maps the lowercase letters with blank
-/// glyphs, so [`rich`] takes its icon from the duotone face instead.
+/// glyphs, so [`build_icon_label_text`] takes its icon from the duotone face
+/// instead.
 pub fn append_font_definitions(fonts: &mut FontDefinitions) {
     // Step 1: Register both font files under their keys.
     fonts.font_data.insert(
-        REGULAR_KEY.to_owned(),
+        REGULAR_FONT_KEY.to_owned(),
         Arc::new(FontData::from_static(REGULAR_FONT)),
     );
     fonts.font_data.insert(
-        DUOTONE_KEY.to_owned(),
+        DUOTONE_FONT_KEY.to_owned(),
         Arc::new(FontData::from_static(DUOTONE_FONT)),
     );
     // Step 2: Build each icon family from its face and the proportional
@@ -791,18 +819,19 @@ pub fn append_font_definitions(fonts: &mut FontDefinitions) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    let family_names = |icon_font_key: &str| {
+    let build_family_font_names = |icon_font_key: &str| {
         let mut font_names = Vec::with_capacity(fallback_font_names.len() + 1);
         font_names.push(icon_font_key.to_owned());
         font_names.extend(fallback_font_names.iter().cloned());
         font_names
     };
-    fonts
-        .families
-        .insert(FontFamily::Name(FAMILY.into()), family_names(REGULAR_KEY));
+    fonts.families.insert(
+        FontFamily::Name(REGULAR_FAMILY.into()),
+        build_family_font_names(REGULAR_FONT_KEY),
+    );
     fonts.families.insert(
         FontFamily::Name(DUOTONE_FAMILY.into()),
-        family_names(DUOTONE_KEY),
+        build_family_font_names(DUOTONE_FONT_KEY),
     );
 }
 
@@ -812,7 +841,7 @@ pub fn append_font_definitions(fonts: &mut FontDefinitions) {
 ///
 /// Panics if `codepoint` is not a Unicode scalar value. Every Phosphor
 /// codepoint is one, so the calls in this file cannot panic.
-fn glyph(codepoint: u32) -> char {
+fn decode_codepoint(codepoint: u32) -> char {
     char::from_u32(codepoint).expect("a Phosphor codepoint is a scalar value")
 }
 
@@ -821,26 +850,27 @@ fn glyph(codepoint: u32) -> char {
 ///
 /// The duotone face leads its family and maps no ASCII letter, so a label's
 /// letters reach the UI font. Its line art at `codepoint + 1` has the same
-/// outline as the regular face. The regular face cannot carry a mixed run
-/// because it maps the lowercase letters with blank glyphs.
-pub fn rich(icon: Icon, label: &str) -> egui::RichText {
-    let (_, line) = icon.duotone();
-    egui::RichText::new(format!("{line}  {label}")).family(FontFamily::Name(DUOTONE_FAMILY.into()))
+/// outline as the regular face for most icons. The regular face cannot carry a
+/// mixed run because it maps the lowercase letters with blank glyphs.
+pub fn build_icon_label_text(icon: Icon, label: &str) -> egui::RichText {
+    let (_, line_glyph) = icon.duotone_glyphs();
+    egui::RichText::new(format!("{line_glyph}  {label}"))
+        .family(FontFamily::Name(DUOTONE_FAMILY.into()))
 }
 
 /// Lays out `icon` and `label` as one line whose icon is drawn larger than its
-/// letters: the label at `label_size` points, the icon `icon_size_increase`
-/// points larger, with `gap` points between them and `side_padding` points of
-/// empty space before the icon and after the label.
+/// letters. The label is drawn at `label_size` points and the icon
+/// `icon_size_increase` points larger, with `gap` points between them and
+/// `side_padding` points of empty space before the icon and after the label.
 ///
 /// The side padding is part of the layout's width, so a widget that sizes
 /// itself to its text (a dock tab) grows by twice the padding and keeps the
 /// text centred.
 ///
-/// It is [`rich`] for a place that wants the icon to stand out from short text,
-/// such as a dock tab's title. The icon draws in the duotone family and the
-/// label in the UI's proportional family, so the label's spaces have the UI
-/// font's width: the duotone face maps the space itself, half an em wide. Both
+/// Use it instead of [`build_icon_label_text`] where the icon should stand out
+/// from short text, such as a dock tab's title. The icon draws in the duotone
+/// family and the label in the UI's proportional family, so the label's spaces
+/// take the UI font's width. The duotone face's own space is half an em. Both
 /// runs are centred on one line. The label's colour is
 /// [`Color32::PLACEHOLDER`], so the widget that draws the layout still tints it
 /// with its own text colour. The icon takes `icon_color`, and without one it
@@ -854,8 +884,8 @@ pub fn build_icon_label_layout(
     side_padding: f32,
     icon_color: Option<Color32>,
 ) -> egui::text::LayoutJob {
-    let (_, line) = icon.duotone();
-    let build_format = |size: f32, family: FontFamily| egui::text::TextFormat {
+    let (_, line_glyph) = icon.duotone_glyphs();
+    let build_text_format = |size: f32, family: FontFamily| egui::text::TextFormat {
         font_id: FontId::new(size, family),
         color: Color32::PLACEHOLDER,
         valign: egui::Align::Center,
@@ -863,17 +893,17 @@ pub fn build_icon_label_layout(
     };
     let icon_format = egui::text::TextFormat {
         color: icon_color.unwrap_or(Color32::PLACEHOLDER),
-        ..build_format(
+        ..build_text_format(
             label_size + icon_size_increase,
             FontFamily::Name(DUOTONE_FAMILY.into()),
         )
     };
     let mut layout = egui::text::LayoutJob::default();
-    layout.append(&line.to_string(), side_padding, icon_format);
+    layout.append(&line_glyph.to_string(), side_padding, icon_format);
     layout.append(
         label,
         gap,
-        build_format(label_size, FontFamily::Proportional),
+        build_text_format(label_size, FontFamily::Proportional),
     );
     // An empty run's leading space still moves the text cursor, and the line
     // is as wide as the cursor ends, so this run is the padding after the label.
@@ -881,7 +911,7 @@ pub fn build_icon_label_layout(
         layout.append(
             "",
             side_padding,
-            build_format(label_size, FontFamily::Proportional),
+            build_text_format(label_size, FontFamily::Proportional),
         );
     }
     layout
@@ -890,7 +920,7 @@ pub fn build_icon_label_layout(
 /// Returns `color` with its alpha channel scaled by `opacity_factor`.
 ///
 /// The factor is clamped between 0 and 1.
-pub fn with_alpha(color: Color32, opacity_factor: f32) -> Color32 {
+pub fn scale_alpha(color: Color32, opacity_factor: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(
         color.r(),
         color.g(),
@@ -908,24 +938,29 @@ pub fn paint_duotone(painter: &Painter, rect: Rect, icon: Icon, color: Color32) 
         return;
     }
     let font = FontId::new(icon_size, FontFamily::Name(DUOTONE_FAMILY.into()));
-    let (fill, line) = icon.duotone();
+    let (fill_glyph, line_glyph) = icon.duotone_glyphs();
     // Lay out the line art first and use its box for both layers. The two
     // glyphs share a baseline, so one origin keeps the fill directly under
     // the line, whatever shape each glyph has.
-    let line_galley = painter.layout_no_wrap(line.to_string(), font.clone(), color);
+    let line_galley = painter.layout_no_wrap(line_glyph.to_string(), font.clone(), color);
     let origin = rect.center() - line_galley.size() * 0.5;
     let duotone_fill_alpha = crate::style::icon_metrics().duotone_fill_alpha;
-    let fill_color = with_alpha(color, duotone_fill_alpha);
-    let fill_galley = painter.layout_no_wrap(fill.to_string(), font, fill_color);
+    let fill_color = scale_alpha(color, duotone_fill_alpha);
+    let fill_galley = painter.layout_no_wrap(fill_glyph.to_string(), font, fill_color);
     painter.galley(origin, fill_galley, fill_color);
     painter.galley(origin, line_galley, color);
 }
 
-/// Returns `color` with every RGB channel raised by `amount`, stopping at
-/// 255. The alpha channel is unchanged.
-fn brighten(color: Color32, amount: u8) -> Color32 {
-    let lift = |channel: u8| channel.saturating_add(amount);
-    Color32::from_rgba_unmultiplied(lift(color.r()), lift(color.g()), lift(color.b()), color.a())
+/// Returns `color` with every RGB channel raised by `channel_increase`,
+/// stopping at 255. The alpha channel is unchanged.
+fn brighten(color: Color32, channel_increase: u8) -> Color32 {
+    let raise_channel = |channel: u8| channel.saturating_add(channel_increase);
+    Color32::from_rgba_unmultiplied(
+        raise_channel(color.r()),
+        raise_channel(color.g()),
+        raise_channel(color.b()),
+        color.a(),
+    )
 }
 
 // =============================================================================
@@ -941,7 +976,7 @@ mod tests {
     #[test]
     fn an_active_icon_button_paints_the_selected_fill() {
         let egui_context = egui::Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let mut painted_buttons: Vec<(bool, egui::Rect)> = Vec::new();
         let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
             for active in [false, true] {
@@ -953,8 +988,8 @@ mod tests {
         frame_output.textures_delta.clear();
         let mut painted_idle_fill = None;
         let mut painted_active_fill = None;
-        for clipped in &frame_output.shapes {
-            let egui::Shape::Rect(rect_shape) = &clipped.shape else {
+        for clipped_shape in &frame_output.shapes {
+            let egui::Shape::Rect(rect_shape) = &clipped_shape.shape else {
                 continue;
             };
             for (active, rect) in &painted_buttons {
@@ -976,6 +1011,60 @@ mod tests {
         );
     }
 
+    /// The preview states select the same looks the live pointer does: a
+    /// labelled button under `Hovered` takes the hovered fill, under `Active`
+    /// the pressed fill, and `On` takes the selected fill without a pointer.
+    #[test]
+    fn the_preview_states_pick_the_icon_button_looks() {
+        let egui_context = egui::Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let mut painted_buttons = Vec::new();
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            for preview_state in [
+                PreviewState::Idle,
+                PreviewState::Hovered,
+                PreviewState::Active,
+                PreviewState::On,
+            ] {
+                let response = add_icon_button(
+                    ui,
+                    IconButton::new(Icon::Magnet, "snap").with_preview_state(preview_state),
+                );
+                painted_buttons.push((preview_state, response.rect));
+            }
+        });
+        frame_output.textures_delta.clear();
+        let find_fill_at = |button_rect: egui::Rect| {
+            frame_output
+                .shapes
+                .iter()
+                .find_map(|clipped_shape| match &clipped_shape.shape {
+                    egui::Shape::Rect(rect_shape) if rect_shape.rect == button_rect => {
+                        Some(rect_shape.fill)
+                    }
+                    _ => None,
+                })
+        };
+        let style = egui_context.global_style();
+        let widget_visuals = &style.visuals.widgets;
+        assert_eq!(
+            find_fill_at(painted_buttons[0].1),
+            Some(widget_visuals.inactive.weak_bg_fill)
+        );
+        assert_eq!(
+            find_fill_at(painted_buttons[1].1),
+            Some(widget_visuals.hovered.weak_bg_fill)
+        );
+        assert_eq!(
+            find_fill_at(painted_buttons[2].1),
+            Some(widget_visuals.active.weak_bg_fill)
+        );
+        assert_eq!(
+            find_fill_at(painted_buttons[3].1),
+            Some(style.visuals.selection.bg_fill)
+        );
+    }
+
     /// The eye a system's read access shows, pinned to the number and the
     /// package name the Phosphor stylesheets give it: an edit to either is a
     /// deliberate one, and `every_icon_is_in_the_vendored_fonts` proves both
@@ -984,17 +1073,17 @@ mod tests {
     fn the_eye_is_the_packages_eye() {
         assert_eq!(Icon::Eye.name(), "eye");
         assert_eq!(Icon::Eye.codepoint(), 0xe220);
-        assert_eq!(Icon::Eye.duotone(), ('\u{e220}', '\u{e221}'));
+        assert_eq!(Icon::Eye.duotone_glyphs(), ('\u{e220}', '\u{e221}'));
     }
 
-    /// The Console's five icons, pinned to the numbers and names the Phosphor
-    /// stylesheet gives them; `every_icon_is_in_the_vendored_fonts` proves both
-    /// faces carry the pairs.
+    /// The Console's five icons and the angle snapping icon, pinned to the
+    /// numbers and names the Phosphor stylesheet gives them;
+    /// `every_icon_is_in_the_vendored_fonts` proves both faces carry the pairs.
     #[test]
     fn the_console_icons_are_the_packages_icons() {
         for (icon, name, codepoint) in [
             (Icon::Warning, "warning", 0xe4e0),
-            (Icon::InfoCircle, "info", 0xe2ce),
+            (Icon::Info, "info", 0xe2ce),
             (Icon::Bug, "bug", 0xe5f4),
             (
                 Icon::ArrowsOutLineHorizontal,
@@ -1014,23 +1103,23 @@ mod tests {
     /// package change then fails here instead of drawing a blank glyph.
     #[test]
     fn every_icon_is_in_the_vendored_fonts() {
-        let regular = codepoints(REGULAR_FONT);
-        let duotone = codepoints(DUOTONE_FONT);
+        let regular_codepoints = read_font_codepoints(REGULAR_FONT);
+        let duotone_codepoints = read_font_codepoints(DUOTONE_FONT);
         for icon in Icon::ALL {
             assert!(
-                regular.contains(&icon.codepoint()),
+                regular_codepoints.contains(&icon.codepoint()),
                 "the regular font has no glyph for {} (U+{:04X})",
                 icon.name(),
                 icon.codepoint()
             );
             assert!(
-                duotone.contains(&icon.codepoint()),
+                duotone_codepoints.contains(&icon.codepoint()),
                 "the duotone font has no fill glyph for {} (U+{:04X})",
                 icon.name(),
                 icon.codepoint()
             );
             assert!(
-                duotone.contains(&(icon.codepoint() + 1)),
+                duotone_codepoints.contains(&(icon.codepoint() + 1)),
                 "the duotone font has no line glyph for {} (U+{:04X})",
                 icon.name(),
                 icon.codepoint() + 1
@@ -1046,7 +1135,7 @@ mod tests {
     fn the_circle_is_the_packages_circle() {
         assert_eq!(Icon::Circle.name(), "circle");
         assert_eq!(Icon::Circle.codepoint(), 0xe18a);
-        assert_eq!(Icon::Circle.duotone(), ('\u{e18a}', '\u{e18b}'));
+        assert_eq!(Icon::Circle.duotone_glyphs(), ('\u{e18a}', '\u{e18b}'));
     }
 
     /// The sun a directional light shows, pinned to the number and the package
@@ -1057,7 +1146,7 @@ mod tests {
     fn the_sun_is_the_packages_sun() {
         assert_eq!(Icon::Sun.name(), "sun");
         assert_eq!(Icon::Sun.codepoint(), 0xe472);
-        assert_eq!(Icon::Sun.duotone(), ('\u{e472}', '\u{e473}'));
+        assert_eq!(Icon::Sun.duotone_glyphs(), ('\u{e472}', '\u{e473}'));
     }
 
     /// The navigation gizmo's two icons, pinned to the numbers and names the
@@ -1067,10 +1156,13 @@ mod tests {
     fn the_navigation_icons_are_the_packages_icons() {
         assert_eq!(Icon::MagnifyingGlass.name(), "magnifying-glass");
         assert_eq!(Icon::MagnifyingGlass.codepoint(), 0xe30c);
-        assert_eq!(Icon::MagnifyingGlass.duotone(), ('\u{e30c}', '\u{e30d}'));
+        assert_eq!(
+            Icon::MagnifyingGlass.duotone_glyphs(),
+            ('\u{e30c}', '\u{e30d}')
+        );
         assert_eq!(Icon::Perspective.name(), "perspective");
         assert_eq!(Icon::Perspective.codepoint(), 0xebe6);
-        assert_eq!(Icon::Perspective.duotone(), ('\u{ebe6}', '\u{ebe7}'));
+        assert_eq!(Icon::Perspective.duotone_glyphs(), ('\u{ebe6}', '\u{ebe7}'));
     }
 
     /// The stop icon the play control shows while a session runs, pinned to
@@ -1080,7 +1172,7 @@ mod tests {
     fn the_stop_icon_is_the_packages_stop() {
         assert_eq!(Icon::Stop.name(), "stop");
         assert_eq!(Icon::Stop.codepoint(), 0xe46c);
-        assert_eq!(Icon::Stop.duotone(), ('\u{e46c}', '\u{e46d}'));
+        assert_eq!(Icon::Stop.duotone_glyphs(), ('\u{e46c}', '\u{e46d}'));
     }
 
     /// The reset arc the stored value row's reset button shows, pinned to the
@@ -1090,17 +1182,20 @@ mod tests {
     fn the_reset_icon_is_the_packages_arrow_arc_left() {
         assert_eq!(Icon::ArrowArcLeft.name(), "arrow-arc-left");
         assert_eq!(Icon::ArrowArcLeft.codepoint(), 0xe014);
-        assert_eq!(Icon::ArrowArcLeft.duotone(), ('\u{e014}', '\u{e015}'));
+        assert_eq!(
+            Icon::ArrowArcLeft.duotone_glyphs(),
+            ('\u{e014}', '\u{e015}')
+        );
     }
 
     /// A small framed icon button, the one a field or a row holds, is the
-    /// icon button's row size on each side, and a plain one its standalone
-    /// size. With no label it has no fill at rest, as every icon button;
-    /// filled at rest it takes the small button's fill.
+    /// icon button's row size on each side. A plain icon button is its
+    /// standalone size. With no label it has no fill at rest, as every icon
+    /// button; filled at rest it takes the small button's fill.
     #[test]
     fn a_small_framed_icon_button_is_the_row_size() {
         let egui_context = egui::Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let mut small_rect = Rect::NOTHING;
         let mut framed_rect = Rect::NOTHING;
         let mut filled_rect = Rect::NOTHING;
@@ -1160,7 +1255,7 @@ mod tests {
     #[test]
     fn a_disabled_button_paints_the_disabled_look() {
         let egui_context = egui::Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let mut labeled_rect = Rect::NOTHING;
         let mut icon_only_rect = Rect::NOTHING;
         let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
@@ -1185,7 +1280,7 @@ mod tests {
     #[test]
     fn an_active_fill_replaces_the_selection_fill() {
         let egui_context = egui::Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let mut open_rect = Rect::NOTHING;
         let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
             open_rect = ui
@@ -1208,32 +1303,34 @@ mod tests {
         shapes: &[egui::epaint::ClippedShape],
         rect: Rect,
     ) -> Option<Color32> {
-        fn find(shape: &egui::epaint::Shape, rect: Rect) -> Option<Color32> {
+        fn find_rect_fill(shape: &egui::epaint::Shape, rect: Rect) -> Option<Color32> {
             match shape {
                 egui::epaint::Shape::Rect(rect_shape) if rect_shape.rect == rect => {
                     Some(rect_shape.fill)
                 }
-                egui::epaint::Shape::Vec(children) => {
-                    children.iter().find_map(|child| find(child, rect))
-                }
+                egui::epaint::Shape::Vec(children) => children
+                    .iter()
+                    .find_map(|child| find_rect_fill(child, rect)),
                 _ => None,
             }
         }
-        shapes.iter().find_map(|clipped| find(&clipped.shape, rect))
+        shapes
+            .iter()
+            .find_map(|clipped_shape| find_rect_fill(&clipped_shape.shape, rect))
     }
 
     /// Checks that the inline form starts with the icon's line art and ends
     /// with the label.
     #[test]
     fn a_rich_label_starts_with_its_icon() {
-        let grid = rich(Icon::GridFour, "Grid");
-        let (_, grid_line) = Icon::GridFour.duotone();
-        assert!(grid.text().starts_with(grid_line));
-        assert!(grid.text().ends_with("Grid"));
-        let magnet = rich(Icon::Magnet, "Grid");
-        let (_, magnet_line) = Icon::Magnet.duotone();
-        assert!(magnet.text().starts_with(magnet_line));
-        assert_ne!(grid.text(), magnet.text());
+        let grid_text = build_icon_label_text(Icon::GridFour, "Grid");
+        let (_, grid_line) = Icon::GridFour.duotone_glyphs();
+        assert!(grid_text.text().starts_with(grid_line));
+        assert!(grid_text.text().ends_with("Grid"));
+        let magnet_text = build_icon_label_text(Icon::Magnet, "Grid");
+        let (_, magnet_line) = Icon::Magnet.duotone_glyphs();
+        assert!(magnet_text.text().starts_with(magnet_line));
+        assert_ne!(grid_text.text(), magnet_text.text());
     }
 
     /// Checks the icon-and-label layout: the icon in the duotone family at its
@@ -1251,7 +1348,7 @@ mod tests {
             2.0,
             Some(crate::style::text_muted()),
         );
-        let (_, gear_line) = Icon::Gear.duotone();
+        let (_, gear_line) = Icon::Gear.duotone_glyphs();
         assert_eq!(layout.text, format!("{gear_line}Project Settings"));
         assert_eq!(
             layout.sections.len(),
@@ -1282,34 +1379,55 @@ mod tests {
     /// would be visible.
     #[test]
     fn an_icon_is_drawn_by_its_phosphor_face() {
-        let mut definitions = pill_ui_kit::style::font_definitions(
+        let mut font_definitions = pill_ui_kit::style::font_definitions(
             &pill_ui_kit::style::ThemeFonts::default(),
-            crate::style::append_fonts,
+            crate::style::append_editor_fonts,
         );
-        definitions.families.insert(
+        font_definitions.families.insert(
             FontFamily::Name("test.phosphor".into()),
-            vec![REGULAR_KEY.to_owned()],
+            vec![REGULAR_FONT_KEY.to_owned()],
         );
-        let mut fonts =
-            egui::epaint::text::Fonts::new(egui::epaint::text::TextOptions::default(), definitions);
+        let mut fonts = egui::epaint::text::Fonts::new(
+            egui::epaint::text::TextOptions::default(),
+            font_definitions,
+        );
 
         for icon in [Icon::Cube, Icon::Image, Icon::File, Icon::FolderOpen] {
             let glyph_text = icon.glyph().to_string();
-            let phosphor = ink(
+            let phosphor_ink_bounds = measure_ink_bounds(
                 &mut fonts,
                 &glyph_text,
                 FontFamily::Name("test.phosphor".into()),
             );
-            let icon_ink = ink(&mut fonts, &glyph_text, FontFamily::Name(FAMILY.into()));
-            let ui = ink(&mut fonts, &glyph_text, FontFamily::Proportional);
-            assert_eq!(icon_ink, phosphor, "{} came from the UI font", icon.name());
-            assert_ne!(ui, phosphor, "the UI font does not claim {}", icon.name());
+            let icon_family_ink_bounds = measure_ink_bounds(
+                &mut fonts,
+                &glyph_text,
+                FontFamily::Name(REGULAR_FAMILY.into()),
+            );
+            let ui_font_ink_bounds =
+                measure_ink_bounds(&mut fonts, &glyph_text, FontFamily::Proportional);
+            assert_eq!(
+                icon_family_ink_bounds,
+                phosphor_ink_bounds,
+                "{} came from the UI font",
+                icon.name()
+            );
+            assert_ne!(
+                ui_font_ink_bounds,
+                phosphor_ink_bounds,
+                "the UI font does not claim {}",
+                icon.name()
+            );
         }
     }
 
     /// Returns the rectangle `text` covers in `family`. Layout measures only
     /// the glyph, so the colour can come from the editor palette.
-    fn ink(fonts: &mut egui::epaint::text::Fonts, text: &str, family: FontFamily) -> Rect {
+    fn measure_ink_bounds(
+        fonts: &mut egui::epaint::text::Fonts,
+        text: &str,
+        family: FontFamily,
+    ) -> Rect {
         let color = crate::style::palette().text;
         fonts
             .with_pixels_per_point(1.0)
@@ -1330,7 +1448,10 @@ mod tests {
             .or_default()
             .insert(0, "ui".to_owned());
         append_font_definitions(&mut fonts);
-        for (family, key) in [(FAMILY, REGULAR_KEY), (DUOTONE_FAMILY, DUOTONE_KEY)] {
+        for (family, key) in [
+            (REGULAR_FAMILY, REGULAR_FONT_KEY),
+            (DUOTONE_FAMILY, DUOTONE_FONT_KEY),
+        ] {
             let font_names = &fonts.families[&FontFamily::Name(family.into())];
             assert_eq!(
                 font_names.first().map(String::as_str),
@@ -1348,34 +1469,41 @@ mod tests {
     /// opaque colour unchanged.
     #[test]
     fn the_fill_fades_the_colour() {
-        let solid = with_alpha(Color32::from_rgb(200, 100, 50), 1.0);
-        assert_eq!(solid, Color32::from_rgb(200, 100, 50));
-        let faded = with_alpha(Color32::from_rgb(200, 100, 50), 0.5);
+        let solid_color = scale_alpha(Color32::from_rgb(200, 100, 50), 1.0);
+        assert_eq!(solid_color, Color32::from_rgb(200, 100, 50));
+        let faded_color = scale_alpha(Color32::from_rgb(200, 100, 50), 0.5);
         assert!(
-            (faded.a() as i32 - 128).abs() <= 1,
+            (faded_color.a() as i32 - 128).abs() <= 1,
             "half opacity gave {}",
-            faded.a()
+            faded_color.a()
         );
-        assert_ne!(faded, solid);
+        assert_ne!(faded_color, solid_color);
     }
 
     /// Returns every codepoint a font maps, read from its `cmap` table. Only
     /// the format 4 and format 12 subtables a TrueType font carries are read.
-    fn codepoints(font: &[u8]) -> std::collections::HashSet<u32> {
+    fn read_font_codepoints(font_bytes: &[u8]) -> std::collections::HashSet<u32> {
         let mut found_codepoints = std::collections::HashSet::new();
-        let table_count = read_u16(font, 4) as usize;
+        let table_count = read_u16(font_bytes, 4) as usize;
         for table_index in 0..table_count {
             let table_record_offset = 12 + table_index * 16;
-            if &font[table_record_offset..table_record_offset + 4] != b"cmap" {
+            if &font_bytes[table_record_offset..table_record_offset + 4] != b"cmap" {
                 continue;
             }
-            let cmap_offset = read_u32(font, table_record_offset + 8) as usize;
-            for subtable_index in 0..read_u16(font, cmap_offset + 2) as usize {
-                let record_offset = cmap_offset + 4 + subtable_index * 8;
-                let offset = cmap_offset + read_u32(font, record_offset + 4) as usize;
-                match read_u16(font, offset) {
-                    4 => read_format_4(font, offset, &mut found_codepoints),
-                    12 => read_format_12(font, offset, &mut found_codepoints),
+            let cmap_offset = read_u32(font_bytes, table_record_offset + 8) as usize;
+            for subtable_index in 0..read_u16(font_bytes, cmap_offset + 2) as usize {
+                let encoding_record_offset = cmap_offset + 4 + subtable_index * 8;
+                let subtable_offset =
+                    cmap_offset + read_u32(font_bytes, encoding_record_offset + 4) as usize;
+                match read_u16(font_bytes, subtable_offset) {
+                    4 => {
+                        read_format_4_codepoints(font_bytes, subtable_offset, &mut found_codepoints)
+                    }
+                    12 => read_format_12_codepoints(
+                        font_bytes,
+                        subtable_offset,
+                        &mut found_codepoints,
+                    ),
                     _ => {}
                 }
             }
@@ -1385,48 +1513,48 @@ mod tests {
 
     /// Adds the codepoints of the `cmap` format 4 segments: one run of
     /// codepoints per segment.
-    fn read_format_4(
-        font: &[u8],
-        offset: usize,
+    fn read_format_4_codepoints(
+        font_bytes: &[u8],
+        subtable_offset: usize,
         found_codepoints: &mut std::collections::HashSet<u32>,
     ) {
-        let segment_count = read_u16(font, offset + 6) as usize / 2;
-        let ends_offset = offset + 14;
-        let starts_offset = ends_offset + segment_count * 2 + 2;
+        let segment_count = read_u16(font_bytes, subtable_offset + 6) as usize / 2;
+        let end_codepoints_offset = subtable_offset + 14;
+        let start_codepoints_offset = end_codepoints_offset + segment_count * 2 + 2;
         for segment_index in 0..segment_count {
-            let end = read_u16(font, ends_offset + segment_index * 2);
-            let start = read_u16(font, starts_offset + segment_index * 2);
-            found_codepoints.extend((start..=end).map(u32::from));
+            let end_codepoint = read_u16(font_bytes, end_codepoints_offset + segment_index * 2);
+            let start_codepoint = read_u16(font_bytes, start_codepoints_offset + segment_index * 2);
+            found_codepoints.extend((start_codepoint..=end_codepoint).map(u32::from));
         }
     }
 
     /// Adds the codepoints of the `cmap` format 12 groups: one run of
     /// codepoints per group.
-    fn read_format_12(
-        font: &[u8],
-        offset: usize,
+    fn read_format_12_codepoints(
+        font_bytes: &[u8],
+        subtable_offset: usize,
         found_codepoints: &mut std::collections::HashSet<u32>,
     ) {
-        for group_index in 0..read_u32(font, offset + 12) as usize {
-            let group_offset = offset + 16 + group_index * 12;
-            let start = read_u32(font, group_offset);
-            let end = read_u32(font, group_offset + 4);
-            found_codepoints.extend(start..=end);
+        for group_index in 0..read_u32(font_bytes, subtable_offset + 12) as usize {
+            let group_offset = subtable_offset + 16 + group_index * 12;
+            let start_codepoint = read_u32(font_bytes, group_offset);
+            let end_codepoint = read_u32(font_bytes, group_offset + 4);
+            found_codepoints.extend(start_codepoint..=end_codepoint);
         }
     }
 
-    /// Reads the big-endian `u16` at `offset` in `font`.
-    fn read_u16(font: &[u8], offset: usize) -> u16 {
-        u16::from_be_bytes([font[offset], font[offset + 1]])
+    /// Reads the big-endian `u16` at `offset` in `font_bytes`.
+    fn read_u16(font_bytes: &[u8], offset: usize) -> u16 {
+        u16::from_be_bytes([font_bytes[offset], font_bytes[offset + 1]])
     }
 
-    /// Reads the big-endian `u32` at `offset` in `font`.
-    fn read_u32(font: &[u8], offset: usize) -> u32 {
+    /// Reads the big-endian `u32` at `offset` in `font_bytes`.
+    fn read_u32(font_bytes: &[u8], offset: usize) -> u32 {
         u32::from_be_bytes([
-            font[offset],
-            font[offset + 1],
-            font[offset + 2],
-            font[offset + 3],
+            font_bytes[offset],
+            font_bytes[offset + 1],
+            font_bytes[offset + 2],
+            font_bytes[offset + 3],
         ])
     }
 }

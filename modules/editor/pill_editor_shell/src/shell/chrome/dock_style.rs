@@ -8,8 +8,8 @@
 //! - [`raised_tab_corners`], [`build_raised_tab_face`] and
 //!   [`build_flat_tab_face`]: the two tab faces the style is made of.
 //!
-//! The functions live in the shell so an edit to how the strip derives from
-//! the tokens patches into a running editor: `build_dock_style` is a
+//! The functions live in the shell so an edit to how the strip is built from
+//! the tokens patches into a running editor. `build_dock_style` is a
 //! `#[pill_hot_fn]`, and the shell builds the style again every frame.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
@@ -29,12 +29,12 @@ use pill_editor_shell::shell::*;
 
 /// Builds the `egui_dock` styling for the shell's `DockArea`.
 ///
-/// It starts from `egui_style` and changes it to the editor's look: the active
+/// It starts from `egui_style` and changes it to the editor's look. The active
 /// tab is a raised block in the panel body's colour with rounded top corners,
-/// joined to its panel; a hovered tab takes the same block with the normal
-/// text; inactive tabs have no fill, no border and muted text;
-/// the tab strip is a darker band and panel boundaries are thin separators. The
-/// colours come from `palette`; only an inactive tab's fill is transparent.
+/// joined to its panel. A hovered tab takes the same block with the normal
+/// text, and inactive tabs have no fill, no border and muted text. The tab
+/// strip is a darker band and panel boundaries are thin separators, all
+/// coloured from `palette`; only an inactive tab's fill is transparent.
 #[pill_hot_fn]
 pub fn build_dock_style(
     egui_style: &egui::Style,
@@ -47,8 +47,8 @@ pub fn build_dock_style(
     // The tab strip is a darker band under raised tab blocks. Its top margin
     // leaves an empty band above the tabs; there is no bottom margin, so the
     // active block's bottom edge meets the panel body it joins. The strip
-    // draws no line under the tabs: the band's own colour is what separates it
-    // from the panel body.
+    // draws no line under the tabs. The band's own colour separates it from
+    // the panel body.
     dock_style.tab_bar.bg_fill = palette.frame;
     dock_style.tab_bar.height = dock_metrics.tab_height + f32::from(dock_metrics.tab_top_margin);
     dock_style.tab_bar.corner_radius = egui::CornerRadius::ZERO;
@@ -62,8 +62,8 @@ pub fn build_dock_style(
     // Tabs that do not fit scroll with the wheel over the strip, and the bar
     // the dock would draw under them is hidden, so the strip keeps its height.
     dock_style.tab_bar.show_scroll_bar_on_overflow = false;
-    // Only the focused group's active tab is bright; the active tab of every
-    // other group keeps the block with the normal text.
+    // Only the active tab of the focused group is bright. The active tab of
+    // every other group keeps the block with the normal text.
     dock_style.tab.active = build_raised_tab_face(palette.panel, palette.text);
     dock_style.tab.focused = build_raised_tab_face(palette.panel, palette.text_strong);
     dock_style.tab.active_with_kb_focus = build_raised_tab_face(palette.panel, palette.text_strong);
@@ -74,11 +74,10 @@ pub fn build_dock_style(
     dock_style.tab.hovered = build_raised_tab_face(palette.panel, palette.text);
     dock_style.tab.focused_with_kb_focus =
         build_raised_tab_face(palette.panel_raised, palette.text);
-    // The active tab joins its body, so the dock draws no line along the
-    // block's top edge.
+    // The active tab joins its body, so the dock draws no line below it.
     dock_style.tab.hline_below_active_tab_name = false;
-    // Tabs sit close together: the raised block of the active or hovered tab
-    // marks it, and the inactive tabs need only a small gap between them.
+    // Tabs sit close together. The raised block marks the active or hovered
+    // tab, and the inactive tabs need only a small gap between them.
     dock_style.tab.spacing = dock_metrics.tab_gap;
     dock_style.tab.tab_body.bg_fill = palette.panel;
     dock_style.tab.tab_body.inner_margin = egui::Margin::same(dock_metrics.tab_body_padding);
@@ -86,8 +85,8 @@ pub fn build_dock_style(
     dock_style.tab.tab_body.stroke = egui::Stroke::NONE;
     // Panel boundaries: one thin line, with a grab band several times its
     // width so the splitter is easy to catch. The line brightens while the
-    // pointer is over it or it is dragged. It moves towards the text colours
-    // instead of using a second pair of literal values.
+    // pointer is over it or it is dragged, blending towards the muted text
+    // and text colours instead of using a second pair of literal values.
     dock_style.separator.width = dock_metrics.separator_width;
     dock_style.separator.extra_interact_width = dock_metrics.separator_grab_width;
     dock_style.separator.color_idle = palette.line;
@@ -156,8 +155,9 @@ pub fn build_raised_tab_face(
     }
 }
 
-/// Builds one flat `egui_dock` tab face: no fill and square corners, so the
-/// text colour alone separates the states.
+/// Builds one flat `egui_dock` tab face: square corners and no outline. With
+/// the transparent fill the callers pass, the text colour alone separates the
+/// states.
 pub fn build_flat_tab_face(
     bg_fill: egui::Color32,
     text_color: egui::Color32,

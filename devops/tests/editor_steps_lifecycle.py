@@ -653,7 +653,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
 
         # A control point is a leaf of the spline's struct array, and
         # a panel row writes it through the panel contract - a queued
-        # `SetField`, applied at the frame boundary as a recorded edit. The row
+        # `SetComponentField`, applied at the frame boundary as a recorded edit. The row
         # itself is a drag value the test channel cannot press, so the write is
         # queued where the row puts it (`panel field`); the row-to-command
         # mapping is the shell crate's `spline_tool` unit tests, and what this

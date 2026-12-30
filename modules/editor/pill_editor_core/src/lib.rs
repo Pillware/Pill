@@ -96,14 +96,15 @@ pub use pill_ui_theme as theme;
 /// Whether this build carries egui's own callstack for the editor UI debugger.
 ///
 /// The `editor_ui_debugger_callstack` feature turns it on; the default build
-/// leaves it out, so egui's dependency graph stays as it was.
+/// leaves it out, so egui's features stay the same for every crate that uses it.
 pub const CALLSTACK_AVAILABLE: bool = cfg!(feature = "editor_ui_debugger_callstack");
 
+/// The Assets pipeline: the create and rename dialogs' state and the recorded
+/// file batches the menus, the dialogs and the scripted channel queue.
 pub mod assets;
 /// The plain data crossing the frontend/shell boundary.
 pub mod boundary;
-/// The editor's brand mark: the pill logotype stored as a precomputed coverage
-/// mask.
+/// The editor's brand mark: the Pill logo as a font with one glyph.
 pub mod brand;
 /// The Assets tab's project browser: the open folder and the listing rules the
 /// tree and the grid share.
@@ -195,6 +196,9 @@ pub mod popup;
 /// The Preferences tab's shared vocabulary: the file's editable keys and their
 /// parsing.
 pub mod preferences;
+/// Fixed preview states for the widgets gallery: the states a cell draws a
+/// widget in and the response flags each one stands for.
+pub mod preview;
 /// Asset previews: the preference that turns them on and the tiles worth
 /// drawing one for.
 pub mod previews;
@@ -234,8 +238,8 @@ pub mod state_watch;
 pub mod style;
 /// The switch: an on/off setting drawn as a knob sliding in a track.
 pub mod switch;
-/// The Systems tab's shared logic: row labels, system toggles and the pause
-/// control.
+/// The Systems tab's shared logic: its sections and phases, row labels, system
+/// toggles and the pause control.
 pub mod systems;
 /// The tag: a short state word in a rounded pill.
 pub mod tag;
@@ -254,6 +258,9 @@ pub mod ui_debugger;
 pub mod value_field;
 /// The viewport state a callback reads.
 pub mod viewport;
+/// The widgets gallery's content: every shared editor widget in the order the
+/// gallery shows it, with the states each one is previewed in.
+pub mod widgets_gallery;
 /// The pointer-driven resize of the editor's main window.
 pub mod window_resize;
 
@@ -267,7 +274,7 @@ pub(crate) mod test_support {
     /// The mounted asset directory is process-wide, so the tests that mount one
     /// take this lock in turn. They live in several modules, which is why the
     /// lock sits here and not in one module's private test module.
-    pub(crate) fn asset_mount_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_asset_mount() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }

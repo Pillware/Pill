@@ -4,8 +4,8 @@
 //! # Responsibilities
 //!
 //! - Apply the batches the shell and the scripted channel queued
-//!   ([`apply_pending`]). A move or delete carries the shared selection with
-//!   it, and a recorded batch becomes one undo step.
+//!   ([`apply_pending_batches`]). A move or delete carries the shared
+//!   selection with it, and a recorded batch becomes one undo step.
 //! - Walk the history for `editor.undo` and `editor.redo`
 //!   ([`step_history`]). A step is only popped when a command queue exists.
 //! - Drop the history entries the current component registry can no longer
@@ -17,10 +17,10 @@
 //! The native editor and the browser editor call the same functions at their
 //! own frame boundary, so a change to the command contract is made once.
 //!
-//! Everything a caller can observe is a log line. The suites read `engine
-//! commands applied`, `command failed`, `history push` and `history undo`;
-//! the module also logs `history remap` and `history pruned`. Both editors
-//! therefore report an edit the same way.
+//! The suites read the drain's log lines: `engine commands applied`, `command
+//! failed`, `history push` and `history undo`. The module also logs `history
+//! remap` and `history pruned`. Both editors therefore report an edit the same
+//! way.
 //!
 //! Nothing here names egui, so the module also works in the browser build,
 //! where there is no window at all.
@@ -47,7 +47,7 @@ use crate::hooks::{FieldEditCause, HookSession};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrainOutcome {
     /// How many batches ran.
-    pub batches: usize,
+    pub batch_count: usize,
     /// Whether a batch changed files on disk, so the asset listing must be
     /// refreshed right away.
     pub files_changed: bool,
@@ -70,7 +70,7 @@ const HOOK_ROUNDS_MAX: usize = 4;
 /// step. The shared selection follows a move and clears with a delete. A
 /// batch that touched files reports `files_changed`, and the caller refreshes
 /// the asset listing at once.
-pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
+pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
     // Step 1: Take every queued batch out of the world.
     let mut batches = {
         let world = engine.world_mut();
@@ -83,14 +83,14 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
     // The editor API's callbacks: one snapshot of the live registrations,
     // taken before any batch applies, and the notices this drain collected.
     let mut hook_session = HookSession::new(engine.world());
-    let mut hook_rounds = 0usize;
+    let mut hook_round_count = 0usize;
     // Step 2: Apply each batch in order, then act on what it changed. A
-    // callback that answers a difference has no batch to join, so what it
-    // queued becomes one more batch of this drain and the differences are read
-    // again over what that batch changed.
+    // callback that answers a difference has no batch to join. Its commands
+    // therefore become one more batch of this drain, and the differences are
+    // read again over what that batch changed.
     loop {
         for mut batch in batches.drain(..) {
-            drain_outcome.batches += 1;
+            drain_outcome.batch_count += 1;
             // Step 2a: a tool's menu row is only a request. The tool decides what
             // it means, so it is asked here and its commands run in the row's
             // place, which makes one menu click one undo step.
@@ -98,16 +98,21 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
             // Step 2b: the editor API's before-callbacks see the whole batch
             // first, so a refusal drops every command of it instead of leaving
             // part of a multi-selection edit applied and unrecorded.
-            let cause = if batch.replay.is_some() {
+            let cause = if batch.replay_direction.is_some() {
                 FieldEditCause::HistoryRestored
             } else {
                 FieldEditCause::Authored
             };
-            if !hook_session.prepare_field_batch(engine, &mut batch.commands, cause, batch.phase) {
+            if !hook_session.prepare_field_batch(
+                engine,
+                &mut batch.commands,
+                cause,
+                batch.field_edit_phase,
+            ) {
                 // The refusal is already a notice and a log line. A replay's step
                 // was popped before its commands ran, so it goes back where it
                 // came from exactly as a failed replay does.
-                if let Some(direction) = batch.replay {
+                if let Some(direction) = batch.replay_direction {
                     let world = engine.world_mut();
                     if let Some(history) = world.get_resource_mut::<CommandHistory>() {
                         match direction {
@@ -138,7 +143,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                 .map(|(index, _)| *index)
                 .collect();
             follow_selection(engine, &batch.commands, &failed_command_indices);
-            // A batch that moved files refreshes the asset listing at once,
+            // A batch that changed files refreshes the asset listing at once,
             // because the Assets toolbar acts on what the listing says.
             if batch.commands.iter().any(command_touches_files) {
                 drain_outcome.files_changed = true;
@@ -165,7 +170,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
             // that, the step would be offered in the wrong direction while the
             // world still shows the edit. The `history undo` line was logged when
             // the step was queued; this block reports the failure.
-            if let Some(direction) = batch.replay {
+            if let Some(direction) = batch.replay_direction {
                 let world = engine.world_mut();
                 if let Some(history) = world.get_resource_mut::<CommandHistory>() {
                     if failed_command_count > 0 {
@@ -192,7 +197,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
             // A restore gives its entity a fresh handle. The history follows the
             // new handle before anything else is recorded, so a later undo cannot
             // target the old one.
-            for (previous, assigned) in &recorded_apply.remaps {
+            for (previous, assigned) in &recorded_apply.entity_remaps {
                 let world = engine.world_mut();
                 let Some(history) = world.get_resource_mut::<CommandHistory>() else {
                     break;
@@ -208,24 +213,27 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
             // An edit batch becomes one undo step, unless it failed or could not
             // be fully inverted. A step that cannot be undone would be worse than
             // no step.
-            if batch.record && recorded_apply.fully_invertible && !batch.commands.is_empty() {
-                let entry = HistoryEntry::engine(
-                    batch.label.clone(),
+            if batch.is_recorded && recorded_apply.fully_invertible && !batch.commands.is_empty() {
+                let history_entry = HistoryEntry::new(
+                    batch.history_label.clone(),
                     batch.commands.clone(),
                     recorded_apply.inverses.clone(),
                 );
-                let entry = match &batch.coalesce_key {
-                    Some(key) => entry.coalescing(key.clone(), now_millis),
-                    None => entry,
+                let history_entry = match &batch.coalesce_key {
+                    Some(key) => history_entry.with_coalescing(key.clone(), now_millis),
+                    None => history_entry,
                 };
                 let world = engine.world_mut();
                 if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-                    let pushed =
-                        history.push(entry, now_millis, CommandHistory::DEFAULT_COALESCE_WINDOW);
+                    let pushed = history.push(
+                        history_entry,
+                        now_millis,
+                        CommandHistory::DEFAULT_COALESCE_WINDOW,
+                    );
                     pill_core::debug!(
                         target: telemetry_target::EDITOR,
-                        label = batch.label.as_str(),
-                        steps = pushed.steps,
+                        label = batch.history_label.as_str(),
+                        steps = pushed.step_count,
                         coalesced = pushed.coalesced,
                         "history push"
                     );
@@ -235,26 +243,26 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
         // Step 3: the selection, the tool and the element slot are differences
         // against the last drain, so they are read once every batch of this round
         // applied.
-        hook_session.fire_diffs(engine);
-        // Step 3a: what a callback answering a difference queued has no batch of
-        // its own, so it comes back as one: an unrecorded batch for its controls,
-        // a recorded step for its edits. The round then reads the differences over
-        // what it changed.
-        let queued = hook_session.take_queued_batches();
-        if queued.is_empty() {
+        hook_session.fire_watch_diffs(engine);
+        // Step 3a: a callback that answered a difference queued commands without
+        // a batch of their own, so they come back as a batch: an unrecorded one
+        // for its controls, a recorded step for its edits. The next round then
+        // reads the differences over what that batch changed.
+        let queued_batches = hook_session.take_queued_batches();
+        if queued_batches.is_empty() {
             break;
         }
-        if hook_rounds >= HOOK_ROUNDS_MAX {
+        if hook_round_count >= HOOK_ROUNDS_MAX {
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
-                rounds = hook_rounds,
-                batches = queued.len(),
+                rounds = hook_round_count,
+                batches = queued_batches.len(),
                 "hook commands dropped"
             );
             break;
         }
-        hook_rounds += 1;
-        batches.extend(queued);
+        hook_round_count += 1;
+        batches.extend(queued_batches);
     }
     // Step 4: hand the notices the callbacks posted to the executable's toast
     // path, then drop the history entries the rebuilt registry cannot resolve.
@@ -266,11 +274,11 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
 /// Replaces every [`EditorCommand::RunElementMenu`] in `batch` with the
 /// commands the active tool's menu row asks for.
 ///
-/// A menu row is the tool's to define, so the drain asks it at the frame
-/// boundary and runs its answer in the row's place: the batch the shell queued
-/// then holds exactly the edit the row means, and the history records it as
-/// one step. A row the tool refuses keeps its command, whose apply reports the
-/// refusal like any other failed command.
+/// A menu row is the tool's to define, so the drain asks the tool at the frame
+/// boundary and runs the returned commands in the row's place. The batch the
+/// shell queued then holds exactly the edit the row means, and the history
+/// records it as one step. A row the tool refuses keeps its command, which
+/// then fails when it is applied, like any other failed command.
 fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::PendingCommandBatch) {
     if !batch
         .commands
@@ -279,35 +287,35 @@ fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::Pending
     {
         return;
     }
-    let subject = crate::tools::element_selection_subject(engine.world());
-    let mut expanded: Vec<EditorCommand> = Vec::with_capacity(batch.commands.len());
+    let element_selection_subject = crate::tools::find_element_selection_subject(engine.world());
+    let mut expanded_commands: Vec<EditorCommand> = Vec::with_capacity(batch.commands.len());
     for command in std::mem::take(&mut batch.commands) {
         let EditorCommand::RunElementMenu { item } = &command else {
-            expanded.push(command);
+            expanded_commands.push(command);
             continue;
         };
-        let Some((entity, kind, selected)) = subject.clone() else {
+        let Some((entity, kind, selected)) = element_selection_subject.clone() else {
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
                 item = item.as_str(),
                 error = "no element selection names a subject",
                 "element menu refused"
             );
-            expanded.push(command);
+            expanded_commands.push(command);
             continue;
         };
         let world = engine.world_mut();
         let registry = crate::tools::tool_registry_mut(world).clone();
-        match registry.active_menu_run(entity, &kind, &selected, item, world) {
+        match registry.run_element_menu_entry(entity, &kind, &selected, item, world) {
             Ok(commands) => {
-                batch.label = format!("tool {item}");
+                batch.history_label = format!("tool {item}");
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     item = item.as_str(),
                     commands = commands.len(),
                     "element menu ran"
                 );
-                expanded.extend(commands);
+                expanded_commands.extend(commands);
             }
             Err(reason) => {
                 pill_core::warn!(
@@ -316,11 +324,11 @@ fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::Pending
                     error = reason.as_str(),
                     "element menu refused"
                 );
-                expanded.push(command);
+                expanded_commands.push(command);
             }
         }
     }
-    batch.commands = expanded;
+    batch.commands = expanded_commands;
 }
 
 /// Moves the shared selection with the file a batch moved, deleted or
@@ -338,15 +346,15 @@ fn follow_selection(
         if failed_command_indices.contains(&index) {
             continue;
         }
-        // Where a create put its file is resolved before the selection is
-        // borrowed, because the registry it reads comes from the same world.
-        let created = match command {
+        // Find the path a create wrote before borrowing the selection, because
+        // the registry it reads and the selection come from the same world.
+        let created_asset_path = match command {
             EditorCommand::CreateStandaloneAsset {
                 type_name,
                 folder,
                 name,
                 ..
-            } => created_asset_path(engine, type_name, folder, name),
+            } => resolve_created_asset_path(engine, type_name, folder, name),
             _ => None,
         };
         let world = engine.world_mut();
@@ -355,7 +363,7 @@ fn follow_selection(
         };
         match command {
             EditorCommand::MoveAssetFile { from, to }
-                if selection.asset() == Some(from.as_str()) =>
+                if selection.asset_path() == Some(from.as_str()) =>
             {
                 selection.select_asset(to.clone());
                 pill_core::debug!(
@@ -364,7 +372,9 @@ fn follow_selection(
                     "selection followed the move"
                 );
             }
-            EditorCommand::DeleteAssetFile { path } if selection.asset() == Some(path.as_str()) => {
+            EditorCommand::DeleteAssetFile { path }
+                if selection.asset_path() == Some(path.as_str()) =>
+            {
                 selection.clear_asset();
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
@@ -372,16 +382,16 @@ fn follow_selection(
                     "selection cleared with the delete"
                 );
             }
-            // A create always takes the selection: the new file is what the
+            // A create always takes the selection. The new file is what the
             // person is about to edit, whatever was selected before.
             EditorCommand::CreateStandaloneAsset { .. } => {
-                let Some(created) = created else {
+                let Some(created_asset_path) = created_asset_path else {
                     continue;
                 };
-                selection.select_asset(created.clone());
+                selection.select_asset(created_asset_path.clone());
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
-                    path = created.as_str(),
+                    path = created_asset_path.as_str(),
                     "selection followed the create"
                 );
             }
@@ -394,7 +404,7 @@ fn follow_selection(
 ///
 /// `None` when the type is not registered or the folder or name is refused:
 /// such a create cannot have applied, so there is nothing to select.
-fn created_asset_path(
+fn resolve_created_asset_path(
     engine: &Engine,
     type_name: &str,
     folder: &str,
@@ -404,7 +414,7 @@ fn created_asset_path(
     let registry = world.get_resource::<pill_engine::ImportRegistry>()?;
     let relative =
         crate::editor_state::standalone_destination(registry, type_name, folder, name).ok()?;
-    Some(crate::editor_state::asset_slash(&relative))
+    Some(crate::editor_state::to_asset_command_path(&relative))
 }
 
 /// Whether one command changes files on disk.
@@ -457,7 +467,7 @@ pub enum HistoryOutcome {
     /// Nothing was left in that direction.
     Empty,
     /// The command queue or the history is absent, so nothing was popped.
-    NoQueue,
+    NoQueueOrHistory,
 }
 
 /// Pops one history entry and queues its batch, which is applied but never
@@ -478,12 +488,12 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
             direction = direction_name,
             "history step without a command queue"
         );
-        return HistoryOutcome::NoQueue;
+        return HistoryOutcome::NoQueueOrHistory;
     }
     // Step 2: Pop the step in the walk's direction and read what it carries.
     let world = engine.world_mut();
     let Some(history) = world.get_resource_mut::<CommandHistory>() else {
-        return HistoryOutcome::NoQueue;
+        return HistoryOutcome::NoQueueOrHistory;
     };
     let history_entry = match direction {
         HistoryDirection::Undo => history.pop_undo(),
@@ -497,14 +507,14 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
         );
         return HistoryOutcome::Empty;
     };
-    let label = history_entry.label.clone();
+    let label = history_entry.history_label.clone();
     let remaining_step_count = match direction {
         HistoryDirection::Undo => history.undo_depth(),
         HistoryDirection::Redo => history.redo_depth(),
     };
     let commands = match direction {
-        HistoryDirection::Undo => history_entry.inverse,
-        HistoryDirection::Redo => history_entry.forward,
+        HistoryDirection::Undo => history_entry.inverse_commands,
+        HistoryDirection::Redo => history_entry.forward_commands,
     };
     // Step 3: Queue the step's batch for the next drain, then log the walk.
     if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -538,7 +548,7 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
 ///
 /// Returns how many entries were dropped.
 pub fn prune_history(engine: &mut Engine) -> usize {
-    prune_history_with_identifiers(engine, resolvable_identifiers)
+    prune_history_with_identifiers(engine, collect_resolvable_identifiers)
 }
 
 /// Runs [`prune_history`] against a caller-supplied identifier probe, so a
@@ -547,7 +557,7 @@ fn prune_history_with_identifiers(
     engine: &mut Engine,
     collect_resolvable_identifiers: impl FnOnce(&World) -> HashSet<String>,
 ) -> usize {
-    let current_registry_stamp = registry_stamp(engine.world());
+    let current_registry_stamp = compute_registry_stamp(engine.world());
     let needs_prune = engine
         .world()
         .get_resource::<CommandHistory>()
@@ -560,8 +570,8 @@ fn prune_history_with_identifiers(
     let Some(history) = world.get_resource_mut::<CommandHistory>() else {
         return 0;
     };
-    let step_count = history.steps();
-    let dropped_entry_count = history.drop_stale(
+    let step_count = history.step_count();
+    let dropped_entry_count = history.drop_stale_entries(
         |identifier| resolvable_identifiers.contains(identifier),
         current_registry_stamp,
     );
@@ -578,7 +588,7 @@ fn prune_history_with_identifiers(
 
 /// A stamp of the world's component registry: the component names plus every
 /// field name their layouts declare. Removing a field changes it too.
-pub fn registry_stamp(world: &World) -> u64 {
+pub fn compute_registry_stamp(world: &World) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (name, id) in world.registered_components() {
         name.hash(&mut hasher);
@@ -593,7 +603,7 @@ pub fn registry_stamp(world: &World) -> u64 {
 
 /// Returns every identifier a history entry may name, as `component` and
 /// `component.field`.
-fn resolvable_identifiers(world: &World) -> HashSet<String> {
+fn collect_resolvable_identifiers(world: &World) -> HashSet<String> {
     let mut resolvable_identifiers = HashSet::new();
     for (name, id) in world.registered_components() {
         if let Some(layout) = world.component_field_layout(id) {
@@ -630,7 +640,7 @@ mod tests {
     #[test]
     fn an_empty_drain_reports_nothing() {
         let mut engine = engine();
-        let drain_outcome = apply_pending(&mut engine, 0);
+        let drain_outcome = apply_pending_batches(&mut engine, 0);
         assert_eq!(drain_outcome, DrainOutcome::default());
     }
 
@@ -640,7 +650,7 @@ mod tests {
     /// create does.
     #[test]
     fn the_selection_follows_the_create() {
-        let _mount = crate::test_support::asset_mount_lock();
+        let _mount = crate::test_support::lock_asset_mount();
         let asset_directory = std::env::temp_dir().join(format!(
             "pill-editor-drain-create-selection-{}",
             std::process::id()
@@ -655,7 +665,7 @@ mod tests {
             engine
                 .world()
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset().map(str::to_string))
+                .and_then(|selection| selection.asset_path().map(str::to_string))
         };
         let queue_batch = |engine: &mut Engine, commands: Vec<EditorCommand>| {
             let world = engine.world_mut();
@@ -671,7 +681,7 @@ mod tests {
                 asset: Some("something_else.theme".to_string()),
             }],
         );
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
 
         // Refused: the folder is not there, so nothing was written and the
         // selection stays where it was.
@@ -684,7 +694,7 @@ mod tests {
                 overwrite: None,
             }],
         );
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
         assert_eq!(
             selected_asset(&engine).as_deref(),
             Some("something_else.theme"),
@@ -701,7 +711,7 @@ mod tests {
                 overwrite: None,
             }],
         );
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
         assert!(
             asset_directory.join("probe.theme").exists(),
             "the create writes the file"
@@ -718,7 +728,7 @@ mod tests {
                 path: "probe.theme".to_string(),
             }],
         );
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
         assert_eq!(
             selected_asset(&engine),
             None,
@@ -738,7 +748,7 @@ mod tests {
         world.insert_resource(CommandHistory::default());
         assert_eq!(
             step_history(&mut engine, HistoryDirection::Undo),
-            HistoryOutcome::NoQueue
+            HistoryOutcome::NoQueueOrHistory
         );
     }
 
@@ -785,7 +795,7 @@ mod tests {
             .get_resource_mut::<PendingEditorCommands>()
             .expect("the test engine carries a queue");
         pending.push(vec![EditorCommand::EnterPlay]);
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
         assert_eq!(
             engine.run_mode(),
             pill_engine::RunMode::Editing,
@@ -819,8 +829,8 @@ mod tests {
     #[test]
     fn the_registry_stamp_changes_only_when_the_registry_does() {
         let engine = engine();
-        let first_registry_stamp = registry_stamp(engine.world());
-        assert_eq!(first_registry_stamp, registry_stamp(engine.world()));
+        let first_registry_stamp = compute_registry_stamp(engine.world());
+        assert_eq!(first_registry_stamp, compute_registry_stamp(engine.world()));
     }
 
     /// The selection follows a move that applied, and stays where it was when
@@ -828,7 +838,7 @@ mod tests {
     /// point the selection at that other file.
     #[test]
     fn the_selection_follows_the_moves_that_applied() {
-        let _mount = crate::test_support::asset_mount_lock();
+        let _mount = crate::test_support::lock_asset_mount();
         let asset_directory = std::env::temp_dir().join(format!(
             "pill-editor-drain-selection-{}",
             std::process::id()
@@ -858,7 +868,7 @@ mod tests {
             engine
                 .world()
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset().map(str::to_string))
+                .and_then(|selection| selection.asset_path().map(str::to_string))
         };
 
         // Refused: `taken.material` exists, so nothing moved and the selection
@@ -870,7 +880,7 @@ mod tests {
                 to: "taken.material".to_string(),
             }],
         );
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
         assert_eq!(
             selected_asset(&engine).as_deref(),
             Some("from.material"),
@@ -885,7 +895,7 @@ mod tests {
                 to: "moved.material".to_string(),
             }],
         );
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
         assert_eq!(
             selected_asset(&engine).as_deref(),
             Some("moved.material"),
@@ -902,7 +912,7 @@ mod tests {
         // edit, and the step waiting to be redone. A step that did not run
         // must stay undoable, so the drain puts it back.
         let mut engine = engine();
-        let failing_entry = HistoryEntry::engine(
+        let failing_entry = HistoryEntry::new(
             "destroy an entity that is gone",
             vec![EditorCommand::DestroyEntity {
                 entity: pill_engine::Entity::default(),
@@ -921,7 +931,7 @@ mod tests {
             step_history(&mut engine, HistoryDirection::Undo),
             HistoryOutcome::Queued { .. }
         ));
-        apply_pending(&mut engine, 0);
+        apply_pending_batches(&mut engine, 0);
 
         let world = engine.world();
         let history = world
@@ -938,9 +948,9 @@ mod tests {
         // target storage that is gone, so the first prune after the change
         // drops it - and only the first.
         let mut engine = engine();
-        let stale_entry = HistoryEntry::engine(
+        let stale_entry = HistoryEntry::new(
             "stale",
-            vec![EditorCommand::SetField {
+            vec![EditorCommand::SetComponentField {
                 entity: pill_engine::Entity::default(),
                 component: "GoneComponent".to_string(),
                 field: "value".to_string(),
@@ -953,7 +963,7 @@ mod tests {
             panic!("the test engine carries a history");
         };
         history.push(stale_entry, 0, CommandHistory::DEFAULT_COALESCE_WINDOW);
-        assert_eq!(history.steps(), 1);
+        assert_eq!(history.step_count(), 1);
 
         assert_eq!(prune_history(&mut engine), 1);
         assert_eq!(prune_history(&mut engine), 0);
@@ -964,13 +974,13 @@ mod tests {
         let mut engine = engine();
         // The first prune records the registry stamp the history last saw.
         let _ = prune_history(&mut engine);
-        let mut identifier_set_builds = 0usize;
+        let mut identifier_set_build_count = 0usize;
         let _ = prune_history_with_identifiers(&mut engine, |world| {
-            identifier_set_builds += 1;
-            resolvable_identifiers(world)
+            identifier_set_build_count += 1;
+            collect_resolvable_identifiers(world)
         });
         assert_eq!(
-            identifier_set_builds, 0,
+            identifier_set_build_count, 0,
             "an unchanged registry stamp skips the identifier set"
         );
     }

@@ -2,14 +2,15 @@
 //!
 //! # Responsibilities
 //!
-//! - `inspector_panel` and its header: the selected entity's name and the Add
-//!   Component popup.
-//! - `entity_inspector` and its section headers: one collapsible section per
-//!   component, with the rows the inspector's row model asks for.
-//! - `inspector_section_commands`: the commands modules place on a component's
-//!   registered, drawn at the right end of their component's header bar.
-//! - `addable_components`: the components the Add popup and the component menu
-//!   offer.
+//! - `draw_inspector_panel` and `draw_inspector_header`: the selected entity's
+//!   name and the Add Component popup.
+//! - `draw_entity_inspector` and `draw_inspector_section_header`: one
+//!   collapsible section per component, with the rows the inspector's row
+//!   model asks for.
+//! - `draw_inspector_section_commands`: the commands modules place on a
+//!   component's header, drawn at the right end of its header bar.
+//! - `addable_component_type_names`: the components the Add popup and the
+//!   component menu offer.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
@@ -26,25 +27,26 @@ use pill_editor_shell::shell::*;
 // Free Functions
 // =============================================================================
 
-/// Draws the Inspector tab for the one subject the selection names: nothing
-/// draws a centred, muted `No selection`, an entity draws its header and component
-/// sections, an asset draws its kind and import settings, and a resource draws
-/// its fields.
+/// Draws the Inspector tab for the one subject the selection names. With
+/// nothing selected it draws a centred, muted `No selection`. An entity draws
+/// its header and component sections, an asset its kind and import settings,
+/// and a resource its fields.
 ///
 /// The tab logs `inspector state` at debug once per subject change, naming
 /// the state and its subject. Every edit the tab queues is recorded as a
-/// `SetField`, `SetArrayElement` or `SetAssetSettings` command. Each widget's
-/// edits share one coalesce key, so one drag or one typing run becomes a
-/// single undo step.
+/// `SetComponentField`, `SetArrayElement`, `SetFieldAsset`, `SetFieldEntity`,
+/// `SetResourceField` or `SetAssetSettings` command, or as `AddComponent` or
+/// `RemoveComponent` from the component pickers. Each widget's edits share one
+/// coalesce key, so one drag or one typing run becomes a single undo step.
 #[pill_hot_fn]
-pub fn inspector_panel(
+pub fn draw_inspector_panel(
     ui: &mut egui::Ui,
-    snapshot: &EditorSnapshot,
-    selection: &EditorSelection,
-    pending: &mut PendingEditorCommands,
+    editor_snapshot: &EditorSnapshot,
+    editor_selection: &EditorSelection,
+    pending_editor_commands: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
-    session: &mut InspectorSession,
-    commands: &mut PlacementHost<'_>,
+    inspector_session: &mut InspectorSession,
+    placement_host: &mut PlacementHost<'_>,
 ) {
     // This tab has no scroll area of its own. The dock already wraps the tab
     // body in one, and a nested area sizes itself to its content instead of
@@ -53,8 +55,8 @@ pub fn inspector_panel(
     // placement for a scripted run to aim at.
     let body_rect = ui.clip_rect();
     if log_rect_once(
-        &mut session.body_rect,
-        session.log_rects,
+        &mut inspector_session.body_rect,
+        inspector_session.should_log_rects,
         (),
         body_rect,
         true,
@@ -70,12 +72,12 @@ pub fn inspector_panel(
             "inspector body rect"
         );
     }
-    let subject = selection.inspector_state();
+    let subject = editor_selection.inspector_state();
     // The row log and the remembered rectangles belong to the subject on
-    // screen. When the subject changes, forget both: a stale row model could
+    // screen. When the subject changes, forget both. A stale row model could
     // hide the new subject's rows, and a remembered rectangle could point a
     // click at a section that is no longer there.
-    if session.subject.as_ref() != Some(&subject) {
+    if inspector_session.last_drawn_subject.as_ref() != Some(&subject) {
         let state_name = match &subject {
             InspectorState::None => "none",
             InspectorState::Entity(_) => "entity",
@@ -88,9 +90,9 @@ pub fn inspector_panel(
             InspectorState::Asset(path) => path.clone(),
             InspectorState::Resource(name) => name.clone(),
         };
-        session.subject = Some(subject.clone());
-        session.row_models.clear();
-        session.clear_geometry();
+        inspector_session.last_drawn_subject = Some(subject.clone());
+        inspector_session.row_models.clear();
+        inspector_session.clear_geometry();
         // The new subject's fields reuse the old one's egui ids, so a text
         // still being typed would otherwise show up on the new subject.
         number_field::clear_number_drafts(ui.ctx());
@@ -108,29 +110,49 @@ pub fn inspector_panel(
             });
         }
         InspectorState::Entity(entity) => {
-            match snapshot
-                .detail
+            match editor_snapshot
+                .primary_entity_detail
                 .as_ref()
                 .filter(|detail| detail.entity == *entity)
             {
                 Some(detail) => {
-                    inspector_header(ui, snapshot, detail, pending, overlay_regions, session);
-                    entity_inspector(
+                    draw_inspector_header(
                         ui,
-                        snapshot,
+                        editor_snapshot,
                         detail,
-                        pending,
+                        pending_editor_commands,
                         overlay_regions,
-                        session,
-                        commands,
+                        inspector_session,
                     );
-                    // The strip below the rows carries the component menu
-                    // where no section heading can hang it. A right-click
-                    // there only offers the Add Component submenu.
-                    let empty = ui.allocate_response(empty_area(ui), egui::Sense::click());
-                    context_menu("inspector", &empty, overlay_regions, &mut |ui| {
-                        component_menu_items(ui, snapshot, detail, None, pending, commands)
-                    });
+                    draw_entity_inspector(
+                        ui,
+                        editor_snapshot,
+                        detail,
+                        pending_editor_commands,
+                        overlay_regions,
+                        inspector_session,
+                        placement_host,
+                    );
+                    // The strip below the rows owns the component menu,
+                    // because there is no section heading to attach it to. A
+                    // right-click there only offers the Add Component submenu.
+                    let empty_area_response =
+                        ui.allocate_response(empty_strip_size(ui), egui::Sense::click());
+                    open_context_menu(
+                        "inspector",
+                        &empty_area_response,
+                        overlay_regions,
+                        &mut |ui| {
+                            draw_component_menu_items(
+                                ui,
+                                editor_snapshot,
+                                detail,
+                                None,
+                                pending_editor_commands,
+                                placement_host,
+                            )
+                        },
+                    );
                 }
                 None => {
                     ui.label(format!("entity {entity} is not alive"));
@@ -138,11 +160,22 @@ pub fn inspector_panel(
             }
         }
         InspectorState::Asset(key) => {
-            asset_inspector(ui, snapshot, key, pending, overlay_regions, session);
+            draw_asset_inspector(
+                ui,
+                editor_snapshot,
+                key,
+                pending_editor_commands,
+                overlay_regions,
+                inspector_session,
+            );
         }
         InspectorState::Resource(name) => {
-            if let Some(view) = snapshot.resources.iter().find(|view| view.name == *name) {
-                resource_section(ui, &snapshot.icons, view, pending);
+            if let Some(view) = editor_snapshot
+                .resources
+                .iter()
+                .find(|view| view.name == *name)
+            {
+                draw_resource_section(ui, &editor_snapshot.icons, view, pending_editor_commands);
             }
         }
     }
@@ -152,50 +185,53 @@ pub fn inspector_panel(
 /// then its import settings as editable rows. The header's tooltip holds the
 /// asset's whole path.
 ///
-/// A selection naming an asset the snapshot does not list - a path that left
-/// the listing - draws `asset {key} is not listed` instead of an empty tab.
-pub fn asset_inspector(
+/// When the selection names an asset the snapshot does not list, the tab
+/// draws `asset {key} is not listed` instead of staying empty.
+pub fn draw_asset_inspector(
     ui: &mut egui::Ui,
-    snapshot: &EditorSnapshot,
-    key: &str,
-    pending: &mut PendingEditorCommands,
+    editor_snapshot: &EditorSnapshot,
+    selected_asset_key: &str,
+    pending_editor_commands: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
-    session: &mut InspectorSession,
+    inspector_session: &mut InspectorSession,
 ) {
-    let Some(detail) = snapshot
+    let Some(asset_detail) = editor_snapshot
         .asset_detail
         .as_ref()
-        .filter(|detail| detail.key().as_str() == key)
+        .filter(|detail| detail.key().as_str() == selected_asset_key)
     else {
-        ui.label(format!("asset {key} is not listed"));
+        ui.label(format!("asset {selected_asset_key} is not listed"));
         return;
     };
     let editor_tokens = style::editor_tokens();
-    let header_metrics = editor_tokens.inspector_header;
-    let asset_key = detail.key();
+    let inspector_header_metrics = editor_tokens.inspector_header;
+    let asset_key = asset_detail.key();
     let file_name = asset_key.rsplit('/').next().unwrap_or(&asset_key);
-    let standalone_tag = detail.row.standalone.then(|| tag::Tag::new("Standalone"));
+    let standalone_tag = asset_detail
+        .listing_row
+        .standalone
+        .then(|| tag::Tag::new("Standalone"));
     draw_subject_header(
         ui,
         SubjectHeader {
-            icon: asset_icon(&detail.row, &snapshot.icons),
+            icon: asset_icon(&asset_detail.listing_row, &editor_snapshot.icons),
             name: file_name,
             name_tooltip: Some(&asset_key),
             second_line_height: if standalone_tag.is_some() {
                 editor_tokens.tag.height
             } else {
-                header_metrics.second_line_height
+                inspector_header_metrics.second_line_height
             },
         },
         &mut |ui| {
             // The tag keeps its whole width, so a long type name is cut
             // before it.
-            ui.spacing_mut().item_spacing.x = header_metrics.tag_gap;
+            ui.spacing_mut().item_spacing.x = inspector_header_metrics.tag_gap;
             let tag_width = standalone_tag.map_or(0.0, |standalone_tag| {
-                standalone_tag.measure_size(ui).x + header_metrics.tag_gap
+                standalone_tag.measure_size(ui).x + inspector_header_metrics.tag_gap
             });
             let type_width = ui.available_width() - tag_width;
-            draw_second_line_text(ui, detail.row.kind.text(), type_width);
+            draw_second_line_text(ui, asset_detail.listing_row.kind.text(), type_width);
             if let Some(standalone_tag) = standalone_tag {
                 tag::add_tag(ui, standalone_tag);
             }
@@ -204,15 +240,18 @@ pub fn asset_inspector(
     );
     // A module's resource is shown as it is. Every row only reads, and
     // nothing here can repoint it.
-    if detail.row.read_only {
+    if asset_detail.listing_row.read_only {
         // Log the read-only notice once per asset per session. The tab
         // redraws every frame, so the drawn notice is there all the time
         // and a suite has no single moment to wait for; this line marks
         // the first draw.
-        if session.notices_logged.insert(detail.key()) {
+        if inspector_session
+            .logged_notice_keys
+            .insert(asset_detail.key())
+        {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                asset = detail.key().as_str(),
+                asset = asset_detail.key().as_str(),
                 "inspector row kind=asset-read-only"
             );
         }
@@ -223,21 +262,21 @@ pub fn asset_inspector(
         );
     }
     ui.separator();
-    match detail.settings.as_ref() {
-        Some(settings) => asset_settings_rows(
+    match asset_detail.import_settings_document.as_ref() {
+        Some(settings) => draw_asset_settings_rows(
             ui,
-            &detail.key(),
+            &asset_detail.key(),
             settings,
-            &detail.references,
+            &asset_detail.references,
             &mut SettingsWalk {
-                assets: &snapshot.assets,
-                engine_assets: &snapshot.engine_assets,
-                icons_declared: &snapshot.icons,
-                pending,
-                session,
+                assets: &editor_snapshot.assets,
+                engine_assets: &editor_snapshot.engine_assets,
+                icons_declared: &editor_snapshot.icons,
+                pending_editor_commands,
+                inspector_session,
                 overlay_regions,
-                decorators: detail.decorators.as_slice(),
-                read_only: detail.row.read_only,
+                asset_field_decorators: asset_detail.decorators.as_slice(),
+                read_only: asset_detail.listing_row.read_only,
             },
         ),
         None => {
@@ -250,17 +289,17 @@ pub fn asset_inspector(
 /// component count under it, and the Add Component button aligned to the
 /// right. The button opens and closes the popup that lists the components it
 /// can attach.
-pub fn inspector_header(
+pub fn draw_inspector_header(
     ui: &mut egui::Ui,
-    snapshot: &EditorSnapshot,
-    detail: &EntityDetail,
-    pending: &mut PendingEditorCommands,
+    editor_snapshot: &EditorSnapshot,
+    entity_detail: &EntityDetail,
+    pending_editor_commands: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
-    session: &mut InspectorSession,
+    inspector_session: &mut InspectorSession,
 ) {
-    let entity_name = format!("entity {}", detail.entity);
-    let component_count = format_component_count(detail.components.len());
-    let placement = draw_subject_header(
+    let entity_name = format!("entity {}", entity_detail.entity);
+    let component_count_text = format_component_count(entity_detail.components.len());
+    let subject_header_placement = draw_subject_header(
         ui,
         SubjectHeader {
             icon: icons::Icon::Circle,
@@ -269,10 +308,10 @@ pub fn inspector_header(
             second_line_height: style::editor_tokens().inspector_header.second_line_height,
         },
         &mut |ui| {
-            draw_second_line_text(ui, &component_count, ui.available_width());
+            draw_second_line_text(ui, &component_count_text, ui.available_width());
         },
         &mut |ui| {
-            let button = tooltip::on_hover_text(
+            let add_button_response = tooltip::on_hover_text(
                 icons::add_icon_button(
                     ui,
                     icons::IconButton::new(icons::Icon::Plus, "")
@@ -280,23 +319,31 @@ pub fn inspector_header(
                         .fixed_size(egui::Vec2::from(
                             style::editor_tokens().inspector.add_button_size,
                         ))
-                        .active(session.add_open),
+                        .active(inspector_session.is_add_popup_open),
                 ),
                 "Add Component",
             );
-            if log_rect_once(&mut session.add_rect, true, "add", button.rect, true).is_some() {
+            if log_rect_once(
+                &mut inspector_session.add_button_rect,
+                true,
+                "add",
+                add_button_response.rect,
+                true,
+            )
+            .is_some()
+            {
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
-                    x = button.rect.min.x,
-                    y = button.rect.min.y,
-                    width = button.rect.width(),
-                    height = button.rect.height(),
+                    x = add_button_response.rect.min.x,
+                    y = add_button_response.rect.min.y,
+                    width = add_button_response.rect.width(),
+                    height = add_button_response.rect.height(),
                     "inspector add rect"
                 );
             }
-            if button.clicked() {
-                session.add_open = !session.add_open;
-                if session.add_open {
+            if add_button_response.clicked() {
+                inspector_session.is_add_popup_open = !inspector_session.is_add_popup_open;
+                if inspector_session.is_add_popup_open {
                     pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         "inspector add opened"
@@ -307,29 +354,41 @@ pub fn inspector_header(
     );
     // Report the row once per placement, so a suite can check the tile and the
     // name without reading pixels.
-    let header_rect = placement.tile_rect.union(placement.name_rect);
-    if session
-        .header_row
-        .is_none_or(|(logged_rect, logged_icon_size, logged_text_size)| {
-            !LoggedRects::<String>::same_placement(logged_rect, header_rect)
-                || logged_icon_size != placement.icon_size
-                || logged_text_size != placement.name_text_size
-        })
-    {
-        session.header_row = Some((header_rect, placement.icon_size, placement.name_text_size));
+    let header_rect = subject_header_placement
+        .tile_rect
+        .union(subject_header_placement.name_rect);
+    if inspector_session.header_row_geometry.is_none_or(
+        |(logged_rect, logged_icon_size, logged_text_size)| {
+            !LoggedRects::<String>::is_same_placement(logged_rect, header_rect)
+                || logged_icon_size != subject_header_placement.icon_size
+                || logged_text_size != subject_header_placement.name_text_size
+        },
+    ) {
+        inspector_session.header_row_geometry = Some((
+            header_rect,
+            subject_header_placement.icon_size,
+            subject_header_placement.name_text_size,
+        ));
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             x = header_rect.min.x,
             y = header_rect.min.y,
             width = header_rect.width(),
             height = header_rect.height(),
-            icon = placement.icon_size,
-            font = placement.name_text_size,
+            icon = subject_header_placement.icon_size,
+            font = subject_header_placement.name_text_size,
             "inspector header"
         );
     }
-    if session.add_open {
-        inspector_add_popup(ui, snapshot, detail, pending, overlay_regions, session);
+    if inspector_session.is_add_popup_open {
+        draw_inspector_add_popup(
+            ui,
+            editor_snapshot,
+            entity_detail,
+            pending_editor_commands,
+            overlay_regions,
+            inspector_session,
+        );
     }
 }
 
@@ -337,22 +396,25 @@ pub fn inspector_header(
 /// registered addable component the entity does not carry yet; a pick queues
 /// the recorded `add {short}` step that the component menu and the scripted
 /// channel also queue.
-pub fn inspector_add_popup(
+pub fn draw_inspector_add_popup(
     ui: &mut egui::Ui,
-    snapshot: &EditorSnapshot,
-    detail: &EntityDetail,
-    pending: &mut PendingEditorCommands,
+    editor_snapshot: &EditorSnapshot,
+    entity_detail: &EntityDetail,
+    pending_editor_commands: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
-    session: &mut InspectorSession,
+    inspector_session: &mut InspectorSession,
 ) {
-    let Some(anchor) = session.add_rect.get(&"add") else {
+    let Some(add_button_rect) = inspector_session.add_button_rect.get(&"add") else {
         return;
     };
-    let addable = addable_components(snapshot, detail);
-    let mut picked = None;
+    let addable_component_type_names = addable_component_type_names(editor_snapshot, entity_detail);
+    let mut picked_component_type_name = None;
     let area = egui::Area::new(egui::Id::new("pill_editor_shell.inspector_add"))
         .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(anchor.max.x - 220.0, anchor.max.y + 2.0))
+        .fixed_pos(egui::pos2(
+            add_button_rect.max.x - 220.0,
+            add_button_rect.max.y + 2.0,
+        ))
         .show(ui.ctx(), |ui| {
             show_frame(
                 ui,
@@ -364,25 +426,25 @@ pub fn inspector_add_popup(
                     egui::ScrollArea::vertical()
                         .max_height(style::editor_tokens().inspector.add_popup_max_height)
                         .show(ui, |ui| {
-                            if addable.is_empty() {
+                            if addable_component_type_names.is_empty() {
                                 ui.label(egui::RichText::new("every component is attached").weak());
                             }
-                            for type_name in &addable {
-                                let response = ui.selectable_label(
+                            for type_name in &addable_component_type_names {
+                                let label_response = ui.selectable_label(
                                     false,
-                                    icons::rich(
-                                        editor_icons::resolved_component_icon(
-                                            &snapshot.icons,
+                                    icons::build_icon_label_text(
+                                        editor_icons::resolve_component_icon(
+                                            &editor_snapshot.icons,
                                             type_name,
                                         ),
-                                        inspector::component_label(type_name),
+                                        inspector::format_component_label(type_name),
                                     ),
                                 );
                                 if log_rect_once(
-                                    &mut session.add_entries,
+                                    &mut inspector_session.add_entry_rects,
                                     true,
                                     type_name.to_string(),
-                                    response.rect,
+                                    label_response.rect,
                                     false,
                                 )
                                 .is_some()
@@ -390,15 +452,15 @@ pub fn inspector_add_popup(
                                     pill_core::debug!(
                                         target: telemetry_target::EDITOR,
                                         component = type_name,
-                                        x = response.rect.min.x,
-                                        y = response.rect.min.y,
-                                        width = response.rect.width(),
-                                        height = response.rect.height(),
+                                        x = label_response.rect.min.x,
+                                        y = label_response.rect.min.y,
+                                        width = label_response.rect.width(),
+                                        height = label_response.rect.height(),
                                         "inspector add entry"
                                     );
                                 }
-                                if response.clicked() {
-                                    picked = Some((*type_name).to_string());
+                                if label_response.clicked() {
+                                    picked_component_type_name = Some((*type_name).to_string());
                                     ui.close();
                                 }
                             }
@@ -408,37 +470,40 @@ pub fn inspector_add_popup(
         });
     // The popup floats over the panels, so the frame must treat a press inside
     // it as the UI's and never as a scene pick.
-    overlay_regions.push(shell_rect(area.response.rect));
-    if let Some(type_name) = picked {
-        let (command, label) = inspector::component_add(detail.entity, &type_name);
-        pending.push_recorded(vec![command], label, None);
-        session.add_open = false;
-    } else if addable.is_empty() {
+    overlay_regions.push(to_shell_rect(area.response.rect));
+    if let Some(type_name) = picked_component_type_name {
+        let (command, label) = inspector::build_component_add(entity_detail.entity, &type_name);
+        pending_editor_commands.push_recorded(vec![command], label, None);
+        inspector_session.is_add_popup_open = false;
+    } else if addable_component_type_names.is_empty() {
         // Nothing to pick. The popup stays open, and the next click on the
         // button or a press outside closes it.
     }
     // Any pointer press outside the button and outside the popup closes it,
     // whatever button it was.
-    let outside = ui.ctx().input(|input| {
+    let pointer_pressed_outside = ui.ctx().input(|input| {
         input.pointer.any_pressed()
             && input.pointer.interact_pos().is_some_and(|position| {
-                !anchor.contains(position) && !area.response.rect.contains(position)
+                !add_button_rect.contains(position) && !area.response.rect.contains(position)
             })
     });
-    if outside {
-        session.add_open = false;
+    if pointer_pressed_outside {
+        inspector_session.is_add_popup_open = false;
     }
 }
 
 /// Returns the components the entity can still take: every registered one
 /// that is marked addable and that the entity does not carry yet.
-pub fn addable_components<'a>(snapshot: &'a EditorSnapshot, detail: &EntityDetail) -> Vec<&'a str> {
-    snapshot
+pub fn addable_component_type_names<'a>(
+    editor_snapshot: &'a EditorSnapshot,
+    entity_detail: &EntityDetail,
+) -> Vec<&'a str> {
+    editor_snapshot
         .components
         .iter()
         .filter(|registered| registered.addable)
         .filter(|registered| {
-            !detail
+            !entity_detail
                 .components
                 .iter()
                 .any(|carried| carried.type_name == registered.type_name)
@@ -450,55 +515,61 @@ pub fn addable_components<'a>(snapshot: &'a EditorSnapshot, detail: &EntityDetai
 /// Draws one entity's components as collapsible sections. Each one has a
 /// header bar (a caret, the component's duotone icon and its label) that
 /// toggles the section and opens the component menu on a right-click, then
-/// the rows the inspector's row model asks for. The Inspector header actions
-/// modules registered for a component sit at the right end of its bar.
-pub fn entity_inspector(
+/// the rows the inspector's row model asks for. The actions modules registered
+/// on a component's Inspector header sit at the right end of its bar.
+pub fn draw_entity_inspector(
     ui: &mut egui::Ui,
-    snapshot: &EditorSnapshot,
-    detail: &EntityDetail,
-    pending: &mut PendingEditorCommands,
+    editor_snapshot: &EditorSnapshot,
+    entity_detail: &EntityDetail,
+    pending_editor_commands: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
-    session: &mut InspectorSession,
-    commands: &mut PlacementHost<'_>,
+    inspector_session: &mut InspectorSession,
+    placement_host: &mut PlacementHost<'_>,
 ) {
-    for component in &detail.components {
-        let collapsed = session.collapsed.contains(&component.type_name);
-        let command_count = header_commands(commands.commands, &component.type_name).count();
-        let (header, commands_rect) = inspector_section_header(
+    for component in &entity_detail.components {
+        let collapsed = inspector_session
+            .collapsed_type_names
+            .contains(&component.type_name);
+        let command_count = header_commands(placement_host.commands, &component.type_name).count();
+        let (header_response, commands_rect) = draw_inspector_section_header(
             ui,
-            &snapshot.icons,
+            &editor_snapshot.icons,
             component,
             collapsed,
-            session,
+            inspector_session,
             command_count,
         );
         // Drawn after the bar's own click area, so a command's button sits on
         // top of it and a click on the button never toggles the section.
         if let Some(commands_rect) = commands_rect {
-            inspector_section_commands(
+            draw_inspector_section_commands(
                 ui,
                 commands_rect,
-                detail.entity,
+                entity_detail.entity,
                 &component.type_name,
-                commands,
-                session,
+                placement_host,
+                inspector_session,
             );
         }
-        context_menu("inspector", &header, overlay_regions, &mut |ui| {
-            component_menu_items(
+        open_context_menu("inspector", &header_response, overlay_regions, &mut |ui| {
+            draw_component_menu_items(
                 ui,
-                snapshot,
-                detail,
+                editor_snapshot,
+                entity_detail,
                 Some(component.type_name.as_str()),
-                pending,
-                commands,
+                pending_editor_commands,
+                placement_host,
             )
         });
-        if header.clicked() {
+        if header_response.clicked() {
             if collapsed {
-                session.collapsed.remove(&component.type_name);
+                inspector_session
+                    .collapsed_type_names
+                    .remove(&component.type_name);
             } else {
-                session.collapsed.insert(component.type_name.clone());
+                inspector_session
+                    .collapsed_type_names
+                    .insert(component.type_name.clone());
             }
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
@@ -515,31 +586,36 @@ pub fn entity_inspector(
             ui.add_space(style::editor_tokens().inspector.read_only_gap);
             continue;
         }
-        let (mut rows, targets) = inspector::take_component_rows(
-            session,
+        let (mut rows, target_entities) = inspector::take_component_rows(
+            inspector_session,
             component,
-            &snapshot.selected_details,
-            detail.entity,
+            &editor_snapshot.selected_details,
+            entity_detail.entity,
         );
-        for cached in &mut rows {
-            inspector_field_row(
+        for cached_row in &mut rows {
+            draw_inspector_field_row(
                 ui,
-                &snapshot.icons,
-                detail.entity,
+                &editor_snapshot.icons,
+                entity_detail.entity,
                 component,
-                &cached.row,
-                &mut cached.logged,
-                &targets,
-                &snapshot.selected_details,
-                &snapshot.assets,
-                &snapshot.engine_assets,
-                &snapshot.entities,
-                pending,
-                session,
+                &cached_row.row,
+                &mut cached_row.logged_lines,
+                &target_entities,
+                &editor_snapshot.selected_details,
+                &editor_snapshot.assets,
+                &editor_snapshot.engine_assets,
+                &editor_snapshot.entities,
+                pending_editor_commands,
+                inspector_session,
                 overlay_regions,
             );
         }
-        inspector::store_component_rows(session, component.type_name.as_str(), rows, targets);
+        inspector::store_component_rows(
+            inspector_session,
+            component.type_name.as_str(),
+            rows,
+            target_entities,
+        );
         ui.add_space(style::editor_tokens().inspector.component_gap);
     }
 }
@@ -548,45 +624,45 @@ pub fn entity_inspector(
 /// (`section::draw_section_header`): the band, the foldout caret, the
 /// component's duotone icon and its label.
 ///
-/// Returns the header's response and, when `action_count` is above zero, the
+/// Returns the header's response and, when `command_count` is above zero, the
 /// space reserved at its right end for that many Inspector header actions.
 /// The whole header is clickable, and the caller toggles the section when the
 /// response reports a click. The header logs its rectangle once per placement.
-pub fn inspector_section_header(
+pub fn draw_inspector_section_header(
     ui: &mut egui::Ui,
-    icons_declared: &editor_icons::IconRegistry,
+    declared_icon_registry: &editor_icons::IconRegistry,
     component: &ComponentView,
     collapsed: bool,
-    session: &mut InspectorSession,
-    action_count: usize,
+    inspector_session: &mut InspectorSession,
+    command_count: usize,
 ) -> (egui::Response, Option<egui::Rect>) {
     let inspector_metrics = style::editor_tokens().inspector;
     // The actions sit side by side, each one square, with the row's spacing
     // between them.
-    let actions_width = if action_count > 0 {
-        action_count as f32 * inspector_metrics.action_size
-            + (action_count - 1) as f32 * ui.spacing().item_spacing.x
+    let actions_width = if command_count > 0 {
+        command_count as f32 * inspector_metrics.action_size
+            + (command_count - 1) as f32 * ui.spacing().item_spacing.x
     } else {
         0.0
     };
-    let header = section::draw_section_header(
+    let section_header = section::draw_section_header(
         ui,
         &component.type_name,
-        inspector::component_label(&component.type_name),
+        inspector::format_component_label(&component.type_name),
         None,
-        Some(editor_icons::resolved_component_icon(
-            icons_declared,
+        Some(editor_icons::resolve_component_icon(
+            declared_icon_registry,
             &component.type_name,
         )),
         collapsed,
         actions_width,
     );
-    let rect = header.response.rect;
+    let section_rect = section_header.response.rect;
     if log_rect_once(
-        &mut session.section_rects,
+        &mut inspector_session.section_rects,
         true,
         component.type_name.clone(),
-        rect,
+        section_rect,
         false,
     )
     .is_some()
@@ -594,14 +670,14 @@ pub fn inspector_section_header(
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             component = component.type_name.as_str(),
-            x = rect.min.x,
-            y = rect.min.y,
-            width = rect.width(),
-            height = rect.height(),
+            x = section_rect.min.x,
+            y = section_rect.min.y,
+            width = section_rect.width(),
+            height = section_rect.height(),
             "inspector section rect"
         );
     }
-    (header.response, header.actions_rect)
+    (section_header.response, section_header.actions_rect)
 }
 
 /// Draws the commands the modules placed on one component's header into the
@@ -611,13 +687,13 @@ pub fn inspector_section_header(
 /// this entity and component - or through the draw function its module
 /// registered for that command and place. A click joins the pass's invocation
 /// list, which the executable hands to the module that owns the id.
-pub fn inspector_section_commands(
+pub fn draw_inspector_section_commands(
     ui: &mut egui::Ui,
     commands_rect: egui::Rect,
     entity: Entity,
     component_type_name: &str,
-    commands: &mut PlacementHost<'_>,
-    session: &mut InspectorSession,
+    placement_host: &mut PlacementHost<'_>,
+    inspector_session: &mut InspectorSession,
 ) {
     // A child that allocates nothing in the parent, so the reserved space is
     // not counted twice in the Inspector's layout.
@@ -631,39 +707,46 @@ pub fn inspector_section_commands(
         entity,
         component: Some(component_type_name.to_string()),
     };
-    let matches = |slot: &UiSlot| {
+    let matches_slot = |slot: &UiSlot| {
         matches!(slot, UiSlot::InspectorComponentHeader { .. })
             && slot.matches_component(component_type_name)
     };
-    let rows = rows_for_slot(commands.commands, commands.states, &matches, &target);
+    let rows = rows_for_slot(
+        placement_host.commands,
+        placement_host.states,
+        &matches_slot,
+        &target,
+    );
     for command in &rows {
-        let Some(slot) = command.placements.iter().find(|slot| matches(slot)) else {
+        let Some(slot) = command.placements.iter().find(|slot| matches_slot(slot)) else {
             continue;
         };
-        let Some(rect) = commands.draw(&mut buttons_ui, command, slot, &target) else {
+        let Some(button_rect) = placement_host.draw_button(&mut buttons_ui, command, slot, &target)
+        else {
             continue;
         };
-        let key = format!("{component_type_name}@{}", command.id);
+        let rect_key = format!("{component_type_name}@{}", command.id);
         remember_command_rect(
-            &mut session.command_rects,
-            session.log_rects,
-            &key,
+            &mut inspector_session.command_rects,
+            inspector_session.should_log_rects,
+            &rect_key,
             &command.id,
             slot,
-            rect,
+            button_rect,
         );
     }
 }
 
-/// The registered commands that place a button on `type_name`'s header.
+/// Returns the registered commands that place a button on the header of
+/// `component_type_name`.
 pub fn header_commands<'a>(
     commands: &'a [CommandView],
-    type_name: &'a str,
+    component_type_name: &'a str,
 ) -> impl Iterator<Item = &'a CommandView> + 'a {
     commands.iter().filter(move |command| {
         command.placements.iter().any(|slot| {
             matches!(slot, UiSlot::InspectorComponentHeader { .. })
-                && slot.matches_component(type_name)
+                && slot.matches_component(component_type_name)
         })
     })
 }
@@ -691,8 +774,8 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        snapshot.detail = Some(EntityDetail {
+        let mut editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        editor_snapshot.primary_entity_detail = Some(EntityDetail {
             entity,
             components: vec![ComponentView {
                 asset_labels: Vec::new(),
@@ -704,11 +787,11 @@ mod tests {
                     name: "current".to_string(),
                     decorators: Vec::new(),
                 }],
-                values: vec![FieldValue::F32(3.0)],
+                field_values: vec![FieldValue::F32(3.0)],
             }],
         });
-        snapshot.asset_detail = Some(AssetDetail {
-            row: AssetListing {
+        editor_snapshot.asset_detail = Some(AssetDetail {
+            listing_row: AssetListing {
                 root: String::new(),
                 path: "textures/rock.png".to_string(),
                 read_only: false,
@@ -717,11 +800,11 @@ mod tests {
                 has_meta: false,
                 guid: None,
             },
-            settings: Some(serde_json::json!({ "mips": 4 })),
+            import_settings_document: Some(serde_json::json!({ "mips": 4 })),
             references: Vec::new(),
             decorators: Vec::new(),
         });
-        (entity, snapshot)
+        (entity, editor_snapshot)
     }
 
     /// The Add list the popup and the component menu share offers only components
@@ -734,8 +817,8 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        snapshot.components = vec![
+        let mut editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        editor_snapshot.components = vec![
             pill_editor_core::editor_state::RegisteredComponent {
                 type_name: "demo::Carried".to_string(),
                 addable: true,
@@ -749,20 +832,20 @@ mod tests {
                 addable: false,
             },
         ];
-        let detail = EntityDetail {
+        let entity_detail = EntityDetail {
             entity: Entity::from_raw(1, 0),
             components: vec![ComponentView {
                 type_name: "demo::Carried".to_string(),
                 persistable: false,
                 editable: true,
                 fields: Vec::new(),
-                values: Vec::new(),
+                field_values: Vec::new(),
                 asset_labels: Vec::new(),
                 entity_labels: Vec::new(),
             }],
         };
         assert_eq!(
-            addable_components(&snapshot, &detail),
+            addable_component_type_names(&editor_snapshot, &entity_detail),
             vec!["demo::Missing"],
             "a carried component is not offered again, and neither is a non-addable one"
         );
@@ -771,11 +854,12 @@ mod tests {
     /// Nothing selected paints `No selection` centred in the tab.
     #[test]
     fn the_inspector_paints_no_selection_centred_in_the_tab() {
-        let snapshot = EditorSnapshot::default();
-        let selection = EditorSelection::default();
+        let editor_snapshot = EditorSnapshot::default();
+        let editor_selection = EditorSelection::default();
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let (painted_texts, tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+        style::apply_current_theme(&egui_context);
+        let (painted_texts, tab_rect) =
+            draw_inspector_in_tab(&egui_context, &editor_snapshot, &editor_selection);
         let (_, label_rect) = painted_texts
             .iter()
             .find(|(text, _)| text.as_str() == "No selection")
@@ -792,17 +876,18 @@ mod tests {
     /// The entity state paints the entity header and no asset section.
     #[test]
     fn the_inspector_paints_only_the_entity_subject() {
-        let (entity, snapshot) = inspector_subject_fixture();
+        let (entity, editor_snapshot) = inspector_subject_fixture();
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut selection = EditorSelection::default();
-        selection.select_only(entity);
-        let (painted_texts, tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
-        let entity_header = format!("entity {entity}");
+        style::apply_current_theme(&egui_context);
+        let mut editor_selection = EditorSelection::default();
+        editor_selection.select_only(entity);
+        let (painted_texts, tab_rect) =
+            draw_inspector_in_tab(&egui_context, &editor_snapshot, &editor_selection);
+        let entity_header_text = format!("entity {entity}");
         assert!(
             painted_texts
                 .iter()
-                .any(|(text, _)| text.as_str() == entity_header.as_str()),
+                .any(|(text, _)| text.as_str() == entity_header_text.as_str()),
             "the entity state paints the entity header: {painted_texts:?}"
         );
         assert!(
@@ -822,17 +907,21 @@ mod tests {
     /// The asset state paints the asset section and no entity header.
     #[test]
     fn the_inspector_paints_only_the_asset_subject() {
-        let (entity, snapshot) = inspector_subject_fixture();
+        let (entity, editor_snapshot) = inspector_subject_fixture();
         assert_eq!(
-            snapshot.detail.as_ref().map(|detail| detail.entity),
+            editor_snapshot
+                .primary_entity_detail
+                .as_ref()
+                .map(|detail| detail.entity),
             Some(entity),
             "the snapshot carries the entity detail beside the asset detail"
         );
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut selection = EditorSelection::default();
-        selection.select_asset("textures/rock.png".to_string());
-        let (painted_texts, tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+        style::apply_current_theme(&egui_context);
+        let mut editor_selection = EditorSelection::default();
+        editor_selection.select_asset("textures/rock.png".to_string());
+        let (painted_texts, tab_rect) =
+            draw_inspector_in_tab(&egui_context, &editor_snapshot, &editor_selection);
         assert!(
             painted_texts
                 .iter()
@@ -863,13 +952,13 @@ mod tests {
     /// empty.
     #[test]
     fn the_inspector_says_when_the_asset_is_not_listed() {
-        let (_, snapshot) = inspector_subject_fixture();
+        let (_, editor_snapshot) = inspector_subject_fixture();
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut selection = EditorSelection::default();
-        selection.select_asset("textures/missing.png".to_string());
+        style::apply_current_theme(&egui_context);
+        let mut editor_selection = EditorSelection::default();
+        editor_selection.select_asset("textures/missing.png".to_string());
         let (painted_texts, _tab_rect) =
-            draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+            draw_inspector_in_tab(&egui_context, &editor_snapshot, &editor_selection);
         assert!(
             painted_texts
                 .iter()
@@ -888,7 +977,7 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let detail = EntityDetail {
+        let entity_detail = EntityDetail {
             entity,
             components: vec![
                 ComponentView {
@@ -901,7 +990,7 @@ mod tests {
                         name: "current".to_string(),
                         decorators: Vec::new(),
                     }],
-                    values: vec![FieldValue::F32(3.0)],
+                    field_values: vec![FieldValue::F32(3.0)],
                 },
                 ComponentView {
                     asset_labels: Vec::new(),
@@ -910,22 +999,25 @@ mod tests {
                     persistable: false,
                     editable: false,
                     fields: Vec::new(),
-                    values: Vec::new(),
+                    field_values: Vec::new(),
                 },
             ],
         };
-        assert_eq!(detail.components.len(), 2);
-        assert_eq!(detail.components[0].type_name, "tests::Health");
-        assert_eq!(inspector::value_text(&detail.components[0].values[0]), "3");
-        // A component with no fields lists no field rows.
-        assert_eq!(detail.components[1].type_name, "tests::Marker");
-        assert!(detail.components[1].fields.is_empty());
+        assert_eq!(entity_detail.components.len(), 2);
+        assert_eq!(entity_detail.components[0].type_name, "tests::Health");
+        assert_eq!(
+            inspector::format_field_value_text(&entity_detail.components[0].field_values[0]),
+            "3"
+        );
+        // A component with no fields carries an empty field list.
+        assert_eq!(entity_detail.components[1].type_name, "tests::Marker");
+        assert!(entity_detail.components[1].fields.is_empty());
 
         // The tab draws each subject without panicking.
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        snapshot.detail = Some(detail);
-        snapshot.asset_detail = Some(pill_editor_core::editor_state::AssetDetail {
-            row: pill_editor_core::editor_state::AssetListing {
+        let mut editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        editor_snapshot.primary_entity_detail = Some(entity_detail);
+        editor_snapshot.asset_detail = Some(pill_editor_core::editor_state::AssetDetail {
+            listing_row: pill_editor_core::editor_state::AssetListing {
                 root: String::new(),
                 path: "textures/rock.png".to_string(),
                 read_only: false,
@@ -934,7 +1026,7 @@ mod tests {
                 has_meta: false,
                 guid: None,
             },
-            settings: Some(serde_json::json!({
+            import_settings_document: Some(serde_json::json!({
                 "texture_type": "Color",
                 "mips": 4,
                 "flip_v": false,
@@ -943,28 +1035,28 @@ mod tests {
             references: Vec::new(),
             decorators: Vec::new(),
         });
-        let mut selection = EditorSelection::default();
-        let mut pending = PendingEditorCommands::default();
-        let context = egui::Context::default();
-        style::apply(&context);
-        let mut regions = Vec::new();
+        let mut editor_selection = EditorSelection::default();
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut overlay_regions = Vec::new();
         let mut inspector_session = InspectorSession::default();
         // One subject per pass: the entity state draws the components, then the
         // asset state draws the import settings.
-        for draw_asset in [false, true] {
-            if draw_asset {
-                selection.select_asset("textures/rock.png".to_string());
+        for drawing_asset_subject in [false, true] {
+            if drawing_asset_subject {
+                editor_selection.select_asset("textures/rock.png".to_string());
             } else {
-                selection.select_only(entity);
+                editor_selection.select_only(entity);
             }
-            run_pass(&context, &mut |ui| {
+            run_pass(&egui_context, &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    inspector_panel(
+                    draw_inspector_panel(
                         ui,
-                        &snapshot,
-                        &selection,
-                        &mut pending,
-                        &mut regions,
+                        &editor_snapshot,
+                        &editor_selection,
+                        &mut pending_editor_commands,
+                        &mut overlay_regions,
                         &mut inspector_session,
                         &mut PlacementHost {
                             commands: &[],
@@ -976,7 +1068,10 @@ mod tests {
                 });
             });
         }
-        assert!(pending.batches.is_empty(), "drawing queues no edits");
+        assert!(
+            pending_editor_commands.batches.is_empty(),
+            "drawing queues no edits"
+        );
     }
 
     /// An Inspector `[Range]` field draws the value slider, and a click on its
@@ -990,7 +1085,7 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let detail = EntityDetail {
+        let entity_detail = EntityDetail {
             entity,
             components: vec![ComponentView {
                 asset_labels: Vec::new(),
@@ -1005,29 +1100,29 @@ mod tests {
                         max: 10.0,
                     }],
                 }],
-                values: vec![FieldValue::F32(0.0)],
+                field_values: vec![FieldValue::F32(0.0)],
             }],
         };
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        snapshot.detail = Some(detail);
-        let mut selection = EditorSelection::default();
-        selection.select_only(entity);
-        let mut pending = PendingEditorCommands::default();
+        let mut editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        editor_snapshot.primary_entity_detail = Some(entity_detail);
+        let mut editor_selection = EditorSelection::default();
+        editor_selection.select_only(entity);
+        let mut pending_editor_commands = PendingEditorCommands::default();
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut debugger = EditorUiDebugger::default();
-        debugger.set_enabled(true);
-        let mut regions = Vec::new();
+        style::apply_current_theme(&egui_context);
+        let mut editor_ui_debugger = EditorUiDebugger::default();
+        editor_ui_debugger.set_enabled(true);
+        let mut overlay_regions = Vec::new();
         let mut inspector_session = InspectorSession::default();
-        begin_pass(&debugger);
+        begin_pass(&editor_ui_debugger);
         run_pass_with(&egui_context, Vec::new(), &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                inspector_panel(
+                draw_inspector_panel(
                     ui,
-                    &snapshot,
-                    &selection,
-                    &mut pending,
-                    &mut regions,
+                    &editor_snapshot,
+                    &editor_selection,
+                    &mut pending_editor_commands,
+                    &mut overlay_regions,
                     &mut inspector_session,
                     &mut PlacementHost {
                         commands: &[],
@@ -1038,35 +1133,35 @@ mod tests {
                 );
             });
         });
-        end_pass(&mut debugger);
+        end_pass(&mut editor_ui_debugger);
 
-        let slider = debugger
+        let recorded_slider_element = editor_ui_debugger
             .elements
             .iter()
             .find(|recorded_element| recorded_element.role == ElementRole::Slider)
             .expect("the range row records its value slider");
         assert_eq!(
-            slider.label.as_deref(),
+            recorded_slider_element.label.as_deref(),
             Some("0"),
             "the slider records the value text it shows"
         );
         assert_eq!(
-            slider.drawn_by.map(|origin| origin.name),
+            recorded_slider_element.drawn_by.map(|origin| origin.name),
             Some("add_value_slider")
         );
 
         let pick_position = egui::pos2(
-            slider.rect.left() + slider.rect.width() * 0.3,
-            slider.rect.center().y,
+            recorded_slider_element.rect.left() + recorded_slider_element.rect.width() * 0.3,
+            recorded_slider_element.rect.center().y,
         );
-        run_pass_with(&egui_context, click_at(pick_position), &mut |ui| {
+        run_pass_with(&egui_context, click_events_at(pick_position), &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                inspector_panel(
+                draw_inspector_panel(
                     ui,
-                    &snapshot,
-                    &selection,
-                    &mut pending,
-                    &mut regions,
+                    &editor_snapshot,
+                    &editor_selection,
+                    &mut pending_editor_commands,
+                    &mut overlay_regions,
                     &mut inspector_session,
                     &mut PlacementHost {
                         commands: &[],
@@ -1077,10 +1172,14 @@ mod tests {
                 );
             });
         });
-        assert_eq!(pending.batches.len(), 1, "the click queues one batch");
         assert_eq!(
-            pending.batches[0].commands.as_slice(),
-            &[EditorCommand::SetField {
+            pending_editor_commands.batches.len(),
+            1,
+            "the click queues one batch"
+        );
+        assert_eq!(
+            pending_editor_commands.batches[0].commands.as_slice(),
+            &[EditorCommand::SetComponentField {
                 entity,
                 component: "tests::Health".to_string(),
                 field: "current".to_string(),
@@ -1104,19 +1203,19 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let field = |name: &str| ComponentFieldView {
+        let build_component_field_view = |name: &str| ComponentFieldView {
             name: name.to_string(),
             decorators: Vec::new(),
         };
-        let floats = |components: &[f32]| {
+        let build_float_array_field_value = |components: &[f32]| {
             FieldValue::Array(
                 components
                     .iter()
-                    .map(|value| FieldValue::F32(*value))
+                    .map(|float_value| FieldValue::F32(*float_value))
                     .collect(),
             )
         };
-        let detail = EntityDetail {
+        let entity_detail = EntityDetail {
             entity,
             components: vec![
                 ComponentView {
@@ -1125,11 +1224,15 @@ mod tests {
                     type_name: "tests::TransformComponent".to_string(),
                     persistable: true,
                     editable: true,
-                    fields: vec![field("translation"), field("rotation"), field("scale")],
-                    values: vec![
-                        floats(&[0.0, 0.0, 0.0]),
-                        floats(&[0.4, 0.8, 0.2, 0.1]),
-                        floats(&[1.0, 1.0, 1.0]),
+                    fields: vec![
+                        build_component_field_view("translation"),
+                        build_component_field_view("rotation"),
+                        build_component_field_view("scale"),
+                    ],
+                    field_values: vec![
+                        build_float_array_field_value(&[0.0, 0.0, 0.0]),
+                        build_float_array_field_value(&[0.4, 0.8, 0.2, 0.1]),
+                        build_float_array_field_value(&[1.0, 1.0, 1.0]),
                     ],
                 },
                 ComponentView {
@@ -1138,15 +1241,18 @@ mod tests {
                     type_name: "tests::MeshRendererComponent".to_string(),
                     persistable: true,
                     editable: true,
-                    fields: vec![field("mesh"), field("material")],
-                    values: vec![FieldValue::unset_asset(), FieldValue::unset_asset()],
+                    fields: vec![
+                        build_component_field_view("mesh"),
+                        build_component_field_view("material"),
+                    ],
+                    field_values: vec![FieldValue::unset_asset(), FieldValue::unset_asset()],
                 },
             ],
         };
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        snapshot.detail = Some(detail);
-        snapshot.asset_detail = Some(AssetDetail {
-            row: AssetListing {
+        let mut editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        editor_snapshot.primary_entity_detail = Some(entity_detail);
+        editor_snapshot.asset_detail = Some(AssetDetail {
+            listing_row: AssetListing {
                 root: String::new(),
                 path: "settings/pill_physics.physics_settings".to_string(),
                 read_only: false,
@@ -1155,7 +1261,7 @@ mod tests {
                 has_meta: false,
                 guid: None,
             },
-            settings: Some(serde_json::json!({
+            import_settings_document: Some(serde_json::json!({
                 "debug_draw": true,
                 "fixed_timestep": 0.016666668,
                 "gravity": [0.0, -9.81, 0.0],
@@ -1165,26 +1271,26 @@ mod tests {
             references: Vec::new(),
             decorators: Vec::new(),
         });
-        let mut pending = PendingEditorCommands::default();
-        let context = egui::Context::default();
-        style::apply(&context);
-        let mut regions = Vec::new();
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut overlay_regions = Vec::new();
         let mut inspector_session = InspectorSession::default();
         // One subject per pass: the entity state and the asset state each fit the
         // narrow tab on their own.
-        for draw_asset in [false, true] {
-            let mut selection = EditorSelection::default();
-            if draw_asset {
-                selection.select_asset("settings/pill_physics.physics_settings".to_string());
+        for drawing_asset_subject in [false, true] {
+            let mut editor_selection = EditorSelection::default();
+            if drawing_asset_subject {
+                editor_selection.select_asset("settings/pill_physics.physics_settings".to_string());
             } else {
-                selection.select_only(entity);
+                editor_selection.select_only(entity);
             }
             let mut tab_right = 0.0f32;
             let mut content_right = 0.0f32;
             // Two passes: an egui scroll area takes its size from the pass before,
             // so the first pass cannot see the finished size.
             for _ in 0..2 {
-                run_pass(&context, &mut |ui| {
+                run_pass(&egui_context, &mut |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.allocate_ui(egui::vec2(TAB_WIDTH, 700.0), |ui| {
                             tab_right = ui.max_rect().right();
@@ -1194,12 +1300,12 @@ mod tests {
                                     .show(ui, |ui| {
                                         ui.style_mut().wrap_mode =
                                             Some(egui::TextWrapMode::Truncate);
-                                        inspector_panel(
+                                        draw_inspector_panel(
                                             ui,
-                                            &snapshot,
-                                            &selection,
-                                            &mut pending,
-                                            &mut regions,
+                                            &editor_snapshot,
+                                            &editor_selection,
+                                            &mut pending_editor_commands,
+                                            &mut overlay_regions,
                                             &mut inspector_session,
                                             &mut PlacementHost {
                                                 commands: &[],
@@ -1220,7 +1326,7 @@ mod tests {
             assert!(
                 content_right <= tab_right + 0.5,
                 "the {} Inspector's content ends at {content_right}, past the tab's edge at {tab_right}",
-                if draw_asset { "asset" } else { "entity" }
+                if drawing_asset_subject { "asset" } else { "entity" }
             );
         }
     }

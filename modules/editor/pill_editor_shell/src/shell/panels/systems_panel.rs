@@ -1,6 +1,7 @@
-//! The Systems tab: the Project and Engine sections of registered systems,
-//! each system in run order under its phase heading with a recorded, undoable
-//! switch and its access lists behind a fold.
+//! The Systems tab: the Project and Engine sections of registered systems.
+//! Each system sits in run order under its phase heading with a switch that
+//! queues a recorded, undoable change. Expanding the row lists what the
+//! system touches.
 //!
 //! # Responsibilities
 //!
@@ -17,8 +18,8 @@
 //!
 //! # Design
 //!
-//! A patch of this file replays its top-level `use` lines and adds the crate's
-//! glob, so the two imports below are the whole rule. `shell::prelude::*`
+//! A hot patch of this file replays its top-level `use` lines and adds the
+//! crate's glob, so the two imports below are all it needs. `shell::prelude::*`
 //! brings in the shared model's names (icons, systems, the snapshot types) and
 //! `shell::*` the sibling modules. A body that names one of them by bare name
 //! compiles as a patch only while both are here.
@@ -41,9 +42,10 @@ pub const SYSTEMS_NO_ACCESS_LABEL: &str = "No access reported";
 pub const SYSTEMS_COMMANDS_LABEL: &str = "Uses commands";
 
 /// Draws the Systems tab: the count of enabled systems, then the Project and
-/// Engine sections in run order. Each section folds through the shared
-/// section header; its systems sit under the heading of the phase they run in,
-/// one foldable row each, and a section with no system says so.
+/// Engine sections in run order. A click on a section header folds the section
+/// through the shared header. Inside a section, the systems sit under the
+/// heading of the phase they run in, one foldable row each. A section with no
+/// system says so.
 #[pill_hot_fn]
 pub fn systems_panel(
     ui: &mut egui::Ui,
@@ -66,11 +68,13 @@ pub fn systems_panel(
     });
     egui::ScrollArea::vertical().show(ui, |ui| {
         for system_section in systems::SystemSection::ALL {
-            let phases = systems::collect_systems_by_phase(&snapshot.systems, system_section);
+            let systems_by_phase =
+                systems::collect_systems_by_phase(&snapshot.systems, system_section);
             let note = build_section_note(&snapshot.systems, system_section);
-            let is_collapsed = sections.is_collapsed(system_section.key());
+            let is_collapsed = sections.is_section_collapsed(system_section.key());
             // The header is drawn here rather than through `draw_section`,
-            // because the body's own rows fold through the same session.
+            // because the body's rows fold through the same session, and the
+            // closure `draw_section` takes could not borrow it as well.
             let header = section::draw_section_header(
                 ui,
                 system_section.key(),
@@ -84,11 +88,11 @@ pub fn systems_panel(
             if is_collapsed {
                 continue;
             }
-            if phases.is_empty() {
+            if systems_by_phase.is_empty() {
                 ui.label(egui::RichText::new(SYSTEMS_SECTION_EMPTY_LABEL).weak());
             } else {
                 ui.indent(system_section.key(), |ui| {
-                    for (phase, indices) in &phases {
+                    for (phase, indices) in &systems_by_phase {
                         section::draw_section_heading(ui, systems::build_phase_heading(*phase));
                         for &index in indices {
                             draw_system_row(ui, &snapshot.systems[index], pending, sections);
@@ -101,30 +105,30 @@ pub fn systems_panel(
     });
 }
 
-/// The note a section's header carries: how many of the section's systems are
-/// enabled, as `{enabled}/{total} enabled`.
+/// Builds the note a section's header carries. It says how many of the
+/// section's systems are enabled, as `{enabled}/{total} enabled`.
 pub fn build_section_note(
     systems: &[SystemSummary],
     system_section: systems::SystemSection,
 ) -> String {
-    let mut enabled = 0;
-    let mut total = 0;
+    let mut enabled_system_count = 0;
+    let mut total_system_count = 0;
     for system in systems {
         if systems::find_system_section(system.system_owner) == system_section {
-            total += 1;
-            enabled += usize::from(system.enabled);
+            total_system_count += 1;
+            enabled_system_count += usize::from(system.enabled);
         }
     }
-    format!("{enabled}/{total} enabled")
+    format!("{enabled_system_count}/{total_system_count} enabled")
 }
 
-/// Draws one system's row as a nested collapsible header: the caret, the
-/// system's name, its owning module as the note, its tags
-/// ([`systems::collect_system_tags`]) and its switch in the space
-/// the header reserved at its right end.
+/// Draws one system's row as a nested collapsible header. The header shows
+/// the caret, the system's name, the owning module as the note, the tags
+/// ([`systems::collect_system_tags`]) and the switch. The switch sits in the
+/// space the header reserved at its right end.
 ///
-/// Expanded, the row lists what the system touches (see
-/// [`draw_system_access`]). A click on the header folds or opens the row.
+/// An expanded row lists what the system touches (see [`draw_system_access`]).
+/// A click on the header folds or opens the row.
 pub fn draw_system_row(
     ui: &mut egui::Ui,
     system: &SystemSummary,
@@ -171,15 +175,15 @@ pub fn draw_system_switch(
     let mut enabled = system.enabled;
     let response = switch::add_switch(&mut switch_ui, &mut enabled);
     if response.changed() {
-        let (command, label) = systems::system_toggle(system.index, enabled);
+        let (command, label) = systems::build_system_toggle(system.index, enabled);
         pending.push_recorded(vec![command], label, None);
     }
 }
 
 /// Draws the access lists under an expanded system row, one indent step in:
-/// the components and the resources, each name beside a dim eye for a read or
-/// a dim pencil for a write, then the commands line when the system uses
-/// commands. A system that touches nothing says so.
+/// the components and the resources, then the commands line when the system
+/// uses commands. Each name sits beside a dim eye for a read or a dim pencil
+/// for a write. A system that touches nothing says so.
 pub fn draw_system_access(ui: &mut egui::Ui, system: &SystemSummary) {
     let has_components = !system.component_reads.is_empty() || !system.component_writes.is_empty();
     let has_resources = !system.resource_reads.is_empty() || !system.resource_writes.is_empty();
@@ -196,7 +200,7 @@ pub fn draw_system_access(ui: &mut egui::Ui, system: &SystemSummary) {
                     "Components",
                     &system.component_reads,
                     &system.component_writes,
-                    inspector::component_label,
+                    inspector::format_component_label,
                 );
             }
             if has_resources {
@@ -205,7 +209,7 @@ pub fn draw_system_access(ui: &mut egui::Ui, system: &SystemSummary) {
                     "Resources",
                     &system.resource_reads,
                     &system.resource_writes,
-                    inspector::short_component_name,
+                    inspector::shorten_type_name,
                 );
             }
             if system.uses_commands {
@@ -216,22 +220,22 @@ pub fn draw_system_access(ui: &mut egui::Ui, system: &SystemSummary) {
 }
 
 /// Draws one access line: a muted heading, then each read name with a dim eye
-/// and each written name with a dim pencil, `shorten` bringing a stored type
-/// name to the label the row shows.
+/// and each written name with a dim pencil. `shorten_type_name` turns a stored
+/// type name into the label the row shows.
 pub fn draw_access_line(
     ui: &mut egui::Ui,
-    heading: &str,
-    reads: &[String],
-    writes: &[String],
-    shorten: fn(&str) -> &str,
+    access_line_heading: &str,
+    read_names: &[String],
+    write_names: &[String],
+    shorten_type_name: fn(&str) -> &str,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(heading).weak());
-        for read_name in reads {
-            draw_access_name(ui, icons::Icon::Eye, read_name, shorten);
+        ui.label(egui::RichText::new(access_line_heading).weak());
+        for read_name in read_names {
+            draw_access_name(ui, icons::Icon::Eye, read_name, shorten_type_name);
         }
-        for write_name in writes {
-            draw_access_name(ui, icons::Icon::PencilSimple, write_name, shorten);
+        for write_name in write_names {
+            draw_access_name(ui, icons::Icon::PencilSimple, write_name, shorten_type_name);
         }
     });
 }
@@ -242,7 +246,7 @@ pub fn draw_access_name(
     ui: &mut egui::Ui,
     icon: icons::Icon,
     type_name: &str,
-    shorten: fn(&str) -> &str,
+    shorten_type_name: fn(&str) -> &str,
 ) {
     let icon_metrics = style::icon_metrics();
     let (icon_rect, _) = ui.allocate_exact_size(
@@ -250,7 +254,7 @@ pub fn draw_access_name(
         egui::Sense::hover(),
     );
     icons::paint_duotone(ui.painter(), icon_rect, icon, style::text_muted());
-    ui.label(shorten(type_name));
+    ui.label(shorten_type_name(type_name));
 }
 
 // =============================================================================
@@ -349,13 +353,19 @@ mod tests {
         engine.register_system("tick", || {});
         engine.register_system("render", || {});
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let rows: Vec<String> = snapshot
+        let system_names: Vec<String> = snapshot
             .systems
             .iter()
             .map(|system| system.name.clone())
             .collect();
-        assert!(rows.iter().any(|row| row.contains("tick")), "{rows:?}");
-        assert!(rows.iter().any(|row| row.contains("render")), "{rows:?}");
+        assert!(
+            system_names.iter().any(|row| row.contains("tick")),
+            "{system_names:?}"
+        );
+        assert!(
+            system_names.iter().any(|row| row.contains("render")),
+            "{system_names:?}"
+        );
     }
 
     /// The tab draws a section per owner, and inside a section the systems sit
@@ -380,7 +390,7 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pending = PendingEditorCommands::default();
         let mut sections = section::SectionSession::default();
         let painted_texts = draw_panel_pass(
@@ -391,20 +401,20 @@ mod tests {
             Vec::new(),
         );
 
-        let project_title = find_painted_y(&painted_texts, "Project");
-        let pre_project_heading = find_painted_y(&painted_texts, "PRE-PROJECT");
-        let project_row = find_painted_y(&painted_texts, "Project Pre");
-        let engine_title = find_painted_y(&painted_texts, "Engine");
-        let post_project_heading = find_painted_y(&painted_texts, "POST-PROJECT");
-        let engine_row = find_painted_y(&painted_texts, "Engine Post");
-        assert!(project_title < pre_project_heading);
-        assert!(pre_project_heading < project_row);
+        let project_title_y = find_painted_y(&painted_texts, "Project");
+        let pre_project_heading_y = find_painted_y(&painted_texts, "PRE-PROJECT");
+        let project_row_y = find_painted_y(&painted_texts, "Project Pre");
+        let engine_title_y = find_painted_y(&painted_texts, "Engine");
+        let post_project_heading_y = find_painted_y(&painted_texts, "POST-PROJECT");
+        let engine_row_y = find_painted_y(&painted_texts, "Engine Post");
+        assert!(project_title_y < pre_project_heading_y);
+        assert!(pre_project_heading_y < project_row_y);
         assert!(
-            project_row < engine_title,
+            project_row_y < engine_title_y,
             "the Project section comes first"
         );
-        assert!(engine_title < post_project_heading);
-        assert!(post_project_heading < engine_row);
+        assert!(engine_title_y < post_project_heading_y);
+        assert!(post_project_heading_y < engine_row_y);
 
         assert_eq!(
             painted_texts
@@ -437,7 +447,7 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pending = PendingEditorCommands::default();
         let mut sections = section::SectionSession::default();
         let mut debugger = EditorUiDebugger::default();
@@ -476,9 +486,9 @@ mod tests {
             &snapshot,
             &mut pending,
             &mut sections,
-            click_at(header_position),
+            click_events_at(header_position),
         );
-        let folded = draw_panel_pass(
+        let folded_painted_texts = draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
@@ -486,19 +496,23 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            !folded.iter().any(|(text, _)| text == "Project Only"),
+            !folded_painted_texts
+                .iter()
+                .any(|(text, _)| text == "Project Only"),
             "a folded section hides its systems"
         );
-        assert!(folded.iter().any(|(text, _)| text == "Engine Only"));
+        assert!(folded_painted_texts
+            .iter()
+            .any(|(text, _)| text == "Engine Only"));
 
         draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
             &mut sections,
-            click_at(header_position),
+            click_events_at(header_position),
         );
-        let opened = draw_panel_pass(
+        let opened_painted_texts = draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
@@ -506,7 +520,9 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            opened.iter().any(|(text, _)| text == "Project Only"),
+            opened_painted_texts
+                .iter()
+                .any(|(text, _)| text == "Project Only"),
             "a second click opens the section again"
         );
     }
@@ -525,13 +541,13 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pending = PendingEditorCommands::default();
         let mut sections = section::SectionSession::default();
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
         begin_pass(&debugger);
-        let folded = draw_panel_pass(
+        let folded_painted_texts = draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
@@ -540,16 +556,18 @@ mod tests {
         );
         end_pass(&mut debugger);
 
-        assert!(folded.iter().any(|(text, _)| text == "Probe"));
+        assert!(folded_painted_texts.iter().any(|(text, _)| text == "Probe"));
         assert!(
-            !folded.iter().any(|(text, _)| text == "ShellProbe"),
-            "a folded row lists none of its access: {folded:?}"
+            !folded_painted_texts
+                .iter()
+                .any(|(text, _)| text == "ShellProbe"),
+            "a folded row lists none of its access: {folded_painted_texts:?}"
         );
-        assert!(!folded
+        assert!(!folded_painted_texts
             .iter()
             .any(|(text, _)| text == SYSTEMS_COMMANDS_LABEL));
         assert_eq!(
-            count_painted_icon(&folded, icons::Icon::Play),
+            count_painted_icon(&folded_painted_texts, icons::Icon::Play),
             1,
             "only the system that runs only in play mode carries the play tag"
         );
@@ -568,9 +586,9 @@ mod tests {
             &snapshot,
             &mut pending,
             &mut sections,
-            click_at(row_position),
+            click_events_at(row_position),
         );
-        let opened = draw_panel_pass(
+        let opened_painted_texts = draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
@@ -578,18 +596,18 @@ mod tests {
             Vec::new(),
         );
 
-        let component_rect = find_painted_rect(&opened, "ShellProbe");
-        let resource_rect = find_painted_rect(&opened, "ShellBudget");
-        assert!(opened
+        let component_rect = find_painted_rect(&opened_painted_texts, "ShellProbe");
+        let resource_rect = find_painted_rect(&opened_painted_texts, "ShellBudget");
+        assert!(opened_painted_texts
             .iter()
             .any(|(text, _)| text == SYSTEMS_COMMANDS_LABEL));
         assert_eq!(
-            count_painted_icon(&opened, icons::Icon::Eye),
+            count_painted_icon(&opened_painted_texts, icons::Icon::Eye),
             1,
             "the component read carries one eye"
         );
         assert_eq!(
-            count_painted_icon(&opened, icons::Icon::PencilSimple),
+            count_painted_icon(&opened_painted_texts, icons::Icon::PencilSimple),
             1,
             "the resource write carries one pencil"
         );
@@ -600,11 +618,11 @@ mod tests {
             .expect("the pencil codepoint is a char")
             .to_string();
         assert!(
-            find_painted_rect(&opened, &eye_glyph).right() <= component_rect.left(),
+            find_painted_rect(&opened_painted_texts, &eye_glyph).right() <= component_rect.left(),
             "the eye sits before the component name"
         );
         assert!(
-            find_painted_rect(&opened, &pencil_glyph).right() <= resource_rect.left(),
+            find_painted_rect(&opened_painted_texts, &pencil_glyph).right() <= resource_rect.left(),
             "the pencil sits before the resource name"
         );
     }
@@ -619,7 +637,7 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pending = PendingEditorCommands::default();
         let mut sections = section::SectionSession::default();
         sections.toggle_row(&systems::build_system_row_key(0));
@@ -647,7 +665,7 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pending = PendingEditorCommands::default();
         let mut sections = section::SectionSession::default();
         let painted_texts = draw_panel_pass(
@@ -680,7 +698,7 @@ mod tests {
         assert!(system.enabled, "a registered system starts enabled");
 
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
         let mut pending = PendingEditorCommands::default();
@@ -702,7 +720,7 @@ mod tests {
             .expect("the systems row records its switch");
         assert_eq!(
             system_switch.label.as_deref(),
-            Some(systems::system_state_label(system.enabled)),
+            Some(systems::build_system_state_label(system.enabled)),
             "the switch records the label of the state it shows"
         );
         assert_eq!(
@@ -715,7 +733,7 @@ mod tests {
             &snapshot,
             &mut pending,
             &mut sections,
-            click_at(system_switch.rect.center()),
+            click_events_at(system_switch.rect.center()),
         );
         assert_eq!(pending.batches.len(), 1, "the click queues one batch");
         assert_eq!(
@@ -726,10 +744,10 @@ mod tests {
             }]
         );
         assert_eq!(
-            pending.batches[0].label,
+            pending.batches[0].history_label,
             format!("system {} off", system.index)
         );
-        let after_click = draw_panel_pass(
+        let after_click_painted_texts = draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
@@ -737,7 +755,7 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            !after_click
+            !after_click_painted_texts
                 .iter()
                 .any(|(text, _)| text == SYSTEMS_NO_ACCESS_LABEL),
             "a click on the switch leaves the row folded"

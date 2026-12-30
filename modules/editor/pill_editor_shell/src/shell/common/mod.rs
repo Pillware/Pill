@@ -6,15 +6,13 @@
 //! - [`rows`]: the label column and the row helpers every panel's fields use.
 //! - [`widgets`]: the recorded wrappers for the egui widgets the shell draws.
 //! - [`menus`]: the context menus the panels and the scene open.
-//! - [`placed_commands`]: the button a place draws a placed command with.
-//!
-//! # Design
-//!
+//! - [`placed_commands`]: the commands a place offers and the button every
+//!   place draws them with.
 
 // Current crate
-// Unused in this build, but kept on purpose: a generated patch replays this
-// file's opening, and any shell sibling its body names resolves through this
-// glob.
+// Unused in this build, but kept on purpose. A generated patch replays this
+// file's opening lines, and any shell sibling its body names resolves through
+// this glob.
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
@@ -24,20 +22,20 @@ use pill_editor_shell::shell::*;
 /// with.
 pub mod rows;
 
+pub use rows::add_label_gap;
 pub use rows::begin_panel_rows;
 pub use rows::clamp_label_column_width;
 pub use rows::compute_label_column_width;
 pub use rows::control_layout;
+pub use rows::draw_attributed_label_cell;
 pub use rows::draw_control_column;
 pub use rows::draw_label_cell;
+pub use rows::draw_row;
+pub use rows::draw_row_in;
+pub use rows::draw_value_row;
 pub use rows::end_panel_rows;
-pub use rows::label_cell;
 pub use rows::label_column_width;
-pub use rows::label_gap;
 pub use rows::report_label_width;
-pub use rows::row;
-pub use rows::row_in;
-pub use rows::value_row;
 
 /// The [`widgets`] module: the recorded wrappers for the egui widgets the
 /// shell draws directly.
@@ -49,15 +47,15 @@ pub use widgets::record_response;
 /// The [`menus`] module: the context menus the tabs open.
 pub mod menus;
 
-pub use menus::component_menu_items;
-pub use menus::context_menu;
+pub use menus::draw_component_menu_items;
+pub use menus::draw_scene_context_menu;
 pub use menus::log_context_menu;
-pub use menus::scene_context_menu;
+pub use menus::open_context_menu;
 
-/// The button every place draws a placed command with.
+/// The commands a place offers and the button every place draws them with.
 pub mod placed_commands;
 
-pub use placed_commands::hover_with;
+pub use placed_commands::add_hover_feedback;
 pub use placed_commands::paint_state_dots;
 pub use placed_commands::remember_command_rect;
 pub use placed_commands::{

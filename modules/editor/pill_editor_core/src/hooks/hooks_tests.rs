@@ -1,4 +1,4 @@
-//! Proves the editor API's field-edit callbacks end to end, on a real engine.
+//! Proves the editor API's hook callbacks end to end, on a real engine.
 //!
 //! # Responsibilities
 //!
@@ -8,14 +8,18 @@
 //! - Prove a follow-up joins the same history step and never re-enters the
 //!   callback, and that a replay drops what a callback queues.
 //! - Prove the phase and the primary flag reach the callback.
+//! - Prove the component, entity, history, selection, element, tool, play and
+//!   asset events reach their callbacks with the changed data.
+//! - Prove a callback reads the editor state, a module-queued request binds
+//!   and fires, and every builder queues the editor's own command.
 //!
 //! # Design
 //!
-//! Each test builds a small engine with one probe component, binds its
-//! callbacks into the registry with a fresh marker, and drives the shared
-//! drain - the same path the executable takes. The callbacks are plain `fn`s
-//! that record through their own static, so a test's state cannot leak into
-//! another test running beside it.
+//! Most tests build a small engine with the probe component, bind a callback
+//! into the registry with a fresh marker, and drive the shared drain - the
+//! same path the executable takes. The callbacks are plain `fn`s that record
+//! through their own static, so a test's state cannot leak into another test
+//! running beside it.
 
 // Standard library
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,7 +56,7 @@ struct HookProbe {
 }
 
 /// The name the world registered the probe component under.
-fn probe_component() -> String {
+fn probe_component_name() -> String {
     pill_engine::component::ComponentRegistry::registered_name::<HookProbe>()
 }
 
@@ -78,13 +82,13 @@ fn spawn_probe(engine: &mut Engine) -> Entity {
 }
 
 /// Binds one request to a fresh marker the caller keeps alive.
-fn bind(engine: &mut Engine, marker: &Arc<ModuleLiveness>, request: HookRequest) {
+fn bind_request(engine: &mut Engine, marker: &Arc<ModuleLiveness>, request: HookRequest) {
     let registry = engine
         .world_mut()
         .get_resource_mut::<EditorHookRegistry>()
         .expect("the registry exists");
     registry.register(
-        request.source(),
+        request.callback_source(),
         request.event(),
         request.callback(),
         marker,
@@ -92,35 +96,35 @@ fn bind(engine: &mut Engine, marker: &Arc<ModuleLiveness>, request: HookRequest)
 }
 
 /// Queues one recorded field write and applies it through the drain.
-fn write_field(engine: &mut Engine, entity: Entity, field: &str, value: f32) {
-    write_fields(engine, &[(entity, field)], value);
+fn write_field(engine: &mut Engine, entity: Entity, field_name: &str, written_value: f32) {
+    write_fields(engine, &[(entity, field_name)], written_value);
 }
 
-/// Queues one recorded write of `value` to `field` on every entity, as one
-/// batch, and applies it through the drain.
-fn write_fields(engine: &mut Engine, targets: &[(Entity, &str)], value: f32) {
-    let commands = targets
+/// Queues one recorded write of the same value to each `(entity, field)`
+/// pair, as one batch, and applies it through the drain.
+fn write_fields(engine: &mut Engine, entity_field_pairs: &[(Entity, &str)], written_value: f32) {
+    let commands = entity_field_pairs
         .iter()
-        .map(|(entity, field)| EditorCommand::SetField {
+        .map(|(entity, field)| EditorCommand::SetComponentField {
             entity: *entity,
-            component: probe_component(),
+            component: probe_component_name(),
             field: (*field).to_string(),
-            value: FieldValue::F32(value),
+            value: FieldValue::F32(written_value),
         })
         .collect();
-    let pending = engine
+    let pending_commands = engine
         .world_mut()
         .get_resource_mut::<PendingEditorCommands>()
         .expect("the command queue exists");
-    pending.push_recorded(commands, "test write", None);
-    drain::apply_pending(engine, 0);
+    pending_commands.push_recorded(commands, "test write", None);
+    drain::apply_pending_batches(engine, 0);
 }
 
 /// Reads one probe field from the world.
-fn read_field(engine: &Engine, entity: Entity, field: &str) -> f32 {
+fn read_field(engine: &Engine, entity: Entity, field_name: &str) -> f32 {
     match engine
         .world()
-        .read_component_field(entity, &probe_component(), field)
+        .read_component_field(entity, &probe_component_name(), field_name)
         .expect("the field is readable")
     {
         FieldValue::F32(value) => value,
@@ -140,7 +144,7 @@ fn undo_depth(engine: &Engine) -> usize {
 /// Steps the history one line back and applies what it queued.
 fn undo(engine: &mut Engine) {
     drain::step_history(engine, HistoryDirection::Undo);
-    drain::apply_pending(engine, 0);
+    drain::apply_pending_batches(engine, 0);
 }
 
 // =============================================================================
@@ -163,10 +167,10 @@ fn a_dropped_marker_stops_the_callback() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
-        FieldEditHookRequest::new::<HookProbe>("test.hooks", count_field_edits),
+        FieldEditHookRequest::before::<HookProbe>("test.hooks", count_field_edits),
     );
 
     write_field(&mut engine, entity, "value", 2.0);
@@ -195,10 +199,10 @@ fn a_replacement_is_written_and_undone() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
-        FieldEditHookRequest::new::<HookProbe>("test.hooks", clamp_to_nine),
+        FieldEditHookRequest::before::<HookProbe>("test.hooks", clamp_to_nine),
     );
 
     write_field(&mut engine, entity, "value", 5.0);
@@ -213,7 +217,7 @@ fn a_replacement_is_written_and_undone() {
     );
 }
 
-/// Counts the refusals a test posted.
+/// Calls counted by the refusal test.
 static REFUSAL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// The entity whose command the refusal test refuses.
@@ -224,10 +228,10 @@ fn refuse_the_second_entity(
     edit: &FieldEdit<'_, HookProbe>,
 ) -> HookVerdict {
     REFUSAL_CALLS.fetch_add(1, Ordering::SeqCst);
-    let refused = *REFUSED_ENTITY
+    let refused_entity = *REFUSED_ENTITY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if refused == Some(edit.entity) {
+    if refused_entity == Some(edit.entity) {
         HookVerdict::Refuse("the probe is frozen".to_string())
     } else {
         HookVerdict::Keep
@@ -243,10 +247,10 @@ fn a_refusal_drops_the_whole_batch() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(second);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
-        FieldEditHookRequest::new::<HookProbe>("test.hooks", refuse_the_second_entity),
+        FieldEditHookRequest::before::<HookProbe>("test.hooks", refuse_the_second_entity),
     );
 
     // The first command passes the before pass; the second entity's command is
@@ -273,12 +277,12 @@ fn a_refusal_drops_the_whole_batch() {
 /// Calls counted by the follow-up test.
 static FOLLOW_UP_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-fn queue_other_after(context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
+fn queue_other_after(hook_context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
     FOLLOW_UP_CALLS.fetch_add(1, Ordering::SeqCst);
     if edit.field == HookProbeField::Value {
-        context.queue(EditorCommand::SetField {
+        hook_context.queue_command(EditorCommand::SetComponentField {
             entity: edit.entity,
-            component: probe_component(),
+            component: probe_component_name(),
             field: "other".to_string(),
             value: FieldValue::F32(7.0),
         });
@@ -290,7 +294,7 @@ fn a_follow_up_joins_the_same_history_step() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", queue_other_after),
@@ -319,12 +323,12 @@ static REENTRY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Queues the same follow-up as [`queue_other_after`], counted on its own
 /// static so the two tests can run beside each other.
-fn queue_other_after_counted(context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
+fn queue_other_after_counted(hook_context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
     REENTRY_CALLS.fetch_add(1, Ordering::SeqCst);
     if edit.field == HookProbeField::Value {
-        context.queue(EditorCommand::SetField {
+        hook_context.queue_command(EditorCommand::SetComponentField {
             entity: edit.entity,
-            component: probe_component(),
+            component: probe_component_name(),
             field: "other".to_string(),
             value: FieldValue::F32(7.0),
         });
@@ -337,7 +341,7 @@ fn a_follow_up_does_not_reenter_the_callback() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", queue_other_after_counted),
@@ -358,14 +362,14 @@ fn a_follow_up_does_not_reenter_the_callback() {
 /// The causes the replay test observed.
 static REPLAY_CAUSES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-fn record_cause_and_queue(context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
+fn record_cause_and_queue(hook_context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
     REPLAY_CAUSES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(edit.cause.name());
-    context.queue(EditorCommand::SetField {
+        .push(edit.field_edit_cause.name());
+    hook_context.queue_command(EditorCommand::SetComponentField {
         entity: edit.entity,
-        component: probe_component(),
+        component: probe_component_name(),
         field: "other".to_string(),
         value: FieldValue::F32(7.0),
     });
@@ -380,7 +384,7 @@ fn a_replay_calls_the_hook_and_drops_what_it_queues() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", record_cause_and_queue),
@@ -396,12 +400,12 @@ fn a_replay_calls_the_hook_and_drops_what_it_queues() {
         0.0,
         "a follow-up queued during a replay is dropped"
     );
-    let causes = REPLAY_CAUSES
+    let replay_causes = REPLAY_CAUSES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
-        causes.contains(&"history_restored"),
-        "the hook still hears the replay: {causes:?}"
+        replay_causes.contains(&"history_restored"),
+        "the hook still hears the replay: {replay_causes:?}"
     );
 }
 
@@ -413,10 +417,10 @@ fn a_replay_calls_the_hook_and_drops_what_it_queues() {
 static PHASE_RECORDS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 fn record_phase(_context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
-    let mut records = PHASE_RECORDS
+    let mut phase_records = PHASE_RECORDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    records.push((edit.phase.name().to_string(), edit.is_primary));
+    phase_records.push((edit.field_edit_phase.name().to_string(), edit.is_primary));
 }
 
 #[test]
@@ -433,7 +437,7 @@ fn the_phase_and_primary_flag_reach_the_callback() {
     engine.world_mut().insert_resource(selection);
 
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", record_phase),
@@ -441,52 +445,54 @@ fn the_phase_and_primary_flag_reach_the_callback() {
 
     let commands = [first, second]
         .iter()
-        .map(|entity| EditorCommand::SetField {
+        .map(|entity| EditorCommand::SetComponentField {
             entity: *entity,
-            component: probe_component(),
+            component: probe_component_name(),
             field: "value".to_string(),
             value: FieldValue::F32(1.0),
         })
         .collect();
-    let pending = engine
+    let pending_commands = engine
         .world_mut()
         .get_resource_mut::<PendingEditorCommands>()
         .expect("the command queue exists");
-    pending.push_recorded_with_phase(
+    pending_commands.push_recorded_with_phase(
         commands,
         "test drag",
         None,
         crate::hooks::FieldEditPhase::Interactive,
     );
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
 
-    let records = PHASE_RECORDS
+    let phase_records = PHASE_RECORDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(records.len(), 2);
-    assert!(records.iter().all(|(phase, _)| phase == "interactive"));
-    let primary_records: Vec<bool> = records.iter().map(|(_, primary)| *primary).collect();
+    assert_eq!(phase_records.len(), 2);
+    assert!(phase_records
+        .iter()
+        .all(|(phase, _)| phase == "interactive"));
+    let primary_records: Vec<bool> = phase_records.iter().map(|(_, primary)| *primary).collect();
     assert_eq!(
         primary_records,
         vec![false, true],
         "the last selected entity is the primary"
     );
-    drop(records);
+    drop(phase_records);
 
     // A one-shot edit reports one committed event instead.
     write_field(&mut engine, first, "value", 2.0);
-    let records = PHASE_RECORDS
+    let phase_records_after_write = PHASE_RECORDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(records.len(), 3);
-    assert_eq!(records[2].0, "committed");
+    assert_eq!(phase_records_after_write.len(), 3);
+    assert_eq!(phase_records_after_write[2].0, "committed");
 }
 
 // =============================================================================
 // The request queue
 // =============================================================================
 
-/// The static the request-queue test binds by hand.
+/// Calls counted by the request-queue test.
 static REQUESTS_QUEUE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn count_queued(_context: &mut HookContext<'_>, _edit: &FieldEdit<'_, HookProbe>) -> HookVerdict {
@@ -498,22 +504,22 @@ fn count_queued(_context: &mut HookContext<'_>, _edit: &FieldEdit<'_, HookProbe>
 fn a_request_queued_by_a_module_binds_and_fires() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
-    let requests = engine
+    let request_queue = engine
         .world_mut()
         .get_resource_mut::<crate::hooks::EditorHookRequests>()
         .expect("the request queue exists");
-    requests.push(FieldEditHookRequest::new::<HookProbe>(
+    request_queue.push(FieldEditHookRequest::before::<HookProbe>(
         "test.hooks",
         count_queued,
     ));
     let marker = ModuleLiveness::new();
-    let drained = engine
+    let drained_requests = engine
         .world_mut()
         .get_resource_mut::<crate::hooks::EditorHookRequests>()
         .expect("the request queue exists")
         .drain();
-    for request in drained {
-        bind(&mut engine, &marker, request);
+    for request in drained_requests {
+        bind_request(&mut engine, &marker, request);
     }
 
     write_field(&mut engine, entity, "value", 6.0);
@@ -534,7 +540,7 @@ struct HookExtra {
 }
 
 /// The name the world registered [`HookExtra`] under.
-fn extra_component() -> String {
+fn extra_component_name() -> String {
     pill_engine::component::ComponentRegistry::registered_name::<HookExtra>()
 }
 
@@ -545,7 +551,7 @@ fn record_component_edit(_context: &mut HookContext<'_>, edit: &ComponentEdit<'_
     COMPONENT_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((edit.component.to_string(), edit.added));
+        .push((edit.component_type_name.to_string(), edit.added));
 }
 
 /// The entity events a test observed.
@@ -559,13 +565,13 @@ fn record_entity_edit(_context: &mut HookContext<'_>, edit: &EntityEdit) {
 }
 
 /// Queues one unrecorded batch and applies it through the drain.
-fn queue_plain(engine: &mut Engine, commands: Vec<EditorCommand>) {
-    let pending = engine
+fn queue_unrecorded_commands(engine: &mut Engine, commands: Vec<EditorCommand>) {
+    let pending_commands = engine
         .world_mut()
         .get_resource_mut::<PendingEditorCommands>()
         .expect("the command queue exists");
-    pending.push(commands);
-    drain::apply_pending(engine, 0);
+    pending_commands.push(commands);
+    drain::apply_pending_batches(engine, 0);
 }
 
 #[test]
@@ -584,29 +590,29 @@ fn the_component_and_entity_events_name_what_changed() {
         .register_component_with_layout::<HookExtra>(HookExtra::FIELD_LAYOUT);
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::component_edit("test.hooks", record_component_edit),
     );
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::entity_edit("test.hooks", record_entity_edit),
     );
 
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::AddComponent {
             entity,
-            component: extra_component(),
+            component: extra_component_name(),
         }],
     );
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::RemoveComponent {
             entity,
-            component: extra_component(),
+            component: extra_component_name(),
         }],
     );
     let component_events = COMPONENT_EVENTS
@@ -614,18 +620,21 @@ fn the_component_and_entity_events_name_what_changed() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
         component_events.as_slice(),
-        [(extra_component(), true), (extra_component(), false)],
+        [
+            (extra_component_name(), true),
+            (extra_component_name(), false)
+        ],
         "one event per add and one per remove, naming the component"
     );
     drop(component_events);
 
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::CreateEntity {
             components: Vec::new(),
         }],
     );
-    queue_plain(&mut engine, vec![EditorCommand::DestroyEntity { entity }]);
+    queue_unrecorded_commands(&mut engine, vec![EditorCommand::DestroyEntity { entity }]);
     let entity_events = ENTITY_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -648,7 +657,10 @@ fn record_history_edit(_context: &mut HookContext<'_>, edit: &HistoryEdit<'_>) {
     HISTORY_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((edit.direction.to_string(), edit.label.to_string()));
+        .push((
+            edit.history_direction.to_string(),
+            edit.step_label.to_string(),
+        ));
 }
 
 #[test]
@@ -660,7 +672,7 @@ fn the_history_event_names_the_direction_and_the_step() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::history_edit("test.hooks", record_history_edit),
@@ -668,11 +680,11 @@ fn the_history_event_names_the_direction_and_the_step() {
 
     write_field(&mut engine, entity, "value", 5.0);
     undo(&mut engine);
-    let events = HISTORY_EVENTS
+    let history_events = HISTORY_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        events.as_slice(),
+        history_events.as_slice(),
         [("undo".to_string(), "test write".to_string())],
         "one event for the walk, naming the step it replayed"
     );
@@ -689,7 +701,10 @@ fn record_selection_changed(_context: &mut HookContext<'_>, edit: &SelectionChan
     SELECTION_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((edit.previous.entities.len(), edit.current.entities.len()));
+        .push((
+            edit.previous_selection.entities.len(),
+            edit.current_selection.entities.len(),
+        ));
 }
 
 #[test]
@@ -701,7 +716,7 @@ fn the_selection_event_fires_once_per_change() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::selection_changed("test.hooks", record_selection_changed),
@@ -709,7 +724,7 @@ fn the_selection_event_fires_once_per_change() {
 
     // The first drain records the state it found; a session that starts with
     // nothing selected must not report a change nobody made.
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
     assert!(SELECTION_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -718,14 +733,14 @@ fn the_selection_event_fires_once_per_change() {
     let mut selection = EditorSelection::default();
     selection.set_entities(vec![entity]);
     engine.world_mut().insert_resource(selection);
-    drain::apply_pending(&mut engine, 0);
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
 
-    let events = SELECTION_EVENTS
+    let selection_events = SELECTION_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        events.as_slice(),
+        selection_events.as_slice(),
         [(0, 1)],
         "one event for the change and none for the drain after it"
     );
@@ -745,10 +760,10 @@ fn record_element_selection_changed(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((
-            edit.entity,
-            edit.kind.clone(),
-            edit.previous.clone(),
-            edit.current.clone(),
+            edit.element_owner,
+            edit.element_kind.clone(),
+            edit.previous_element_ids.clone(),
+            edit.current_element_ids.clone(),
         ));
 }
 
@@ -760,20 +775,20 @@ fn the_element_event_fires_once_per_element_change() {
         .clear();
     let mut engine = probe_engine();
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
-        HookRequest::element_selection("test.hooks", record_element_selection_changed),
+        HookRequest::element_selection_changed("test.hooks", record_element_selection_changed),
     );
 
     let mut selection = EditorSelection::default();
     selection.set_entities(vec![spawn_probe(&mut engine)]);
     let entity = selection
-        .primary()
+        .primary_entity()
         .expect("the selection holds the probe entity");
     assert!(selection.set_elements("point".to_string(), vec![ElementRef { entity, id: 1 }]));
     engine.world_mut().insert_resource(selection);
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
     assert!(
         ELEMENT_EVENTS
             .lock()
@@ -790,14 +805,14 @@ fn the_element_event_fires_once_per_element_change() {
             "point".to_string(),
             vec![ElementRef { entity, id: 1 }, ElementRef { entity, id: 2 }],
         );
-    drain::apply_pending(&mut engine, 0);
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
 
-    let events = ELEMENT_EVENTS
+    let element_events = ELEMENT_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        events.as_slice(),
+        element_events.as_slice(),
         [(Some(entity), "point".to_string(), vec![1], vec![1, 2])],
         "one event carries the previous and current ids with the same entity and kind"
     );
@@ -810,7 +825,10 @@ fn record_tool_activated(_context: &mut HookContext<'_>, edit: &ToolActivatedEdi
     TOOL_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((edit.previous.clone(), edit.current.clone()));
+        .push((
+            edit.previous_tool_name.clone(),
+            edit.current_tool_name.clone(),
+        ));
 }
 
 #[test]
@@ -821,16 +839,16 @@ fn the_tool_event_fires_when_a_command_switches_the_tool() {
         .clear();
     let mut engine = probe_engine();
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::tool_activated("test.hooks", record_tool_activated),
     );
 
-    drain::apply_pending(&mut engine, 0);
-    queue_plain(
+    drain::apply_pending_batches(&mut engine, 0);
+    queue_unrecorded_commands(
         &mut engine,
-        vec![EditorCommand::SetGizmoTool {
+        vec![EditorCommand::SetGizmoSettings {
             mode: Some(crate::gizmo::GizmoMode::Rotate),
             space: None,
             snap_grid: None,
@@ -838,11 +856,11 @@ fn the_tool_event_fires_when_a_command_switches_the_tool() {
         }],
     );
 
-    let events = TOOL_EVENTS
+    let tool_events = TOOL_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        events.as_slice(),
+        tool_events.as_slice(),
         [(None, Some("rotate".to_string()))],
         "the tool command is what moves the tool, and it fires one event"
     );
@@ -874,30 +892,30 @@ fn play_and_stop_fire_their_events() {
     engine.set_run_mode(pill_engine::RunMode::Editing);
     spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::play_edit("test.hooks", record_play_edit),
     );
 
-    queue_plain(&mut engine, vec![EditorCommand::EnterPlay]);
+    queue_unrecorded_commands(&mut engine, vec![EditorCommand::EnterPlay]);
     assert_eq!(
         engine.run_mode(),
         pill_engine::RunMode::Playing,
         "the start command puts the engine into play"
     );
-    queue_plain(&mut engine, vec![EditorCommand::ExitPlay]);
+    queue_unrecorded_commands(&mut engine, vec![EditorCommand::ExitPlay]);
     assert_eq!(
         engine.run_mode(),
         pill_engine::RunMode::Editing,
         "the stop command puts the engine back into editing"
     );
 
-    let events = PLAY_EVENTS
+    let play_events = PLAY_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        events.as_slice(),
+        play_events.as_slice(),
         [true, false],
         "the start reports the run mode the session reached, the stop reports editing"
     );
@@ -939,13 +957,13 @@ fn a_refused_play_fires_no_started_event() {
         .build()
         .expect("the uncopyable entity builds");
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::play_edit("test.hooks", record_refused_play),
     );
 
-    queue_plain(&mut engine, vec![EditorCommand::EnterPlay]);
+    queue_unrecorded_commands(&mut engine, vec![EditorCommand::EnterPlay]);
 
     assert_eq!(
         engine.run_mode(),
@@ -979,23 +997,23 @@ type StateRead = (
 /// The state reads a test observed.
 static STATE_READS: Mutex<Vec<StateRead>> = Mutex::new(Vec::new());
 
-fn record_editor_state(context: &mut HookContext<'_>, _edit: &ComponentEdit<'_>) {
-    let gizmo = context
-        .gizmo()
-        .map(|state| state.settings)
+fn record_editor_state(hook_context: &mut HookContext<'_>, _edit: &ComponentEdit<'_>) {
+    let gizmo_settings = hook_context
+        .gizmo_state()
+        .map(|gizmo_state| gizmo_state.settings)
         .unwrap_or_default();
-    let viewport = context.viewport();
+    let viewport = hook_context.viewport_state();
     STATE_READS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((
-            format!("{:?}", gizmo.mode),
-            format!("{:?}", gizmo.space),
-            gizmo.snap_grid,
-            context.active_tool(),
-            viewport.active_view,
-            viewport.pointer_in_view,
-            context.selection().primary(),
+            format!("{:?}", gizmo_settings.mode),
+            format!("{:?}", gizmo_settings.space),
+            gizmo_settings.snap_grid,
+            hook_context.active_tool_name(),
+            viewport.active_view_index,
+            viewport.pointer_position_in_view,
+            hook_context.selection().primary_entity(),
         ));
 }
 
@@ -1011,8 +1029,8 @@ fn a_hook_reads_the_editor_state() {
         .register_component_with_layout::<HookExtra>(HookExtra::FIELD_LAYOUT);
     let entity = spawn_probe(&mut engine);
     {
-        // The tool and the gizmo as the viewport toolbar leaves them after two
-        // clicks.
+        // The tool, the gizmo settings and the selection the callback should
+        // read.
         let world = engine.world_mut();
         crate::tools::activate_tool(world, Some("rotate")).expect("rotate is a built-in");
         if let Some(state) = world.get_resource_mut::<crate::gizmo::GizmoState>() {
@@ -1026,42 +1044,42 @@ fn a_hook_reads_the_editor_state() {
         world.insert_resource(selection);
     }
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::component_edit("test.hooks", record_editor_state),
     );
 
     // The first call runs before any executable published a viewport.
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::AddComponent {
             entity,
-            component: extra_component(),
+            component: extra_component_name(),
         }],
     );
     engine
         .world_mut()
         .insert_resource(crate::viewport::EditorViewportState {
-            active_view: Some(1),
-            pointer_in_view: Some((10.0, 20.0)),
-            view_rect: None,
+            active_view_index: Some(1),
+            pointer_position_in_view: Some((10.0, 20.0)),
+            active_view_rect: None,
             view_count: 2,
         });
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::RemoveComponent {
             entity,
-            component: extra_component(),
+            component: extra_component_name(),
         }],
     );
 
-    let reads = STATE_READS
+    let state_reads = STATE_READS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(reads.len(), 2);
+    assert_eq!(state_reads.len(), 2);
     assert_eq!(
-        reads[0],
+        state_reads[0],
         (
             "Rotate".to_string(),
             "Local".to_string(),
@@ -1074,11 +1092,11 @@ fn a_hook_reads_the_editor_state() {
         "the gizmo, the tool, the selection and the empty viewport posture reach the callback"
     );
     assert_eq!(
-        reads[1].4,
+        state_reads[1].4,
         Some(1),
         "the published viewport names the active view"
     );
-    assert_eq!(reads[1].5, Some((10.0, 20.0)));
+    assert_eq!(state_reads[1].5, Some((10.0, 20.0)));
 }
 
 /// The asset events a test observed.
@@ -1088,7 +1106,7 @@ fn record_asset_edit(_context: &mut HookContext<'_>, edit: &AssetEdit<'_>) {
     ASSET_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((edit.kind, edit.path.to_string()));
+        .push((edit.edit_kind, edit.asset_path.to_string()));
 }
 
 #[test]
@@ -1097,7 +1115,7 @@ fn an_asset_edit_fires_with_its_kind_and_path() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
-    let _mount = crate::test_support::asset_mount_lock();
+    let _mount = crate::test_support::lock_asset_mount();
     let asset_directory =
         std::env::temp_dir().join(format!("pill-editor-hooks-assets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&asset_directory);
@@ -1107,24 +1125,24 @@ fn an_asset_edit_fires_with_its_kind_and_path() {
 
     let mut engine = probe_engine();
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::asset_edit("test.hooks", record_asset_edit),
     );
 
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::DeleteAssetFile {
             path: "plain.material".to_string(),
         }],
     );
 
-    let events = ASSET_EVENTS
+    let asset_events = ASSET_EVENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        events.as_slice(),
+        asset_events.as_slice(),
         [(
             crate::hooks::AssetEditKind::Deleted,
             "plain.material".to_string()
@@ -1138,9 +1156,9 @@ fn an_asset_edit_fires_with_its_kind_and_path() {
 // =============================================================================
 
 /// Adds [`HookExtra`] whenever the probe's `value` is written.
-fn add_extra_after(context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
+fn add_extra_after(hook_context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
     if edit.field == HookProbeField::Value {
-        context.queue_add_component(edit.entity, &extra_component());
+        hook_context.queue_add_component(edit.entity, &extra_component_name());
     }
 }
 
@@ -1152,7 +1170,7 @@ fn an_after_hook_that_adds_a_component_joins_the_step() {
         .register_component_with_layout::<HookExtra>(HookExtra::FIELD_LAYOUT);
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", add_extra_after),
@@ -1178,9 +1196,9 @@ fn an_after_hook_that_adds_a_component_joins_the_step() {
 }
 
 /// Rotates the gizmo whenever the probe's `value` is written.
-fn rotate_after(context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
+fn rotate_after(hook_context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
     if edit.field == HookProbeField::Value {
-        context.queue_gizmo(
+        hook_context.queue_gizmo(
             Some(crate::gizmo::GizmoMode::Rotate),
             None,
             Some(true),
@@ -1204,21 +1222,21 @@ fn a_queued_gizmo_change_records_no_step() {
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", rotate_after),
     );
 
     write_field(&mut engine, entity, "value", 5.0);
-    let settings = gizmo_settings(&engine);
-    assert_eq!(settings.mode, crate::gizmo::GizmoMode::Rotate);
+    let applied_gizmo_settings = gizmo_settings(&engine);
+    assert_eq!(applied_gizmo_settings.mode, crate::gizmo::GizmoMode::Rotate);
     assert!(
-        settings.snap_grid,
+        applied_gizmo_settings.snap_grid,
         "both settings the builder named applied"
     );
     assert!(
-        settings.snap_angle,
+        applied_gizmo_settings.snap_angle,
         "both settings the builder named applied"
     );
     assert_eq!(
@@ -1239,9 +1257,9 @@ fn a_queued_gizmo_change_records_no_step() {
 #[test]
 fn a_gizmo_command_naming_one_snapping_flag_leaves_the_other_alone() {
     let mut engine = probe_engine();
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
-        vec![EditorCommand::SetGizmoTool {
+        vec![EditorCommand::SetGizmoSettings {
             mode: None,
             space: None,
             snap_grid: Some(true),
@@ -1256,9 +1274,9 @@ fn a_gizmo_command_naming_one_snapping_flag_leaves_the_other_alone() {
         !gizmo_settings(&engine).snap_angle,
         "the flag the command left out kept its value"
     );
-    queue_plain(
+    queue_unrecorded_commands(
         &mut engine,
-        vec![EditorCommand::SetGizmoTool {
+        vec![EditorCommand::SetGizmoSettings {
             mode: None,
             space: None,
             snap_grid: None,
@@ -1276,20 +1294,23 @@ fn a_gizmo_command_naming_one_snapping_flag_leaves_the_other_alone() {
 static SELECTION_TARGET: Mutex<Option<Entity>> = Mutex::new(None);
 
 /// Selects [`SELECTION_TARGET`] whenever the selection moves.
-fn select_the_target(context: &mut HookContext<'_>, _edit: &SelectionChanged) {
+fn select_the_target(hook_context: &mut HookContext<'_>, _edit: &SelectionChanged) {
     let Some(target) = *SELECTION_TARGET
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
     else {
         return;
     };
-    if context.selection().entities().len() == 1 && context.selection().primary() == Some(target) {
+    if hook_context.selection().entities().len() == 1
+        && hook_context.selection().primary_entity() == Some(target)
+    {
         return;
     }
-    context.queue_selection(vec![target]);
+    hook_context.queue_selection(vec![target]);
 }
 
-/// Replaces the shared selection's entities, keeping everything else.
+/// Sets the shared selection's entities, creating the selection resource when
+/// it is missing.
 fn set_selection(engine: &mut Engine, entities: Vec<Entity>) {
     if engine.world().get_resource::<EditorSelection>().is_none() {
         engine
@@ -1306,7 +1327,7 @@ fn selected_entity(engine: &Engine) -> Option<Entity> {
     engine
         .world()
         .get_resource::<EditorSelection>()
-        .and_then(EditorSelection::primary)
+        .and_then(EditorSelection::primary_entity)
 }
 
 #[test]
@@ -1318,7 +1339,7 @@ fn a_selection_hook_that_selects_another_entity_is_one_step() {
     let first = spawn_probe(&mut engine);
     let second = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         HookRequest::selection_changed("test.hooks", select_the_target),
@@ -1326,13 +1347,13 @@ fn a_selection_hook_that_selects_another_entity_is_one_step() {
 
     // The first drain records the empty selection silently, so the click below
     // is the change the hook answers.
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
     *SELECTION_TARGET
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(second);
 
     set_selection(&mut engine, vec![first]);
-    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending_batches(&mut engine, 0);
     assert_eq!(
         selected_entity(&engine),
         Some(second),
@@ -1350,16 +1371,16 @@ fn a_selection_hook_that_selects_another_entity_is_one_step() {
 
 #[test]
 fn every_builder_queues_the_editors_own_command() {
-    use crate::hooks::context::HookQueue;
+    use crate::hooks::context::HookCommandQueue;
     use crate::hooks::FieldEditCause;
 
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let selection = EditorSelection::default();
-    let mut queue = HookQueue::default();
+    let mut queue = HookCommandQueue::default();
     let mut notices = Vec::new();
     {
-        let mut context = HookContext::new(
+        let mut hook_context = HookContext::new(
             engine.world_mut(),
             &selection,
             &mut queue,
@@ -1367,12 +1388,12 @@ fn every_builder_queues_the_editors_own_command() {
             FieldEditCause::Authored,
             "test.hooks",
         );
-        context.queue_add_component(entity, &extra_component());
-        context.queue_remove_component(entity, &probe_component());
-        context.queue_create_entity();
-        context.queue_destroy_entity(entity);
-        context.queue_selection(vec![entity]);
-        context.queue_gizmo(
+        hook_context.queue_add_component(entity, &extra_component_name());
+        hook_context.queue_remove_component(entity, &probe_component_name());
+        hook_context.queue_create_entity();
+        hook_context.queue_destroy_entity(entity);
+        hook_context.queue_selection(vec![entity]);
+        hook_context.queue_gizmo(
             Some(crate::gizmo::GizmoMode::Rotate),
             None,
             Some(true),
@@ -1380,29 +1401,30 @@ fn every_builder_queues_the_editors_own_command() {
         );
     }
 
-    let (edits, source) = queue.take_edits();
+    let (edits, callback_source) = queue.take_edits();
     assert_eq!(
-        source.as_deref(),
+        callback_source.as_deref(),
         Some("test.hooks"),
         "the queue names the callback that queued the edits"
     );
-    let (add, _label) = crate::inspector::component_add(entity, &extra_component());
-    let (remove, _label) = crate::inspector::component_remove(entity, &probe_component());
-    let (create, _label) = crate::entities::entity_create();
-    let (destroy, _label) = crate::entities::entity_delete(entity, None);
-    let mut expected = vec![add, remove, create];
-    expected.extend(destroy);
-    expected.push(crate::editor_state::EditorCommand::SetSelection {
+    let (add, _label) = crate::inspector::build_component_add(entity, &extra_component_name());
+    let (remove, _label) =
+        crate::inspector::build_component_remove(entity, &probe_component_name());
+    let (create, _label) = crate::entities::build_entity_create_step();
+    let (destroy, _label) = crate::entities::build_entity_delete_step(entity, None);
+    let mut expected_edits = vec![add, remove, create];
+    expected_edits.extend(destroy);
+    expected_edits.push(crate::editor_state::EditorCommand::SetSelection {
         entities: vec![entity],
         asset: None,
     });
     assert_eq!(
-        edits, expected,
+        edits, expected_edits,
         "each builder queues the command the editor's own row queues"
     );
     assert_eq!(
         queue.take_controls(),
-        vec![crate::editor_state::EditorCommand::SetGizmoTool {
+        vec![crate::editor_state::EditorCommand::SetGizmoSettings {
             mode: Some(crate::gizmo::GizmoMode::Rotate),
             space: None,
             snap_grid: Some(true),
@@ -1420,7 +1442,7 @@ fn a_replay_drops_what_the_builders_queue() {
         .register_component_with_layout::<HookExtra>(HookExtra::FIELD_LAYOUT);
     let entity = spawn_probe(&mut engine);
     let marker = ModuleLiveness::new();
-    bind(
+    bind_request(
         &mut engine,
         &marker,
         FieldEditHookRequest::after::<HookProbe>("test.hooks", add_extra_after),
@@ -1441,16 +1463,16 @@ fn a_replay_drops_what_the_builders_queue() {
 
 #[test]
 fn every_builder_is_a_no_op_under_a_replay_and_reports_once() {
-    use crate::hooks::context::HookQueue;
+    use crate::hooks::context::HookCommandQueue;
     use crate::hooks::FieldEditCause;
 
     let mut engine = probe_engine();
     let entity = spawn_probe(&mut engine);
     let selection = EditorSelection::default();
-    let mut queue = HookQueue::default();
+    let mut queue = HookCommandQueue::default();
     let mut notices = Vec::new();
     {
-        let mut context = HookContext::new(
+        let mut hook_context = HookContext::new(
             engine.world_mut(),
             &selection,
             &mut queue,
@@ -1459,26 +1481,29 @@ fn every_builder_is_a_no_op_under_a_replay_and_reports_once() {
             "test.hooks",
         );
 
-        context.queue_add_component(entity, &extra_component());
-        context.queue_remove_component(entity, &probe_component());
-        context.queue_create_entity();
-        context.queue_destroy_entity(entity);
-        context.queue_selection(vec![entity]);
-        context.queue_gizmo(
+        hook_context.queue_add_component(entity, &extra_component_name());
+        hook_context.queue_remove_component(entity, &probe_component_name());
+        hook_context.queue_create_entity();
+        hook_context.queue_destroy_entity(entity);
+        hook_context.queue_selection(vec![entity]);
+        hook_context.queue_gizmo(
             Some(crate::gizmo::GizmoMode::Rotate),
             None,
             Some(true),
             Some(true),
         );
-        context.queue(EditorCommand::SetSelection {
+        hook_context.queue_command(EditorCommand::SetSelection {
             entities: Vec::new(),
             asset: None,
         });
     }
 
-    let (edits, source) = queue.take_edits();
+    let (edits, callback_source) = queue.take_edits();
     assert!(edits.is_empty(), "no edit survives a replay: {edits:?}");
-    assert!(source.is_none(), "nothing was attributed to a callback");
+    assert!(
+        callback_source.is_none(),
+        "nothing was attributed to a callback"
+    );
     assert!(
         queue.take_controls().is_empty(),
         "no control survives a replay either"
@@ -1491,7 +1516,7 @@ fn every_builder_is_a_no_op_under_a_replay_and_reports_once() {
     // The same session keeps dropping without reporting again, and nothing
     // accumulates for a later round.
     {
-        let mut context = HookContext::new(
+        let mut after_drop_hook_context = HookContext::new(
             engine.world_mut(),
             &selection,
             &mut queue,
@@ -1499,7 +1524,12 @@ fn every_builder_is_a_no_op_under_a_replay_and_reports_once() {
             FieldEditCause::HistoryRestored,
             "test.hooks",
         );
-        context.queue_gizmo(None, Some(crate::gizmo::GizmoSpace::Local), None, None);
+        after_drop_hook_context.queue_gizmo(
+            None,
+            Some(crate::gizmo::GizmoSpace::Local),
+            None,
+            None,
+        );
     }
     assert!(
         queue.take_controls().is_empty(),

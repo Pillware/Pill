@@ -19,8 +19,8 @@
 //! The selection is stored as text: entity display handles (`3v0`), the
 //! selected asset's project-relative path and the selected resource's stable
 //! name. No runtime handle or type id is written, because the document
-//! outlives the process that wrote it. The clipboard payload follows the same
-//! rule.
+//! outlives the process that wrote it. The clipboard payload
+//! ([`crate::clipboard`]) follows the same rule.
 
 // Standard library
 use std::path::Path;
@@ -39,7 +39,7 @@ pub const RECOVERY_VERSION: u32 = 1;
 
 /// The recovery document's file name, in the same folder as the layout
 /// document.
-pub const RECOVERY_FILE: &str = "editor_egui_recovery.yaml";
+pub const RECOVERY_FILE_NAME: &str = "editor_egui_recovery.yaml";
 
 /// The editor state a run saves as it goes, so the next run can restore it
 /// after an abrupt exit.
@@ -60,22 +60,21 @@ pub struct RecoveryDocument {
 impl RecoveryDocument {
     /// Builds the document for the current state.
     ///
-    /// The dock is settled first (its placeholder rectangles are replaced with
-    /// finite ones). A node the frame has not laid out yet holds rectangles
-    /// with non-finite floats, which would be written as YAML's `.nan` and
-    /// read back as a float the layout cannot use. The layout document is
-    /// written the same way.
+    /// The dock's placeholder geometry is made finite first: a node the frame
+    /// has not laid out yet holds rectangles with non-finite floats, which
+    /// would be written as YAML's `.nan` and read back as a float the layout
+    /// cannot use. The layout document is written the same way.
     pub fn capture(dock: &EditorDock, selection: &EditorSelection) -> Self {
         Self {
             version: RECOVERY_VERSION,
-            dock: dock.settled(),
+            dock: dock.with_finite_geometry(),
             entities: selection
                 .entities()
                 .iter()
                 .map(|entity| entity.to_string())
                 .collect(),
-            asset: selection.asset().map(str::to_string),
-            resource: selection.resource().map(str::to_string),
+            asset: selection.asset_path().map(str::to_string),
+            resource: selection.resource_name().map(str::to_string),
         }
     }
 
@@ -88,7 +87,7 @@ impl RecoveryDocument {
 /// The recovery document's path: the layout directory, beside the layout
 /// document.
 pub fn recovery_path() -> std::path::PathBuf {
-    crate::layout::layout_directory().join(RECOVERY_FILE)
+    crate::layout::layout_directory().join(RECOVERY_FILE_NAME)
 }
 
 /// Writes the document, replacing the previous one.
@@ -96,9 +95,9 @@ pub fn recovery_path() -> std::path::PathBuf {
 /// Returns whether it was written. A failure is logged and the editor keeps
 /// running, because losing recoverability must not stop the editor.
 pub fn write(document: &RecoveryDocument) -> bool {
-    let path = recovery_path();
+    let document_path = recovery_path();
     let write_outcome =
-        crate::editor_files::write_yaml(&path, document).map_err(|error| error.message());
+        crate::editor_files::write_yaml(&document_path, document).map_err(|error| error.message());
     match write_outcome {
         Ok(()) => true,
         Err(message) => {
@@ -122,9 +121,10 @@ pub fn read() -> Option<RecoveryDocument> {
     read_from_path(&recovery_path())
 }
 
-/// Reads the recovery document at `path`, deleting one this build cannot use.
-fn read_from_path(path: &Path) -> Option<RecoveryDocument> {
-    match crate::editor_files::read_yaml::<RecoveryDocument>(path) {
+/// Reads the recovery document at `document_path`, deleting one this build
+/// cannot use.
+fn read_from_path(document_path: &Path) -> Option<RecoveryDocument> {
+    match crate::editor_files::read_yaml::<RecoveryDocument>(document_path) {
         Ok(Some(document)) if document.is_current() => Some(document),
         Ok(Some(document)) => {
             pill_core::info!(
@@ -132,7 +132,7 @@ fn read_from_path(path: &Path) -> Option<RecoveryDocument> {
                 version = document.version,
                 "recovery document ignored"
             );
-            let _ = crate::editor_files::remove(path);
+            let _ = crate::editor_files::remove(document_path);
             None
         }
         Ok(None) => None,
@@ -143,7 +143,7 @@ fn read_from_path(path: &Path) -> Option<RecoveryDocument> {
                 reason = reason.as_str(),
                 "recovery document ignored"
             );
-            let _ = crate::editor_files::remove(path);
+            let _ = crate::editor_files::remove(document_path);
             None
         }
     }
@@ -152,11 +152,11 @@ fn read_from_path(path: &Path) -> Option<RecoveryDocument> {
 /// Removes the document. The run it described is ending cleanly, so there is
 /// nothing left to recover.
 pub fn remove() {
-    let path = recovery_path();
-    if !path.exists() {
+    let document_path = recovery_path();
+    if !document_path.exists() {
         return;
     }
-    match crate::editor_files::remove(&path) {
+    match crate::editor_files::remove(&document_path) {
         Ok(()) => pill_core::info!(
             target: telemetry_target::EDITOR,
             "recovery document removed"
@@ -180,9 +180,9 @@ pub fn remove() {
 mod tests {
     use super::*;
 
-    fn scratch_directory(label: &str) -> std::path::PathBuf {
+    fn create_scratch_directory(test_label: &str) -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!(
-            "pill-recovery-test-{label}-{}-{}",
+            "pill-recovery-test-{test_label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -193,10 +193,10 @@ mod tests {
         directory
     }
 
-    fn recovery_document(version: u32) -> RecoveryDocument {
+    fn build_recovery_document(version: u32) -> RecoveryDocument {
         RecoveryDocument {
             version,
-            dock: EditorDock::new().settled(),
+            dock: EditorDock::new().with_finite_geometry(),
             entities: Vec::new(),
             asset: None,
             resource: None,
@@ -205,31 +205,34 @@ mod tests {
 
     #[test]
     fn a_missing_document_is_absent() {
-        let directory = scratch_directory("missing");
-        let path = directory.join(RECOVERY_FILE);
+        let directory = create_scratch_directory("missing");
+        let document_path = directory.join(RECOVERY_FILE_NAME);
 
-        assert!(read_from_path(&path).is_none());
-        assert!(!path.exists());
+        assert!(read_from_path(&document_path).is_none());
+        assert!(!document_path.exists());
         let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
     fn a_current_document_reads_back() {
-        let directory = scratch_directory("current");
-        let path = directory.join(RECOVERY_FILE);
-        crate::editor_files::write_yaml(&path, &recovery_document(RECOVERY_VERSION))
+        let directory = create_scratch_directory("current");
+        let document_path = directory.join(RECOVERY_FILE_NAME);
+        crate::editor_files::write_yaml(&document_path, &build_recovery_document(RECOVERY_VERSION))
             .expect("the recovery document writes");
 
-        assert!(read_from_path(&path).is_some_and(|document| document.is_current()));
+        assert!(read_from_path(&document_path).is_some_and(|document| document.is_current()));
         let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
     fn a_stale_or_unreadable_document_is_deleted() {
-        let directory = scratch_directory("stale");
+        let directory = create_scratch_directory("stale");
         let stale_path = directory.join("stale.yaml");
-        crate::editor_files::write_yaml(&stale_path, &recovery_document(RECOVERY_VERSION + 1))
-            .expect("the stale document writes");
+        crate::editor_files::write_yaml(
+            &stale_path,
+            &build_recovery_document(RECOVERY_VERSION + 1),
+        )
+        .expect("the stale document writes");
         assert!(read_from_path(&stale_path).is_none());
         assert!(!stale_path.exists(), "the stale document is deleted");
 

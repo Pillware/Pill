@@ -15,9 +15,9 @@
 //!
 //! [`PanelRegistry`] is a world resource the executable inserts and the shell
 //! reads each frame. A panel's draw function is a plain `fn` pointer into the
-//! registering module's image. The registry hands that pointer out only while
-//! the source's marker is alive: the marker's strong count says whether the
-//! image is still mapped.
+//! registering module's image. [`PanelRegistry::find_draw_function`] hands that
+//! pointer out only while the source's marker is alive: the executable drops
+//! the marker when the module unloads or reloads.
 //!
 //! Registering is per id, not per crate. A module that reloads registers the
 //! same id again, and that replaces the entry in place (a new function, marker
@@ -33,10 +33,10 @@ use pill_engine::{Entity, Resource};
 
 /// The liveness marker of one registration source.
 ///
-/// The executable holds the one strong handle, per source, and drops it when
-/// that module unloads. The registry stores a [`Weak`] to it, so a strong
-/// count of zero means every panel the source registered is dead. A marker
-/// struct on purpose: it holds no data, and only its strong count matters.
+/// The executable holds one strong handle per source and drops it when that
+/// module unloads or reloads. The registry stores a [`Weak`] to it, so a strong
+/// count of zero means every panel the source registered is dead. The struct
+/// holds no data on purpose: only its strong count matters.
 #[derive(Debug, Default)]
 pub struct ModuleLiveness(());
 
@@ -124,17 +124,17 @@ pub struct PanelEntityRow {
     /// The entity's handle.
     pub entity: Entity,
     /// The list label the Entities tab shows.
-    pub display: String,
+    pub display_label: String,
     /// The component type names joined into one string. A panel matches on
     /// part of it instead of naming a type from another crate.
-    pub archetype: String,
+    pub archetype_label: String,
 }
 
 /// One component of the selected entity, as a panel sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelComponentValues {
     /// The component's registered type name.
-    pub component: String,
+    pub type_name: String,
     /// The component's fields, in layout order, rendered as text.
     pub fields: Vec<PanelFieldValue>,
 }
@@ -145,7 +145,7 @@ pub struct PanelFieldValue {
     /// The field's name.
     pub name: String,
     /// The value, in the Inspector's text form.
-    pub value: String,
+    pub value_text: String,
 }
 
 /// The selected entity's components, as a panel sees them.
@@ -170,16 +170,16 @@ pub struct PanelContext<'a> {
     /// The world's entity rows, copied for the pass that draws the panels.
     pub entities: &'a [PanelEntityRow],
     /// The selected entity's components, when there is a selection.
-    pub detail: Option<&'a PanelEntityDetail>,
+    pub selected_entity_detail: Option<&'a PanelEntityDetail>,
     /// The window this draw is for: `Some` when the panel is drawing one of
     /// its own windows, `None` when it is drawing its docked tab.
-    pub window: Option<&'a str>,
+    pub window_id: Option<&'a str>,
     /// A window id the editor asked this panel to open - the scripted channel's
     /// stand-in for clicking the panel's own button.
-    pub requested_window: Option<&'a str>,
+    pub requested_window_id: Option<&'a str>,
     /// The answer a modal window took, for one draw: the panel acts on it and
     /// the shell forgets it afterwards.
-    pub answer: Option<&'a PanelAnswer>,
+    pub window_answer: Option<&'a PanelAnswer>,
     /// The commands this panel asks for. They are applied after the draw,
     /// never from inside it.
     pub commands: &'a mut Vec<PanelCommand>,
@@ -188,28 +188,28 @@ pub struct PanelContext<'a> {
 impl<'a> PanelContext<'a> {
     /// Builds the context one panel draw reads.
     ///
-    /// `window` names the panel's own window when the draw is for one and is
-    /// `None` for its docked tab; `requested_window` names a window the editor
-    /// asked the panel to open.
+    /// `window_id` names the panel's own window when the draw is for one and is
+    /// `None` for its docked tab. `requested_window_id` names a window the
+    /// editor asked the panel to open.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         frames_per_second: f32,
         selected_entity: Option<Entity>,
         entities: &'a [PanelEntityRow],
-        detail: Option<&'a PanelEntityDetail>,
-        window: Option<&'a str>,
-        requested_window: Option<&'a str>,
-        answer: Option<&'a PanelAnswer>,
+        selected_entity_detail: Option<&'a PanelEntityDetail>,
+        window_id: Option<&'a str>,
+        requested_window_id: Option<&'a str>,
+        window_answer: Option<&'a PanelAnswer>,
         commands: &'a mut Vec<PanelCommand>,
     ) -> Self {
         Self {
             frames_per_second,
             selected_entity,
             entities,
-            detail,
-            window,
-            requested_window,
-            answer,
+            selected_entity_detail,
+            window_id,
+            requested_window_id,
+            window_answer,
             commands,
         }
     }
@@ -219,17 +219,17 @@ impl<'a> PanelContext<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelAnswer {
     /// The window that was answered.
-    pub window: String,
+    pub window_id: String,
     /// Whether the answer accepted the window: Enter or Apply yes, Escape or
     /// Cancel no.
     pub accepted: bool,
 }
 
 impl From<&crate::session::PanelWindowAnswer> for PanelAnswer {
-    fn from(answer: &crate::session::PanelWindowAnswer) -> Self {
+    fn from(window_answer: &crate::session::PanelWindowAnswer) -> Self {
         Self {
-            window: answer.window.clone(),
-            accepted: answer.accepted,
+            window_id: window_answer.window_id.clone(),
+            accepted: window_answer.accepted,
         }
     }
 }
@@ -257,7 +257,7 @@ pub struct PanelRegistration {
 
 impl PanelRegistration {
     /// Returns whether the module that registered this panel is still loaded.
-    pub fn alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.liveness.strong_count() > 0
     }
 }
@@ -270,19 +270,19 @@ impl std::fmt::Debug for PanelRegistration {
             .field("title", &self.title)
             .field("source", &self.source)
             .field("epoch", &self.epoch)
-            .field("alive", &self.alive())
+            .field("alive", &self.is_alive())
             .finish()
     }
 }
 
 /// One panel a module asks the editor to register.
 ///
-/// A module cannot register into the registry itself. Each entry is bound to a
-/// liveness marker, and only the executable may hold that marker's strong
-/// handle: a marker kept in a world resource would outlive the module and make
-/// an unloaded draw function look alive. A module therefore queues its
-/// requests here during its `register`, and the executable binds them, so a
-/// reload's stale entries go dead with the marker they were bound to.
+/// A module cannot register into the registry itself. Only the executable may
+/// hold a liveness marker's strong handle, because a marker kept in a world
+/// resource would outlive the module and make an unloaded draw function look
+/// alive. A module therefore queues its requests here during its `register`,
+/// and the executable binds each request to the module's marker. When a module
+/// reloads, the old entries go dead with the marker they were bound to.
 #[derive(Clone, Copy, Debug)]
 pub struct PanelRequest {
     /// The panel's identity, stable across reloads.
@@ -302,18 +302,18 @@ pub struct PanelRequest {
 #[derive(Debug, Default)]
 pub struct PanelRegistrations {
     /// The requests, oldest first.
-    pub pending: Vec<PanelRequest>,
+    pub pending_requests: Vec<PanelRequest>,
 }
 
 impl PanelRegistrations {
     /// Queues one request.
     pub fn push(&mut self, request: PanelRequest) {
-        self.pending.push(request);
+        self.pending_requests.push(request);
     }
 
     /// Takes every queued request and leaves the queue empty.
     pub fn drain(&mut self) -> Vec<PanelRequest> {
-        std::mem::take(&mut self.pending)
+        std::mem::take(&mut self.pending_requests)
     }
 }
 
@@ -340,8 +340,8 @@ impl PanelRegistry {
     /// reload because the entry is replaced in place, not appended.
     pub fn register(
         &mut self,
-        id: &str,
-        title: &str,
+        panel_id: &str,
+        panel_title: &str,
         source: &str,
         draw: PanelDrawFn,
         liveness: &Arc<ModuleLiveness>,
@@ -349,14 +349,14 @@ impl PanelRegistry {
         self.next_epoch += 1;
         let epoch = self.next_epoch;
         let registration = PanelRegistration {
-            id: id.to_string(),
-            title: title.to_string(),
+            id: panel_id.to_string(),
+            title: panel_title.to_string(),
             source: source.to_string(),
             draw,
             liveness: Arc::downgrade(liveness),
             epoch,
         };
-        if let Some(slot) = self.slot(id) {
+        if let Some(slot) = self.find_slot(panel_id) {
             self.registrations[slot as usize] = registration;
             return slot;
         }
@@ -365,10 +365,10 @@ impl PanelRegistry {
     }
 
     /// Returns the slot a panel id occupies, if it is registered.
-    pub fn slot(&self, id: &str) -> Option<u16> {
+    pub fn find_slot(&self, panel_id: &str) -> Option<u16> {
         self.registrations
             .iter()
-            .position(|entry| entry.id == id)
+            .position(|registration| registration.id == panel_id)
             .map(|index| index as u16)
     }
 
@@ -379,25 +379,25 @@ impl PanelRegistry {
 
     /// Returns the draw function of a live panel, or `None` when its module
     /// has unloaded.
-    pub fn draw_of(&self, slot: u16) -> Option<PanelDrawFn> {
+    pub fn find_draw_function(&self, slot: u16) -> Option<PanelDrawFn> {
         self.get(slot)
-            .filter(|entry| entry.alive())
+            .filter(|registration| registration.is_alive())
             .map(|registration| registration.draw)
     }
 
     /// Returns the title to show for a slot: the panel's own while it is
     /// alive, its title with " (module not loaded)" added once its module is
     /// gone, and "Module panel" for a slot the registry does not hold.
-    pub fn panel_title(&self, slot: u16) -> String {
+    pub fn format_panel_title(&self, slot: u16) -> String {
         match self.get(slot) {
-            Some(entry) if entry.alive() => entry.title.clone(),
-            Some(entry) => format!("{} (module not loaded)", entry.title),
+            Some(registration) if registration.is_alive() => registration.title.clone(),
+            Some(registration) => format!("{} (module not loaded)", registration.title),
             None => "Module panel".to_string(),
         }
     }
 
     /// Returns every registration, in slot order.
-    pub fn entries(&self) -> &[PanelRegistration] {
+    pub fn registrations(&self) -> &[PanelRegistration] {
         &self.registrations
     }
 
@@ -412,8 +412,9 @@ impl PanelRegistry {
     }
 
     /// Returns whether the slot's module is still loaded.
-    pub fn alive(&self, slot: u16) -> bool {
-        self.get(slot).is_some_and(|entry| entry.alive())
+    pub fn is_alive(&self, slot: u16) -> bool {
+        self.get(slot)
+            .is_some_and(|registration| registration.is_alive())
     }
 }
 
@@ -426,7 +427,9 @@ impl Resource for PanelRegistry {
 }
 
 /// The commands this frame's panels asked for, applied by the executable at
-/// the frame boundary.
+/// the frame boundary. The executable skips the window commands: the shell owns
+/// the windows, so it takes those out of a docked panel's commands and applies
+/// them itself.
 ///
 /// This is a resource rather than a queue the shell owns. The shell is
 /// replaced on every reload, and a command queued by a panel of the old
@@ -470,11 +473,20 @@ mod tests {
     #[test]
     fn registering_assigns_slots_in_order() {
         let mut registry = PanelRegistry::default();
-        let marker = ModuleLiveness::new();
-        assert_eq!(registry.register("a", "A", "shell", draw_panel, &marker), 0);
-        assert_eq!(registry.register("b", "B", "shell", draw_panel, &marker), 1);
+        let liveness_marker = ModuleLiveness::new();
+        assert_eq!(
+            registry.register("a", "A", "shell", draw_panel, &liveness_marker),
+            0
+        );
+        assert_eq!(
+            registry.register("b", "B", "shell", draw_panel, &liveness_marker),
+            1
+        );
         assert_eq!(registry.len(), 2);
-        assert_eq!(registry.get(1).map(|entry| entry.id.as_str()), Some("b"));
+        assert_eq!(
+            registry.get(1).map(|registration| registration.id.as_str()),
+            Some("b")
+        );
     }
 
     #[test]
@@ -482,7 +494,10 @@ mod tests {
         let mut registry = PanelRegistry::default();
         let first_registration_marker = ModuleLiveness::new();
         let slot = registry.register("a", "A", "shell", draw_panel, &first_registration_marker);
-        let epoch = registry.get(slot).map(|entry| entry.epoch).unwrap_or(0);
+        let first_epoch = registry
+            .get(slot)
+            .map(|registration| registration.epoch)
+            .unwrap_or(0);
         let second_registration_marker = ModuleLiveness::new();
         assert_eq!(
             registry.register(
@@ -495,45 +510,47 @@ mod tests {
             slot
         );
         assert_eq!(registry.len(), 1);
-        assert!(registry.get(slot).is_some_and(|entry| entry.epoch > epoch));
-        assert_eq!(registry.panel_title(slot), "A again");
+        assert!(registry
+            .get(slot)
+            .is_some_and(|registration| registration.epoch > first_epoch));
+        assert_eq!(registry.format_panel_title(slot), "A again");
     }
 
     #[test]
     fn a_dropped_marker_makes_the_panel_dead_without_removing_it() {
         let mut registry = PanelRegistry::default();
-        let marker = ModuleLiveness::new();
-        let slot = registry.register("a", "A", "shell", draw_panel, &marker);
-        assert!(registry.alive(slot));
-        assert!(registry.draw_of(slot).is_some());
-        drop(marker);
-        assert!(!registry.alive(slot));
-        assert!(registry.draw_of(slot).is_none());
-        assert_eq!(registry.panel_title(slot), "A (module not loaded)");
+        let liveness_marker = ModuleLiveness::new();
+        let slot = registry.register("a", "A", "shell", draw_panel, &liveness_marker);
+        assert!(registry.is_alive(slot));
+        assert!(registry.find_draw_function(slot).is_some());
+        drop(liveness_marker);
+        assert!(!registry.is_alive(slot));
+        assert!(registry.find_draw_function(slot).is_none());
+        assert_eq!(registry.format_panel_title(slot), "A (module not loaded)");
         assert_eq!(registry.len(), 1);
     }
 
     #[test]
     fn a_reload_brings_the_same_slot_back_to_life() {
         let mut registry = PanelRegistry::default();
-        let marker = ModuleLiveness::new();
-        let slot = registry.register("a", "A", "shell", draw_panel, &marker);
-        drop(marker);
-        assert!(!registry.alive(slot));
-        let marker = ModuleLiveness::new();
+        let first_liveness_marker = ModuleLiveness::new();
+        let slot = registry.register("a", "A", "shell", draw_panel, &first_liveness_marker);
+        drop(first_liveness_marker);
+        assert!(!registry.is_alive(slot));
+        let reloaded_liveness_marker = ModuleLiveness::new();
         assert_eq!(
-            registry.register("a", "A", "shell", draw_panel, &marker),
+            registry.register("a", "A", "shell", draw_panel, &reloaded_liveness_marker),
             slot
         );
-        assert!(registry.alive(slot));
+        assert!(registry.is_alive(slot));
     }
 
     #[test]
     fn an_unknown_slot_has_no_draw_function() {
         let registry = PanelRegistry::default();
         assert!(registry.is_empty());
-        assert!(registry.draw_of(9).is_none());
-        assert!(!registry.alive(9));
-        assert_eq!(registry.panel_title(9), "Module panel");
+        assert!(registry.find_draw_function(9).is_none());
+        assert!(!registry.is_alive(9));
+        assert_eq!(registry.format_panel_title(9), "Module panel");
     }
 }

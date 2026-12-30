@@ -32,10 +32,10 @@ use egui::{Color32, Margin, Rect, Stroke, Vec2};
 
 thread_local! {
     /// Whether the pass on this thread records into the debugger.
-    static RECORDING: Cell<bool> = const { Cell::new(false) };
+    static IS_RECORDING: Cell<bool> = const { Cell::new(false) };
     /// Which editor window the pass on this thread draws: `0` is the main
-    /// window and `index + 1` is the `index`-th pop-out window.
-    static CURRENT_VIEW: Cell<u64> = const { Cell::new(0) };
+    /// window, `1` the first pop-out window, `2` the second and so on.
+    static CURRENT_VIEW_INDEX: Cell<u64> = const { Cell::new(0) };
     /// The elements recorded so far in this pass, in draw order.
     static RECORDED_ELEMENTS: RefCell<Vec<RecordedElement>> = const { RefCell::new(Vec::new()) };
     /// The containers this pass has opened and not yet closed, outermost first.
@@ -50,14 +50,14 @@ thread_local! {
 #[derive(Clone, Copy, Debug)]
 pub struct ContainerHandle {
     stack_index: usize,
-    first_element: usize,
-    first_container: usize,
+    first_element_index: usize,
+    first_container_index: usize,
 }
 
 /// Whether the pass on this thread is recording.
 #[must_use]
 pub fn is_recording() -> bool {
-    RECORDING.with(Cell::get)
+    IS_RECORDING.with(Cell::get)
 }
 
 /// Starts recording one egui pass into `debugger`.
@@ -69,24 +69,24 @@ pub fn begin_pass(debugger: &EditorUiDebugger) {
     RECORDED_ELEMENTS.with(|elements| elements.borrow_mut().clear());
     RECORDED_CONTAINERS.with(|containers| containers.borrow_mut().clear());
     OPEN_CONTAINERS.with(|containers| containers.borrow_mut().clear());
-    CURRENT_VIEW.with(|view| view.set(0));
-    RECORDING.with(|recording| recording.set(debugger.enabled));
+    CURRENT_VIEW_INDEX.with(|view| view.set(0));
+    IS_RECORDING.with(|recording| recording.set(debugger.enabled));
 }
 
 /// Sets which editor window the passes on this thread draw: `0` is the main
-/// window and `index + 1` is the `index`-th pop-out window.
+/// window, `1` the first pop-out window, `2` the second and so on.
 ///
 /// Pop-out windows draw in their own egui context, after the main window's
 /// pass and inside the same recording, so each element carries its window: the
 /// picker and the overlay in one window never see another window's rectangles.
-pub fn set_pass_view(view: u64) {
-    CURRENT_VIEW.with(|current| current.set(view));
+pub fn set_pass_view(view_index: u64) {
+    CURRENT_VIEW_INDEX.with(|current| current.set(view_index));
 }
 
 /// Stops recording and moves this pass's elements and containers into
 /// `debugger`.
 pub fn end_pass(debugger: &mut EditorUiDebugger) {
-    RECORDING.with(|recording| recording.set(false));
+    IS_RECORDING.with(|recording| recording.set(false));
     OPEN_CONTAINERS.with(|containers| containers.borrow_mut().clear());
     debugger.elements =
         RECORDED_ELEMENTS.with(|elements| std::mem::take(&mut *elements.borrow_mut()));
@@ -107,7 +107,7 @@ pub fn record_element(
     caller: &'static Location<'static>,
     drawn_by: HelperOrigin,
 ) {
-    record_element_with(role, label, rect, caller, Some(drawn_by));
+    record_element_with_origin(role, label, rect, caller, Some(drawn_by));
 }
 
 /// Records one widget the shell draws directly, with no shared helper.
@@ -120,12 +120,12 @@ pub fn record_widget(
     rect: Rect,
     caller: &'static Location<'static>,
 ) {
-    record_element_with(role, label, rect, caller, None);
+    record_element_with_origin(role, label, rect, caller, None);
 }
 
 /// Records one element into this pass, with the helper `drawn_by` when a
 /// shared helper drew it.
-fn record_element_with(
+fn record_element_with_origin(
     role: ElementRole,
     label: Option<&str>,
     rect: Rect,
@@ -151,7 +151,7 @@ fn record_element_with(
             source: SourceLocation::from_caller(caller),
             drawn_by,
             parents,
-            view: CURRENT_VIEW.with(Cell::get),
+            view_index: CURRENT_VIEW_INDEX.with(Cell::get),
         });
     });
 }
@@ -165,104 +165,109 @@ fn record_element_with(
 pub fn show_frame<R>(
     ui: &mut egui::Ui,
     role: ElementRole,
-    name: &str,
+    frame_name: &str,
     frame: egui::Frame,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     // A closure does not inherit `#[track_caller]`, so the caller is read
     // before the container is built and handed to the closure as `caller`.
     let caller = Location::caller();
-    let container = begin_container(|| {
+    let container_handle = begin_container(|| {
         RecordedContainer::from_frame(
             role,
-            name.to_string(),
+            frame_name.to_string(),
             Some(SourceLocation::from_caller(caller)),
             Some(HelperOrigin::new("show_frame", file!(), line!())),
             &frame,
         )
     });
     let response = frame.show(ui, add_contents);
-    end_container(container, response.response.rect);
+    end_container(container_handle, response.response.rect);
     response
 }
 
-/// Opens the container `build` returns around every element recorded until
-/// [`end_container`] closes it.
+/// Opens the container `build_container` returns around every element recorded
+/// until [`end_container`] closes it.
 ///
-/// `build` runs only while this pass records, so a container that records
-/// nothing costs one thread-local read and no allocation.
+/// `build_container` runs only while this pass records, so while the debugger
+/// is off a container costs one thread-local read and no allocation.
 ///
 /// Returns `None` while nothing records.
-pub fn begin_container(build: impl FnOnce() -> RecordedContainer) -> Option<ContainerHandle> {
+pub fn begin_container(
+    build_container: impl FnOnce() -> RecordedContainer,
+) -> Option<ContainerHandle> {
     if !is_recording() {
         return None;
     }
-    let container = build();
-    let first_element = RECORDED_ELEMENTS.with(|elements| elements.borrow().len());
-    let first_container = RECORDED_CONTAINERS.with(|containers| containers.borrow().len());
+    let container = build_container();
+    let first_element_index = RECORDED_ELEMENTS.with(|elements| elements.borrow().len());
+    let first_container_index = RECORDED_CONTAINERS.with(|containers| containers.borrow().len());
     OPEN_CONTAINERS.with(|containers| {
-        let mut open = containers.borrow_mut();
-        open.push(container);
+        let mut open_containers = containers.borrow_mut();
+        open_containers.push(container);
         Some(ContainerHandle {
-            stack_index: open.len() - 1,
-            first_element,
-            first_container,
+            stack_index: open_containers.len() - 1,
+            first_element_index,
+            first_container_index,
         })
     })
 }
 
-/// Closes the container `requested` names and fills in its `rect`.
+/// Closes the container `container_handle` names and fills in its `rect`.
 ///
 /// The elements recorded while the container was open carry a copy of it made
 /// before its size was known; this fills their copies in, so a picked element
 /// shows every parent's rectangle. The closed container itself becomes a
 /// record with the containers around it, so a click the pass recorded no
 /// element for still pins the innermost container it is in.
-pub fn end_container(requested: Option<ContainerHandle>, rect: Rect) {
-    let Some(opened) = requested else {
+pub fn end_container(container_handle: Option<ContainerHandle>, rect: Rect) {
+    let Some(opened_handle) = container_handle else {
         return;
     };
     let closed_container = OPEN_CONTAINERS.with(|containers| {
-        let mut open = containers.borrow_mut();
-        if open.len() <= opened.stack_index {
+        let mut open_containers = containers.borrow_mut();
+        if open_containers.len() <= opened_handle.stack_index {
             return None;
         }
-        open.truncate(opened.stack_index + 1);
-        let mut closed = open.pop()?;
-        closed.rect = rect;
-        let enclosing = open
+        open_containers.truncate(opened_handle.stack_index + 1);
+        let mut finished_container = open_containers.pop()?;
+        finished_container.rect = rect;
+        let enclosing_containers = open_containers
             .iter()
             .rev()
             .cloned()
             .collect::<Vec<RecordedContainer>>();
-        Some((closed, enclosing))
+        Some((finished_container, enclosing_containers))
     });
-    let Some((finished, around)) = closed_container else {
+    let Some((finished_container, enclosing_containers)) = closed_container else {
         return;
     };
     RECORDED_CONTAINERS.with(|containers| {
         containers.borrow_mut().push(RecordedElement {
-            rect: finished.rect,
-            role: finished.role,
-            label: Some(finished.name.clone()),
-            source: finished.source.clone().unwrap_or_else(SourceLocation::none),
-            drawn_by: finished.drawn_by,
-            parents: around,
-            view: CURRENT_VIEW.with(Cell::get),
+            rect: finished_container.rect,
+            role: finished_container.role,
+            label: Some(finished_container.name.clone()),
+            source: finished_container
+                .source
+                .clone()
+                .unwrap_or_else(SourceLocation::none),
+            drawn_by: finished_container.drawn_by,
+            parents: enclosing_containers,
+            view_index: CURRENT_VIEW_INDEX.with(Cell::get),
         });
     });
     RECORDED_ELEMENTS.with(|elements| {
         fill_closed_container(
-            &mut elements.borrow_mut()[opened.first_element..],
-            opened.stack_index,
-            &finished,
+            &mut elements.borrow_mut()[opened_handle.first_element_index..],
+            opened_handle.stack_index,
+            &finished_container,
         );
     });
     RECORDED_CONTAINERS.with(|containers| {
         fill_closed_container(
-            &mut containers.borrow_mut()[opened.first_container..],
-            opened.stack_index,
-            &finished,
+            &mut containers.borrow_mut()[opened_handle.first_container_index..],
+            opened_handle.stack_index,
+            &finished_container,
         );
     });
 }
@@ -272,12 +277,12 @@ pub fn end_container(requested: Option<ContainerHandle>, rect: Rect) {
 fn fill_closed_container(
     records: &mut [RecordedElement],
     stack_index: usize,
-    finished: &RecordedContainer,
+    finished_container: &RecordedContainer,
 ) {
-    for recorded in records.iter_mut() {
-        let parent_index = recorded.parents.len().checked_sub(stack_index + 1);
+    for recorded_element in records.iter_mut() {
+        let parent_index = recorded_element.parents.len().checked_sub(stack_index + 1);
         if let Some(parent_index) = parent_index {
-            recorded.parents[parent_index] = finished.clone();
+            recorded_element.parents[parent_index] = finished_container.clone();
         }
     }
 }
@@ -298,13 +303,13 @@ pub struct SourceLocation {
 impl SourceLocation {
     /// Records the call site a `#[track_caller]` helper was called from.
     ///
-    /// The location is the compiler's own, so the helper line is exact in any
+    /// The location is the compiler's own, so the calling line is exact in any
     /// build and needs no debug symbols.
     #[must_use]
-    pub fn from_caller(location: &'static Location<'static>) -> Self {
+    pub fn from_caller(caller_location: &'static Location<'static>) -> Self {
         Self {
-            file: location.file().to_string(),
-            line: location.line(),
+            file: caller_location.file().to_string(),
+            line: caller_location.line(),
         }
     }
 
@@ -315,7 +320,7 @@ impl SourceLocation {
         format!("{}:{}", self.file, self.line)
     }
 
-    /// A location that names no file: a container whose helper carried none.
+    /// A location that names no file, for a container recorded without a source.
     #[must_use]
     pub fn none() -> Self {
         Self {
@@ -326,11 +331,15 @@ impl SourceLocation {
 
     /// The last three path segments and the line, for the tab and the log.
     #[must_use]
-    pub fn short(&self) -> String {
+    pub fn to_short_text(&self) -> String {
         let normalized = self.file.replace('\\', "/");
         let segments: Vec<&str> = normalized.split('/').collect();
-        let start = segments.len().saturating_sub(3);
-        format!("{}:{}", segments[start..].join("/"), self.line)
+        let first_segment_index = segments.len().saturating_sub(3);
+        format!(
+            "{}:{}",
+            segments[first_segment_index..].join("/"),
+            self.line
+        )
     }
 }
 
@@ -456,9 +465,10 @@ pub struct RecordedContainer {
     pub inner_margin: Margin,
     /// The frame's outer margin; zero for a container that is not a frame.
     pub outer_margin: Margin,
-    /// The frame's fill colour, when the frame paints one.
+    /// The frame's fill colour; `None` for a container that is not a frame.
     pub fill: Option<Color32>,
-    /// The frame's stroke, when the frame draws one.
+    /// The frame's stroke; [`Stroke::NONE`] for a container that is not a
+    /// frame.
     pub stroke: Stroke,
 }
 
@@ -520,13 +530,13 @@ pub struct RecordedElement {
     pub label: Option<String>,
     /// The line of shell code that drew it.
     pub source: SourceLocation,
-    /// The helper that drew it.
+    /// The helper that drew it; `None` for a widget the shell drew directly.
     pub drawn_by: Option<HelperOrigin>,
     /// The containers around it, innermost first.
     pub parents: Vec<RecordedContainer>,
-    /// Which editor window drew it: `0` is the main window and `index + 1` is
-    /// the `index`-th pop-out window.
-    pub view: u64,
+    /// Which editor window drew it: `0` is the main window, `1` the first
+    /// pop-out window, `2` the second and so on.
+    pub view_index: u64,
 }
 
 /// The egui style values in effect when an element was pinned.
@@ -560,20 +570,20 @@ pub struct UiStyleSnapshot {
 impl UiStyleSnapshot {
     /// Captures the values a pass is drawing with.
     #[must_use]
-    pub fn capture(style: &egui::Style) -> Self {
-        let visuals = &style.visuals;
-        let text_size = |text_style: egui::TextStyle| {
-            style
+    pub fn capture(egui_style: &egui::Style) -> Self {
+        let visuals = &egui_style.visuals;
+        let read_text_size = |text_style: egui::TextStyle| {
+            egui_style
                 .text_styles
                 .get(&text_style)
                 .map_or(0.0, |font| font.size)
         };
         Self {
-            item_spacing: style.spacing.item_spacing,
-            interact_size: style.spacing.interact_size,
-            body_size: text_size(egui::TextStyle::Body),
-            heading_size: text_size(egui::TextStyle::Heading),
-            monospace_size: text_size(egui::TextStyle::Monospace),
+            item_spacing: egui_style.spacing.item_spacing,
+            interact_size: egui_style.spacing.interact_size,
+            body_size: read_text_size(egui::TextStyle::Body),
+            heading_size: read_text_size(egui::TextStyle::Heading),
+            monospace_size: read_text_size(egui::TextStyle::Monospace),
             text_color: visuals.text_color(),
             weak_text_color: visuals.weak_text_color(),
             panel_fill: visuals.panel_fill,
@@ -607,7 +617,7 @@ impl UiStyleSnapshot {
     }
 }
 
-/// `x, y  (width x height)` as the tab and the log print a rectangle.
+/// `x, y  (width x height)` as the tab prints a rectangle.
 #[must_use]
 pub fn format_rect(rect: Rect) -> String {
     format!(
@@ -619,7 +629,7 @@ pub fn format_rect(rect: Rect) -> String {
     )
 }
 
-/// `width x height` as the tab and the log print a size.
+/// `width x height` as the tab prints a size.
 #[must_use]
 pub fn format_size(size: Vec2) -> String {
     format!("{:.0} x {:.0}", size.x, size.y)
@@ -655,12 +665,12 @@ pub struct EditorUiDebugger {
     /// Whether the next click picks an element.
     pub picking: bool,
     /// The pinned element and its parent containers, when one is pinned.
-    pub pinned: Option<RecordedElement>,
-    /// Which entry the tab and the overlay present: `0` is the pinned element
-    /// and `index + 1` is `pinned.parents[index]`.
-    pub selected: usize,
+    pub pinned_element: Option<RecordedElement>,
+    /// Which entry the tab and the overlay present: `0` is the pinned element,
+    /// `1` its innermost parent container, `2` the next one out and so on.
+    pub selected_entry_index: usize,
     /// The egui style in effect when the element was pinned.
-    pub style: Option<UiStyleSnapshot>,
+    pub style_snapshot: Option<UiStyleSnapshot>,
     /// The elements the helpers recorded in the last pass, in draw order.
     pub elements: Vec<RecordedElement>,
     /// The containers the helpers closed in the last pass, each with the
@@ -677,9 +687,9 @@ impl EditorUiDebugger {
         self.enabled = enabled;
         if !enabled {
             self.picking = false;
-            self.pinned = None;
-            self.selected = 0;
-            self.style = None;
+            self.pinned_element = None;
+            self.selected_entry_index = 0;
+            self.style_snapshot = None;
             self.elements.clear();
             self.containers.clear();
         }
@@ -714,29 +724,29 @@ impl EditorUiDebugger {
     }
 
     /// Pins `recorded_element`, leaving picker mode.
-    pub fn pin(&mut self, recorded_element: RecordedElement, style: UiStyleSnapshot) {
+    pub fn pin(&mut self, recorded_element: RecordedElement, style_snapshot: UiStyleSnapshot) {
         self.picking = false;
-        self.pinned = Some(recorded_element);
-        self.selected = 0;
-        self.style = Some(style);
+        self.pinned_element = Some(recorded_element);
+        self.selected_entry_index = 0;
+        self.style_snapshot = Some(style_snapshot);
     }
 
     /// How many entries the pinned element offers: the element and one per
     /// parent container. Zero when nothing is pinned.
     #[must_use]
     pub fn entry_count(&self) -> usize {
-        self.pinned
+        self.pinned_element
             .as_ref()
             .map_or(0, |pinned| pinned.parents.len() + 1)
     }
 
-    /// Selects one entry of the pinned element: `0` is the element itself and
-    /// `index + 1` is its `index`-th parent. An index past the end selects the
-    /// last entry.
-    pub fn select_entry(&mut self, index: usize) {
+    /// Selects one entry of the pinned element: `0` is the element itself, `1`
+    /// its innermost parent, `2` the next one out and so on. An index past the
+    /// end selects the last entry.
+    pub fn select_entry(&mut self, entry_index: usize) {
         let count = self.entry_count();
         if count > 0 {
-            self.selected = index.min(count - 1);
+            self.selected_entry_index = entry_index.min(count - 1);
         }
     }
 
@@ -744,8 +754,10 @@ impl EditorUiDebugger {
     /// `None` when the element itself is selected or nothing is pinned.
     #[must_use]
     pub fn selected_parent(&self) -> Option<&RecordedContainer> {
-        let pinned = self.pinned.as_ref()?;
-        pinned.parents.get(self.selected.checked_sub(1)?)
+        let pinned = self.pinned_element.as_ref()?;
+        pinned
+            .parents
+            .get(self.selected_entry_index.checked_sub(1)?)
     }
 }
 
@@ -775,7 +787,7 @@ mod tests {
                 RecordedContainer::new(ElementRole::Section, "Transform".to_string(), None, None),
                 RecordedContainer::new(ElementRole::PanelBody, "inspector".to_string(), None, None),
             ],
-            view: 0,
+            view_index: 0,
         }
     }
 
@@ -792,19 +804,22 @@ mod tests {
         let mut debugger = EditorUiDebugger::default();
         assert!(!debugger.enabled);
         assert!(!debugger.picking);
-        assert!(debugger.pinned.is_none());
+        assert!(debugger.pinned_element.is_none());
 
         debugger.begin_pick();
         debugger.pin(recorded_row(), style());
         assert!(debugger.enabled);
         assert!(!debugger.picking, "a pin leaves picker mode");
-        assert!(debugger.pinned.is_some());
+        assert!(debugger.pinned_element.is_some());
 
         debugger.set_enabled(false);
         assert!(!debugger.enabled);
         assert!(!debugger.picking);
-        assert!(debugger.pinned.is_none(), "off forgets the pin");
-        assert!(debugger.style.is_none(), "off forgets the style snapshot");
+        assert!(debugger.pinned_element.is_none(), "off forgets the pin");
+        assert!(
+            debugger.style_snapshot.is_none(),
+            "off forgets the style snapshot"
+        );
         assert!(debugger.elements.is_empty());
     }
 
@@ -823,7 +838,7 @@ mod tests {
         debugger.begin_pick();
         debugger.pin(recorded_row(), style());
         assert_eq!(debugger.entry_count(), 3, "the element and its two parents");
-        assert_eq!(debugger.selected, 0);
+        assert_eq!(debugger.selected_entry_index, 0);
         assert!(debugger.selected_parent().is_none());
 
         debugger.select_entry(1);
@@ -842,10 +857,13 @@ mod tests {
         );
         debugger.select_entry(99);
         assert_eq!(
-            debugger.selected, 2,
+            debugger.selected_entry_index, 2,
             "an index past the end selects the last entry"
         );
-        assert!(debugger.style.is_some(), "the pin captured the style");
+        assert!(
+            debugger.style_snapshot.is_some(),
+            "the pin captured the style"
+        );
     }
 
     #[test]
@@ -855,14 +873,17 @@ mod tests {
             source.target(),
             "/repo/modules/editor/pill_editor_shell/src/shell/common/rows.rs:165"
         );
-        assert_eq!(source.short(), "shell/common/rows.rs:165");
+        assert_eq!(source.to_short_text(), "shell/common/rows.rs:165");
     }
 
     #[test]
     fn a_helper_origin_names_the_helper_and_its_own_line() {
         let origin = row_in_origin();
         assert_eq!(origin.name, "row_in");
-        assert_eq!(origin.location().short(), "shell/common/rows.rs:194");
+        assert_eq!(
+            origin.location().to_short_text(),
+            "shell/common/rows.rs:194"
+        );
         assert_eq!(origin.location().line, 194);
     }
 
@@ -904,8 +925,9 @@ mod tests {
     fn an_off_pass_builds_no_container() {
         let mut debugger = EditorUiDebugger::default();
         begin_pass(&debugger);
-        let container = begin_container(|| panic!("a container is built while nothing records"));
-        assert!(container.is_none(), "an off pass opens no container");
+        let container_handle =
+            begin_container(|| panic!("a container is built while nothing records"));
+        assert!(container_handle.is_none(), "an off pass opens no container");
         end_pass(&mut debugger);
     }
 
@@ -914,11 +936,14 @@ mod tests {
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
         begin_pass(&debugger);
-        let container = begin_container(|| {
+        let container_handle = begin_container(|| {
             RecordedContainer::new(ElementRole::Row, "Strength".to_string(), None, None)
         });
-        assert!(container.is_some(), "a recording pass opens its container");
-        end_container(container, build_container_rect(0.0));
+        assert!(
+            container_handle.is_some(),
+            "a recording pass opens its container"
+        );
+        end_container(container_handle, build_container_rect(0.0));
         end_pass(&mut debugger);
     }
 
@@ -985,15 +1010,15 @@ mod tests {
         end_container(open_handles.pop().flatten(), build_container_rect(0.0));
         end_pass(&mut debugger);
 
-        let recorded = debugger.elements.first().expect("one element is recorded");
-        assert_eq!(recorded.source.line, caller_line + 4);
-        assert_eq!(recorded.label.as_deref(), Some("Strength"));
+        let recorded_element = debugger.elements.first().expect("one element is recorded");
+        assert_eq!(recorded_element.source.line, caller_line + 4);
+        assert_eq!(recorded_element.label.as_deref(), Some("Strength"));
         assert_eq!(
-            recorded.drawn_by.map(|drawn_by| drawn_by.name),
+            recorded_element.drawn_by.map(|drawn_by| drawn_by.name),
             Some("row_in"),
             "the element names the helper that drew it"
         );
-        let parent = recorded
+        let parent = recorded_element
             .parents
             .first()
             .expect("the open section is the parent");

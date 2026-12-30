@@ -33,8 +33,8 @@ use std::sync::Arc;
 
 // External crates
 // Only the composition path logs through the editor target: `resize` reports a
-// failed commit there, and no other posture reports anything, so the import is
-// gated to Windows as well.
+// failed commit there, and no other posture reports anything. The import is
+// therefore gated to Windows as well.
 #[cfg(windows)]
 use pill_core::telemetry::telemetry_target;
 use pill_editor_core::egui::epaint::ClippedPrimitive;
@@ -47,7 +47,7 @@ use winit::window::Window;
 
 /// The colour the window posture clears to: a dark neutral, so any part of the
 /// window the UI leaves empty is dark grey and not black.
-const WINDOW_CLEAR: wgpu::Color = wgpu::Color {
+const WINDOW_CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.09,
     g: 0.10,
     b: 0.12,
@@ -59,35 +59,36 @@ const WINDOW_CLEAR: wgpu::Color = wgpu::Color {
 // =============================================================================
 
 /// Why an overlay could not be created. The executable logs it and falls back
-/// to the window surface. The composition overlay is then tried again, at most
-/// once every 120 frames.
+/// to the window surface. When no overlay exists at all, the composition
+/// overlay is tried again, at most once every 120 frames.
 pub type OverlayError = String;
 
 /// Where the UI's pixels go.
 ///
 /// `Composition` is only built by the Windows posture and `Floating` only by
-/// the Unix one, so on each platform the other variant exists but is never
-/// built. The runner still matches on all three.
+/// the Unix posture other than macOS, so on every platform the variants it
+/// cannot build still exist but are never built. The runner still matches on
+/// all three.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayMode {
     /// The composition visual above the scene: transparent where the shell
     /// drew nothing, so the scene shows through the UI's gaps.
     #[cfg_attr(not(windows), allow(dead_code))]
     Composition,
-    /// A window of the editor's own, which the desktop draws above the scene's
-    /// child windows and which is transparent where the shell drew nothing.
+    /// A window of the editor's own. The desktop draws it above the scene's
+    /// child windows, and it is transparent where the shell drew nothing.
     ///
     /// It is the Unix counterpart of [`Self::Composition`], which needs
     /// DirectComposition. On Unix a child window is always drawn *above* its
     /// parent, so UI drawn on the editor's own surface can never cover a scene
-    /// viewport; a window of its own can.
+    /// viewport. A window of its own can.
     #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Floating,
     /// The window's own surface, with no composition: `editor.ui_overlay: false`
     /// asked for it, or a refused overlay fell back to it. The UI is opaque,
     /// and a scene view window is always drawn above its parent, so the view
     /// hides whatever the UI draws under it.
-    Window,
+    WindowSurface,
 }
 
 impl OverlayMode {
@@ -137,22 +138,25 @@ impl OverlaySurface {
     ///
     /// DirectComposition and the `CompositionVisual` surface target that `wgpu`
     /// takes from it exist only on Windows, so this posture is built there
-    /// alone. Unix starts with the floating posture, and macOS and a refused
-    /// overlay fall back to [`Self::new_window`].
+    /// alone. Unix other than macOS starts with the floating posture; macOS
+    /// and a refused overlay fall back to [`Self::new_window_surface`].
     ///
     /// # Errors
     ///
-    /// Returns the reason, which the executable logs, if the adapter is not
-    /// DX12, the composition tree cannot be built or committed, the surface
-    /// cannot be created from the visual, or the swapchain does not offer the
-    /// given format and premultiplied alpha.
+    /// Returns the reason, which the executable logs, when:
+    ///
+    /// - the adapter is not DX12,
+    /// - the composition tree cannot be built or committed,
+    /// - the surface cannot be created from the visual,
+    /// - the swapchain does not offer the given format and premultiplied
+    ///   alpha.
     #[cfg(windows)]
-    pub fn new(
+    pub fn new_composition(
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         window: Arc<Window>,
-        format: wgpu::TextureFormat,
+        surface_format: wgpu::TextureFormat,
         window_size: (u32, u32),
     ) -> Result<OverlaySurface, OverlayError> {
         // Step 1: the composition visual comes first. It needs the DX12
@@ -182,9 +186,9 @@ impl OverlaySurface {
         // premultiplied composition, because the visual is composited over the
         // scene.
         let capabilities = surface.get_capabilities(adapter);
-        if !capabilities.formats.contains(&format) {
+        if !capabilities.formats.contains(&surface_format) {
             return Err(format!(
-                "the overlay surface does not offer the editor's format {format:?}"
+                "the overlay surface does not offer the editor's format {surface_format:?}"
             ));
         }
         if !capabilities
@@ -195,7 +199,7 @@ impl OverlaySurface {
         }
         let surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
+            format: surface_format,
             width: window_size.0.max(1),
             height: window_size.1.max(1),
             present_mode: wgpu::PresentMode::Fifo,
@@ -231,12 +235,12 @@ impl OverlaySurface {
     ///
     /// Returns the reason, which the executable logs, when the window surface
     /// cannot be created or does not offer the editor's format.
-    pub fn new_window(
+    pub fn new_window_surface(
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         window: Arc<Window>,
-        format: wgpu::TextureFormat,
+        surface_format: wgpu::TextureFormat,
         window_size: (u32, u32),
     ) -> Result<OverlaySurface, OverlayError> {
         // Step 1: a plain surface on the window.
@@ -244,9 +248,9 @@ impl OverlaySurface {
             .create_surface(window)
             .map_err(|error| format!("the window surface was refused: {error}"))?;
         let capabilities = surface.get_capabilities(adapter);
-        if !capabilities.formats.contains(&format) {
+        if !capabilities.formats.contains(&surface_format) {
             return Err(format!(
-                "the window surface does not offer the editor's format {format:?}"
+                "the window surface does not offer the editor's format {surface_format:?}"
             ));
         }
         // Step 2: pick the first alpha mode that is not premultiplied, because
@@ -260,7 +264,7 @@ impl OverlaySurface {
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
         let surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
+            format: surface_format,
             width: window_size.0.max(1),
             height: window_size.1.max(1),
             present_mode: wgpu::PresentMode::Fifo,
@@ -271,7 +275,7 @@ impl OverlaySurface {
         };
         surface.configure(device, &surface_configuration);
         Ok(OverlaySurface {
-            mode: OverlayMode::Window,
+            mode: OverlayMode::WindowSurface,
             #[cfg(windows)]
             composition: None,
             surface,
@@ -293,17 +297,19 @@ impl OverlaySurface {
     ///
     /// # Errors
     ///
-    /// Returns the reason, which the executable logs, when the window surface
-    /// cannot be created, does not offer the editor's format, or does not offer
-    /// premultiplied composition - without which the window would paint a
-    /// black rectangle over the scene.
+    /// Returns the reason, which the executable logs, when:
+    ///
+    /// - the window surface cannot be created,
+    /// - it does not offer the editor's format, or
+    /// - it does not offer premultiplied composition. Without that, the window
+    ///   would paint a black rectangle over the scene.
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn new_floating(
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         window: Arc<Window>,
-        format: wgpu::TextureFormat,
+        surface_format: wgpu::TextureFormat,
         window_size: (u32, u32),
     ) -> Result<OverlaySurface, OverlayError> {
         // Step 1: the surface, with the format and alpha mode the posture
@@ -312,9 +318,9 @@ impl OverlaySurface {
             .create_surface(Arc::clone(&window))
             .map_err(|error| format!("the floating surface was refused: {error}"))?;
         let capabilities = surface.get_capabilities(adapter);
-        if !capabilities.formats.contains(&format) {
+        if !capabilities.formats.contains(&surface_format) {
             return Err(format!(
-                "the floating surface does not offer the editor's format {format:?}"
+                "the floating surface does not offer the editor's format {surface_format:?}"
             ));
         }
         if !capabilities
@@ -327,7 +333,7 @@ impl OverlaySurface {
         }
         let surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
+            format: surface_format,
             width: window_size.0.max(1),
             height: window_size.1.max(1),
             present_mode: wgpu::PresentMode::Fifo,
@@ -384,17 +390,17 @@ impl OverlaySurface {
     }
 
     /// Returns the number of overlay frames presented since startup.
-    pub fn frames(&self) -> u64 {
+    pub fn frame_count(&self) -> u64 {
         self.frame_count
     }
 
     /// Draw the shell frame's meshes and present them.
     ///
-    /// An empty mesh list still clears the overlay and presents once, so the
-    /// previous frame's content disappears. The composition and floating
-    /// postures clear to fully transparent; the window posture clears to
-    /// `WINDOW_CLEAR`. An empty list after that is skipped without drawing.
-    /// Returns whether a frame was presented.
+    /// The first empty mesh list after a frame with content still clears the
+    /// overlay and presents once, so the previous frame's content disappears.
+    /// The composition and floating postures clear to fully transparent; the
+    /// window posture clears to `WINDOW_CLEAR_COLOR`. Empty lists after that
+    /// are skipped without drawing. Returns whether a frame was presented.
     ///
     /// # Errors
     ///
@@ -474,11 +480,11 @@ impl OverlaySurface {
                         // fully transparent, because something else is behind
                         // the UI there and whatever the meshes leave out must
                         // show through it. The window posture owns every pixel
-                        // of its surface, so it clears to `WINDOW_CLEAR`.
+                        // of its surface, so it clears to `WINDOW_CLEAR_COLOR`.
                         load: wgpu::LoadOp::Clear(if self.mode.clears_transparent() {
                             wgpu::Color::TRANSPARENT
                         } else {
-                            WINDOW_CLEAR
+                            WINDOW_CLEAR_COLOR
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -492,8 +498,8 @@ impl OverlaySurface {
             // `forget_lifetime` widens the pass's borrows to `'static`. The
             // pass is dropped at the end of this block, so nothing here
             // outlives `texture_view` or the encoder.
-            let mut pass = pass.forget_lifetime();
-            renderer.render(&mut pass, meshes, &screen_descriptor);
+            let mut static_lifetime_pass = pass.forget_lifetime();
+            renderer.render(&mut static_lifetime_pass, meshes, &screen_descriptor);
         }
         // Step 4: submit the command buffers and present the frame.
         queue.submit(
@@ -515,7 +521,7 @@ impl OverlaySurface {
 /// Returns the window's `HWND`, the handle the composition target needs, or
 /// `None` when the window reports no handle or one that is not Win32.
 #[cfg(windows)]
-pub fn hwnd_of(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+pub fn to_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let window_handle = window.window_handle().ok()?;
     match window_handle.as_raw() {
@@ -544,7 +550,7 @@ mod composition {
     use winit::window::Window;
 
     // Current crate
-    use crate::overlay::hwnd_of;
+    use crate::overlay::to_hwnd;
 
     /// One window's composition tree: the composition device, a `topmost`
     /// target on the window, and the visual whose content becomes the
@@ -565,12 +571,15 @@ mod composition {
         ///
         /// # Errors
         ///
-        /// Returns a message when the window has no Win32 handle, when the
-        /// composition device, the target or the visual cannot be created,
-        /// when the visual cannot be set as the target's root, or when the
-        /// first commit fails.
+        /// Returns a message when:
+        ///
+        /// - the window has no Win32 handle,
+        /// - the composition device, the target or the visual cannot be
+        ///   created,
+        /// - the visual cannot be set as the target's root,
+        /// - the first commit fails.
         pub fn new(window: &Window) -> Result<Tree, String> {
-            let hwnd = hwnd_of(window).ok_or("the window has no Win32 handle")?;
+            let hwnd = to_hwnd(window).ok_or("the window has no Win32 handle")?;
             let device: IDCompositionDevice =
                 // SAFETY: no rendering device is passed (the composition device
                 // makes its own), and the returned interface is fresh and owned

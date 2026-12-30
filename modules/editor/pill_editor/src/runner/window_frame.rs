@@ -4,15 +4,17 @@
 //!
 //! - [`apply`]: round the window's corners and give it a border, through the
 //!   desktop compositor.
-//! - [`border_for`]: the border colour, taken from the theme's line colour.
+//! - [`to_border_color`]: the border colour, taken from the theme's line colour.
 //!
 //! # Design
 //!
-//! The window has no system title bar (`with_decorations(false)`), so nothing
-//! draws its frame unless this does. Windows 11's compositor draws both: the
-//! corner preference rounds the window - including the composition overlay
-//! above it - and the border colour paints the one-pixel line along its edge,
-//! antialiased, with the shadow and the square corners a maximized window has.
+//! The window starts with a system title bar while the splash shows; once the
+//! shell is up it has none (`set_decorations(false)`), so nothing draws its
+//! frame unless this does. Windows 11's compositor draws both parts of the
+//! frame. The corner preference rounds the window, including the composition
+//! overlay above it, and the border colour paints the one-pixel line along its
+//! edge, antialiased. The compositor draws the window's shadow too, and a
+//! maximized window keeps square corners.
 //!
 //! The corner radius is the compositor's, not ours: `DwmSetWindowAttribute`
 //! accepts only `DWMWCP_ROUND` (8px at 100% DPI) or `DWMWCP_ROUNDSMALL` (4px),
@@ -37,17 +39,17 @@ use winit::window::Window;
 /// uses, so the window's own edge reads as one more of them: a step lighter
 /// than the window's background without competing with the content.
 #[must_use]
-pub(super) fn border_for(palette: &Palette) -> Color32 {
+pub(super) fn to_border_color(palette: &Palette) -> Color32 {
     palette.line
 }
 
 /// Rounds the window's corners and draws its one-pixel border in `border`.
 ///
-/// Both are the desktop compositor's work: on a Windows 11 desktop the window
+/// Both are the desktop compositor's work. On a Windows 11 desktop the window
 /// gains the rounded corners every other window has, and the border is drawn
 /// along that rounded edge. A platform or a Windows version without the
-/// attributes keeps a square, borderless window - the look is cosmetic and
-/// nothing else depends on it - so a refusal is logged at debug level only.
+/// attributes keeps a square, borderless window. The look is cosmetic and
+/// nothing else depends on it, so a refusal is logged at debug level only.
 pub(super) fn apply(window: &Window, border: Color32) {
     #[cfg(windows)]
     platform::apply(window, border);
@@ -82,7 +84,7 @@ mod platform {
     /// `DWMWCP_ROUND` is the 8px radius every Windows 11 window has;
     /// `DWMWCP_ROUNDSMALL` is the 4px one. There is nothing between them and no
     /// attribute takes a radius of the app's own.
-    const CORNER: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    const CORNER_PREFERENCE: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
 
     /// Rounds the window's corners and draws its border in `border`.
     pub(super) fn apply(window: &Window, border: Color32) {
@@ -95,11 +97,11 @@ mod platform {
         };
         // Step 1: the rounded corners. A maximized window squares them itself,
         // which is what the platform's own windows do.
-        let corner = CORNER;
-        if let Err(error) = set(
+        let corner_preference = CORNER_PREFERENCE;
+        if let Err(error) = set_dwm_attribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const DWM_WINDOW_CORNER_PREFERENCE,
+            &corner_preference as *const DWM_WINDOW_CORNER_PREFERENCE,
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>(),
         ) {
             debug!(
@@ -109,8 +111,13 @@ mod platform {
             );
         }
         // Step 2: the one-pixel border, in the theme's own line colour.
-        let colour = color_ref(border);
-        if let Err(error) = set(hwnd, DWMWA_BORDER_COLOR, &colour, size_of::<u32>()) {
+        let border_color_ref = to_color_ref(border);
+        if let Err(error) = set_dwm_attribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_color_ref,
+            size_of::<u32>(),
+        ) {
             debug!(
                 target: telemetry_target::EDITOR,
                 error = %error,
@@ -124,23 +131,30 @@ mod platform {
         );
     }
 
-    /// Sets one DWM attribute from a value of `len` bytes.
-    fn set<T>(
+    /// Sets one DWM attribute to the value `attribute_value` points at, which
+    /// is `attribute_value_size_bytes` bytes long.
+    fn set_dwm_attribute<T>(
         hwnd: HWND,
         attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
-        value: *const T,
-        len: usize,
+        attribute_value: *const T,
+        attribute_value_size_bytes: usize,
     ) -> windows::core::Result<()> {
-        // SAFETY: `value` points at a live value of `len` bytes that outlives
-        // the call, and the attribute expects exactly that type and size.
+        // SAFETY: `attribute_value` points at a live value of
+        // `attribute_value_size_bytes` bytes that outlives the call, and the
+        // attribute expects exactly that type and size.
         unsafe {
-            DwmSetWindowAttribute(hwnd, attribute, value.cast(), len as u32)?;
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                attribute_value.cast(),
+                attribute_value_size_bytes as u32,
+            )?;
         }
         Ok(())
     }
 
     /// Returns `colour` as the `COLORREF` a DWM attribute takes: `0x00BBGGRR`.
-    fn color_ref(colour: Color32) -> u32 {
+    fn to_color_ref(colour: Color32) -> u32 {
         u32::from(colour.b()) << 16 | u32::from(colour.g()) << 8 | u32::from(colour.r())
     }
 }
@@ -148,7 +162,7 @@ mod platform {
 /// Returns the window's `HWND`, when it has one.
 #[cfg(windows)]
 fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
-    crate::overlay::hwnd_of(window)
+    crate::overlay::to_hwnd(window)
 }
 
 // =============================================================================
@@ -164,7 +178,7 @@ mod tests {
     #[test]
     fn the_border_is_lighter_than_the_window_background() {
         let palette = pill_editor_core::style::palette();
-        let border = border_for(&palette);
+        let border = to_border_color(&palette);
         let background = palette.frame;
         let luminance =
             |colour: Color32| u32::from(colour.r()) + u32::from(colour.g()) + u32::from(colour.b());

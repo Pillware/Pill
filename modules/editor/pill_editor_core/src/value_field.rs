@@ -31,11 +31,11 @@
 //! is cheap and undoable (a component field) writes every frame; a panel that
 //! writes a file writes only the committed edit. [`draw_stored_value`] keeps
 //! the value being dragged, and the value just written, on screen until the
-//! panel reads the stored text again, so the control never shows the old
-//! value while the write is on its way. A stored control reports
-//! [`StoredValueEdit::Preview`] on every frame it is held and one
-//! [`StoredValueEdit::Write`] on release, which is the live preview the
-//! Preferences tab uses.
+//! panel reads the new stored text, or for [`PENDING_VALUE_SECONDS`] when the
+//! write is refused, so the control never shows the old value while the write
+//! is on its way. A stored control reports [`StoredValueEdit::Preview`] on
+//! every frame it is held and one [`StoredValueEdit::Write`] on release, which
+//! is the live preview the Preferences tab uses.
 
 // Standard library
 use std::panic::Location;
@@ -46,7 +46,10 @@ use egui::{Align, Layout, Response, Ui};
 // Current crate
 use crate::hooks::FieldEditPhase;
 use crate::icons::{Icon, IconButton};
-use crate::number_field::{add_axis_tab_cell, add_number_field};
+use crate::number_field::{
+    add_axis_tab_cell, add_axis_tab_cell_in_state, add_number_field, add_number_field_in_state,
+};
+use crate::preview::{draw_in_preview_state, PreviewState};
 use crate::slider::ValueSlider;
 use crate::tag::{add_tag, Tag};
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
@@ -55,9 +58,10 @@ use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 // Constants
 // =============================================================================
 
-/// How far a kept picker colour may drift from the field's channels and still
-/// count as the same colour. The picker's own round trip through HSV moves a
-/// channel by far less; an undo or another editor moves it by far more.
+/// How far the picker colour kept while its popup is open may drift from the
+/// field's channels and still count as the same colour. The picker's own round
+/// trip through HSV moves a channel by far less; an undo or another editor
+/// moves it by far more.
 pub const COLOR_PICKER_MATCH_TOLERANCE: f32 = 1.0e-4;
 
 /// How long a stored value keeps showing the text it just wrote, in seconds,
@@ -84,7 +88,7 @@ pub struct NumberShape {
     /// The most digits a fractional value keeps after the decimal point.
     pub max_decimals: usize,
     /// How much the value moves per point the pointer drags.
-    pub speed: f64,
+    pub drag_speed: f64,
     /// The vector component the number is, counted from X. The field then
     /// shows that axis's tab inside its left edge.
     pub axis_index: Option<usize>,
@@ -98,7 +102,7 @@ impl NumberShape {
         is_slider: false,
         is_whole: false,
         max_decimals: 9,
-        speed: 0.05,
+        drag_speed: 0.05,
         axis_index: None,
     };
 
@@ -109,7 +113,7 @@ impl NumberShape {
         is_slider: false,
         is_whole: true,
         max_decimals: 0,
-        speed: 1.0,
+        drag_speed: 1.0,
         axis_index: None,
     };
 
@@ -131,7 +135,7 @@ impl NumberShape {
     }
 
     /// Returns this shape with its values kept between `minimum` and
-    /// `maximum`, still drawn as a drag value.
+    /// `maximum`. `is_slider` is left as it was.
     #[must_use]
     pub const fn with_bounds(self, minimum: Option<f64>, maximum: Option<f64>) -> Self {
         Self {
@@ -214,7 +218,7 @@ pub struct ColorFieldResponse {
 
 /// The value a stored row shows while its own edit is on its way: the text
 /// being dragged or just written, the stored text it started from, and when
-/// the write was sent.
+/// the edit was committed.
 #[derive(Clone, Debug, PartialEq)]
 struct PendingValue {
     /// The text the control shows.
@@ -233,9 +237,10 @@ struct PendingValue {
 /// Returns the phase a continuous control's `response` reports for this frame.
 ///
 /// A drag reports `Interactive` while the pointer moves and one `Committed` on
-/// release. A value typed into the control commits at once. A release frame
-/// with no new value still reports the commit, so a caller hears exactly one
-/// end of the interaction.
+/// release. A value typed into the control reports `Committed` on its own,
+/// with no `Interactive` frame before it. A release frame with no new value
+/// still reports the commit, so a caller hears exactly one end of the
+/// interaction.
 pub fn read_continuous_phase(response: &Response) -> Option<FieldEditPhase> {
     if response.changed() {
         return Some(if response.dragged() {
@@ -250,10 +255,10 @@ pub fn read_continuous_phase(response: &Response) -> Option<FieldEditPhase> {
 /// Adds a drag value that spans the whole width left in the row, the way every
 /// value field runs to its column's right edge.
 ///
-/// egui centres a drag value in a larger slot rather than stretching it; its
-/// smallest width is the style's interact width, so the width is raised to the
-/// room left for this one widget. The drag value is drawn with the value
-/// field's look.
+/// egui centres a drag value in a larger slot instead of stretching it, and
+/// its smallest width is the style's interact width. This raises that width
+/// to the room left for this one widget. The drag value is drawn with the
+/// value field's look.
 pub fn add_stretched_drag_value(ui: &mut Ui, drag_value: egui::DragValue<'_>) -> Response {
     crate::style::draw_in_field_style(ui, |ui| {
         ui.spacing_mut().interact_size.x = ui.available_width();
@@ -276,6 +281,21 @@ pub fn draw_bool_field(ui: &mut Ui, is_checked: &mut bool) -> Option<FieldEditPh
     response.changed().then_some(FieldEditPhase::Committed)
 }
 
+/// Draws a checkbox in the fixed preview `preview_state`, for the widgets
+/// gallery: `Hovered` and `Active` pick the box's hover and pressed looks and
+/// `On` ticks the box.
+#[track_caller]
+pub fn draw_bool_field_in_state(
+    ui: &mut Ui,
+    is_checked: &mut bool,
+    preview_state: PreviewState,
+) -> Option<FieldEditPhase> {
+    draw_in_preview_state(preview_state, || {
+        let mut shown_state = *is_checked || preview_state.is_on();
+        draw_bool_field(ui, &mut shown_state)
+    })
+}
+
 /// Draws `number` as `shape` asks: a slider between its bounds, or a number
 /// field that fills the column (drag to scrub, click to type), kept inside the
 /// shape's bounds. A whole-number shape rounds what it writes.
@@ -285,16 +305,43 @@ pub fn draw_number_field(
     number: &mut f64,
     shape: &NumberShape,
 ) -> Option<FieldEditPhase> {
+    draw_number_field_with_preview(ui, number, shape, None)
+}
+
+/// Draws `number` in the fixed preview `preview_state`, for the widgets
+/// gallery: the same field or slider as [`draw_number_field`], with its hover,
+/// active, invalid or refused look fixed.
+#[track_caller]
+pub fn draw_number_field_in_state(
+    ui: &mut Ui,
+    number: &mut f64,
+    shape: &NumberShape,
+    preview_state: PreviewState,
+) -> Option<FieldEditPhase> {
+    draw_in_preview_state(preview_state, || {
+        draw_number_field_with_preview(ui, number, shape, Some(preview_state))
+    })
+}
+
+/// Draws the number field or its slider form, optionally fixed to a preview
+/// state.
+#[track_caller]
+fn draw_number_field_with_preview(
+    ui: &mut Ui,
+    number: &mut f64,
+    shape: &NumberShape,
+    preview_state: Option<PreviewState>,
+) -> Option<FieldEditPhase> {
     let caller = Location::caller();
     // A number outside the bounds is shown at the nearest bound, without
     // reporting an edit until someone moves it.
-    let mut edited = shape.clamp(*number);
+    let mut edited_number = shape.clamp(*number);
     let slider_bounds = shape.minimum.zip(shape.maximum).filter(|_| shape.is_slider);
     let phase = match slider_bounds {
         // The slider records itself through its own helper, so the editor UI
         // debugger names the slider wherever it is drawn from.
         Some((minimum, maximum)) => {
-            let decimals = if shape.is_whole {
+            let max_decimals = if shape.is_whole {
                 0
             } else {
                 shape.max_decimals
@@ -302,21 +349,35 @@ pub fn draw_number_field(
             // A slider's fill starts at its left edge, so the tab stands
             // before it instead of covering the fill.
             if let Some(axis_index) = shape.axis_index {
-                add_axis_tab_cell(ui, axis_index);
+                match preview_state {
+                    Some(preview_state) => {
+                        add_axis_tab_cell_in_state(ui, axis_index, preview_state);
+                    }
+                    None => {
+                        add_axis_tab_cell(ui, axis_index);
+                    }
+                }
+            }
+            let mut slider = ValueSlider::new(&mut edited_number, minimum..=maximum)
+                .with_max_decimals(max_decimals);
+            if let Some(preview_state) = preview_state {
+                slider = slider.with_preview_state(preview_state);
             }
             let slider_response = crate::style::draw_in_field_style(ui, |ui| {
-                crate::slider::add_value_slider(
-                    ui,
-                    ValueSlider::new(&mut edited, minimum..=maximum).with_max_decimals(decimals),
-                )
+                crate::slider::add_value_slider(ui, slider)
             });
             read_continuous_phase(&slider_response)
         }
         None => {
-            let (field_response, field_phase) = add_number_field(ui, &mut edited, shape);
+            let (field_response, field_phase) = match preview_state {
+                Some(preview_state) => {
+                    add_number_field_in_state(ui, &mut edited_number, shape, preview_state)
+                }
+                None => add_number_field(ui, &mut edited_number, shape),
+            };
             record_element(
                 ElementRole::TextField,
-                Some(&shape.format(edited)),
+                Some(&shape.format(edited_number)),
                 field_response.rect,
                 caller,
                 HelperOrigin::new("draw_number_field", file!(), line!()),
@@ -325,26 +386,41 @@ pub fn draw_number_field(
         }
     }?;
     *number = if shape.is_whole {
-        edited.round()
+        edited_number.round()
     } else {
-        edited
+        edited_number
     };
     Some(phase)
 }
 
+/// Draws a text field in the fixed preview `preview_state`, for the widgets
+/// gallery: the field keeps its look fixed whatever the pointer does.
+#[track_caller]
+pub fn draw_text_field_in_state(
+    ui: &mut Ui,
+    field_id: egui::Id,
+    text: &mut String,
+    multiline_row_count: Option<usize>,
+    preview_state: PreviewState,
+) -> Option<FieldEditPhase> {
+    draw_in_preview_state(preview_state, || {
+        draw_text_field(ui, field_id, text, multiline_row_count)
+    })
+}
+
 /// Draws a text field for `text` that fills the column: one line, or
-/// `multiline_rows` rows when given.
+/// `multiline_row_count` rows when given.
 ///
-/// What is typed is kept as a draft while the field has focus, and the edit
-/// commits when the field gives focus up: `text` takes the draft and one
-/// committed edit is reported. Escape drops the draft and keeps `text`.
-/// `field_id` names the field, so its draft is its own.
+/// While the field has focus, what is typed is kept as a draft. When the field
+/// gives focus up and the draft differs from `text`, `text` takes the draft
+/// and one committed edit is reported. Escape drops the draft and keeps
+/// `text`. `field_id` names the field, so its draft is its own.
 #[track_caller]
 pub fn draw_text_field(
     ui: &mut Ui,
     field_id: egui::Id,
     text: &mut String,
-    multiline_rows: Option<usize>,
+    multiline_row_count: Option<usize>,
 ) -> Option<FieldEditPhase> {
     let draft_id = field_id.with("draft");
     let is_editing = ui.memory(|memory| memory.has_focus(field_id));
@@ -354,7 +430,7 @@ pub fn draw_text_field(
     } else {
         text.clone()
     };
-    let text_edit = match multiline_rows {
+    let text_edit = match multiline_row_count {
         Some(rows) => egui::TextEdit::multiline(&mut shown_text).desired_rows(rows),
         None => egui::TextEdit::singleline(&mut shown_text),
     };
@@ -387,16 +463,27 @@ pub fn draw_text_field(
 /// muted text, as wide as the column. A text that does not fit is cut, and the
 /// tooltip shows all of it.
 pub fn draw_read_only_field(ui: &mut Ui, text: &str) -> Response {
-    let field = crate::style::editor_tokens().field;
+    draw_read_only_field_in_state(ui, text, PreviewState::Idle)
+}
+
+/// Draws the read-only field in the fixed preview `preview_state`: `Invalid`
+/// turns its dashed outline the danger colour.
+pub fn draw_read_only_field_in_state(
+    ui: &mut Ui,
+    text: &str,
+    preview_state: PreviewState,
+) -> Response {
+    let field_tokens = crate::style::editor_tokens().field;
     let (field_rect, field_response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), field.height),
+        egui::vec2(ui.available_width(), field_tokens.height),
         egui::Sense::hover(),
     );
-    crate::outline::paint_dashed_outline(
+    crate::outline::paint_dashed_outline_in_state(
         ui.painter(),
         field_rect,
-        f32::from(field.corner_radius),
-        egui::Stroke::new(field.border_width, crate::style::control_hover()),
+        f32::from(field_tokens.corner_radius),
+        egui::Stroke::new(field_tokens.border_width, crate::style::control_hover()),
+        preview_state,
     );
     let side_padding = ui.spacing().button_padding.x;
     let mut text_ui = ui.new_child(
@@ -452,10 +539,26 @@ pub fn draw_choice_field(
     picked_index
 }
 
+/// Draws a choice field in the fixed preview `preview_state`, for the widgets
+/// gallery: the field keeps its look fixed whatever the pointer does.
+#[track_caller]
+pub fn draw_choice_field_in_state(
+    ui: &mut Ui,
+    field_id: egui::Id,
+    selected_text: &str,
+    option_labels: &[&str],
+    selected_index: Option<usize>,
+    preview_state: PreviewState,
+) -> Option<usize> {
+    draw_in_preview_state(preview_state, || {
+        draw_choice_field(ui, field_id, selected_text, option_labels, selected_index)
+    })
+}
+
 /// Draws a colour field: one framed box as wide as the column, with a swatch
 /// of the colour at its left and the colour's hex code beside it.
 ///
-/// A click on the swatch opens egui's colour picker in a popup under it; the
+/// A click on the swatch opens egui's colour picker in a popup under it. The
 /// popup's rectangle comes back in the response, for a panel that must claim
 /// it. The hex code is a text field: Enter or a click elsewhere applies a code
 /// [`parse_color_hex`] accepts, and Escape or a code it refuses puts the
@@ -475,6 +578,21 @@ pub fn draw_color_field(
     let caller = Location::caller();
     crate::style::draw_in_field_style(ui, |ui| {
         draw_color_field_in_field_style(ui, field_id, channels, channel_count, caller)
+    })
+}
+
+/// Draws a colour field in the fixed preview `preview_state`, for the widgets
+/// gallery: the field keeps its look fixed whatever the pointer does.
+#[track_caller]
+pub fn draw_color_field_in_state(
+    ui: &mut Ui,
+    field_id: egui::Id,
+    channels: &mut [f32; 4],
+    channel_count: usize,
+    preview_state: PreviewState,
+) -> ColorFieldResponse {
+    draw_in_preview_state(preview_state, || {
+        draw_color_field(ui, field_id, channels, channel_count)
     })
 }
 
@@ -537,8 +655,8 @@ fn draw_color_field_in_field_style(
         channels[2],
         alpha_channel,
     ));
-    // A translucent colour is shown over egui's checkers, which have no
-    // rounded form; an opaque one gets the rounded swatch.
+    // A translucent colour is shown over egui's checkers, because the checkers
+    // have no rounded form. An opaque colour gets the rounded swatch.
     if swatch_color.is_opaque() {
         ui.painter().rect_filled(
             swatch_rect,
@@ -549,8 +667,8 @@ fn draw_color_field_in_field_style(
         egui::widgets::color_picker::show_color_at(ui.painter(), swatch_color, swatch_rect);
     }
     // A faint ring inside the swatch keeps a colour close to the field's own
-    // fill visible; a strong ring outside it marks the swatch whose picker is
-    // open, and the hover border the swatch under the pointer.
+    // fill visible. A strong ring outside the swatch is drawn while its picker
+    // is open, and the hover border while the pointer is over it.
     let swatch_corner_radius = egui::CornerRadius::same(color_field_metrics.swatch_corner_radius);
     ui.painter().rect_stroke(
         swatch_rect,
@@ -585,10 +703,10 @@ fn draw_color_field_in_field_style(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.spacing_mut().slider_width = color_field_metrics.picker_slider_width;
-            // The picker's colour is kept while it is open, because a grey has
-            // no hue: rebuilt from the channels every frame, the hue slider
-            // would jump to red whenever the saturation reaches zero. A kept
-            // colour the channels no longer match (an undo) is rebuilt.
+            // Keep the picker's colour while it is open, because a grey has no
+            // hue: rebuilt from the channels every frame, the hue slider would
+            // jump to red whenever the saturation reaches zero. A kept colour
+            // that the channels no longer match (an undo) is rebuilt instead.
             let current_color = egui::Rgba::from_rgba_unmultiplied(
                 channels[0],
                 channels[1],
@@ -733,13 +851,14 @@ pub(crate) fn read_color_hex_digits(digits: &str, base_channels: &[f32; 4]) -> O
     if !matches!(digits.len(), 6 | 8) || !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
-    let byte_at = |position: usize| u8::from_str_radix(&digits[position..position + 2], 16).ok();
+    let parse_byte_at =
+        |position: usize| u8::from_str_radix(&digits[position..position + 2], 16).ok();
     let mut channels = *base_channels;
-    channels[0] = egui::ecolor::linear_f32_from_gamma_u8(byte_at(0)?);
-    channels[1] = egui::ecolor::linear_f32_from_gamma_u8(byte_at(2)?);
-    channels[2] = egui::ecolor::linear_f32_from_gamma_u8(byte_at(4)?);
+    channels[0] = egui::ecolor::linear_f32_from_gamma_u8(parse_byte_at(0)?);
+    channels[1] = egui::ecolor::linear_f32_from_gamma_u8(parse_byte_at(2)?);
+    channels[2] = egui::ecolor::linear_f32_from_gamma_u8(parse_byte_at(4)?);
     if digits.len() == 8 {
-        channels[3] = f32::from(byte_at(6)?) / 255.0;
+        channels[3] = f32::from(parse_byte_at(6)?) / 255.0;
     }
     Some(channels)
 }
@@ -769,8 +888,8 @@ pub fn parse_color_hex(
     read_color_hex_digits(&typed_code, current_channels)
 }
 
-/// Draws a value its panel keeps as text with the control `kind` asks for and
-/// returns the edit the row asks for.
+/// Draws a value its panel keeps as text with the control `value_kind` asks
+/// for and returns the edit the row asks for.
 ///
 /// `stored_text` is the value as the panel last read it. While a drag runs,
 /// and for up to [`PENDING_VALUE_SECONDS`] after an edit commits, the control
@@ -785,14 +904,14 @@ pub fn parse_color_hex(
 pub fn draw_stored_value(
     ui: &mut Ui,
     field_id: egui::Id,
-    kind: &ValueKind,
+    value_kind: &ValueKind,
     stored_text: &str,
 ) -> Option<StoredValueEdit> {
     // Step 1: Pick the text to show: the pending edit while it is fresh and
     // the stored text has not moved, the stored text otherwise.
     let pending_id = field_id.with("pending");
     let now = ui.input(|input| input.time);
-    let pending = ui
+    let pending_value = ui
         .data(|memory_data| memory_data.get_temp::<PendingValue>(pending_id))
         .filter(|pending| {
             let is_fresh = pending
@@ -800,16 +919,16 @@ pub fn draw_stored_value(
                 .is_none_or(|committed_at| now - committed_at < PENDING_VALUE_SECONDS);
             is_fresh && pending.stored_text == stored_text && pending.shown_text != stored_text
         });
-    if pending.is_none() {
+    if pending_value.is_none() {
         ui.data_mut(|memory_data| memory_data.remove::<PendingValue>(pending_id));
     }
-    let shown_text = pending
+    let shown_text = pending_value
         .as_ref()
         .map_or(stored_text, |pending| pending.shown_text.as_str())
         .to_string();
 
     // Step 2: Draw the control and turn its edit into text.
-    let (edited_text, edit_phase) = match kind {
+    let (edited_text, edit_phase) = match value_kind {
         ValueKind::Bool => {
             let mut is_checked = shown_text.trim().eq_ignore_ascii_case("true");
             let checkbox_phase = draw_bool_field(ui, &mut is_checked);
@@ -835,14 +954,14 @@ pub fn draw_stored_value(
             (typed_text, text_phase)
         }
         ValueKind::Choice(option_labels) => {
-            let trimmed = shown_text.trim();
+            let trimmed_text = shown_text.trim();
             let selected_index = option_labels
                 .iter()
-                .position(|label| label.eq_ignore_ascii_case(trimmed));
+                .position(|label| label.eq_ignore_ascii_case(trimmed_text));
             let picked_index = draw_choice_field(
                 ui,
                 field_id.with("choice"),
-                trimmed,
+                trimmed_text,
                 option_labels,
                 selected_index,
             );
@@ -861,18 +980,18 @@ pub fn draw_stored_value(
     let Some(reported_phase) = edit_phase else {
         // A held drag with no pointer movement this frame still previews the
         // value it is holding.
-        let held_drag = pending.filter(|pending| pending.committed_at.is_none())?;
+        let held_drag = pending_value.filter(|pending| pending.committed_at.is_none())?;
         return Some(StoredValueEdit::Preview(held_drag.shown_text));
     };
     let committed_at = (reported_phase == FieldEditPhase::Committed).then_some(now);
-    let started_from =
-        pending.map_or_else(|| stored_text.to_string(), |pending| pending.stored_text);
+    let starting_stored_text =
+        pending_value.map_or_else(|| stored_text.to_string(), |pending| pending.stored_text);
     ui.data_mut(|memory_data| {
         memory_data.insert_temp(
             pending_id,
             PendingValue {
                 shown_text: edited_text.clone(),
-                stored_text: started_from,
+                stored_text: starting_stored_text,
                 committed_at,
             },
         );
@@ -895,13 +1014,14 @@ pub fn draw_stored_value(
 /// value read only at the start, and is left out of a column too narrow for it
 /// and the control.
 ///
-/// The button is the shared [`IconButton`] with the reset arc icon, sized to
-/// the small "reset" button it replaced so the row keeps its layout.
+/// The button is the shared [`IconButton`] with the reset arc icon, sized as a
+/// small "reset" button is, so every row keeps the same control width and
+/// right edge.
 #[track_caller]
 pub fn draw_stored_value_row(
     ui: &mut Ui,
     field_id: egui::Id,
-    kind: &ValueKind,
+    value_kind: &ValueKind,
     stored_text: &str,
     is_resettable: bool,
     reset_tooltip: &str,
@@ -914,7 +1034,7 @@ pub fn draw_stored_value_row(
             is_resettable,
             IconButton::new(Icon::ArrowArcLeft, "")
                 .small_framed()
-                .fixed_size(reset_button_size(ui)),
+                .fixed_size(measure_reset_button_size(ui)),
         );
         record_element(
             ElementRole::IconButton,
@@ -934,7 +1054,7 @@ pub fn draw_stored_value_row(
             .allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), row_height),
                 Layout::left_to_right(Align::Center),
-                |ui| draw_stored_value(ui, field_id, kind, stored_text),
+                |ui| draw_stored_value(ui, field_id, value_kind, stored_text),
             )
             .inner;
         if is_reset {
@@ -946,21 +1066,53 @@ pub fn draw_stored_value_row(
     .inner
 }
 
+// The parameters are the ones `draw_stored_value_row` takes plus the preview
+// state; a struct grouping them would only rename the same list.
+/// Draws a stored value's row in the fixed preview `preview_state`, for the
+/// widgets gallery: the row's control keeps its look fixed whatever the
+/// pointer does.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn draw_stored_value_row_in_state(
+    ui: &mut Ui,
+    field_id: egui::Id,
+    value_kind: &ValueKind,
+    stored_text: &str,
+    is_resettable: bool,
+    reset_tooltip: &str,
+    tag: Option<Tag<'_>>,
+    preview_state: PreviewState,
+) -> Option<StoredValueEdit> {
+    draw_in_preview_state(preview_state, || {
+        draw_stored_value_row(
+            ui,
+            field_id,
+            value_kind,
+            stored_text,
+            is_resettable,
+            reset_tooltip,
+            tag,
+        )
+    })
+}
+
 /// The size a small button labelled "reset" takes: the word in the button text
 /// style, padded left and right by the theme's button padding. The reset icon
 /// button keeps that size, so every row's control keeps its width and right
 /// edge.
-fn reset_button_size(ui: &Ui) -> egui::Vec2 {
-    let font = ui
+fn measure_reset_button_size(ui: &Ui) -> egui::Vec2 {
+    let font_id = ui
         .style()
         .text_styles
         .get(&egui::TextStyle::Button)
         .cloned()
-        .unwrap_or_else(|| egui::FontId::proportional(crate::style::metrics().fallback_text_size));
-    let word = ui
-        .painter()
-        .layout_no_wrap("reset".to_owned(), font, ui.visuals().text_color());
-    word.size() + egui::Vec2::new(ui.spacing().button_padding.x * 2.0, 0.0)
+        .unwrap_or_else(|| {
+            egui::FontId::proportional(crate::style::editor_metrics().fallback_text_size)
+        });
+    let word_galley =
+        ui.painter()
+            .layout_no_wrap("reset".to_owned(), font_id, ui.visuals().text_color());
+    word_galley.size() + egui::Vec2::new(ui.spacing().button_padding.x * 2.0, 0.0)
 }
 
 // =============================================================================
@@ -1019,13 +1171,16 @@ mod tests {
     /// in ascending order.
     #[test]
     fn a_shape_keeps_values_inside_its_bounds() {
-        let floor = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
-        assert_eq!(floor.clamp(-2.0), 0.0);
-        assert_eq!(floor.clamp(7.0), 7.0);
-        let slider = NumberShape::FRACTIONAL.with_slider(2.5, 0.5);
-        assert_eq!((slider.minimum, slider.maximum), (Some(0.5), Some(2.5)));
-        assert!(slider.is_slider);
-        assert_eq!(slider.clamp(9.0), 2.5);
+        let lower_bounded_shape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
+        assert_eq!(lower_bounded_shape.clamp(-2.0), 0.0);
+        assert_eq!(lower_bounded_shape.clamp(7.0), 7.0);
+        let slider_shape = NumberShape::FRACTIONAL.with_slider(2.5, 0.5);
+        assert_eq!(
+            (slider_shape.minimum, slider_shape.maximum),
+            (Some(0.5), Some(2.5))
+        );
+        assert!(slider_shape.is_slider);
+        assert_eq!(slider_shape.clamp(9.0), 2.5);
     }
 
     /// A stretched drag value takes the whole width it is given rather than
@@ -1036,9 +1191,10 @@ mod tests {
         let mut number = 0.25f64;
         let mut field_rect = Rect::NOTHING;
         draw_column_pass(&egui_context, &mut |ui| {
-            let before = ui.cursor().left();
+            let field_left = ui.cursor().left();
             draw_number_field(ui, &mut number, &NumberShape::FRACTIONAL);
-            field_rect = Rect::from_min_max(pos2(before, 0.0), pos2(ui.min_rect().right(), 1.0));
+            field_rect =
+                Rect::from_min_max(pos2(field_left, 0.0), pos2(ui.min_rect().right(), 1.0));
         });
         assert!(
             field_rect.width() >= COLUMN_WIDTH - 1.0,
@@ -1052,7 +1208,7 @@ mod tests {
     #[test]
     fn a_dragged_stored_number_previews_and_writes_once_on_release() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let row_id = egui::Id::new("value_field_preview_test");
         let kind = ValueKind::Number(
             NumberShape::FRACTIONAL
@@ -1095,15 +1251,15 @@ mod tests {
         };
         let (first_edit, column_rect) = draw_frame(Vec::new());
         assert_eq!(first_edit, None);
-        let start = pos2(
+        let press_position = pos2(
             column_rect.left() + COLUMN_WIDTH * 0.3,
             column_rect.center().y,
         );
-        let moved = start + Vec2::new(40.0, 0.0);
+        let moved_position = press_position + Vec2::new(40.0, 0.0);
         let (press_edit, _) = draw_frame(vec![
-            egui::Event::PointerMoved(start),
+            egui::Event::PointerMoved(press_position),
             egui::Event::PointerButton {
-                pos: start,
+                pos: press_position,
                 button: egui::PointerButton::Primary,
                 pressed: true,
                 modifiers: egui::Modifiers::default(),
@@ -1113,7 +1269,7 @@ mod tests {
             matches!(press_edit, None | Some(StoredValueEdit::Preview(_))),
             "a press reports nothing written: {press_edit:?}"
         );
-        let (drag_edit, _) = draw_frame(vec![egui::Event::PointerMoved(moved)]);
+        let (drag_edit, _) = draw_frame(vec![egui::Event::PointerMoved(moved_position)]);
         let Some(StoredValueEdit::Preview(preview_text)) = drag_edit else {
             panic!("dragging should preview the value, got {drag_edit:?}");
         };
@@ -1124,7 +1280,7 @@ mod tests {
             "a held drag keeps previewing: {held_edit:?}"
         );
         let (release_edit, _) = draw_frame(vec![egui::Event::PointerButton {
-            pos: moved,
+            pos: moved_position,
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::default(),
@@ -1142,7 +1298,7 @@ mod tests {
     #[test]
     fn an_untouched_stored_value_writes_nothing() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let rows: [(ValueKind, &str); 5] = [
             (ValueKind::Bool, "true"),
             (ValueKind::Number(NumberShape::FRACTIONAL), "0.07"),
@@ -1173,7 +1329,7 @@ mod tests {
     #[test]
     fn the_reset_button_is_a_reset_arc_the_size_of_the_small_button() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
         let mut small_button_rect = Rect::NOTHING;
@@ -1199,10 +1355,10 @@ mod tests {
             .expect("the reset button is recorded under its label");
         assert_eq!(reset_element.role, ElementRole::IconButton);
         let size = reset_element.rect.size();
-        let expected = small_button_rect.size();
+        let expected_size = small_button_rect.size();
         assert!(
-            (size - expected).length() < 0.05,
-            "the reset button is {size:?}, the small reset button {expected:?}"
+            (size - expected_size).length() < 0.05,
+            "the reset button is {size:?}, the small reset button {expected_size:?}"
         );
     }
 
@@ -1211,7 +1367,7 @@ mod tests {
     #[test]
     fn a_tag_is_left_out_of_a_column_too_narrow_for_it() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         for (row_width, is_tag_expected) in [(COLUMN_WIDTH, true), (COLUMN_WIDTH * 0.5, false)] {
             let mut debugger = EditorUiDebugger::default();
             debugger.set_enabled(true);
@@ -1242,7 +1398,7 @@ mod tests {
     #[test]
     fn the_reset_button_resets_only_while_a_value_is_stored() {
         let egui_context = Context::default();
-        crate::style::apply(&egui_context);
+        crate::style::apply_current_theme(&egui_context);
         for is_resettable in [true, false] {
             let row_id = egui::Id::new(("value_field_test_reset_click", is_resettable));
             let mut debugger = EditorUiDebugger::default();
@@ -1266,21 +1422,21 @@ mod tests {
                 .find(|recorded_element| recorded_element.label.as_deref() == Some("reset"))
                 .expect("the reset button is recorded under its label")
                 .rect;
-            let click = reset_rect.center();
+            let click_position = reset_rect.center();
             let mut edit = None;
             let mut frame_output = egui_context.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(400.0, 200.0))),
                     events: vec![
-                        egui::Event::PointerMoved(click),
+                        egui::Event::PointerMoved(click_position),
                         egui::Event::PointerButton {
-                            pos: click,
+                            pos: click_position,
                             button: egui::PointerButton::Primary,
                             pressed: true,
                             modifiers: egui::Modifiers::default(),
                         },
                         egui::Event::PointerButton {
-                            pos: click,
+                            pos: click_position,
                             button: egui::PointerButton::Primary,
                             pressed: false,
                             modifiers: egui::Modifiers::default(),
@@ -1391,6 +1547,29 @@ mod tests {
             (column_rect.width() - COLUMN_WIDTH).abs() <= 1.0,
             "the field is {} wide in a {COLUMN_WIDTH} column",
             column_rect.width()
+        );
+    }
+
+    /// The check box's preview states pick the box's looks: `On` ticks a box
+    /// whose value is false and records it as ticked.
+    #[test]
+    fn an_on_preview_ticks_the_check_box() {
+        let egui_context = Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let mut debugger = EditorUiDebugger::default();
+        debugger.set_enabled(true);
+        let mut is_checked = false;
+        begin_pass(&debugger);
+        let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+            draw_bool_field_in_state(ui, &mut is_checked, PreviewState::On);
+        });
+        frame_output.textures_delta.clear();
+        end_pass(&mut debugger);
+        assert!(!is_checked, "a preview cell writes nothing back");
+        assert_eq!(
+            debugger.elements[0].label.as_deref(),
+            Some("true"),
+            "the On preview did not tick the box"
         );
     }
 }

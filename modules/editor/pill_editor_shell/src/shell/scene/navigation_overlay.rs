@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - `navigation_overlay`: draws one scene view's figure - the six axis balls on
+//! - `draw_navigation_overlay`: draws one scene view's figure - the six axis balls on
 //!   their circle, the positive axes with their coloured line, the projection
 //!   toggle and the zoom and pan rows - and turns a press on one into the
 //!   camera request it means. The circle itself draws only while the pointer is
@@ -23,40 +23,48 @@
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
-/// Draws one scene view's navigation gizmo and queues what a press on it asked
-/// for.
+/// Draws one scene view's navigation gizmo and queues the camera request that
+/// a press on it makes.
 ///
 /// The figure is drawn from the camera the executable published on the snapshot
 /// - its yaw and pitch place the balls and its projection decides the toggle's
-/// letter - so the shell still reads no world. A press on a ball asks the view to
-/// snap to that axis, a press on a row asks for what the row means, and a drag on
+/// letter - so the shell still reads no world. A click on a ball asks the view
+/// to snap to that axis, a click on the projection button toggles the
+/// projection, and a drag on the zoom or pan button sends that move; a drag on
 /// the circle orbits. The figure floats over the scene's child window, so its
 /// rectangles join the frame's overlay regions.
 #[pill_hot_fn]
-pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
+pub fn draw_navigation_overlay(
+    viewer: &mut EditorPanelViewer<'_>,
+    ui: &mut egui::Ui,
+    view_index: usize,
+) {
     let navigation_metrics = style::editor_tokens().navigation;
-    // Step 1: The camera this view draws with, and the figure that follows from
-    // it. A view the executable has not published yet draws the default camera.
+    // Step 1: The camera this view draws with, and the layout built from it. A
+    // view the executable has not published yet draws the default camera.
     let camera = viewer
         .snapshot
         .scene_view_cameras
-        .get(view)
+        .get(view_index)
         .copied()
         .unwrap_or_default();
-    let layout =
-        navigation::NavigationLayout::at(ui.max_rect(), &camera, measure_navigation_top_inset());
-    // Step 2: The one press target over the whole figure, taken before the
-    // circle is painted so its look reads this pass's hover and held state. It
-    // holds the whole figure, because a ball on the circle's rim reaches past
-    // the circle itself.
+    let layout = navigation::NavigationLayout::for_viewport(
+        ui.max_rect(),
+        &camera,
+        measure_navigation_top_inset(),
+    );
+    // Step 2: One press target over the whole figure, made before the circle
+    // is painted so the circle's colour can read this pass's hover and held
+    // state. It covers the whole figure because a ball on the circle's rim
+    // reaches past the circle itself.
     let circle_response = ui.interact(
         layout.bounds(),
-        ui.id().with(("scene-navigation", view)),
+        ui.id().with(("scene-navigation", view_index)),
         egui::Sense::click_and_drag(),
     );
     let painter = ui.painter();
-    // Step 3: The circle, only while the button is held on the figure (a
-    // lighter gray) or the pointer is over it (the theme's muted gray).
+    // Step 3: The circle, drawn only while the pointer is over the figure (the
+    // muted text colour) or the button is held on it (the text colour).
     let circle_colour = if circle_response.is_pointer_button_down_on() {
         Some(style::text())
     } else if circle_response.hovered() {
@@ -78,7 +86,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     let axis_ink = |axis: navigation::NavigationAxis| {
         let ink = inspector::axis_color(axis.color_index());
         if axis.is_negative() {
-            icons::with_alpha(ink, navigation_metrics.negative_ball_alpha)
+            icons::scale_alpha(ink, navigation_metrics.negative_ball_alpha)
         } else {
             ink
         }
@@ -122,25 +130,26 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     }
     // Step 5: What the press on the circle means: a drag on it orbits, a click
     // on a ball snaps to that axis. The rows under it answer their own presses.
-    let mut request = None;
+    let mut scene_camera_request = None;
     if circle_response.dragged() {
-        let delta = circle_response.drag_delta();
-        request = Some(navigation::SceneCameraRequest::Orbit {
-            delta_x: delta.x,
-            delta_y: delta.y,
+        let circle_drag_delta = circle_response.drag_delta();
+        scene_camera_request = Some(navigation::SceneCameraRequest::Orbit {
+            delta_x: circle_drag_delta.x,
+            delta_y: circle_drag_delta.y,
         });
     } else if circle_response.clicked() {
         if let Some(pointer) = circle_response.interact_pointer_pos() {
-            if let navigation::NavigationHit::Ball(axis) = layout.hit(pointer) {
-                request = Some(navigation::SceneCameraRequest::SnapToAxis { axis });
+            if let navigation::NavigationHit::Ball(axis) = layout.find_hit(pointer) {
+                scene_camera_request = Some(navigation::SceneCameraRequest::SnapToAxis { axis });
             }
         }
     }
     // Step 6: The three round buttons in one column under the figure, in the
-    // viewport toolbar's look: the overlay's fill and border, its hover fill
-    // under the pointer and its open fill while held, the icon strong under the
-    // pointer. The projection button takes a click; the zoom and pan
-    // buttons are drag handles, so they take a drag and no click.
+    // viewport toolbar's look: the overlay fill and border, the overlay's hover
+    // fill under the pointer, its open fill while held and the icon in the
+    // strong text colour while hovered or held. The projection button takes a
+    // click; the zoom and pan buttons are drag handles, so they take a drag and
+    // no click.
     let icon_side = style::icon_metrics().toolbar;
     for (row, rect) in &layout.rows {
         let sense = match row {
@@ -152,7 +161,8 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
             Some(row.label()),
             ui.interact(
                 *rect,
-                ui.id().with(("scene-navigation-row", view, row.name())),
+                ui.id()
+                    .with(("scene-navigation-row", view_index, row.name())),
                 sense,
             ),
         );
@@ -183,11 +193,11 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         );
         let hovered_button = tooltip::on_hover_text(button, row.label());
         if hovered_button.clicked() {
-            request = navigation::row_request(*row);
+            scene_camera_request = navigation::resolve_row_click_request(*row);
         }
         if hovered_button.dragged() {
             let drag_delta = hovered_button.drag_delta();
-            request = match row {
+            scene_camera_request = match row {
                 navigation::NavigationRow::Zoom => Some(navigation::SceneCameraRequest::Zoom {
                     lines: navigation::compute_zoom_drag_lines(drag_delta.y),
                 }),
@@ -201,11 +211,13 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     }
     // Step 7: Hand the request to the executable, which owns the cameras, and
     // say what it was so the suite reads the click rather than guessing.
-    if let Some(request) = request {
-        viewer.pending.request_scene_camera(view, request);
+    if let Some(request) = scene_camera_request {
+        viewer
+            .pending_editor_commands
+            .request_scene_camera(view_index, request);
         pill_core::debug!(
             target: telemetry_target::EDITOR,
-            view,
+            view = view_index,
             request = request.describe().as_str(),
             "navigation click"
         );
@@ -213,23 +225,26 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     // Step 8: The figure's rectangles belong to the UI, and the log reports them
     // once per placement so a suite can aim at them.
     for rect in layout.overlay_rects() {
-        viewer.overlay_regions.push(shell_rect(rect));
+        viewer.overlay_regions.push(to_shell_rect(rect));
     }
-    if viewer.navigation.remember_logged(view, layout.circle) {
+    if viewer
+        .navigation
+        .remember_logged_rect(view_index, layout.circle_rect)
+    {
         pill_core::debug!(
             target: telemetry_target::EDITOR,
-            view,
-            x = layout.circle.min.x,
-            y = layout.circle.min.y,
-            width = layout.circle.width(),
-            height = layout.circle.height(),
+            view = view_index,
+            x = layout.circle_rect.min.x,
+            y = layout.circle_rect.min.y,
+            width = layout.circle_rect.width(),
+            height = layout.circle_rect.height(),
             "navigation gizmo"
         );
         for ball in layout.balls.iter().filter(|ball| ball.visible) {
             let centre = layout.centre + ball.offset;
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                view,
+                view = view_index,
                 item = ball.axis.name(),
                 x = centre.x,
                 y = centre.y,
@@ -241,7 +256,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         for (row, rect) in &layout.rows {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                view,
+                view = view_index,
                 item = row.name(),
                 x = rect.min.x,
                 y = rect.min.y,
@@ -284,7 +299,7 @@ mod tests {
         let mut drawn_layout = None;
         let mut pending = PendingEditorCommands::default();
         let mut navigation_session = NavigationSession::default();
-        let mut rendered = egui_context.run_ui(raw_input, |ui| {
+        let mut frame_output = egui_context.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let mut viewer = EditorPanelViewer {
                     unfocused_front_tabs: Vec::new(),
@@ -294,22 +309,23 @@ mod tests {
                     asset_dialog: &mut None,
                     hot_badge: None,
                     pressed_badge: None,
-                    pending: &mut pending,
+                    pending_editor_commands: &mut pending,
                     viewport_toolbar: &mut ViewportToolbarSession::default(),
                     navigation: &mut navigation_session,
                     sections: &mut section::SectionSession::default(),
                     browser: &mut ProjectBrowser::default(),
                     inspector: &mut InspectorSession::default(),
                     reveal: &mut RevealSession::default(),
+                    widgets_gallery: &mut WidgetsGallerySession::default(),
                     scene_rects: Vec::new(),
                     game_rect: None,
                     overlay_regions: Vec::new(),
                     frames_per_second: 60.0,
-                    deferred: &mut FrameRequests::default(),
+                    deferred_frame_requests: &mut FrameRequests::default(),
                     console_filters: &mut ConsoleFilterSettings::default(),
                     console_session: &mut ConsoleSession::default(),
-                    requests: &mut ShellRequests::default(),
-                    stats: &mut StatisticsSession::default(),
+                    shell_requests: &mut ShellRequests::default(),
+                    statistics_session: &mut StatisticsSession::default(),
                     panels: &PanelRegistry::default(),
                     panel_budget: &mut PanelBudget::default(),
                     panel_commands: &mut Vec::new(),
@@ -328,19 +344,19 @@ mod tests {
                     gizmo_label: None,
                     game_capture: None,
                 };
-                let viewport = ui.max_rect();
-                navigation_overlay(&mut viewer, ui, 0);
-                drawn_layout = Some(navigation::NavigationLayout::at(
-                    viewport,
+                let viewport_rect = ui.max_rect();
+                draw_navigation_overlay(&mut viewer, ui, 0);
+                drawn_layout = Some(navigation::NavigationLayout::for_viewport(
+                    viewport_rect,
                     &camera,
                     measure_navigation_top_inset(),
                 ));
             });
         });
-        rendered.textures_delta.clear();
+        frame_output.textures_delta.clear();
         NavigationPass {
             layout: drawn_layout.expect("the pass recorded the layout"),
-            frame_output: rendered,
+            frame_output,
         }
     }
 
@@ -353,26 +369,26 @@ mod tests {
         fn collect_lines(
             shapes: &[egui::epaint::ClippedShape],
         ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
-            let mut collected = Vec::new();
+            let mut line_segments = Vec::new();
             visit_painted_shapes(shapes, |shape| {
                 if let egui::Shape::LineSegment { points, stroke } = shape {
-                    collected.push((*points, *stroke));
+                    line_segments.push((*points, *stroke));
                 }
             });
-            collected
+            line_segments
         }
 
         fn collect_ball_fills(
             shapes: &[egui::epaint::ClippedShape],
         ) -> Vec<(egui::Pos2, f32, egui::Color32)> {
-            let mut collected = Vec::new();
+            let mut ball_fills = Vec::new();
             visit_painted_shapes(shapes, |shape| match shape {
                 egui::Shape::Circle(circle) if circle.fill.a() > 0 => {
-                    collected.push((circle.center, circle.radius, circle.fill));
+                    ball_fills.push((circle.center, circle.radius, circle.fill));
                 }
                 _ => {}
             });
-            collected
+            ball_fills
         }
 
         let camera = navigation::SceneCameraView {
@@ -385,22 +401,22 @@ mod tests {
             ..EditorSnapshot::default()
         };
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut painted = None;
+        style::apply_current_theme(&egui_context);
+        let mut drawn_pass = None;
         for _ in 0..2 {
-            painted = Some(draw_navigation_pass(
+            drawn_pass = Some(draw_navigation_pass(
                 &egui_context,
                 &snapshot,
                 egui::RawInput::default(),
             ));
         }
-        let pass = painted.expect("the pass ran");
+        let pass = drawn_pass.expect("the pass ran");
         let layout = pass.layout;
         let frame_output = pass.frame_output;
         let painted_segments = collect_lines(&frame_output.shapes);
         let painted_texts = collect_painted_texts(&frame_output.shapes);
         let ball_fills = collect_ball_fills(&frame_output.shapes);
-        let mut side_balls = 0;
+        let mut side_ball_count = 0;
         for ball in layout.balls.iter().filter(|ball| ball.visible) {
             let ball_centre = layout.centre + ball.offset;
             let line_reaches_ball = painted_segments.iter().any(|(points, _stroke)| {
@@ -408,7 +424,7 @@ mod tests {
                     && (points[1] - ball_centre).length() < 0.01
             });
             if ball.offset.length() > style::editor_tokens().navigation.ball_radius {
-                side_balls += 1;
+                side_ball_count += 1;
                 if ball.axis.is_negative() {
                     assert!(
                         !line_reaches_ball,
@@ -471,14 +487,14 @@ mod tests {
             );
         }
         assert!(
-            side_balls >= 4,
-            "the view down -Z shows four side balls: {side_balls}"
+            side_ball_count >= 4,
+            "the view down -Z shows four side balls: {side_ball_count}"
         );
 
         // Each row is one icon button: its icon is painted inside its rectangle and
         // no plain text glyph stands in for it.
         for (row, rect) in &layout.rows {
-            let (_, line_glyph) = row.select_icon(camera.orthographic).duotone();
+            let (_, line_glyph) = row.select_icon(camera.orthographic).duotone_glyphs();
             let icon_painted = painted_texts.iter().any(|(text, painted_rect)| {
                 *text == line_glyph.to_string() && rect.expand(1.0).contains_rect(*painted_rect)
             });
@@ -487,36 +503,36 @@ mod tests {
                 "{} paints its icon inside its row {rect:?}: {painted_texts:?}",
                 row.name()
             );
-            let plain_glyph = painted_texts.iter().any(|(text, painted_rect)| {
+            let plain_glyph_painted = painted_texts.iter().any(|(text, painted_rect)| {
                 matches!(text.as_str(), "P" | "O" | "+" | "-" | "o")
                     && rect.intersects(*painted_rect)
             });
             assert!(
-                !plain_glyph,
+                !plain_glyph_painted,
                 "{} paints a plain text glyph: {painted_texts:?}",
                 row.name()
             );
         }
     }
 
-    /// The circle is hidden while no pointer is over the figure, shows as the
-    /// theme's muted gray while the pointer is over it, and as a lighter gray
+    /// The circle is hidden while no pointer is over the figure, shows in the
+    /// muted text colour while the pointer is over it, and in the text colour
     /// while the pointer button is held on it.
     #[test]
     fn the_navigation_circle_shows_only_on_hover_and_in_gray_while_held() {
         fn collect_circle_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Stroke> {
             let navigation_metrics = style::editor_tokens().navigation;
-            let mut collected = Vec::new();
+            let mut circle_strokes = Vec::new();
             visit_painted_shapes(shapes, |shape| match shape {
                 egui::Shape::Circle(circle)
                     if circle.stroke.width > 0.0
                         && (circle.radius - navigation_metrics.radius).abs() < 0.01 =>
                 {
-                    collected.push(circle.stroke);
+                    circle_strokes.push(circle.stroke);
                 }
                 _ => {}
             });
-            collected
+            circle_strokes
         }
 
         let snapshot = EditorSnapshot {
@@ -528,16 +544,16 @@ mod tests {
             ..EditorSnapshot::default()
         };
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-        let input_with = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(screen),
+        style::apply_current_theme(&egui_context);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let raw_input_with_events = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen_rect),
             events,
             ..egui::RawInput::default()
         };
         // Scenario 0 is a warm-up pass on the fixed screen: it records the
-        // figure's press rectangle, against which the later passes read their
-        // hover and press, and gives the others a point on the figure.
+        // figure's centre, which the later passes aim the pointer at to hover
+        // and press it.
         let mut centre = egui::Pos2::ZERO;
         let mut strokes_per_pass: Vec<Vec<egui::Stroke>> = Vec::new();
         for scenario in 0..4 {
@@ -554,7 +570,8 @@ mod tests {
                     },
                 ],
             };
-            let pass = draw_navigation_pass(&egui_context, &snapshot, input_with(events));
+            let pass =
+                draw_navigation_pass(&egui_context, &snapshot, raw_input_with_events(events));
             if scenario == 0 {
                 centre = pass.layout.centre;
             }
@@ -584,25 +601,25 @@ mod tests {
         assert_eq!(held_strokes[0].color, style::text());
     }
 
-    /// Each button in the row under the figure is filled with the theme's
-    /// light gray, half transparent at rest and fully opaque while the pointer
-    /// is over it or the button is held.
+    /// Each button in the row under the figure is filled with the overlay's
+    /// fill at rest, its hover fill while the pointer is over it and its open
+    /// fill while the button is held.
     #[test]
     fn the_navigation_buttons_are_translucent_until_hovered_or_held() {
         fn collect_rect_fills(
             shapes: &[egui::epaint::ClippedShape],
-            target: egui::Rect,
+            target_rect: egui::Rect,
         ) -> Vec<egui::Color32> {
-            let mut collected = Vec::new();
+            let mut rect_fills = Vec::new();
             visit_painted_shapes(shapes, |shape| match shape {
                 egui::Shape::Rect(rect_shape)
-                    if rect_shape.rect == target && rect_shape.fill.a() > 0 =>
+                    if rect_shape.rect == target_rect && rect_shape.fill.a() > 0 =>
                 {
-                    collected.push(rect_shape.fill);
+                    rect_fills.push(rect_shape.fill);
                 }
                 _ => {}
             });
-            collected
+            rect_fills
         }
 
         let camera = navigation::SceneCameraView {
@@ -615,10 +632,10 @@ mod tests {
             ..EditorSnapshot::default()
         };
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-        let input_with = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(screen),
+        style::apply_current_theme(&egui_context);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let raw_input_with_events = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen_rect),
             events,
             ..egui::RawInput::default()
         };
@@ -639,11 +656,12 @@ mod tests {
                     },
                 ],
             };
-            let pass = draw_navigation_pass(&egui_context, &snapshot, input_with(events));
+            let pass =
+                draw_navigation_pass(&egui_context, &snapshot, raw_input_with_events(events));
             if scenario == 0 {
                 row_rect = pass
                     .layout
-                    .row_rect(navigation::NavigationRow::ToggleProjection);
+                    .find_row_rect(navigation::NavigationRow::ToggleProjection);
                 row_centre = row_rect.center();
             }
             fills_per_pass.push(collect_rect_fills(&pass.frame_output.shapes, row_rect));

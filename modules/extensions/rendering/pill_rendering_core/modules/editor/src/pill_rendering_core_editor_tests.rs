@@ -358,12 +358,15 @@ fn registering_declares_every_icon_with_its_badge() {
     // The camera carries the mark, because its declaration is the first badge.
     let carried_component_types = vec![DIRECTIONAL_LIGHT_TYPE.to_string(), CAMERA_TYPE.to_string()];
     assert_eq!(
-        icon_registry.badge_of(&carried_component_types),
+        icon_registry.find_badge_icon(&carried_component_types),
         Some(Icon::MonitorPlay)
     );
-    assert_eq!(icon_registry.icon_of(MESH_RENDERER_TYPE), Some(Icon::Cube));
     assert_eq!(
-        editor_icons::resolved_component_icon(icon_registry, DIRECTIONAL_LIGHT_TYPE),
+        icon_registry.find_icon(MESH_RENDERER_TYPE),
+        Some(Icon::Cube)
+    );
+    assert_eq!(
+        editor_icons::resolve_component_icon(icon_registry, DIRECTIONAL_LIGHT_TYPE),
         Icon::Sun
     );
 }

@@ -19,8 +19,9 @@ fn viewport() -> Rect {
     Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))
 }
 
-/// A camera looking down -Z, the direction a default orbit camera looks along.
-fn looking_forward() -> SceneCameraView {
+/// A camera looking level along -Z: the default orbit camera without its
+/// downward tilt.
+fn build_forward_looking_camera() -> SceneCameraView {
     SceneCameraView {
         yaw: 0.0,
         pitch: 0.0,
@@ -39,13 +40,13 @@ fn the_default_view_reads_the_default_camera() {
 #[test]
 fn the_figure_sits_in_the_viewports_top_right_corner() {
     let navigation_metrics = crate::style::editor_tokens().navigation;
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     let expected_centre = Pos2::new(
         viewport().right() - navigation_metrics.margin - navigation_metrics.radius,
         viewport().top() + navigation_metrics.margin + navigation_metrics.radius,
     );
     assert_eq!(layout.centre, expected_centre);
-    assert!(viewport().contains_rect(layout.circle));
+    assert!(viewport().contains_rect(layout.circle_rect));
     for (_, rect) in &layout.rows {
         assert!(viewport().contains_rect(*rect), "a row left the viewport");
     }
@@ -53,41 +54,53 @@ fn the_figure_sits_in_the_viewports_top_right_corner() {
 
 #[test]
 fn a_view_down_the_forward_axis_puts_that_axis_in_the_middle() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     // The camera looks down -Z, so +Z faces the viewer and draws at the centre.
-    let towards_viewer = layout
-        .ball(NavigationAxis::PositiveZ)
+    let ball_towards_viewer = layout
+        .find_visible_ball(NavigationAxis::PositiveZ)
         .expect("the axis facing the viewer draws");
     assert!(
-        towards_viewer.offset.length() < 0.001,
+        ball_towards_viewer.offset.length() < 0.001,
         "the axis facing the viewer sits at the centre: {:?}",
-        towards_viewer.offset
+        ball_towards_viewer.offset
     );
     // The axis pointing away is behind it and hides, so only one of the pair
     // draws.
-    assert_eq!(layout.ball(NavigationAxis::NegativeZ), None);
+    assert_eq!(layout.find_visible_ball(NavigationAxis::NegativeZ), None);
 }
 
 #[test]
 fn the_side_axes_land_on_the_sides_the_camera_puts_them() {
     let navigation_metrics = crate::style::editor_tokens().navigation;
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
-    let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
-    let y = layout.ball(NavigationAxis::PositiveY).expect("+Y draws");
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
+    let positive_x_ball = layout
+        .find_visible_ball(NavigationAxis::PositiveX)
+        .expect("+X draws");
+    let positive_y_ball = layout
+        .find_visible_ball(NavigationAxis::PositiveY)
+        .expect("+Y draws");
     // +X is to the camera's right, which is the viewport's right.
     assert!(
-        x.offset.x > navigation_metrics.radius * 0.9,
+        positive_x_ball.offset.x > navigation_metrics.radius * 0.9,
         "{:?}",
-        x.offset
+        positive_x_ball.offset
     );
-    assert!(x.offset.y.abs() < 0.001, "{:?}", x.offset);
+    assert!(
+        positive_x_ball.offset.y.abs() < 0.001,
+        "{:?}",
+        positive_x_ball.offset
+    );
     // +Y is up in the world, and the viewport's y grows downward.
     assert!(
-        y.offset.y < -navigation_metrics.radius * 0.9,
+        positive_y_ball.offset.y < -navigation_metrics.radius * 0.9,
         "{:?}",
-        y.offset
+        positive_y_ball.offset
     );
-    assert!(y.offset.x.abs() < 0.001, "{:?}", y.offset);
+    assert!(
+        positive_y_ball.offset.x.abs() < 0.001,
+        "{:?}",
+        positive_y_ball.offset
+    );
 }
 
 #[test]
@@ -99,12 +112,16 @@ fn a_quarter_turn_carries_the_axis_that_faced_the_viewer_to_the_centre() {
         pitch: 0.0,
         ..SceneCameraView::default()
     };
-    let layout = NavigationLayout::at(viewport(), &camera, 0.0);
-    let x = layout
-        .ball(NavigationAxis::PositiveX)
+    let layout = NavigationLayout::for_viewport(viewport(), &camera, 0.0);
+    let positive_x_ball = layout
+        .find_visible_ball(NavigationAxis::PositiveX)
         .expect("the axis facing the viewer draws");
-    assert!(x.offset.length() < 0.001, "{:?}", x.offset);
-    assert_eq!(layout.ball(NavigationAxis::NegativeX), None);
+    assert!(
+        positive_x_ball.offset.length() < 0.001,
+        "{:?}",
+        positive_x_ball.offset
+    );
+    assert_eq!(layout.find_visible_ball(NavigationAxis::NegativeX), None);
 }
 
 #[test]
@@ -115,39 +132,51 @@ fn looking_down_the_up_axis_keeps_the_other_two_on_their_sides() {
         pitch: -std::f32::consts::FRAC_PI_2 + 0.001,
         ..SceneCameraView::default()
     };
-    let layout = NavigationLayout::at(viewport(), &camera, 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &camera, 0.0);
     // A view from below: -Y faces the viewer, and the two horizontal axes are
     // still on opposite sides of the centre.
-    let negative_y = layout.ball(NavigationAxis::NegativeY).expect("-Y draws");
-    assert!(negative_y.offset.length() < 1.0, "{:?}", negative_y.offset);
-    let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
-    let z = layout.ball(NavigationAxis::PositiveZ).expect("+Z draws");
+    let negative_y_ball = layout
+        .find_visible_ball(NavigationAxis::NegativeY)
+        .expect("-Y draws");
     assert!(
-        (x.offset - z.offset).length() > navigation_metrics.radius,
+        negative_y_ball.offset.length() < 1.0,
+        "{:?}",
+        negative_y_ball.offset
+    );
+    let positive_x_ball = layout
+        .find_visible_ball(NavigationAxis::PositiveX)
+        .expect("+X draws");
+    let positive_z_ball = layout
+        .find_visible_ball(NavigationAxis::PositiveZ)
+        .expect("+Z draws");
+    assert!(
+        (positive_x_ball.offset - positive_z_ball.offset).length() > navigation_metrics.radius,
         "the two horizontal axes are apart: {:?} {:?}",
-        x.offset,
-        z.offset
+        positive_x_ball.offset,
+        positive_z_ball.offset
     );
 }
 
 #[test]
 fn a_point_over_a_ball_names_its_axis() {
     let navigation_metrics = crate::style::editor_tokens().navigation;
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
-    let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
-    let point = layout.centre + x.offset;
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
+    let positive_x_ball = layout
+        .find_visible_ball(NavigationAxis::PositiveX)
+        .expect("+X draws");
+    let point = layout.centre + positive_x_ball.offset;
     assert_eq!(
-        layout.hit(point),
+        layout.find_hit(point),
         NavigationHit::Ball(NavigationAxis::PositiveX)
     );
     // Just outside the ball, and outside every other part, is nothing.
-    let outside = point + Vec2::new(navigation_metrics.ball_radius + 2.0, 0.0);
-    if layout.hit(outside) == NavigationHit::Ball(NavigationAxis::PositiveX) {
+    let outside_point = point + Vec2::new(navigation_metrics.ball_radius + 2.0, 0.0);
+    if layout.find_hit(outside_point) == NavigationHit::Ball(NavigationAxis::PositiveX) {
         // The neighbouring axis may sit that way; a point clear of the whole
         // figure is the one that must name nothing.
     }
     assert_eq!(
-        layout.hit(Pos2::new(
+        layout.find_hit(Pos2::new(
             viewport().left() + 4.0,
             viewport().bottom() - 4.0
         )),
@@ -157,11 +186,11 @@ fn a_point_over_a_ball_names_its_axis() {
 
 #[test]
 fn a_point_over_a_row_names_that_row() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     for row in NavigationRow::ALL {
-        let rect = layout.row_rect(row);
+        let rect = layout.find_row_rect(row);
         assert_eq!(
-            layout.hit(rect.center()),
+            layout.find_hit(rect.center()),
             NavigationHit::Row(row),
             "the centre of {} names its row",
             row.name()
@@ -171,35 +200,35 @@ fn a_point_over_a_row_names_that_row() {
 
 #[test]
 fn the_hidden_axis_of_a_straight_on_view_does_not_take_a_click() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     // The covered ball sits at the centre, under the one that draws.
     assert_eq!(
-        layout.hit(layout.centre),
+        layout.find_hit(layout.centre),
         NavigationHit::Ball(NavigationAxis::PositiveZ)
     );
-    assert_eq!(layout.ball(NavigationAxis::NegativeZ), None);
+    assert_eq!(layout.find_visible_ball(NavigationAxis::NegativeZ), None);
 }
 
 #[test]
 fn the_overlay_rectangles_cover_the_figure_and_its_rows() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     let rects = layout.overlay_rects();
     // The circle, every ball that draws, and the rows: a ball on the rim reaches
     // past the circle, so each is a region of its own.
-    let visible_balls = layout.balls.iter().filter(|ball| ball.visible).count();
-    assert_eq!(rects.len(), 1 + visible_balls + NAVIGATION_ROW_COUNT);
+    let visible_ball_count = layout.balls.iter().filter(|ball| ball.visible).count();
+    assert_eq!(rects.len(), 1 + visible_ball_count + NAVIGATION_ROW_COUNT);
     assert!(rects[0].contains(layout.centre));
     for ball in layout.balls.iter().filter(|ball| ball.visible) {
         assert!(
             rects
                 .iter()
-                .any(|rect| *rect == layout.ball_rect(ball.axis)),
+                .any(|rect| *rect == layout.compute_ball_rect(ball.axis)),
             "{}'s ball is not an overlay region",
             ball.axis.name()
         );
     }
     for row in NavigationRow::ALL {
-        assert!(rects.iter().any(|rect| *rect == layout.row_rect(row)));
+        assert!(rects.iter().any(|rect| *rect == layout.find_row_rect(row)));
     }
     // The press rectangle holds all of it, which is what the shell interacts on.
     let bounds = layout.bounds();
@@ -214,12 +243,12 @@ fn the_overlay_rectangles_cover_the_figure_and_its_rows() {
 #[test]
 fn a_row_queues_the_request_it_means() {
     assert_eq!(
-        row_request(NavigationRow::ToggleProjection),
+        resolve_row_click_request(NavigationRow::ToggleProjection),
         Some(SceneCameraRequest::ToggleProjection)
     );
     // The zoom and pan rows answer a drag, so a click on them asks nothing.
-    assert_eq!(row_request(NavigationRow::Zoom), None);
-    assert_eq!(row_request(NavigationRow::Pan), None);
+    assert_eq!(resolve_row_click_request(NavigationRow::Zoom), None);
+    assert_eq!(resolve_row_click_request(NavigationRow::Pan), None);
 }
 
 #[test]
@@ -228,7 +257,7 @@ fn a_zoom_drag_feeds_the_camera_zoom_lines_in_the_screen_direction() {
     assert!(compute_zoom_drag_lines(-40.0) > 0.0);
     assert!(compute_zoom_drag_lines(40.0) < 0.0);
     assert!(compute_zoom_drag_lines(0.0).abs() < 0.0001);
-    // A 40-point drag is the two-line step a zoom click used to send.
+    // A 40-point drag feeds two zoom lines.
     assert!((compute_zoom_drag_lines(-40.0) - 2.0).abs() < 0.0001);
 }
 
@@ -257,10 +286,10 @@ fn each_row_draws_its_icon() {
 #[test]
 fn the_rows_form_one_centred_column_below_the_circle() {
     let navigation_metrics = crate::style::editor_tokens().navigation;
-    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
+    let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
     let mut expected_top =
-        layout.circle.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
+        layout.circle_rect.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
     for (row, rect) in &layout.rows {
         assert!(
             (rect.min.y - expected_top).abs() < 0.001,
@@ -277,7 +306,9 @@ fn the_rows_form_one_centred_column_below_the_circle() {
     }
     for ball in layout.balls.iter().filter(|ball| ball.visible) {
         assert!(
-            !layout.rows[0].1.intersects(layout.ball_rect(ball.axis)),
+            !layout.rows[0]
+                .1
+                .intersects(layout.compute_ball_rect(ball.axis)),
             "the {} ball reaches into the first button",
             ball.axis.name()
         );

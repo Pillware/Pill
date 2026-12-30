@@ -13,9 +13,9 @@
 //!
 //! Every phase takes the same `&mut self`, so splitting the frame into methods
 //! makes the order easier to follow but separates no work. Each method name
-//! says which step it performs, and `frame` lists the steps in order. The rule
-//! that resources are published before the world frame runs and its answers are
-//! consumed afterwards is stated once, in `frame`'s doc.
+//! says which step it performs, and `run_frame` lists the steps in order. The
+//! rule that resources are published before the world frame runs and its answers
+//! are consumed afterwards is stated once, in `run_frame`'s doc.
 
 // Current crate
 use super::*;
@@ -40,7 +40,7 @@ impl EditorWindow {
     /// # Errors
     ///
     /// Returns [`EditorError::Renderer`] when the world frame fails.
-    pub(super) fn frame(&mut self, event_loop: &ActiveEventLoop) -> Result<bool, EditorError> {
+    pub(super) fn run_frame(&mut self, event_loop: &ActiveEventLoop) -> Result<bool, EditorError> {
         self.frame_index += 1;
         let frame_started_at = Instant::now();
         self.begin_frame(frame_started_at);
@@ -52,7 +52,7 @@ impl EditorWindow {
         self.consume_frame_answers();
         self.present_frame(event_loop);
         self.end_frame(frame_started_at);
-        Ok(self.quit)
+        Ok(self.quit_requested)
     }
 
     /// Samples this frame's rate and logs the heartbeat line when one is due.
@@ -61,24 +61,24 @@ impl EditorWindow {
     pub(super) fn begin_frame(&mut self, frame_started_at: Instant) {
         // Step 1: the frame rate heartbeat, for the person reading the log.
         self.frame_delta_seconds = 0.0;
-        if let Some(last_frame_time) = self.last_frame_time {
+        if let Some(last_frame_time) = self.last_frame_started_at {
             let delta_seconds = frame_started_at
                 .duration_since(last_frame_time)
                 .as_secs_f32();
             self.frame_delta_seconds = delta_seconds;
             self.fps = pill_editor_core::cadence::compute_smoothed_fps(self.fps, delta_seconds);
         }
-        self.last_frame_time = Some(frame_started_at);
-        if self.frame_index.is_multiple_of(FRAME_HEARTBEAT_FRAMES)
-            || self.last_heartbeat.is_none_or(|at| {
+        self.last_frame_started_at = Some(frame_started_at);
+        if self.frame_index.is_multiple_of(FRAME_HEARTBEAT_FRAME_COUNT)
+            || self.last_heartbeat_at.is_none_or(|at| {
                 frame_started_at.duration_since(at).as_secs_f32() >= FRAME_HEARTBEAT_SECONDS
             })
         {
-            self.last_heartbeat = Some(frame_started_at);
+            self.last_heartbeat_at = Some(frame_started_at);
             let overlay_frame_count = self
                 .overlay
                 .as_ref()
-                .map(OverlaySurface::frames)
+                .map(OverlaySurface::frame_count)
                 .unwrap_or(0);
             let idle_frame_millis_max = self.idle_frame_millis_max;
             self.idle_frame_millis_max = 0.0;
@@ -101,9 +101,9 @@ impl EditorWindow {
     /// The host's notices, the open scene's title and each popped-out window's
     /// input record are updated here as well.
     pub(super) fn publish_frame_inputs(&mut self) {
-        // A border-band resize in flight moves the window from this frame's
-        // pointer first, so the rest of the frame works from the window it
-        // leaves.
+        // A border-band resize in flight moves the window to follow this
+        // frame's pointer first, so the rest of the frame works with the
+        // window in its new place.
         self.step_resize_drag();
         // Step 2: the window events the focus rule routed to the game's window
         // become engine input events. The editor's own windows feed the shell's
@@ -131,9 +131,10 @@ impl EditorWindow {
         // names the scene the session holds. The window's own title names the
         // project instead.
         self.report_scene_title();
-        // Step 2f: the marquee the shell draws over a viewport and the value
-        // the gizmo drag in flight shows beside its handles, read before the
-        // shell input record below borrows the world from `self`.
+        // Step 2f: read the marquee the shell draws over a viewport, the value
+        // the gizmo drag shows beside its handles, and the game capture hint.
+        // They are read before the shell input record below borrows the world
+        // from `self`.
         let marquee = self.shell_marquee();
         let gizmo_label = self.shell_gizmo_label();
         let game_capture = self.shell_game_capture();
@@ -150,23 +151,23 @@ impl EditorWindow {
             let mut events = Vec::with_capacity(self.shell_events.len() + 1);
             events.push(InputEvent::ModifiersChanged {
                 modifiers: EngineModifiers {
-                    shift: self.modifiers.shift,
-                    control: self.modifiers.control,
-                    alt: self.modifiers.alt,
+                    shift: self.modifiers.shift_held,
+                    control: self.modifiers.control_held,
+                    alt: self.modifiers.alt_held,
                     super_key: false,
                 },
             });
             events.append(&mut self.shell_events);
             // A paste chord in this frame's events carries the OS clipboard's
             // text into egui, so a focused text field pastes.
-            let paste_text = paste_chord(&events).then(|| {
+            let paste_text = has_paste_chord(&events).then(|| {
                 crate::clipboard::read()
                     .ok()
                     .flatten()
                     .filter(|text| !text.is_empty())
             });
             *shell_input = EditorShellInput {
-                screen_size: pill_core::math::Vector2f::new(
+                window_size: pill_core::math::Vector2f::new(
                     self.size.0 as f32 / self.scale_factor,
                     self.size.1 as f32 / self.scale_factor,
                 ),
@@ -180,10 +181,10 @@ impl EditorWindow {
                 has_caption: true,
                 // The strip names the project where a system title bar would.
                 project_name: std::sync::Arc::clone(&self.project_name),
-                time: self.started.elapsed().as_secs_f64(),
+                elapsed_seconds: self.started_at.elapsed().as_secs_f64(),
                 frames_per_second: self.fps,
-                events,
-                cursor: self.shell_cursor,
+                input_events: events,
+                cursor_position: self.shell_cursor,
                 paste_text: paste_text.flatten(),
                 badges: self.badges.clone(),
                 marquee,
@@ -191,7 +192,7 @@ impl EditorWindow {
                 game_capture,
                 // Only the scripted channel needs the shell's row geometry
                 // logged, so a person's editor logs none of it.
-                scripted: self.test_channel.is_some(),
+                is_scripted_run: self.test_channel.is_some(),
             };
         }
         // Step 2h: refresh each popped-out window's input record with its
@@ -269,17 +270,17 @@ impl EditorWindow {
     /// is the one the shell drew on its last pass, because this frame's pass
     /// runs after this phase.
     pub(super) fn publish_viewport_state(&mut self) {
-        let active_view = self.active_view;
+        let active_view_index = self.active_view_index;
         let pointer_in_view = self
             .scene_cursor
-            .get(active_view)
+            .get(active_view_index)
             .copied()
             .flatten()
             .map(|(x, y)| (x / self.scale_factor, y / self.scale_factor));
         let viewport_state = EditorViewportState {
-            active_view: Some(active_view),
-            pointer_in_view,
-            view_rect: self.scene_rects.get(active_view).copied().flatten(),
+            active_view_index: Some(active_view_index),
+            pointer_position_in_view: pointer_in_view,
+            active_view_rect: self.scene_rects.get(active_view_index).copied().flatten(),
             view_count: self.views.len(),
         };
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -365,17 +366,18 @@ impl EditorWindow {
         // frame.
         self.drain_scene_picks();
         // Step 7a: the cursor the session asked for reaches the game view's
-        // window now that the frame has run; a released capture keeps a free,
+        // window after the frame has run; a released capture keeps a free,
         // visible cursor.
         self.apply_game_cursor();
-        // Step 7a: the asset previews the renderer read back, and the next one
+        // Step 7b: the asset previews the renderer read back, and the next one
         // to ask for.
         self.apply_asset_previews();
-        // Step 7b: answer what the shell pass asked for, taken from the frame it
-        // left. The asks are undo and redo, both through the scripted channel's
-        // own paths, a dock tab, a Problems row, a command a place ran through a
-        // module, the window controls, and a quit. The whole list is taken in
-        // one go, so each ask is answered once.
+        // Step 7c: answer the requests the shell pass left in its frame. Those
+        // are undo and redo (both through the scripted channel's own paths), a
+        // dock tab, a Problems row, an open-source line from the UI debugger,
+        // a command a place asked a module to run, the window controls and a
+        // quit. The whole list is taken in one go, so each request is answered
+        // once.
         self.drain_shell_requests();
     }
 
@@ -395,7 +397,7 @@ impl EditorWindow {
         self.poll_test_channel();
         self.write_pending_render_graph_dump();
         if let Some(seconds) = self.test_seconds {
-            if self.started.elapsed().as_secs_f64() >= seconds {
+            if self.started_at.elapsed().as_secs_f64() >= seconds {
                 info!(
                     target: telemetry_target::EDITOR,
                     "test deadline reached; quitting"
@@ -463,7 +465,10 @@ impl EditorWindow {
         let systems_running = !self.host.host().engine().systems_paused();
         systems_running
             || self.camera_drag.is_some()
-            || self.flight.as_ref().is_some_and(|flight| flight.flying)
+            || self
+                .camera_flight
+                .as_ref()
+                .is_some_and(|flight| flight.flying)
             || self.scripted_drag.is_some()
     }
 

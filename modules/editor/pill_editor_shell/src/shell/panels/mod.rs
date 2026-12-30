@@ -4,21 +4,21 @@
 //! # Responsibilities
 //!
 //! - The built-in panels: Console, Entities, Problems, Statistics, Systems,
-//!   Preferences and Project Settings.
+//!   Preferences, Project Settings and the Widgets Gallery.
 //! - [`assets`]: the Assets panel and its tiles.
 //! - [`inspector`]: the Inspector panel, its field rows, controls, asset
 //!   settings and resource section.
 //!
 //! # Design
 //!
-//! Each panel module re-exports its items below its `pub mod` line; a patch
+//! Each panel module re-exports its items below its `pub mod` line. A patch
 //! crate reaches them through the shell's glob, and the scanner names each
 //! function by the file's module path.
 
 // Current crate
-// Unused in this build, but kept on purpose: a generated patch replays this
-// file's opening, and any shell sibling its body names resolves through this
-// glob.
+// Unused in this build, but kept on purpose. A generated patch replays this
+// file's opening `use` lines, and any shell sibling its body names resolves
+// through this glob.
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
@@ -27,10 +27,10 @@ use pill_editor_shell::shell::*;
 /// The [`console_panel`] module: the Console panel's filters and rows.
 pub mod console_panel;
 
-pub use console_panel::console_panel;
+pub use console_panel::draw_console_panel;
 
-/// The [`entities_panel`] module: the entities panel: the entity rows and
-/// their menu.
+/// The [`entities_panel`] module: the Entities tab - the entity rows and their
+/// menu.
 pub mod entities_panel;
 
 pub use entities_panel::draw_entity_row;
@@ -43,15 +43,16 @@ pub use entities_panel::remember_hierarchy_row_rect;
 pub use entities_panel::DraggedEntity;
 pub use entities_panel::EntitiesPanelSession;
 
-/// The [`problems_panel`] module: build errors and warnings, grouped by module.
+/// The [`problems_panel`] module: one row per problem, grouped by the module
+/// or function that reported it.
 pub mod problems_panel;
 
-pub use problems_panel::problems_panel;
+pub use problems_panel::draw_problems_panel;
 
 /// The [`statistics_panel`] module: frame, pass and per-panel timings.
 pub mod statistics_panel;
 
-pub use statistics_panel::statistics_panel;
+pub use statistics_panel::draw_statistics_panel;
 
 /// The [`systems_panel`] module: the Systems panel's enabled count, its Project
 /// and Engine sections, each system's recorded toggle and its access lists.
@@ -59,19 +60,25 @@ pub mod systems_panel;
 
 pub use systems_panel::systems_panel;
 
-/// The [`preferences_panel`] module: the preferences panel: the editor-wide
+/// The [`preferences_panel`] module: the Preferences tab - the editor-wide
 /// rows and the project's gizmo state.
 pub mod preferences_panel;
 
+pub use preferences_panel::draw_preferences_panel;
 pub use preferences_panel::gizmo_mode_label;
 pub use preferences_panel::gizmo_space_label;
-pub use preferences_panel::preferences_panel;
 
-/// The [`project_settings_panel`] module: the project settings panel: every
+/// The [`project_settings_panel`] module: the Project Settings tab - every
 /// declared setting with its source.
 pub mod project_settings_panel;
 
-pub use project_settings_panel::project_settings_panel;
+pub use project_settings_panel::draw_project_settings_panel;
+
+/// The [`widgets_gallery_panel`] module: the Widgets Gallery tab - every
+/// shared editor widget shown live and in its fixed states.
+pub mod widgets_gallery_panel;
+
+pub use widgets_gallery_panel::draw_widgets_gallery_panel;
 
 /// The [`assets`] module: the Assets panel and its tiles.
 pub mod assets;
@@ -93,19 +100,20 @@ mod tests {
     use crate::shell::test_support::*;
     use pill_engine::Engine;
 
-    /// Draws `draw_tab` the way the dock draws a tab body: a vertical-only scroll
-    /// area and the body's margin, in a tab that is `tab_width` points wide. It
-    /// draws two passes and returns the content's right edge and the tab's.
+    /// Draws `draw_tab` in a tab laid out the way the dock lays out a tab body:
+    /// a vertical-only scroll area and a 4-point inner margin, in a tab that is
+    /// `tab_width` points wide. It draws two passes and returns the content's
+    /// right edge and the tab's right edge.
     #[cfg(test)]
-    fn narrow_tab_extent(
-        context: &egui::Context,
+    fn measure_narrow_tab_extent(
+        egui_context: &egui::Context,
         tab_width: f32,
         draw_tab: &mut dyn FnMut(&mut egui::Ui),
     ) -> (f32, f32) {
         let mut tab_right = 0.0f32;
         let mut content_right = 0.0f32;
         for _ in 0..2 {
-            run_pass(context, &mut |ui| {
+            run_pass(egui_context, &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.allocate_ui(egui::vec2(tab_width, 700.0), |ui| {
                         tab_right = ui.max_rect().right();
@@ -138,25 +146,25 @@ mod tests {
             .build()
             .expect("entity builds");
         engine.register_system("tick", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let mut selection = EditorSelection::default();
-        let mut dialog: Option<AssetDialog> = None;
-        let mut pending = PendingEditorCommands::default();
-        let mut browser = ProjectBrowser::default();
-        let mut drag_out: Option<String> = None;
-        let context = egui::Context::default();
-        style::apply(&context);
-        let mut regions = Vec::new();
+        let editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let mut editor_selection = EditorSelection::default();
+        let mut asset_dialog: Option<AssetDialog> = None;
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let mut project_browser = ProjectBrowser::default();
+        let mut drag_out_path: Option<String> = None;
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut overlay_regions = Vec::new();
         let mut inspector_session = InspectorSession::default();
-        let mut previews = pill_editor_core::session::PreviewStates::default();
-        run_pass(&context, &mut |ui| {
+        let mut preview_states = pill_editor_core::session::PreviewStates::default();
+        run_pass(&egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 entities_panel(
                     ui,
-                    &snapshot,
-                    &mut selection,
-                    &mut pending,
-                    &mut regions,
+                    &editor_snapshot,
+                    &mut editor_selection,
+                    &mut pending_editor_commands,
+                    &mut overlay_regions,
                     &mut EntitiesPanelSession {
                         inspector: &mut inspector_session,
                         reveal: &mut RevealSession::default(),
@@ -170,16 +178,16 @@ mod tests {
                 );
                 systems_panel(
                     ui,
-                    &snapshot,
-                    &mut pending,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
                     &mut section::SectionSession::default(),
                 );
-                inspector_panel(
+                draw_inspector_panel(
                     ui,
-                    &snapshot,
-                    &selection,
-                    &mut pending,
-                    &mut regions,
+                    &editor_snapshot,
+                    &editor_selection,
+                    &mut pending_editor_commands,
+                    &mut overlay_regions,
                     &mut inspector_session,
                     &mut PlacementHost {
                         commands: &[],
@@ -189,13 +197,13 @@ mod tests {
                     },
                 );
                 {
-                    let mut writes = AssetTileWrites {
-                        selection: &mut selection,
-                        dialog: &mut dialog,
-                        pending: &mut pending,
-                        overlay_regions: &mut regions,
-                        drag_out: &mut drag_out,
-                        previews: &mut previews,
+                    let mut asset_tile_writes = AssetTileWrites {
+                        selection: &mut editor_selection,
+                        dialog: &mut asset_dialog,
+                        pending: &mut pending_editor_commands,
+                        overlay_regions: &mut overlay_regions,
+                        drag_out: &mut drag_out_path,
+                        previews: &mut preview_states,
                         placements: &mut PlacementHost {
                             commands: &[],
                             states: &pill_editor_core::placements::CommandStates::default(),
@@ -203,26 +211,30 @@ mod tests {
                             invocations: &mut Vec::new(),
                         },
                     };
-                    assets_panel(
+                    draw_assets_panel(
                         ui,
-                        &snapshot,
-                        &mut browser,
-                        &mut writes,
+                        &editor_snapshot,
+                        &mut project_browser,
+                        &mut asset_tile_writes,
                         &mut RevealSession::default(),
                     );
                 }
-                preferences_panel(
+                draw_preferences_panel(
                     ui,
-                    &snapshot,
-                    &mut pending,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
                     &mut section::SectionSession::default(),
                 );
-                scene_overlay(ui, 120.0, &mut regions);
+                draw_scene_overlay(ui, 120.0, &mut overlay_regions);
             });
         });
-        assert_eq!(regions.len(), 1, "the frame counter is the UI's region");
+        assert_eq!(
+            overlay_regions.len(),
+            1,
+            "the frame counter is the UI's region"
+        );
         assert!(
-            pending.batches.is_empty(),
+            pending_editor_commands.batches.is_empty(),
             "drawing every tab body queues no command"
         );
     }
@@ -240,28 +252,28 @@ mod tests {
             .build()
             .expect("entity builds");
         engine.register_system("a_system_with_a_rather_long_name_for_its_row", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let mut selection = EditorSelection::default();
-        let mut dialog: Option<AssetDialog> = None;
-        let mut pending = PendingEditorCommands::default();
-        let mut browser = ProjectBrowser::default();
-        let mut drag_out: Option<String> = None;
-        let mut regions = Vec::new();
+        let editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let mut editor_selection = EditorSelection::default();
+        let mut asset_dialog: Option<AssetDialog> = None;
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let mut project_browser = ProjectBrowser::default();
+        let mut drag_out_path: Option<String> = None;
+        let mut overlay_regions = Vec::new();
         let mut inspector_session = InspectorSession::default();
-        let mut previews = pill_editor_core::session::PreviewStates::default();
-        let context = egui::Context::default();
-        style::apply(&context);
+        let mut preview_states = pill_editor_core::session::PreviewStates::default();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
 
         let mut extents = Vec::new();
         extents.push((
             "entities",
-            narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
+            measure_narrow_tab_extent(&egui_context, TAB_WIDTH, &mut |ui| {
                 entities_panel(
                     ui,
-                    &snapshot,
-                    &mut selection,
-                    &mut pending,
-                    &mut regions,
+                    &editor_snapshot,
+                    &mut editor_selection,
+                    &mut pending_editor_commands,
+                    &mut overlay_regions,
                     &mut EntitiesPanelSession {
                         inspector: &mut inspector_session,
                         reveal: &mut RevealSession::default(),
@@ -277,25 +289,25 @@ mod tests {
         ));
         extents.push((
             "systems",
-            narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
+            measure_narrow_tab_extent(&egui_context, TAB_WIDTH, &mut |ui| {
                 systems_panel(
                     ui,
-                    &snapshot,
-                    &mut pending,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
                     &mut section::SectionSession::default(),
                 );
             }),
         ));
         extents.push((
             "assets",
-            narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
-                let mut writes = AssetTileWrites {
-                    selection: &mut selection,
-                    dialog: &mut dialog,
-                    pending: &mut pending,
-                    overlay_regions: &mut regions,
-                    drag_out: &mut drag_out,
-                    previews: &mut previews,
+            measure_narrow_tab_extent(&egui_context, TAB_WIDTH, &mut |ui| {
+                let mut asset_tile_writes = AssetTileWrites {
+                    selection: &mut editor_selection,
+                    dialog: &mut asset_dialog,
+                    pending: &mut pending_editor_commands,
+                    overlay_regions: &mut overlay_regions,
+                    drag_out: &mut drag_out_path,
+                    previews: &mut preview_states,
                     placements: &mut PlacementHost {
                         commands: &[],
                         states: &pill_editor_core::placements::CommandStates::default(),
@@ -303,22 +315,22 @@ mod tests {
                         invocations: &mut Vec::new(),
                     },
                 };
-                assets_panel(
+                draw_assets_panel(
                     ui,
-                    &snapshot,
-                    &mut browser,
-                    &mut writes,
+                    &editor_snapshot,
+                    &mut project_browser,
+                    &mut asset_tile_writes,
                     &mut RevealSession::default(),
                 );
             }),
         ));
         extents.push((
             "preferences",
-            narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
-                preferences_panel(
+            measure_narrow_tab_extent(&egui_context, TAB_WIDTH, &mut |ui| {
+                draw_preferences_panel(
                     ui,
-                    &snapshot,
-                    &mut pending,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
                     &mut section::SectionSession::default(),
                 );
             }),

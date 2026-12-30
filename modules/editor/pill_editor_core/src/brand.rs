@@ -3,21 +3,21 @@
 //!
 //! # Responsibilities
 //!
-//! - [`LOGO_FONT`], the vendored `PillLogo.ttf`, with the family name, font
-//!   key and codepoint the shell draws its glyph by.
+//! - [`LOGO_FONT_BYTES`], the vendored `PillLogo.ttf`, with the family name,
+//!   font key and codepoint the shell draws its glyph by.
 //! - [`append_font_definitions`]: the logo's font and its own family, added to
-//!   the definitions [`crate::style::append_fonts`] installs.
-//! - The mark's proportions the bar lays the logo out by: [`MARK_ASPECT`] and
-//!   [`MARK_BASELINE_SHARE`].
+//!   the definitions [`crate::style::append_editor_fonts`] installs.
+//! - The mark's proportions the bar lays the logo out by: [`MARK_ASPECT_RATIO`]
+//!   and [`MARK_BASELINE_SHARE`].
 //!
 //! # Design
 //!
 //! egui reads no SVG, so the logo is carried the way the Phosphor icons are
 //! ([`crate::icons`]): as a font. egui rasterizes a font's outlines at the
 //! pixel size the frame asks for, so the logo stays sharp at every display
-//! scale, takes the theme's text colour and needs no texture of its own - and
-//! because the wordmark's baseline is the font's baseline, a frame that draws
-//! the glyph on the menu titles' baseline sets the two on one line.
+//! scale, takes the theme's text colour and needs no texture of its own. The
+//! wordmark's baseline is the font's baseline, so a frame that draws the glyph
+//! on the menu titles' baseline sets the two on one line.
 //!
 //! `devops/tools/generate_logo_font.py` builds the font from
 //! `assets/pill_logo.svg` (the website's `pill_logo_white.svg`: a 403x210
@@ -46,22 +46,22 @@ use egui::{FontData, FontDefinitions, FontFamily};
 pub const PILL_EDITOR_WINDOW_TITLE: &str = "Pill";
 
 /// The logo font's key in egui's font data.
-pub const FONT_KEY: &str = "pill.logo";
+pub const LOGO_FONT_KEY: &str = "pill.logo";
 
 /// The family the logo's glyph is drawn from. It holds the logo's font alone,
 /// so no character the UI writes can draw the mark by accident.
-pub const FAMILY: &str = "pill.logo";
+pub const LOGO_FONT_FAMILY: &str = "pill.logo";
 
 /// The codepoint the logo's glyph sits at: a private-use character no keyboard
 /// writes, clear of the Phosphor range the icons occupy.
-pub const GLYPH: char = '\u{f000}';
+pub const LOGO_GLYPH: char = '\u{f000}';
 
 /// The logo's font, as `devops/tools/generate_logo_font.py` wrote it.
-pub const LOGO_FONT: &[u8] = include_bytes!("../assets/PillLogo.ttf");
+pub const LOGO_FONT_BYTES: &[u8] = include_bytes!("../assets/PillLogo.ttf");
 
 /// The logo box's width over its height: the font's advance over its em. The
 /// bar derives the mark's width from its height with it.
-pub const MARK_ASPECT: f32 = 1856.0 / 1024.0;
+pub const MARK_ASPECT_RATIO: f32 = 1856.0 / 1024.0;
 
 /// The wordmark's baseline as a share of the logo box's height: the font's
 /// ascender over its em. The bar places the box so this row meets the menu
@@ -78,12 +78,13 @@ pub const MARK_BASELINE_SHARE: f32 = 750.0 / 1024.0;
 /// character the frame draws in it either is the mark or leaves nothing.
 pub fn append_font_definitions(fonts: &mut FontDefinitions) {
     fonts.font_data.insert(
-        FONT_KEY.to_owned(),
-        Arc::new(FontData::from_static(LOGO_FONT)),
+        LOGO_FONT_KEY.to_owned(),
+        Arc::new(FontData::from_static(LOGO_FONT_BYTES)),
     );
-    fonts
-        .families
-        .insert(FontFamily::Name(FAMILY.into()), vec![FONT_KEY.to_owned()]);
+    fonts.families.insert(
+        FontFamily::Name(LOGO_FONT_FAMILY.into()),
+        vec![LOGO_FONT_KEY.to_owned()],
+    );
 }
 
 // =============================================================================
@@ -143,8 +144,11 @@ mod tests {
 
     /// The logo's glyph, outlined at one unit per font unit.
     fn logo_outline() -> BezPath {
-        let font = FontRef::new(LOGO_FONT).expect("the logo font parses");
-        let glyph_id = font.charmap().map(GLYPH).expect("the font carries GLYPH");
+        let font = FontRef::new(LOGO_FONT_BYTES).expect("the logo font parses");
+        let glyph_id = font
+            .charmap()
+            .map(LOGO_GLYPH)
+            .expect("the font carries GLYPH");
         let glyph = font
             .outline_glyphs()
             .get(glyph_id)
@@ -163,17 +167,22 @@ mod tests {
 
     #[test]
     fn the_font_carries_the_box_the_bar_lays_out() {
-        let font = FontRef::new(LOGO_FONT).expect("the logo font parses");
+        let font = FontRef::new(LOGO_FONT_BYTES).expect("the logo font parses");
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
         assert_eq!(metrics.units_per_em, 1024);
         assert_eq!(metrics.ascent, 750.0);
         assert_eq!(metrics.descent, -274.0);
-        let glyph_id = font.charmap().map(GLYPH).expect("the font carries GLYPH");
+        let glyph_id = font
+            .charmap()
+            .map(LOGO_GLYPH)
+            .expect("the font carries GLYPH");
         let advance = font
             .glyph_metrics(Size::unscaled(), LocationRef::default())
             .advance_width(glyph_id);
         assert_eq!(advance, Some(1856.0));
-        assert!((MARK_ASPECT - advance.unwrap() / f32::from(metrics.units_per_em)).abs() < 0.0001);
+        assert!(
+            (MARK_ASPECT_RATIO - advance.unwrap() / f32::from(metrics.units_per_em)).abs() < 0.0001
+        );
         let baseline_share = metrics.ascent / (metrics.ascent - metrics.descent);
         assert!((MARK_BASELINE_SHARE - baseline_share).abs() < 0.0001);
     }
@@ -211,33 +220,35 @@ mod tests {
         // its outside edges would cover over a third of it.
         let path = logo_outline();
         let box_area = 1856.0 * 1024.0;
-        let share = path.area().abs() / box_area;
+        let ink_share = path.area().abs() / box_area;
         assert!(
-            (0.26..0.30).contains(&share),
-            "the glyph's ink covers {share:.3} of its box"
+            (0.26..0.30).contains(&ink_share),
+            "the glyph's ink covers {ink_share:.3} of its box"
         );
     }
 
     #[test]
     fn the_outline_keeps_every_subpath_of_the_svg() {
         let path = logo_outline();
-        let mut starts = 0;
+        let mut subpath_count = 0;
         for path_element in path.elements() {
             if matches!(path_element, PathEl::MoveTo(_)) {
-                starts += 1;
+                subpath_count += 1;
             }
         }
-        assert_eq!(starts, 9, "the logo has nine subpaths");
+        assert_eq!(subpath_count, 9, "the logo has nine subpaths");
     }
 
     #[test]
     fn the_definitions_register_the_logo_family_alone() {
         let mut fonts = FontDefinitions::default();
         append_font_definitions(&mut fonts);
-        assert!(fonts.font_data.contains_key(FONT_KEY));
+        assert!(fonts.font_data.contains_key(LOGO_FONT_KEY));
         assert_eq!(
-            fonts.families.get(&FontFamily::Name(FAMILY.into())),
-            Some(&vec![FONT_KEY.to_owned()])
+            fonts
+                .families
+                .get(&FontFamily::Name(LOGO_FONT_FAMILY.into())),
+            Some(&vec![LOGO_FONT_KEY.to_owned()])
         );
     }
 }

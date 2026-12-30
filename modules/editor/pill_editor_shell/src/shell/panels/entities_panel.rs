@@ -13,7 +13,8 @@
 //!   at the left and its component icons at the right.
 //! - `entities_panel`: the rows on screen with their selection and context
 //!   menus, and the empty strip below the last one.
-//! - `entity_menu_items`: the row menu's create and delete actions.
+//! - `entity_menu_items`: the row menu's create and delete actions and the
+//!   commands modules add to it.
 //! - `remember_hierarchy_row_rect`: each row's rectangle, logged for the suites.
 //!
 //! # Design
@@ -36,22 +37,22 @@ use pill_editor_shell::shell::*;
 #[derive(Clone, Copy, Debug)]
 pub struct DraggedEntity(pub Entity);
 
-/// Record an Entities row's rectangle in the shell's session.
+/// Records an Entities row's rectangle in the shell's session.
 ///
 /// The row logs its rectangle on its first draw and whenever it moves, so a
 /// suite can drag from a row it cannot otherwise locate.
 pub fn remember_hierarchy_row_rect(
     session: &mut InspectorSession,
     entity: Entity,
-    rect: egui::Rect,
+    row_rect: egui::Rect,
 ) {
     let entity_key = entity.to_string();
-    session.hierarchy_seen.insert(entity_key.clone());
+    session.drawn_hierarchy_keys.insert(entity_key.clone());
     if log_rect_once(
         &mut session.hierarchy_row_rects,
         true,
         entity_key,
-        rect,
+        row_rect,
         false,
     )
     .is_none()
@@ -61,18 +62,18 @@ pub fn remember_hierarchy_row_rect(
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         entity = %entity,
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = row_rect.min.x,
+        min_y = row_rect.min.y,
+        max_x = row_rect.max.x,
+        max_y = row_rect.max.y,
         "hierarchy row rect"
     );
 }
 
-/// The label one Entities row shows: the entity's display name. The row's
+/// The label one Entities row shows: the entity's display label. The row's
 /// component icons already show what the entity carries.
-pub fn entity_row_label(entry: &EntityListEntry) -> String {
-    entry.display.clone()
+pub fn entity_row_label(entity_list_entry: &EntityListEntry) -> String {
+    entity_list_entry.display_label.clone()
 }
 
 /// The height of one Entities row, without the spacing between rows.
@@ -83,30 +84,33 @@ pub fn entity_row_label(entry: &EntityListEntry) -> String {
 pub fn entity_row_height(ui: &egui::Ui) -> f32 {
     let text_height = ui.text_style_height(&egui::TextStyle::Button);
     let padded_height = text_height + 2.0 * ui.spacing().button_padding.y;
-    padded_height.max(style::metrics().list_row_height)
+    padded_height.max(style::editor_metrics().list_row_height)
 }
 
 /// The icons one Entities row draws, one per component the entity carries, in
 /// the order its archetype holds them.
 ///
-/// Every icon surface asks the same registry, so a component's icon here is the
-/// one its Inspector section and its scene badge draw.
-pub fn entity_row_icons(snapshot: &EditorSnapshot, entry: &EntityListEntry) -> Vec<icons::Icon> {
-    entry
+/// The row and an Inspector section both look a component's icon up in the
+/// same registry, so one component looks the same in both.
+pub fn entity_row_icons(
+    snapshot: &EditorSnapshot,
+    entity_list_entry: &EntityListEntry,
+) -> Vec<icons::Icon> {
+    entity_list_entry
         .component_types
         .iter()
-        .map(|type_name| editor_icons::resolved_component_icon(&snapshot.icons, type_name))
+        .map(|type_name| editor_icons::resolve_component_icon(&snapshot.icons, type_name))
         .collect()
 }
 
 /// Draws one icon of a row's strip at the height of the row's text.
 ///
 /// The strip sits at the right end of the row's selectable rectangle, which
-/// senses the whole row, so a click on an icon is the row's click. A person
-/// reads the entity first and its components second.
+/// senses the whole row, so a click on an icon is the row's click. The label
+/// comes first, so the reader sees the entity before its components.
 pub fn draw_entity_row_icon(ui: &mut egui::Ui, icon: icons::Icon, selected: bool) {
-    let side = ui.text_style_height(&egui::TextStyle::Button);
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+    let icon_side = ui.text_style_height(&egui::TextStyle::Button);
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(icon_side), egui::Sense::hover());
     let ink = if selected {
         style::text_strong()
     } else {
@@ -120,13 +124,13 @@ pub fn draw_entity_row_icon(ui: &mut egui::Ui, icon: icons::Icon, selected: bool
 pub fn remember_entity_row_icons(
     session: &mut InspectorSession,
     entity: Entity,
-    icons: &[icons::Icon],
+    row_icons: &[icons::Icon],
 ) {
-    if !session.log_rects {
+    if !session.should_log_rects {
         return;
     }
-    let names: Vec<&str> = icons.iter().map(|icon| icon.name()).collect();
-    let strip = names.join(",");
+    let icon_names: Vec<&str> = row_icons.iter().map(|icon| icon.name()).collect();
+    let strip = icon_names.join(",");
     let entity_key = entity.to_string();
     if !session.entity_row_icons.remember(entity_key, &strip) {
         return;
@@ -134,7 +138,7 @@ pub fn remember_entity_row_icons(
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         entity = %entity,
-        count = icons.len(),
+        count = row_icons.len(),
         icons = strip.as_str(),
         "entity row icons"
     );
@@ -161,7 +165,7 @@ pub fn entity_menu_items(
             "editor.entity_create",
         ));
     if add_menu_row(ui, create_row).clicked() {
-        let (command, label) = entities::entity_create();
+        let (command, label) = entities::build_entity_create_step();
         pending.push_recorded(vec![command], label, None);
         pill_core::debug!(
             target: telemetry_target::EDITOR,
@@ -179,8 +183,10 @@ pub fn entity_menu_items(
             ))
             .with_destructive_look();
         if add_menu_row(ui, delete_row).clicked() {
-            let (commands, delete_label) =
-                entities::entity_delete(entity, selection.asset().map(str::to_string));
+            let (commands, delete_label) = entities::build_entity_delete_step(
+                entity,
+                selection.asset_path().map(str::to_string),
+            );
             pending.push_recorded(commands, delete_label, None);
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
@@ -222,7 +228,7 @@ pub struct EntitiesPanelSession<'a> {
 /// the row's label at its left and its component icons at its right.
 ///
 /// The whole rectangle is the selectable element, so its selection fill and
-/// hover wash span the row and a press anywhere on it, icon included, is the
+/// hover fill span the row and a press anywhere on it, icon included, is the
 /// row's press. The label is cut off where the icon strip starts rather than
 /// pushing the strip out of the row.
 pub fn draw_entity_row(
@@ -232,7 +238,7 @@ pub fn draw_entity_row(
     selected: bool,
     row_height: f32,
 ) -> egui::Response {
-    // Step 1: claim the whole row and paint its selection fill or hover wash.
+    // Step 1: claim the whole row and paint its selection fill or hover fill.
     let row_width = ui.available_width();
     let (row_rect, row_response) = ui.allocate_exact_size(
         egui::vec2(row_width, row_height),
@@ -249,7 +255,7 @@ pub fn draw_entity_row(
             .rect_filled(row_rect, egui::CornerRadius::ZERO, fill);
     }
     if selected {
-        style::selected_row_bar(ui, row_rect);
+        style::paint_selected_row_bar(ui, row_rect);
     }
     // Step 2: the label fills the room left of the icon strip. The strip is
     // laid out from the row's right edge, so its x does not follow the label's
@@ -322,24 +328,26 @@ pub fn entities_panel(
     placements: &mut PlacementHost<'_>,
 ) {
     let EntitiesPanelSession { inspector, reveal } = session;
-    let total_rows = snapshot.entities.len();
+    let total_row_count = snapshot.entities.len();
     let row_height = entity_row_height(ui);
     let mut flash = reveal.poll_flash(pill_core::platform::Instant::now());
     // `show_rows` spaces its rows by the item spacing of the `ui` it is
     // given, so the list's row gap is set on the tab's own body first.
-    ui.spacing_mut().item_spacing.y = style::metrics().list_row_gap;
-    egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, |ui, visible_rows| {
-        let reaches_last_row = visible_rows.end == total_rows;
+    ui.spacing_mut().item_spacing.y = style::editor_metrics().list_row_gap;
+    egui::ScrollArea::vertical().show_rows(ui, row_height, total_row_count, |ui, visible_rows| {
+        let reaches_last_row = visible_rows.end == total_row_count;
         if flash.is_some() {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(REVEAL_REPAINT_MILLIS));
+                .request_repaint_after(std::time::Duration::from_millis(
+                    REVEAL_REPAINT_MILLISECONDS,
+                ));
         }
         // Step 1: the entity rows on screen.
         for entry in &snapshot.entities[visible_rows] {
             let entity = entry.entity;
             let selected = selection.contains(entity);
-            // Step 1: the row itself - one selectable rectangle with its label
-            // and its icon strip, so a press anywhere on the row is its press.
+            // The row itself: one selectable rectangle with its label and its
+            // icon strip, so a press anywhere on the row is its press.
             let row_label = entity_row_label(entry);
             let row_icons = entity_row_icons(snapshot, entry);
             let row_interaction = widgets::record_response(
@@ -348,9 +356,9 @@ pub fn entities_panel(
                 draw_entity_row(ui, &row_label, &row_icons, selected, row_height),
             );
             remember_entity_row_icons(inspector, entity, &row_icons);
-            // One interaction layer senses both a click and a drag: a press
-            // that moves carries the entity to a reference field, and a press
-            // that does not is the row's click.
+            // The row's response senses both a click and a drag: a press that
+            // moves carries the entity to a reference field, and a press that
+            // does not is the row's click.
             row_interaction.dnd_set_drag_payload(DraggedEntity(entity));
             remember_hierarchy_row_rect(inspector, entity, row_interaction.rect);
             // A reveal flashes the row a focus request named: it is scrolled
@@ -381,7 +389,7 @@ pub fn entities_panel(
             if row_interaction.secondary_clicked() {
                 select_entity(selection, entity);
             }
-            context_menu("entities", &row_interaction, overlay_regions, &mut |ui| {
+            open_context_menu("entities", &row_interaction, overlay_regions, &mut |ui| {
                 entity_menu_items(ui, Some(entity), selection, pending, placements)
             });
         }
@@ -389,14 +397,17 @@ pub fn entities_panel(
         // screen. Its menu can only create an entity; there is no row to
         // delete.
         if reaches_last_row {
-            let empty = widgets::record_response(
+            let empty_strip_interaction = widgets::record_response(
                 ElementRole::ListRow,
                 Some("new entity"),
-                ui.allocate_response(empty_area(ui), egui::Sense::click()),
+                ui.allocate_response(empty_strip_size(ui), egui::Sense::click()),
             );
-            context_menu("entities", &empty, overlay_regions, &mut |ui| {
-                entity_menu_items(ui, None, selection, pending, placements)
-            });
+            open_context_menu(
+                "entities",
+                &empty_strip_interaction,
+                overlay_regions,
+                &mut |ui| entity_menu_items(ui, None, selection, pending, placements),
+            );
         }
     });
 }
@@ -444,7 +455,7 @@ mod tests {
         fn entry_with_component_types(component_types: &[&str]) -> EntityListEntry {
             EntityListEntry {
                 entity: Entity::from_raw(1, 0),
-                display: "1v0".to_string(),
+                display_label: "1v0".to_string(),
                 component_count: component_types.len(),
                 archetype_label: component_types.join(", "),
                 component_types: component_types
@@ -507,14 +518,14 @@ mod tests {
         snapshot.entities = vec![
             EntityListEntry {
                 entity: short_entity,
-                display: "1v0".to_string(),
+                display_label: "1v0".to_string(),
                 component_count: component_types.len(),
                 archetype_label: component_types.join(", "),
                 component_types: component_types.clone(),
             },
             EntityListEntry {
                 entity: long_entity,
-                display: "2v0_long_name".to_string(),
+                display_label: "2v0_long_name".to_string(),
                 component_count: component_types.len(),
                 archetype_label: component_types.join(", "),
                 component_types,
@@ -523,7 +534,7 @@ mod tests {
         let mut selection = EditorSelection::default();
         selection.set_entities(vec![short_entity, long_entity]);
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let palette = style::palette();
         let mut pending = PendingEditorCommands::default();
         let mut regions = Vec::new();
@@ -585,7 +596,7 @@ mod tests {
             let icon_rects: Vec<egui::Rect> = [icons::Icon::Sun, icons::Icon::MonitorPlay]
                 .iter()
                 .map(|icon| {
-                    let (_, line_glyph) = icon.duotone();
+                    let (_, line_glyph) = icon.duotone_glyphs();
                     row_texts
                         .iter()
                         .find(|(text, _)| *text == line_glyph.to_string())
@@ -622,21 +633,21 @@ mod tests {
     /// was.
     #[test]
     fn a_flashing_entity_row_is_outlined_and_the_selection_stays() {
-        let row_metrics = style::metrics();
-        let flashing = Entity::from_raw(1, 0);
-        let other = Entity::from_raw(2, 0);
+        let row_metrics = style::editor_metrics();
+        let flashing_entity = Entity::from_raw(1, 0);
+        let other_entity = Entity::from_raw(2, 0);
         let snapshot = EditorSnapshot {
             entities: vec![
                 EntityListEntry {
-                    entity: other,
-                    display: "2v0".to_string(),
+                    entity: other_entity,
+                    display_label: "2v0".to_string(),
                     component_count: 0,
                     archetype_label: String::new(),
                     component_types: Vec::new(),
                 },
                 EntityListEntry {
-                    entity: flashing,
-                    display: "1v0".to_string(),
+                    entity: flashing_entity,
+                    display_label: "1v0".to_string(),
                     component_count: 0,
                     archetype_label: String::new(),
                     component_types: Vec::new(),
@@ -645,15 +656,15 @@ mod tests {
             ..EditorSnapshot::default()
         };
         let mut selection = EditorSelection::default();
-        selection.set_entities(vec![other]);
+        selection.set_entities(vec![other_entity]);
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pending = PendingEditorCommands::default();
         let mut regions = Vec::new();
         let mut inspector = InspectorSession::default();
         let mut reveal = RevealSession::default();
         reveal.start(
-            RevealTarget::Entity(flashing),
+            RevealTarget::Entity(flashing_entity),
             pill_core::platform::Instant::now(),
         );
         let mut strokes = Vec::new();
@@ -686,7 +697,7 @@ mod tests {
         }
         let row_rect = inspector
             .hierarchy_row_rects
-            .get(&flashing.to_string())
+            .get(&flashing_entity.to_string())
             .expect("the row records its rectangle");
         assert!(
             strokes
@@ -696,12 +707,12 @@ mod tests {
         );
         assert_eq!(
             selection.entities(),
-            &[other],
+            &[other_entity],
             "the reveal leaves the selection alone"
         );
         assert!(
             reveal
-                .current
+                .current_flash
                 .as_ref()
                 .expect("the flash still runs")
                 .has_scrolled,

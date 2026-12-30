@@ -1,4 +1,4 @@
-//! The shell's last word on the editor's theme before it is installed.
+//! The shell's final adjustment to the editor's theme before it is installed.
 //!
 //! # Responsibilities
 //!
@@ -6,15 +6,15 @@
 //!   a derivation in code, on top of the theme the executable merged from its
 //!   layers.
 //!
-//! The executable moves the theme's generation after every hot patch and every
-//! module reload, and the shell installs the theme again whenever the
-//! generation moves, so an edit to this body restyles a running editor within
-//! one patch. The hook runs only on those installs, never every frame.
+//! The executable raises the theme generation after every hot patch and every
+//! module reload. The shell installs the theme again whenever the generation
+//! changes, so an edit to this body restyles a running editor within one patch.
+//! The hook runs only on those installs, never every frame.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
 // Current crate
-// Unused here on purpose: a patch crate repeats this file's opening lines, so
+// Unused here on purpose. A patch crate repeats this file's opening lines, so
 // the glob must be present for a patched body that names a sibling in the
 // shell.
 #[allow(unused_imports)]
@@ -31,7 +31,7 @@ use pill_editor_shell::shell::*;
 ///
 /// The shipped body changes nothing. An edit such as
 /// `theme.palette.accent = pill_editor_core::theme::Rgba::rgb(0x4a, 0x9e, 0xff);`
-/// patches into the running editor; a value meant to stay belongs in a
+/// patches into the running editor. A value meant to stay belongs in a
 /// `.theme` file or the code default.
 #[pill_hot_fn]
 pub fn adjust_editor_theme(theme: &mut pill_editor_core::theme::Theme) {

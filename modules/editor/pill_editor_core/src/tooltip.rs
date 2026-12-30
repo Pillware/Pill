@@ -35,13 +35,13 @@ pub fn on_hover_text(response: Response, text: impl Into<WidgetText>) -> Respons
     })
 }
 
-/// Shows `words` with `shortcut` after them in the muted grey, above the
-/// widget `response` belongs to, while it is hovered.
-pub fn on_hover_shortcut(response: Response, words: &str, shortcut: &str) -> Response {
+/// Shows `text` with `shortcut` after it in the muted grey, above the widget
+/// `response` belongs to, while it is hovered.
+pub fn on_hover_shortcut(response: Response, text: &str, shortcut: &str) -> Response {
     on_hover_ui(response, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = style::editor_tokens().tooltip.shortcut_gap;
-            ui.add(Label::new(words));
+            ui.add(Label::new(text));
             ui.add(Label::new(
                 RichText::new(shortcut).color(style::text_muted()),
             ));

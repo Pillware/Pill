@@ -2,11 +2,11 @@
 //!
 //! # Responsibilities
 //!
-//! - [`panel_windows`]: draw every open panel window. Each window calls the
-//!   draw function of the panel that opened it and passes the window's id, so
-//!   a panel's dialog body and its tab body are the same code.
-//! - Draw a modal as a [`Prompt`] around the panel's body and answer it with
-//!   Enter or Escape, or with its Apply and Cancel buttons, and leave the
+//! - [`draw_panel_windows`]: draw every open panel window. Each window calls
+//!   the draw function of the panel that opened it and passes the window's id,
+//!   so a panel's dialog body and its tab body are the same code.
+//! - Draw a modal as a [`Prompt`] around the panel's body, answer it with
+//!   Enter or Escape or with its Apply and Cancel buttons, and leave the
 //!   answer for the panel.
 //! - Close the windows of a module whose panels are gone, on every pass, so a
 //!   window is never drawn through a draw function from an image that has
@@ -26,7 +26,7 @@
 //! again on its next draw.
 
 // Current crate
-// Unused in this build on purpose: a patch crate replays this file's opening
+// Unused in this build on purpose. A patch crate replays this file's opening
 // `use` lines, and the file's own public items resolve through this glob
 // there.
 #[allow(unused_imports)]
@@ -44,10 +44,10 @@ pub const PANEL_MODAL_BUTTONS: [PromptButton<'static>; 2] =
 
 /// Apply's index in [`PANEL_MODAL_BUTTONS`]; Enter presses it, and it is the
 /// answer that accepts the modal.
-pub const PANEL_MODAL_APPLY_BUTTON: usize = 0;
+pub const PANEL_MODAL_APPLY_BUTTON_INDEX: usize = 0;
 
 /// Cancel's index in [`PANEL_MODAL_BUTTONS`]; Escape presses it.
-pub const PANEL_MODAL_CANCEL_BUTTON: usize = 1;
+pub const PANEL_MODAL_CANCEL_BUTTON_INDEX: usize = 1;
 
 // =============================================================================
 // Types
@@ -69,14 +69,14 @@ pub struct PanelFeed {
 /// the window belongs to the UI. A modal publishes no rectangle: it takes the
 /// editor's input itself.
 ///
-/// `panel_commands` collects what the windows ask for; the caller forwards the
+/// `panel_commands` collects what the windows ask for. The caller forwards the
 /// queue to the executable at the frame boundary. A request queued from inside
 /// a window has no slot to attribute it to, so an open or close request from a
-/// window is ignored and only a tab body's own request takes effect.
-pub fn panel_windows(
-    context: &egui::Context,
+/// window is ignored; only a tab body's own request takes effect.
+pub fn draw_panel_windows(
+    egui_context: &egui::Context,
     window_session: &mut PanelWindowSession,
-    registry: &PanelRegistry,
+    panel_registry: &PanelRegistry,
     panel_budget: &mut PanelBudget,
     panel_feed: &PanelFeed,
     panel_commands: &mut Vec<PanelCommand>,
@@ -87,7 +87,7 @@ pub fn panel_windows(
     // safe to call.
     window_session
         .windows
-        .retain(|window| registry.alive(window.slot));
+        .retain(|window| panel_registry.is_alive(window.slot));
     if window_session.windows.is_empty() {
         return;
     }
@@ -96,7 +96,7 @@ pub fn panel_windows(
     // copy is being walked.
     let open_windows = window_session.windows.clone();
     for window in &open_windows {
-        let Some(draw) = registry.draw_of(window.slot) else {
+        let Some(draw) = panel_registry.find_draw_function(window.slot) else {
             continue;
         };
         let answer = window_session
@@ -133,7 +133,7 @@ pub fn panel_windows(
         if window.modal {
             // A modal takes the editor's input while it is open: egui's modal
             // layer darkens what is behind it and handles the clicks first, so
-            // neither the dock nor the chips it published can be clicked. That
+            // the dock and the overlay chips behind it cannot be clicked. That
             // is also why this path publishes no rectangle for the window.
             let prompt = Prompt::new(
                 egui::Id::new(("pill_editor.panel_modal", &window.id)),
@@ -141,12 +141,12 @@ pub fn panel_windows(
                 window.width,
                 &PANEL_MODAL_BUTTONS,
             )
-            .with_enter(PANEL_MODAL_APPLY_BUTTON)
-            .with_escape(PANEL_MODAL_CANCEL_BUTTON);
-            let modal_answer = prompt_window(context, &prompt, &mut |ui| {
+            .with_enter(PANEL_MODAL_APPLY_BUTTON_INDEX)
+            .with_escape(PANEL_MODAL_CANCEL_BUTTON_INDEX);
+            let modal_answer = draw_prompt_window(egui_context, &prompt, &mut |ui| {
                 draw_panel_body(ui, panel_commands);
             })
-            .map(|button_index| button_index == PANEL_MODAL_APPLY_BUTTON);
+            .map(|button_index| button_index == PANEL_MODAL_APPLY_BUTTON_INDEX);
             if let Some(accepted) = modal_answer {
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
@@ -155,7 +155,7 @@ pub fn panel_windows(
                     "panel modal answered"
                 );
                 window_session.answer = Some(PanelWindowAnswer {
-                    window: window.id.clone(),
+                    window_id: window.id.clone(),
                     source: window.source.clone(),
                     accepted,
                 });
@@ -170,14 +170,14 @@ pub fn panel_windows(
             .default_width(window.width)
             .default_height(window.height)
             .resizable(true)
-            .show(context, |ui| {
+            .show(egui_context, |ui| {
                 ui.set_width(window.width);
                 draw_panel_body(ui, panel_commands);
             });
         if let Some(response) = response {
             // Publish the window's rectangle: a click on it belongs to the UI,
             // never to a scene view behind it.
-            claim_pointer(response.response.rect, overlay_regions);
+            claim_overlay_region(response.response.rect, overlay_regions);
         }
         // The title bar's close button is what turns `open` false.
         if !open {

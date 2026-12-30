@@ -50,7 +50,9 @@ tab) through the scripted channel, a live patch of the shell that keeps its
 frame counter running, a structural edit that reloads the shell and keeps the
 rearranged dock, a project reload that keeps the editor UI, the second
 viewport's undock with its own scene surface going live at the window's
-rectangle, and a clean exit.
+rectangle, the Widgets Gallery tab (opened through `panel widgets_gallery`, its
+logged cells read back as one fixed-size cell per widget and preview state in
+the gallery table's order), and a clean exit.
 
 Each run keeps its log, sandbox and command file under
 `local/editor-validation/egui-<run id>/`. The sandbox belongs to that run: a

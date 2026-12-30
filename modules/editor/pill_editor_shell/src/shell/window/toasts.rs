@@ -16,13 +16,13 @@
 //!
 //! # Design
 //!
-//! Notifications arrive in the [`EditorNotices`] resource, which holds what
-//! the host reported (`pill_development_host::HostNotice`) and what the editor
-//! raised itself. This module reads that resource and draws the notifications
-//! as toasts. A toast is identified by its notice id, so a frame that reads
-//! the same notices again queues no card twice and logs no card twice.
-//! [`ToastSession`] lives in the session, which survives a shell reload, so a
-//! reload keeps the stack on screen.
+//! Notifications arrive in the [`EditorNotices`] resource. The executable
+//! turns each `pill_development_host::HostNotice` into one, and the editor's
+//! own code adds the rest. This module reads that resource and draws the
+//! notifications as toasts. Each toast keeps the notice id it came from, so a
+//! frame that reads the same notices again queues no card twice and logs no
+//! card twice. [`ToastSession`] lives in the session, which survives a shell
+//! reload, so a reload keeps the stack on screen.
 //!
 //! The newest toast sits at the bottom. A new one pushes the older cards up,
 //! and egui animates each card's bottom edge to its new slot, so the cards
@@ -61,17 +61,17 @@ const TOAST_CLOCK_STEP_MAX_SECONDS: f32 = 0.5;
 /// Queues every notification the stack has not shown yet as a toast.
 pub fn push_notices(shell_state: &mut EditorShellState, notices: &EditorNotices) {
     // Step 1: queue each notice the stack has not seen yet.
-    let mut newest_seq = shell_state.toasts.last_seq;
+    let mut newest_toast_sequence = shell_state.toast_session.last_notice_id;
     for notice in &notices.notices {
         let is_fresh = shell_state
-            .toasts
-            .last_seq
+            .toast_session
+            .last_notice_id
             .is_none_or(|last| notice.notice_id > last);
         if !is_fresh {
             continue;
         }
         shell_state
-            .toasts
+            .toast_session
             .push_toast(Toast::new(notice.notice_id, notice.notification.clone()));
         pill_core::info!(
             target: telemetry_target::EDITOR,
@@ -79,10 +79,10 @@ pub fn push_notices(shell_state: &mut EditorShellState, notices: &EditorNotices)
             level = notice.notification.level.name(),
             "toast queued"
         );
-        newest_seq = Some(notice.notice_id);
+        newest_toast_sequence = Some(notice.notice_id);
     }
     // Step 2: remember the newest id, so the next frame starts after it.
-    shell_state.toasts.last_seq = newest_seq;
+    shell_state.toast_session.last_notice_id = newest_toast_sequence;
 }
 
 /// Draws the live toasts and adds their rectangles to `overlay_regions`.
@@ -107,7 +107,7 @@ pub fn draw_toasts(
         .toasts
         .retain(|toast| measure_exit_progress(toast, now_seconds) < 1.0);
     if toast_session.toasts.is_empty() {
-        toast_session.logged.clear();
+        toast_session.logged_notice_ids.clear();
         return;
     }
     // Step 3: place each card's bottom edge, newest at the bottom.
@@ -118,11 +118,11 @@ pub fn draw_toasts(
         screen_rect.bottom() - toast_metrics.margin,
     );
     let mut is_animating = false;
-    let mut on_screen_seqs = Vec::with_capacity(toast_session.toasts.len());
+    let mut on_screen_toast_sequences = Vec::with_capacity(toast_session.toasts.len());
     // Step 4: draw each card, record what it measured and log it once.
     for (toast, slot_bottom) in toast_session.toasts.iter_mut().zip(toast_bottoms) {
         let animated_bottom = egui_context.animate_value_with_time(
-            egui::Id::new(("editor-toast-bottom", toast.seq)),
+            egui::Id::new(("editor-toast-bottom", toast.notice_id)),
             slot_bottom,
             TOAST_SLIDE_SECONDS,
         );
@@ -130,35 +130,36 @@ pub fn draw_toasts(
         let exit_progress = measure_exit_progress(toast, now_seconds);
         is_animating |=
             entrance_progress < 1.0 || exit_progress > 0.0 || animated_bottom != slot_bottom;
-        let visibility = entrance_progress * (1.0 - exit_progress);
+        let card_opacity = entrance_progress * (1.0 - exit_progress);
         let slide_offset = (1.0 - entrance_progress + exit_progress) * toast_metrics.slide_distance;
         let mut close_clicked = false;
-        let shown_area = egui::Area::new(egui::Id::new(("editor-toast", toast.seq)))
-            // The middle layer, not the foreground one: a menu popup lives in
-            // the foreground layer and has to stay above the stack.
+        let toast_area_response = egui::Area::new(egui::Id::new(("editor-toast", toast.notice_id)))
+            // The middle layer, not the foreground one, so a menu popup in the
+            // foreground layer stays above the stack.
             .order(egui::Order::Middle)
             .fade_in(false)
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(egui::pos2(stack_right + slide_offset, animated_bottom))
             .show(egui_context, |ui| {
-                ui.multiply_opacity(visibility);
+                ui.multiply_opacity(card_opacity);
                 close_clicked = draw_toast_card(ui, &toast.notification);
             });
-        let card_rect = shown_area.response.rect;
+        let card_rect = toast_area_response.response.rect;
         toast.measured_height = card_rect.height();
-        toast.is_hovered = shown_area.response.contains_pointer();
-        // A closing card no longer takes clicks: it is on its way out.
-        if close_clicked && toast.closing_since.is_none() {
-            toast.closing_since = Some(now_seconds);
+        toast.is_hovered = toast_area_response.response.contains_pointer();
+        // A card already closing ignores the close click and keeps its closing
+        // time.
+        if close_clicked && toast.closing_started_at.is_none() {
+            toast.closing_started_at = Some(now_seconds);
             is_animating = true;
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                seq = toast.seq,
+                seq = toast.notice_id,
                 "toast dismissed"
             );
         }
-        claim_pointer(card_rect, overlay_regions);
-        on_screen_seqs.push(toast.seq);
+        claim_overlay_region(card_rect, overlay_regions);
+        on_screen_toast_sequences.push(toast.notice_id);
         // Log each toast once, not once per frame. The test suites read the
         // level, the title and the card's rectangle. The detail comes last
         // because their line pattern expects the other fields in this order.
@@ -166,12 +167,12 @@ pub fn draw_toasts(
         // The card's first pass is not logged. On that pass egui only guesses
         // the card's size, and the card moves once the real size is known.
         let is_first_pass = toast.appeared_at == Some(now_seconds);
-        if !is_first_pass && !toast_session.logged.contains(&toast.seq) {
-            toast_session.logged.push(toast.seq);
+        if !is_first_pass && !toast_session.logged_notice_ids.contains(&toast.notice_id) {
+            toast_session.logged_notice_ids.push(toast.notice_id);
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 level = toast.notification.level.name(),
-                seq = toast.seq,
+                seq = toast.notice_id,
                 text = toast.notification.title.as_str(),
                 x = card_rect.min.x,
                 y = card_rect.min.y,
@@ -184,8 +185,8 @@ pub fn draw_toasts(
     }
     // Step 5: keep only the logged ids of toasts still on screen.
     toast_session
-        .logged
-        .retain(|seq| on_screen_seqs.contains(seq));
+        .logged_notice_ids
+        .retain(|toast_sequence| on_screen_toast_sequences.contains(toast_sequence));
     // Step 6: keep frames coming while a card moves, and otherwise wake up
     // when the next card's time runs out.
     if is_animating {
@@ -260,14 +261,14 @@ pub fn draw_toast_card(ui: &mut egui::Ui, notification: &Notification) -> bool {
                         );
                     }
                 });
-                let close_button = icons::add_icon_button(
+                let close_button_response = icons::add_icon_button(
                     ui,
                     icons::IconButton::new(icons::Icon::X, "").fixed_size(egui::vec2(
                         icon_metrics.toast_close,
                         icon_metrics.toast_close,
                     )),
                 );
-                close_clicked = tooltip::on_hover_text(close_button, "Close").clicked();
+                close_clicked = tooltip::on_hover_text(close_button_response, "Close").clicked();
             });
         },
     );
@@ -281,7 +282,7 @@ pub fn select_level_icon(level: NoticeLevel) -> (icons::Icon, egui::Color32) {
         NoticeLevel::Success => (icons::Icon::CheckCircle, style::success()),
         NoticeLevel::Failure => (icons::Icon::XCircle, style::danger()),
         NoticeLevel::Warning => (icons::Icon::Warning, style::warning()),
-        NoticeLevel::Info => (icons::Icon::InfoCircle, style::text_strong()),
+        NoticeLevel::Info => (icons::Icon::Info, style::text_strong()),
     }
 }
 
@@ -292,14 +293,16 @@ pub fn select_level_icon(level: NoticeLevel) -> (icons::Icon, egui::Color32) {
 /// closing, and one pass adds at most [`TOAST_CLOCK_STEP_MAX_SECONDS`].
 pub fn advance_toast_clock(toast: &mut Toast, now_seconds: f64) {
     toast.appeared_at.get_or_insert(now_seconds);
-    let is_clock_running = !toast.is_hovered && toast.closing_since.is_none();
+    let is_clock_running = !toast.is_hovered && toast.closing_started_at.is_none();
     if let (Some(last_drawn_at), true) = (toast.last_drawn_at, is_clock_running) {
         let step_seconds = (now_seconds - last_drawn_at).max(0.0) as f32;
         toast.shown_seconds += step_seconds.min(TOAST_CLOCK_STEP_MAX_SECONDS);
     }
     toast.last_drawn_at = Some(now_seconds);
-    if toast.closing_since.is_none() && toast.shown_seconds >= toast.notification.duration_seconds {
-        toast.closing_since = Some(now_seconds);
+    if toast.closing_started_at.is_none()
+        && toast.shown_seconds >= toast.notification.duration_seconds
+    {
+        toast.closing_started_at = Some(now_seconds);
     }
 }
 
@@ -318,7 +321,7 @@ pub fn measure_entrance_progress(toast: &Toast, now_seconds: f64) -> f32 {
 /// Returns how far `toast`'s exit has run at `now_seconds`, eased, from 0
 /// (staying) to 1 (gone).
 pub fn measure_exit_progress(toast: &Toast, now_seconds: f64) -> f32 {
-    let Some(closing_since) = toast.closing_since else {
+    let Some(closing_since) = toast.closing_started_at else {
         return 0.0;
     };
     let linear_progress =
@@ -353,7 +356,7 @@ pub fn measure_shortest_remaining_seconds(
 ) -> Option<f32> {
     toasts
         .iter()
-        .filter(|toast| !toast.is_hovered && toast.closing_since.is_none())
+        .filter(|toast| !toast.is_hovered && toast.closing_started_at.is_none())
         .map(|toast| (toast.notification.duration_seconds - toast.shown_seconds).max(0.0))
         .reduce(f32::min)
 }
@@ -387,20 +390,20 @@ mod tests {
         let mut shell_state = EditorShellState::new();
         let notices = build_notices(0..1);
         push_notices(&mut shell_state, &notices);
-        assert_eq!(shell_state.toasts.toasts.len(), 1);
+        assert_eq!(shell_state.toast_session.toasts.len(), 1);
         // Pushing the same list again queues nothing, because the notice's id
         // was already seen.
         push_notices(&mut shell_state, &notices);
-        assert_eq!(shell_state.toasts.toasts.len(), 1);
+        assert_eq!(shell_state.toast_session.toasts.len(), 1);
     }
 
     #[test]
     fn the_stack_keeps_the_newest_toasts() {
         let mut shell_state = EditorShellState::new();
         push_notices(&mut shell_state, &build_notices(0..(TOASTS_MAX as u64 + 2)));
-        assert_eq!(shell_state.toasts.toasts.len(), TOASTS_MAX);
+        assert_eq!(shell_state.toast_session.toasts.len(), TOASTS_MAX);
         // The two oldest are the ones that dropped off.
-        assert_eq!(shell_state.toasts.toasts[0].seq, 2);
+        assert_eq!(shell_state.toast_session.toasts[0].notice_id, 2);
     }
 
     #[test]
@@ -411,9 +414,9 @@ mod tests {
         for step in 1..=4 {
             advance_toast_clock(&mut toast, 10.0 + f64::from(step) * 0.2);
         }
-        assert!(toast.closing_since.is_none(), "0.8 s of a 1 s toast");
+        assert!(toast.closing_started_at.is_none(), "0.8 s of a 1 s toast");
         advance_toast_clock(&mut toast, 11.0);
-        assert_eq!(toast.closing_since, Some(11.0));
+        assert_eq!(toast.closing_started_at, Some(11.0));
         assert_eq!(measure_exit_progress(&toast, 11.0), 0.0);
         assert_eq!(
             measure_exit_progress(&toast, 11.0 + f64::from(TOAST_EXIT_SECONDS)),
@@ -440,7 +443,7 @@ mod tests {
         advance_toast_clock(&mut toast, 0.0);
         advance_toast_clock(&mut toast, 60.0);
         assert_eq!(toast.shown_seconds, TOAST_CLOCK_STEP_MAX_SECONDS);
-        assert!(toast.closing_since.is_none());
+        assert!(toast.closing_started_at.is_none());
     }
 
     #[test]
@@ -494,7 +497,7 @@ mod tests {
     fn a_card_settles_in_the_bottom_right_corner_and_claims_its_rectangle() {
         let toast_metrics = style::editor_tokens().toasts;
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut toast_session = ToastSession::default();
         toast_session.push_toast(Toast::new(
             0,
@@ -534,7 +537,11 @@ mod tests {
             (card_region.width - toast_metrics.width).abs() < 1.0,
             "the card keeps its width: {card_region:?}"
         );
-        assert_eq!(toast_session.logged, vec![0], "the card logged once");
-        assert!(toast_session.toasts[0].closing_since.is_none());
+        assert_eq!(
+            toast_session.logged_notice_ids,
+            vec![0],
+            "the card logged once"
+        );
+        assert!(toast_session.toasts[0].closing_started_at.is_none());
     }
 }

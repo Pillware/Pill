@@ -10,19 +10,20 @@
 //! - The vocabulary a row reads: the label it shows for the current state
 //!   ([`GizmoControl::label`], [`GizmoControl::menu_label`]), its icon
 //!   ([`GizmoControl::icon`]), whether it looks active
-//!   ([`GizmoControl::active`]) and the command a click queues
-//!   ([`GizmoControl::command`]).
-//! - The edit builders for one tool and one space ([`mode_command`],
-//!   [`space_command`]).
+//!   ([`GizmoControl::is_active`]) and the command a click queues
+//!   ([`GizmoControl::build_command`]).
+//! - The edit builders for one tool and one space ([`build_mode_command`],
+//!   [`build_space_command`]).
 //!
 //! # Design
 //!
 //! The file is plain data and pure functions over [`GizmoControlsState`]. A row
-//! queues the same edit the shortcuts and the viewport toolbar queue:
-//! `SetGizmoTool` for a tool, the space toggle and snapping,
+//! queues the same kinds of edit the shortcuts and the viewport toolbar queue:
+//! `SetGizmoSettings` for a tool, one named space and snapping,
 //! `CycleGizmoSpace` for the space toggle and `SetPreferences` for the grid's
 //! switch - which writes the grid colour's alpha. The component gizmos'
-//! switch is the viewport toolbar's Visibility popup, which queues `SetGizmos`.
+//! switch is in the viewport toolbar's viewport popup, which queues
+//! `SetGizmos`.
 
 // Current crate
 use crate::editor_state::{ComponentToolRow, EditorCommand};
@@ -40,14 +41,14 @@ use crate::icons::Icon;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GizmoControlsState<'a> {
     /// The gizmo's mode, space and snapping.
-    pub gizmo: GizmoSettings,
+    pub gizmo_settings: GizmoSettings,
     /// Whether the scene grid is on.
-    pub grid: bool,
+    pub is_grid_visible: bool,
     /// The scene grid's line colour; the grid switch writes its alpha.
     pub grid_colour: [f32; 4],
     /// The name of the tool frame the gizmo is in, when the active tool offers
     /// one and the space row has reached it.
-    pub frame: Option<&'a str>,
+    pub tool_frame_name: Option<&'a str>,
     /// The component tools the selection's entity is offered, in the order
     /// their rows stack. Empty means no row for any of them.
     pub component_tools: &'a [ComponentToolRow],
@@ -56,10 +57,10 @@ pub struct GizmoControlsState<'a> {
 impl Default for GizmoControlsState<'_> {
     fn default() -> Self {
         Self {
-            gizmo: GizmoSettings::default(),
-            grid: false,
+            gizmo_settings: GizmoSettings::default(),
+            is_grid_visible: false,
             grid_colour: crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT,
-            frame: None,
+            tool_frame_name: None,
             component_tools: &[],
         }
     }
@@ -70,7 +71,7 @@ impl GizmoControlsState<'_> {
     ///
     /// Exactly one tool is active at a time, so a component tool's row and the
     /// three built-in tool rows never both look active.
-    pub fn component_tool_active(&self) -> bool {
+    pub fn is_component_tool_active(&self) -> bool {
         self.component_tools.iter().any(|row| row.active)
     }
 }
@@ -84,8 +85,9 @@ pub enum GizmoControl {
     Rotate,
     /// The scale tool's row.
     Scale,
-    /// The space toggle's row: switches the gizmo between world and local
-    /// space. The label names the space the gizmo is in.
+    /// The space toggle's row: moves the gizmo to the next space - world,
+    /// local, then each frame the active tool offers. The label names the
+    /// space the gizmo is in.
     Space,
     /// The snapping toggle's row.
     Snap,
@@ -94,8 +96,8 @@ pub enum GizmoControl {
 }
 
 /// The three tools in the order the viewport menu and the Preferences tab
-/// list them. Both surfaces draw their rows from this list, so a new tool is
-/// one row here.
+/// list them. Both surfaces draw their rows from this list, so a tool added
+/// here appears in both.
 pub const TOOL_ROWS: [GizmoControl; 3] = [
     GizmoControl::Translate,
     GizmoControl::Rotate,
@@ -110,9 +112,9 @@ pub struct SpaceRow {
     /// The space this row selects.
     pub space: GizmoSpace,
     /// The long label the viewport menu shows.
-    pub menu: &'static str,
+    pub menu_label: &'static str,
     /// The short label the Preferences tab shows.
-    pub short: &'static str,
+    pub short_label: &'static str,
     /// The row's icon.
     pub icon: Icon,
 }
@@ -122,14 +124,14 @@ pub struct SpaceRow {
 pub const SPACE_ROWS: [SpaceRow; 2] = [
     SpaceRow {
         space: GizmoSpace::World,
-        menu: "World Space",
-        short: "World",
+        menu_label: "World Space",
+        short_label: "World",
         icon: Icon::GlobeHemisphereWest,
     },
     SpaceRow {
         space: GizmoSpace::Local,
-        menu: "Local Space",
-        short: "Local",
+        menu_label: "Local Space",
+        short_label: "Local",
         icon: Icon::MapPin,
     },
 ];
@@ -138,13 +140,15 @@ impl GizmoControl {
     /// Returns the row's icon: the tool's own mark, a globe or a map pin for
     /// the space the gizmo is in, a magnet for snapping and a grid for the
     /// scene grid's switch.
-    pub fn icon(self, controls: &GizmoControlsState) -> Icon {
+    pub fn icon(self, controls_state: &GizmoControlsState) -> Icon {
         match self {
             GizmoControl::Translate => Icon::ArrowsOutCardinal,
             GizmoControl::Rotate => Icon::ArrowsClockwise,
             GizmoControl::Scale => Icon::ArrowsOut,
-            GizmoControl::Space => match controls.gizmo.space {
-                GizmoSpace::World if controls.frame.is_none() => Icon::GlobeHemisphereWest,
+            GizmoControl::Space => match controls_state.gizmo_settings.space {
+                GizmoSpace::World if controls_state.tool_frame_name.is_none() => {
+                    Icon::GlobeHemisphereWest
+                }
                 // A tool frame is the object's own space, so it takes the map
                 // pin the local space uses.
                 GizmoSpace::World | GizmoSpace::Local => Icon::MapPin,
@@ -154,15 +158,18 @@ impl GizmoControl {
         }
     }
 
-    /// Returns the label the row shows for the current controls: a fixed word for
-    /// the tools and the switches, the space the gizmo is in for the space row
-    /// - the tool frame's own name when the row has reached one.
-    pub fn label<'a>(self, controls: &GizmoControlsState<'a>) -> &'a str {
+    /// Returns the label the row shows for the current state: a fixed word for
+    /// the tools and the switches, and the space the gizmo is in for the space
+    /// row, or the tool frame's own name when the row has reached one.
+    pub fn label<'a>(self, controls_state: &GizmoControlsState<'a>) -> &'a str {
         match self {
             GizmoControl::Translate => "Translate",
             GizmoControl::Rotate => "Rotate",
             GizmoControl::Scale => "Scale",
-            GizmoControl::Space => match (controls.frame, controls.gizmo.space) {
+            GizmoControl::Space => match (
+                controls_state.tool_frame_name,
+                controls_state.gizmo_settings.space,
+            ) {
                 (Some(frame), _) => frame,
                 (None, GizmoSpace::World) => "World",
                 (None, GizmoSpace::Local) => "Local",
@@ -176,11 +183,11 @@ impl GizmoControl {
     /// row says "Snap", and the row's word for the others. The menu lists the
     /// two spaces as rows of their own, so the space toggle only needs its own
     /// name here.
-    pub fn menu_label<'a>(self, controls: &GizmoControlsState<'a>) -> &'a str {
+    pub fn menu_label<'a>(self, controls_state: &GizmoControlsState<'a>) -> &'a str {
         match self {
             GizmoControl::Space => "Space",
             GizmoControl::Snap => "Snapping",
-            other => other.label(controls),
+            other => other.label(controls_state),
         }
     }
 
@@ -198,28 +205,34 @@ impl GizmoControl {
     }
 
     /// Returns whether the row looks active: the selected tool, and each
-    /// toggle in its non-default controls (local space or a tool frame, snapping
-    /// on, grid on).
+    /// toggle that is switched on (local space or a tool frame, snapping on for
+    /// the current mode, grid on).
     ///
     /// Exactly one tool is active at a time, so while an offered component
     /// tool is the active one none of the three built-in tool rows looks
     /// active.
-    pub fn active(self, controls: &GizmoControlsState) -> bool {
+    pub fn is_active(self, controls_state: &GizmoControlsState) -> bool {
         match self {
             GizmoControl::Translate => {
-                !controls.component_tool_active() && controls.gizmo.mode == GizmoMode::Translate
+                !controls_state.is_component_tool_active()
+                    && controls_state.gizmo_settings.mode == GizmoMode::Translate
             }
             GizmoControl::Rotate => {
-                !controls.component_tool_active() && controls.gizmo.mode == GizmoMode::Rotate
+                !controls_state.is_component_tool_active()
+                    && controls_state.gizmo_settings.mode == GizmoMode::Rotate
             }
             GizmoControl::Scale => {
-                !controls.component_tool_active() && controls.gizmo.mode == GizmoMode::Scale
+                !controls_state.is_component_tool_active()
+                    && controls_state.gizmo_settings.mode == GizmoMode::Scale
             }
             GizmoControl::Space => {
-                controls.gizmo.space == GizmoSpace::Local || controls.frame.is_some()
+                controls_state.gizmo_settings.space == GizmoSpace::Local
+                    || controls_state.tool_frame_name.is_some()
             }
-            GizmoControl::Snap => controls.gizmo.is_snapping(controls.gizmo.mode),
-            GizmoControl::Grid => controls.grid,
+            GizmoControl::Snap => controls_state
+                .gizmo_settings
+                .is_snapping(controls_state.gizmo_settings.mode),
+            GizmoControl::Grid => controls_state.is_grid_visible,
         }
     }
 
@@ -227,22 +240,24 @@ impl GizmoControl {
     /// space row cycles to the next space, and the toggles flip their switch.
     ///
     /// The space row queues the cycle rather than one space, so it can reach a
-    /// frame the active tool offers; the menus and the Preferences tab still
-    /// queue one named space through [`space_command`].
-    pub fn command(self, controls: &GizmoControlsState) -> EditorCommand {
+    /// frame the active tool offers. The viewport menu and the Preferences tab
+    /// queue one named space through [`build_space_command`].
+    pub fn build_command(self, controls_state: &GizmoControlsState) -> EditorCommand {
         match self {
-            GizmoControl::Translate => mode_command(GizmoMode::Translate),
-            GizmoControl::Rotate => mode_command(GizmoMode::Rotate),
-            GizmoControl::Scale => mode_command(GizmoMode::Scale),
+            GizmoControl::Translate => build_mode_command(GizmoMode::Translate),
+            GizmoControl::Rotate => build_mode_command(GizmoMode::Rotate),
+            GizmoControl::Scale => build_mode_command(GizmoMode::Scale),
             GizmoControl::Space => EditorCommand::CycleGizmoSpace,
             // One snapping row serves the two flags, so it flips them together.
             GizmoControl::Snap => {
-                let next_snap = !controls.gizmo.is_snapping(controls.gizmo.mode);
-                EditorCommand::SetGizmoTool {
+                let should_snap = !controls_state
+                    .gizmo_settings
+                    .is_snapping(controls_state.gizmo_settings.mode);
+                EditorCommand::SetGizmoSettings {
                     mode: None,
                     space: None,
-                    snap_grid: Some(next_snap),
-                    snap_angle: Some(next_snap),
+                    snap_grid: Some(should_snap),
+                    snap_angle: Some(should_snap),
                 }
             }
             // The grid's switch is the alpha of its line colour: toggling it
@@ -250,8 +265,8 @@ impl GizmoControl {
             // the default colour's alpha to show it, keeping the colour itself.
             // Hiding stores no alpha, so showing again starts from the default.
             GizmoControl::Grid => {
-                let mut grid_colour = controls.grid_colour;
-                grid_colour[3] = if controls.grid {
+                let mut grid_colour = controls_state.grid_colour;
+                grid_colour[3] = if controls_state.is_grid_visible {
                     0.0
                 } else {
                     crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT[3]
@@ -271,10 +286,11 @@ impl GizmoControl {
 // Commands
 // =============================================================================
 
-/// Builds the edit that selects one tool: `SetGizmoTool` with the mode set and
-/// the space and snapping left unchanged. The tool rows queue the same edit.
-pub fn mode_command(mode: GizmoMode) -> EditorCommand {
-    EditorCommand::SetGizmoTool {
+/// Builds the edit that selects one tool: `SetGizmoSettings` with the mode set
+/// and the space and snapping left unchanged. The tool rows queue the same
+/// edit.
+pub fn build_mode_command(mode: GizmoMode) -> EditorCommand {
+    EditorCommand::SetGizmoSettings {
         mode: Some(mode),
         space: None,
         snap_grid: None,
@@ -282,10 +298,10 @@ pub fn mode_command(mode: GizmoMode) -> EditorCommand {
     }
 }
 
-/// Builds the edit that switches the gizmo to one space: `SetGizmoTool` with
-/// the space set and the mode and snapping left unchanged.
-pub fn space_command(space: GizmoSpace) -> EditorCommand {
-    EditorCommand::SetGizmoTool {
+/// Builds the edit that switches the gizmo to one space: `SetGizmoSettings`
+/// with the space set and the mode and snapping left unchanged.
+pub fn build_space_command(space: GizmoSpace) -> EditorCommand {
+    EditorCommand::SetGizmoSettings {
         mode: None,
         space: Some(space),
         snap_grid: None,
@@ -303,72 +319,78 @@ mod tests {
 
     #[test]
     fn icons_belong_to_their_rows() {
-        let mut controls = GizmoControlsState::default();
+        let mut controls_state = GizmoControlsState::default();
         assert_eq!(
-            GizmoControl::Translate.icon(&controls),
+            GizmoControl::Translate.icon(&controls_state),
             Icon::ArrowsOutCardinal
         );
-        assert_eq!(GizmoControl::Rotate.icon(&controls), Icon::ArrowsClockwise);
-        assert_eq!(GizmoControl::Scale.icon(&controls), Icon::ArrowsOut);
         assert_eq!(
-            GizmoControl::Space.icon(&controls),
+            GizmoControl::Rotate.icon(&controls_state),
+            Icon::ArrowsClockwise
+        );
+        assert_eq!(GizmoControl::Scale.icon(&controls_state), Icon::ArrowsOut);
+        assert_eq!(
+            GizmoControl::Space.icon(&controls_state),
             Icon::GlobeHemisphereWest
         );
-        controls.gizmo.space = GizmoSpace::Local;
-        assert_eq!(GizmoControl::Space.icon(&controls), Icon::MapPin);
-        assert_eq!(GizmoControl::Snap.icon(&controls), Icon::Magnet);
-        assert_eq!(GizmoControl::Grid.icon(&controls), Icon::GridFour);
+        controls_state.gizmo_settings.space = GizmoSpace::Local;
+        assert_eq!(GizmoControl::Space.icon(&controls_state), Icon::MapPin);
+        assert_eq!(GizmoControl::Snap.icon(&controls_state), Icon::Magnet);
+        assert_eq!(GizmoControl::Grid.icon(&controls_state), Icon::GridFour);
         // A tool frame wears the map pin too: it is the object's own space.
-        let framed = GizmoControlsState {
-            frame: Some("Fixture"),
+        let framed_controls_state = GizmoControlsState {
+            tool_frame_name: Some("Fixture"),
             ..GizmoControlsState::default()
         };
-        assert_eq!(GizmoControl::Space.icon(&framed), Icon::MapPin);
+        assert_eq!(
+            GizmoControl::Space.icon(&framed_controls_state),
+            Icon::MapPin
+        );
     }
 
     #[test]
     fn active_follows_the_settings() {
-        let mut controls = GizmoControlsState {
-            gizmo: GizmoSettings {
+        let mut controls_state = GizmoControlsState {
+            gizmo_settings: GizmoSettings {
                 mode: GizmoMode::Scale,
                 space: GizmoSpace::Local,
                 snap_grid: true,
                 snap_angle: true,
                 ..GizmoSettings::default()
             },
-            grid: true,
+            is_grid_visible: true,
             ..GizmoControlsState::default()
         };
-        assert!(GizmoControl::Scale.active(&controls));
-        assert!(GizmoControl::Space.active(&controls));
-        assert!(GizmoControl::Snap.active(&controls));
-        assert!(GizmoControl::Grid.active(&controls));
-        assert!(!GizmoControl::Translate.active(&controls));
+        assert!(GizmoControl::Scale.is_active(&controls_state));
+        assert!(GizmoControl::Space.is_active(&controls_state));
+        assert!(GizmoControl::Snap.is_active(&controls_state));
+        assert!(GizmoControl::Grid.is_active(&controls_state));
+        assert!(!GizmoControl::Translate.is_active(&controls_state));
         // A tool frame reads as active even from the world space.
-        let framed = GizmoControlsState {
-            gizmo: GizmoSettings {
+        let framed_controls_state = GizmoControlsState {
+            gizmo_settings: GizmoSettings {
                 mode: GizmoMode::Scale,
                 ..GizmoSettings::default()
             },
-            frame: Some("Fixture"),
+            tool_frame_name: Some("Fixture"),
             ..GizmoControlsState::default()
         };
-        assert!(GizmoControl::Space.active(&framed));
-        controls.grid = false;
-        controls.gizmo = GizmoSettings::default();
-        assert!(GizmoControl::Translate.active(&controls));
-        assert!(!GizmoControl::Rotate.active(&controls));
-        assert!(!GizmoControl::Space.active(&controls));
-        assert!(!GizmoControl::Snap.active(&controls));
-        assert!(!GizmoControl::Grid.active(&controls));
+        assert!(GizmoControl::Space.is_active(&framed_controls_state));
+        controls_state.is_grid_visible = false;
+        controls_state.gizmo_settings = GizmoSettings::default();
+        assert!(GizmoControl::Translate.is_active(&controls_state));
+        assert!(!GizmoControl::Rotate.is_active(&controls_state));
+        assert!(!GizmoControl::Space.is_active(&controls_state));
+        assert!(!GizmoControl::Snap.is_active(&controls_state));
+        assert!(!GizmoControl::Grid.is_active(&controls_state));
     }
 
     #[test]
     fn a_click_queues_the_edit_that_belongs_to_the_row() {
-        let controls = GizmoControlsState::default();
+        let controls_state = GizmoControlsState::default();
         assert_eq!(
-            GizmoControl::Rotate.command(&controls),
-            EditorCommand::SetGizmoTool {
+            GizmoControl::Rotate.build_command(&controls_state),
+            EditorCommand::SetGizmoSettings {
                 mode: Some(GizmoMode::Rotate),
                 space: None,
                 snap_grid: None,
@@ -376,13 +398,13 @@ mod tests {
             }
         );
         assert_eq!(
-            GizmoControl::Space.command(&controls),
+            GizmoControl::Space.build_command(&controls_state),
             EditorCommand::CycleGizmoSpace,
             "the space row cycles the space, so it can reach a tool frame"
         );
         assert_eq!(
-            GizmoControl::Snap.command(&controls),
-            EditorCommand::SetGizmoTool {
+            GizmoControl::Snap.build_command(&controls_state),
+            EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
                 snap_grid: Some(true),
@@ -391,7 +413,7 @@ mod tests {
         );
         let grid_on_colour = crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT;
         assert_eq!(
-            GizmoControl::Grid.command(&controls),
+            GizmoControl::Grid.build_command(&controls_state),
             EditorCommand::SetPreferences {
                 values: vec![(
                     crate::preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),
@@ -399,25 +421,26 @@ mod tests {
                 )],
             }
         );
-        // Each toggle queues the opposite of the controls it shows.
-        let flipped = GizmoControlsState {
-            gizmo: GizmoSettings {
+        // The snapping and grid toggles queue the opposite of the state they
+        // show.
+        let flipped_controls_state = GizmoControlsState {
+            gizmo_settings: GizmoSettings {
                 space: GizmoSpace::Local,
                 snap_grid: true,
                 snap_angle: true,
-                ..controls.gizmo
+                ..controls_state.gizmo_settings
             },
-            grid: true,
+            is_grid_visible: true,
             ..GizmoControlsState::default()
         };
         assert_eq!(
-            GizmoControl::Space.command(&flipped),
+            GizmoControl::Space.build_command(&flipped_controls_state),
             EditorCommand::CycleGizmoSpace,
             "the cycle leaves a tool frame for the world space"
         );
         assert_eq!(
-            GizmoControl::Snap.command(&flipped),
-            EditorCommand::SetGizmoTool {
+            GizmoControl::Snap.build_command(&flipped_controls_state),
+            EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
                 snap_grid: Some(false),
@@ -427,7 +450,7 @@ mod tests {
         let mut grid_off_colour = crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT;
         grid_off_colour[3] = 0.0;
         assert_eq!(
-            GizmoControl::Grid.command(&flipped),
+            GizmoControl::Grid.build_command(&flipped_controls_state),
             EditorCommand::SetPreferences {
                 values: vec![(
                     crate::preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),
@@ -438,7 +461,7 @@ mod tests {
     }
 
     /// The viewport menu and the Preferences tab draw the same tool rows, and
-    /// the spaces they list are the ones the panel's space toggle names.
+    /// the spaces they list are the ones the space toggle names.
     #[test]
     fn the_menu_rows_are_the_shared_rows() {
         for control in TOOL_ROWS {
@@ -446,29 +469,32 @@ mod tests {
                 .menu_label(&GizmoControlsState::default())
                 .is_empty());
         }
-        for row in SPACE_ROWS {
-            let controls = GizmoControlsState {
-                gizmo: GizmoSettings {
-                    space: row.space,
+        for space_row in SPACE_ROWS {
+            let controls_state = GizmoControlsState {
+                gizmo_settings: GizmoSettings {
+                    space: space_row.space,
                     ..GizmoSettings::default()
                 },
                 ..GizmoControlsState::default()
             };
-            assert_eq!(GizmoControl::Space.label(&controls), row.short);
-            assert_eq!(GizmoControl::Space.icon(&controls), row.icon);
             assert_eq!(
-                space_command(row.space),
-                EditorCommand::SetGizmoTool {
+                GizmoControl::Space.label(&controls_state),
+                space_row.short_label
+            );
+            assert_eq!(GizmoControl::Space.icon(&controls_state), space_row.icon);
+            assert_eq!(
+                build_space_command(space_row.space),
+                EditorCommand::SetGizmoSettings {
                     mode: None,
-                    space: Some(row.space),
+                    space: Some(space_row.space),
                     snap_grid: None,
                     snap_angle: None,
                 }
             );
         }
         assert_eq!(
-            mode_command(GizmoMode::Rotate),
-            EditorCommand::SetGizmoTool {
+            build_mode_command(GizmoMode::Rotate),
+            EditorCommand::SetGizmoSettings {
                 mode: Some(GizmoMode::Rotate),
                 space: None,
                 snap_grid: None,

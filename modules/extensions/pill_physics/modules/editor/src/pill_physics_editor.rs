@@ -123,20 +123,20 @@ impl EditorTool for ColliderTool {
     }
 
     /// Offered for an entity that carries a [`ColliderComponent`].
-    fn requires_component(&self) -> Option<&'static str> {
+    fn required_component_name(&self) -> Option<&'static str> {
         Some("ColliderComponent")
     }
 }
 
 /// Registers the tool and its element hooks into `registry`.
 pub fn register_into(registry: &mut ToolRegistry) {
-    registry.register_plugin(
+    registry.register_tool_with_hooks(
         &ColliderTool,
         ToolElementHooks {
-            kinds: Some(collider_kinds),
-            elements: Some(collider_elements),
+            report_kinds: Some(collider_kinds),
+            report_elements: Some(collider_elements),
             set_transforms: Some(collider_set_transforms),
-            press: Some(collider_press),
+            respond_to_press: Some(collider_press),
             ..ToolElementHooks::default()
         },
     );
@@ -204,19 +204,19 @@ fn collider_kinds(out: &mut Vec<ElementKind>) {
     face.color = FACE_COLOR;
     // A box over face handles would select whichever ones it covered rather
     // than the faces the reader meant to bring in.
-    face.box_select = false;
+    face.allows_box_select = false;
     out.push(face);
 
     let mut radius = ElementKind::new(RADIUS_KIND);
     radius.size_pixels = DIMENSION_SIZE_PIXELS;
     radius.color = DIMENSION_COLOR;
-    radius.box_select = false;
+    radius.allows_box_select = false;
     out.push(radius);
 
     let mut height = ElementKind::new(HEIGHT_KIND);
     height.size_pixels = DIMENSION_SIZE_PIXELS;
     height.color = DIMENSION_COLOR;
-    height.box_select = false;
+    height.allows_box_select = false;
     out.push(height);
 }
 
@@ -251,7 +251,9 @@ fn collider_elements(entity: Entity, world: &World, out: &mut Vec<ToolElement>) 
                     out.push(ToolElement {
                         id: FACE_ID_BASE + (axis * 2 + side) as u64,
                         kind: FACE_KIND.to_string(),
-                        transform: ElementTransform::at(place(transform, centre, local)),
+                        transform: ElementTransform::from_translation(place(
+                            transform, centre, local,
+                        )),
                     });
                 }
             }
@@ -264,7 +266,7 @@ fn collider_elements(entity: Entity, world: &World, out: &mut Vec<ToolElement>) 
             out.push(ToolElement {
                 id: HEIGHT_ID,
                 kind: HEIGHT_KIND.to_string(),
-                transform: ElementTransform::at(place(
+                transform: ElementTransform::from_translation(place(
                     transform,
                     centre,
                     Vector3f::new(0.0, first, 0.0),
@@ -279,7 +281,11 @@ fn radius_handle(transform: &TransformComponent, centre: [f32; 3], radius: f32) 
     ToolElement {
         id: RADIUS_ID,
         kind: RADIUS_KIND.to_string(),
-        transform: ElementTransform::at(place(transform, centre, Vector3f::new(radius, 0.0, 0.0))),
+        transform: ElementTransform::from_translation(place(
+            transform,
+            centre,
+            Vector3f::new(radius, 0.0, 0.0),
+        )),
     }
 }
 
@@ -327,7 +333,7 @@ fn collider_set_transforms(entity: Entity, moves: &[ElementMove], world: &mut Wo
             inverse,
             Vector3f::from_array(moved.transform.translation) - centre,
         );
-        match moved.element {
+        match moved.element_id {
             RADIUS_ID => {
                 let axis = match live.shape {
                     ColliderShape::Ball => 0,
@@ -471,7 +477,7 @@ mod tests {
         let (world, entity) = world_with_collider(ColliderShape::Cuboid, [2.0, 3.0, 4.0]);
         let registry = active_registry();
 
-        let elements = registry.active_elements(entity, &world);
+        let elements = registry.collect_active_elements(entity, &world);
         assert_eq!(elements.len(), 6, "a cuboid has six faces");
         assert!(elements.iter().all(|element| element.kind == FACE_KIND));
         // The `+X` face sits two units out along x; the `-Z` face four units
@@ -514,7 +520,7 @@ mod tests {
         let (world, entity) = world_with_collider(ColliderShape::Ball, [1.5, 0.0, 0.0]);
         let registry = active_registry();
 
-        let elements = registry.active_elements(entity, &world);
+        let elements = registry.collect_active_elements(entity, &world);
         assert_eq!(elements.len(), 1, "a ball has one handle");
         assert_eq!(elements[0].kind, RADIUS_KIND);
         assert_eq!(elements[0].id, RADIUS_ID);
@@ -527,7 +533,7 @@ mod tests {
         for shape in [ColliderShape::Capsule, ColliderShape::Cylinder] {
             let (world, entity) = world_with_collider(shape, [2.0, 0.75, 0.0]);
             let registry = active_registry();
-            let elements = registry.active_elements(entity, &world);
+            let elements = registry.collect_active_elements(entity, &world);
             let kinds: Vec<&str> = elements
                 .iter()
                 .map(|element| element.kind.as_str())
@@ -553,11 +559,11 @@ mod tests {
         let registry = active_registry();
 
         let moved = vec![ElementMove {
-            element: FACE_ID_BASE + 1,
-            transform: ElementTransform::at([5.0, 0.0, 0.0]),
+            element_id: FACE_ID_BASE + 1,
+            transform: ElementTransform::from_translation([5.0, 0.0, 0.0]),
         }];
         assert!(
-            registry.active_set_transforms(entity, &moved, &mut world),
+            registry.set_element_transforms(entity, &moved, &mut world),
             "the tool writes transforms back"
         );
 
@@ -577,10 +583,10 @@ mod tests {
         // The `+X` face dragged to the other side of the centre: its own side
         // of the shape is what it measures, so it stops at the minimum.
         let moved = vec![ElementMove {
-            element: FACE_ID_BASE + 1,
-            transform: ElementTransform::at([-0.5, 0.0, 0.0]),
+            element_id: FACE_ID_BASE + 1,
+            transform: ElementTransform::from_translation([-0.5, 0.0, 0.0]),
         }];
-        registry.active_set_transforms(entity, &moved, &mut world);
+        registry.set_element_transforms(entity, &moved, &mut world);
         let collider = world
             .get_component::<ColliderComponent>(entity)
             .expect("the collider");
@@ -593,10 +599,10 @@ mod tests {
         let (mut world, entity) = world_with_collider(ColliderShape::Ball, [1.0, 0.0, 0.0]);
         let registry = active_registry();
         let moved = vec![ElementMove {
-            element: RADIUS_ID,
-            transform: ElementTransform::at([0.0, 3.0, 0.0]),
+            element_id: RADIUS_ID,
+            transform: ElementTransform::from_translation([0.0, 3.0, 0.0]),
         }];
-        registry.active_set_transforms(entity, &moved, &mut world);
+        registry.set_element_transforms(entity, &moved, &mut world);
         let collider = world
             .get_component::<ColliderComponent>(entity)
             .expect("the collider");
@@ -607,10 +613,10 @@ mod tests {
         let (mut capsule_world, capsule) =
             world_with_collider(ColliderShape::Capsule, [2.0, 0.5, 0.0]);
         let moved = vec![ElementMove {
-            element: RADIUS_ID,
-            transform: ElementTransform::at([0.0, 0.0, 1.25]),
+            element_id: RADIUS_ID,
+            transform: ElementTransform::from_translation([0.0, 0.0, 1.25]),
         }];
-        registry.active_set_transforms(capsule, &moved, &mut capsule_world);
+        registry.set_element_transforms(capsule, &moved, &mut capsule_world);
         let collider = capsule_world
             .get_component::<ColliderComponent>(capsule)
             .expect("the collider");

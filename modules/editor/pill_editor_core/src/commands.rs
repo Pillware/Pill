@@ -19,13 +19,15 @@
 //! The registry lives in a world resource as plain data, because the
 //! executable, the reloadable shell and any editor crate all read or write it.
 //! The executable resolves a chord and applies the batches the shell queued.
-//! The shell paints the menus and queues commands. An editor crate adds its
-//! own commands with [`CommandRegistry::register`]. A module that re-registers
-//! its owner replaces that owner's previous set, so a reload never leaves
-//! duplicate commands behind. Chords are this crate's own serde types rather
-//! than the engine's input types, so the files stay stable when the engine's
-//! key vocabulary changes. The conversions to and from
-//! [`pill_engine::KeyCode`] live in [`KeyName`].
+//! The shell paints the menus and queues commands.
+//!
+//! An editor crate adds commands with [`CommandRegistry::register`]. A module
+//! that re-registers its owner replaces that owner's previous set, so a reload
+//! never leaves duplicate commands behind.
+//!
+//! Chords are this crate's own serde types rather than the engine's input
+//! types, so the files stay stable when the engine's key vocabulary changes.
+//! The conversions to and from [`pill_engine::KeyCode`] live in [`KeyName`].
 
 // Standard library
 use std::collections::BTreeMap;
@@ -207,7 +209,7 @@ impl KeyName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Chord {
     /// Whether the control key is part of the chord.
-    pub ctrl: bool,
+    pub control: bool,
     /// Whether the shift key is part of the chord.
     pub shift: bool,
     /// Whether the alt key is part of the chord.
@@ -218,9 +220,9 @@ pub struct Chord {
 
 impl Chord {
     /// Builds a chord with no modifiers.
-    pub fn plain(key: KeyName) -> Self {
+    pub fn without_modifiers(key: KeyName) -> Self {
         Self {
-            ctrl: false,
+            control: false,
             shift: false,
             alt: false,
             key,
@@ -228,9 +230,9 @@ impl Chord {
     }
 
     /// Builds a chord from a key and the modifiers held with it.
-    pub fn with(key: KeyName, ctrl: bool, shift: bool, alt: bool) -> Self {
+    pub fn with(key: KeyName, control: bool, shift: bool, alt: bool) -> Self {
         Self {
-            ctrl,
+            control,
             shift,
             alt,
             key,
@@ -242,7 +244,7 @@ impl Chord {
     pub fn format_for_display(&self) -> String {
         let mut chord_text = String::new();
         for (is_held, modifier_name) in [
-            (self.ctrl, "Ctrl+"),
+            (self.control, "Ctrl+"),
             (self.shift, "Shift+"),
             (self.alt, "Alt+"),
         ] {
@@ -258,7 +260,7 @@ impl Chord {
     /// Returns whether this chord matches a key press with these modifiers.
     pub fn matches(&self, key: pill_engine::KeyCode, modifiers: pill_engine::Modifiers) -> bool {
         KeyName::from_engine(key) == Some(self.key)
-            && self.ctrl == modifiers.control
+            && self.control == modifiers.control
             && self.shift == modifiers.shift
             && self.alt == modifiers.alt
     }
@@ -276,7 +278,7 @@ impl std::fmt::Display for Chord {
     /// Writes the `ctrl+shift+p` form: the syntax the keybindings file uses,
     /// and what the conflict log prints.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.ctrl {
+        if self.control {
             write!(formatter, "ctrl+")?;
         }
         if self.shift {
@@ -306,12 +308,12 @@ impl FromStr for Chord {
     /// Parses a chord such as `ctrl+shift+p`: the modifiers and one key, in
     /// any order and ignoring case. `control` is accepted for `ctrl`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut chord = Chord::plain(KeyName::Escape);
+        let mut chord = Chord::without_modifiers(KeyName::Escape);
         let mut key_seen = false;
         for part in text.split('+') {
             let part = part.trim();
             match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => chord.ctrl = true,
+                "ctrl" | "control" => chord.control = true,
                 "shift" => chord.shift = true,
                 "alt" => chord.alt = true,
                 _ => {
@@ -357,9 +359,9 @@ impl FromStr for KeyName {
             other => {
                 let mut characters = other.chars();
                 match (characters.next(), characters.next()) {
-                    (Some(letter), None) if letter.is_ascii_lowercase() => {
-                        LETTERS.get(letter as usize - 'a' as usize).copied()
-                    }
+                    (Some(letter), None) if letter.is_ascii_lowercase() => LETTER_KEY_NAMES
+                        .get(letter as usize - 'a' as usize)
+                        .copied(),
                     _ => None,
                 }
             }
@@ -370,7 +372,7 @@ impl FromStr for KeyName {
 
 /// The letter keys in alphabetical order. A single letter parses by its index
 /// here.
-const LETTERS: [KeyName; 26] = [
+const LETTER_KEY_NAMES: [KeyName; 26] = [
     KeyName::A,
     KeyName::B,
     KeyName::C,
@@ -450,13 +452,12 @@ pub struct CommandSpec {
     pub shortcuts: BTreeMap<KeymapPreset, Vec<Chord>>,
     /// Whether a menu draws a rule above this command's row, grouping it
     /// with the rows after it.
-    pub separator_before: bool,
+    pub has_separator_before: bool,
     /// The icon a place draws for the command, when the place has room for
     /// one.
     pub icon: Option<crate::icons::Icon>,
     /// Every place besides the menu bar the command appears in. The menu bar
-    /// placement is derived from [`Self::menu_path`], so the two cannot
-    /// disagree.
+    /// row is derived from [`Self::menu_path`] in [`CommandRegistry::views`].
     pub placements: Vec<crate::placements::UiSlot>,
 }
 
@@ -468,14 +469,14 @@ impl CommandSpec {
             title: title.to_string(),
             menu_path: Vec::new(),
             shortcuts: BTreeMap::new(),
-            separator_before: false,
+            has_separator_before: false,
             icon: None,
             placements: Vec::new(),
         }
     }
 
     /// Sets the icon a place draws for the command.
-    pub fn icon(mut self, icon: crate::icons::Icon) -> Self {
+    pub fn with_icon(mut self, icon: crate::icons::Icon) -> Self {
         self.icon = Some(icon);
         self
     }
@@ -487,14 +488,17 @@ impl CommandSpec {
     }
 
     /// Adds a menu path.
-    pub fn menu(mut self, path: &[&str]) -> Self {
-        self.menu_path = path.iter().map(|segment| segment.to_string()).collect();
+    pub fn with_menu_path(mut self, menu_path: &[&str]) -> Self {
+        self.menu_path = menu_path
+            .iter()
+            .map(|segment| segment.to_string())
+            .collect();
         self
     }
 
     /// Marks that a rule is drawn above this command's menu row.
     pub fn separator(mut self) -> Self {
-        self.separator_before = true;
+        self.has_separator_before = true;
         self
     }
 
@@ -532,7 +536,7 @@ pub struct CommandRegistry {
 /// A command with this owner is one this build implements. Every other owner
 /// is a module, and its commands reach that module through [`CommandInbox`]
 /// instead of a table in the executable.
-pub const BUILTIN_OWNER: &str = "editor";
+pub const BUILTIN_COMMAND_OWNER: &str = "editor";
 
 impl CommandRegistry {
     /// Builds a registry holding only the built-in commands, under owner
@@ -543,7 +547,7 @@ impl CommandRegistry {
             chord_overrides: BTreeMap::new(),
             preset: KeymapPreset::default(),
         };
-        registry.register(BUILTIN_OWNER, builtin_commands());
+        registry.register(BUILTIN_COMMAND_OWNER, builtin_commands());
         registry
     }
 
@@ -554,18 +558,19 @@ impl CommandRegistry {
     }
 
     /// Replaces `owner`'s registrations with `commands`.
-    pub fn register(&mut self, owner: &str, commands: Vec<CommandSpec>) {
-        self.commands_by_owner.insert(owner.to_string(), commands);
+    pub fn register(&mut self, command_owner: &str, commands: Vec<CommandSpec>) {
+        self.commands_by_owner
+            .insert(command_owner.to_string(), commands);
     }
 
     /// Drops `owner`'s registrations, as the executable does when the module
     /// that registered them has gone.
-    pub fn forget(&mut self, owner: &str) {
-        self.commands_by_owner.remove(owner);
+    pub fn forget(&mut self, command_owner: &str) {
+        self.commands_by_owner.remove(command_owner);
     }
 
     /// Every owner that holds commands, in key order.
-    pub fn owners(&self) -> impl Iterator<Item = &str> {
+    pub fn command_owners(&self) -> impl Iterator<Item = &str> {
         self.commands_by_owner.keys().map(String::as_str)
     }
 
@@ -587,7 +592,7 @@ impl CommandRegistry {
 
     /// Returns how many commands the keybindings file's overrides name; the
     /// `[editor] keybindings applied` log line prints it.
-    pub fn override_count(&self) -> usize {
+    pub fn chord_override_count(&self) -> usize {
         self.chord_overrides.len()
     }
 
@@ -609,15 +614,15 @@ impl CommandRegistry {
     ///
     /// An override for a command nothing has registered is kept, so it starts
     /// working once that id exists.
-    pub fn apply_file(&mut self, file: &KeybindingsFile) -> Vec<String> {
+    pub fn apply_keybindings_file(&mut self, keybindings_file: &KeybindingsFile) -> Vec<String> {
         let mut problems = Vec::new();
         // Step 1: switch to the file's preset when it names one.
-        if let Some(preset) = file.preset {
+        if let Some(preset) = keybindings_file.preset {
             self.preset = preset;
         }
         // Step 2: replace every override with the file's own list.
         self.chord_overrides.clear();
-        for (id, chord_texts) in &file.overrides {
+        for (id, chord_texts) in &keybindings_file.overrides {
             if self.command(id).is_none() {
                 problems.push(format!(
                     "keybindings: override for unknown command `{id}` (kept; it binds once that id exists)"
@@ -691,8 +696,8 @@ impl CommandRegistry {
                         id: spec.id.clone(),
                         title: spec.title.clone(),
                         menu_path: spec.menu_path.clone(),
-                        separator_before: spec.separator_before,
-                        owner: owner.clone(),
+                        has_separator_before: spec.has_separator_before,
+                        command_owner: owner.clone(),
                         icon: spec.icon,
                         shortcut: self
                             .effective_chords(&spec.id)
@@ -720,10 +725,10 @@ pub struct CommandView {
     /// The menu path; an empty path means no menu row.
     pub menu_path: Vec<String>,
     /// Whether a rule is drawn above the row.
-    pub separator_before: bool,
+    pub has_separator_before: bool,
     /// The crate that registered the command: `editor` for a built-in, the
     /// module name for everything a module owns.
-    pub owner: String,
+    pub command_owner: String,
     /// The icon a place draws for the command, when it has one.
     pub icon: Option<crate::icons::Icon>,
     /// The first chord the active keymap binds to the command, as a menu shows
@@ -741,7 +746,7 @@ impl CommandView {
     /// a module's command always does, because running it is the module's own
     /// business.
     pub fn is_builtin(&self) -> bool {
-        self.owner == BUILTIN_OWNER
+        self.command_owner == BUILTIN_COMMAND_OWNER
     }
 }
 
@@ -756,13 +761,13 @@ pub fn find_command_shortcut<'a>(commands: &'a [CommandView], command_id: &str) 
 
 /// One module's command set, as it queues it during `register`.
 ///
-/// A module cannot write the registry itself: the executable binds each set to
-/// the module's liveness marker, so a set whose module unloaded is dropped
+/// A module cannot write the registry itself. The executable binds each set to
+/// the module's liveness marker, so a set whose module has unloaded is dropped
 /// instead of leaving rows nothing answers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandRegistration {
     /// The crate registering the commands.
-    pub owner: String,
+    pub command_owner: String,
     /// The complete set, which replaces whatever that owner registered before.
     pub commands: Vec<CommandSpec>,
 }
@@ -821,7 +826,7 @@ impl pill_engine::Resource for CommandRegistry {
 
 /// Groups the registry's commands by their top-level menu, in command order.
 /// Commands with no menu path are left out.
-pub fn menu_tree(registry: &CommandRegistry) -> BTreeMap<String, Vec<&CommandSpec>> {
+pub fn build_menu_tree(registry: &CommandRegistry) -> BTreeMap<String, Vec<&CommandSpec>> {
     let mut commands_by_menu: BTreeMap<String, Vec<&CommandSpec>> = BTreeMap::new();
     for spec in registry.commands() {
         let Some(top_menu) = spec.menu_path.first() else {
@@ -837,12 +842,11 @@ pub fn menu_tree(registry: &CommandRegistry) -> BTreeMap<String, Vec<&CommandSpe
 
 /// The built-in commands every editor has (owner `editor`).
 ///
-/// This table is what the menu bar draws. A row exists because a command
-/// registers a menu path. Its label is the command's title, except on the
-/// gizmo's space row, which shows the space the gizmo is in, and on the play
-/// row, which follows the run mode. A line between two groups is drawn for the
-/// spec marked [`CommandSpec::separator`]. Removing a spec here removes its
-/// row.
+/// This table is what the menu bar draws: a command with a menu path gets a
+/// row. Its label is the command's title, except on the gizmo's space row,
+/// which shows the space the gizmo is in, and on the play row, which follows
+/// the run mode. A spec marked [`CommandSpec::separator`] has a line drawn
+/// above its row. Removing a spec here removes its row.
 fn builtin_commands() -> Vec<CommandSpec> {
     use KeymapPreset::{Blender, Godot, Unity, Unreal};
     let mut commands = vec![
@@ -872,13 +876,13 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Godot, "ctrl+shift+p")
             .bind(Unreal, "ctrl+shift+p"),
         CommandSpec::new("editor.undo", "Undo")
-            .menu(&["Edit", "Undo"])
+            .with_menu_path(&["Edit", "Undo"])
             .bind(Blender, "ctrl+z")
             .bind(Unity, "ctrl+z")
             .bind(Godot, "ctrl+z")
             .bind(Unreal, "ctrl+z"),
         CommandSpec::new("editor.redo", "Redo")
-            .menu(&["Edit", "Redo"])
+            .with_menu_path(&["Edit", "Redo"])
             .bind(Blender, "ctrl+shift+z")
             .bind(Unity, "ctrl+y")
             .bind(Godot, "ctrl+shift+z")
@@ -888,19 +892,19 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // changes nothing in the world. A focused text field's own Edit
         // handling is what carries the key.
         CommandSpec::new("editor.copy", "Copy")
-            .menu(&["Edit", "Copy"])
+            .with_menu_path(&["Edit", "Copy"])
             .bind(Blender, "ctrl+c")
             .bind(Unity, "ctrl+c")
             .bind(Godot, "ctrl+c")
             .bind(Unreal, "ctrl+c"),
         CommandSpec::new("editor.cut", "Cut")
-            .menu(&["Edit", "Cut"])
+            .with_menu_path(&["Edit", "Cut"])
             .bind(Blender, "ctrl+x")
             .bind(Unity, "ctrl+x")
             .bind(Godot, "ctrl+x")
             .bind(Unreal, "ctrl+x"),
         CommandSpec::new("editor.paste", "Paste")
-            .menu(&["Edit", "Paste"])
+            .with_menu_path(&["Edit", "Paste"])
             .bind(Blender, "ctrl+v")
             .bind(Unity, "ctrl+v")
             .bind(Godot, "ctrl+v")
@@ -910,19 +914,19 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // titles are the viewport toolbar's row labels, so the View menu, the
         // panel and the palette show the same word for a tool.
         CommandSpec::new("editor.tool_translate", "Translate")
-            .menu(&["View", "Translate"])
+            .with_menu_path(&["View", "Translate"])
             .bind(Blender, "g")
             .bind(Unity, "w")
             .bind(Godot, "w")
             .bind(Unreal, "w"),
         CommandSpec::new("editor.tool_rotate", "Rotate")
-            .menu(&["View", "Rotate"])
+            .with_menu_path(&["View", "Rotate"])
             .bind(Blender, "r")
             .bind(Unity, "e")
             .bind(Godot, "e")
             .bind(Unreal, "e"),
         CommandSpec::new("editor.tool_scale", "Scale")
-            .menu(&["View", "Scale"])
+            .with_menu_path(&["View", "Scale"])
             .bind(Blender, "s")
             .bind(Unity, "r")
             .bind(Godot, "r")
@@ -933,21 +937,21 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // shows the space the gizmo is in, so the menu model replaces the title
         // with that label.
         CommandSpec::new("editor.tool_space_toggle", "Local / World Space")
-            .menu(&["View", "Local / World Space"])
+            .with_menu_path(&["View", "Local / World Space"])
             .separator(),
         CommandSpec::new("editor.tool_snap_toggle", "Snap")
-            .menu(&["View", "Snap"])
+            .with_menu_path(&["View", "Snap"])
             .bind(Blender, "shift+x")
             .bind(Unity, "ctrl+shift+x")
             .bind(Godot, "ctrl+shift+x")
             .bind(Unreal, "ctrl+shift+x"),
         CommandSpec::new("editor.grid_toggle", "Grid")
-            .menu(&["View", "Grid"])
+            .with_menu_path(&["View", "Grid"])
             .separator(),
         // The simulation controls close the View menu, behind a rule. Play
         // opens the group and its title follows the run mode.
         CommandSpec::new("editor.play_toggle", "Play / Stop Simulation")
-            .menu(&["View", "Play / Stop Simulation"])
+            .with_menu_path(&["View", "Play / Stop Simulation"])
             .separator()
             .bind(Blender, "ctrl+p")
             .bind(Unity, "ctrl+p")
@@ -957,13 +961,13 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // preset but Blender's, so Pause takes Ctrl+Alt+P there. Blender's
         // pause stays on Space, which no other Blender binding uses.
         CommandSpec::new("editor.pause_toggle", "Pause / Resume Simulation")
-            .menu(&["View", "Pause / Resume Simulation"])
+            .with_menu_path(&["View", "Pause / Resume Simulation"])
             .bind(Blender, "space")
             .bind(Unity, "ctrl+alt+p")
             .bind(Godot, "ctrl+alt+p")
             .bind(Unreal, "ctrl+alt+p"),
         CommandSpec::new("editor.step", "Step One Frame")
-            .menu(&["View", "Step One Frame"])
+            .with_menu_path(&["View", "Step One Frame"])
             .bind(Blender, "right")
             .bind(Unity, "f10")
             .bind(Godot, "f6")
@@ -982,7 +986,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // simulation group's rule. F12 binds it in every preset, and a bound
         // chord runs whether or not a text field has focus.
         CommandSpec::new("editor.ui_debugger_toggle", "Editor UI Debugger")
-            .menu(&["View", "Editor UI Debugger"])
+            .with_menu_path(&["View", "Editor UI Debugger"])
             .separator()
             .bind(Blender, "f12")
             .bind(Unity, "f12")
@@ -991,55 +995,57 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // The Entities tab's actions: creation makes one empty entity, and
         // deletion clears the selection in the same step. No chords: the menu,
         // the palette and the tab's context menu can all reach them.
-        CommandSpec::new("editor.entity_create", "New Entity").menu(&["Create", "New Entity"]),
+        CommandSpec::new("editor.entity_create", "New Entity")
+            .with_menu_path(&["Create", "New Entity"]),
         CommandSpec::new("editor.entity_delete", "Delete Entity")
-            .menu(&["Edit", "Delete Entity"])
+            .with_menu_path(&["Edit", "Delete Entity"])
             .separator(),
         // The rows that open and write the scene document. Open acts on the
         // scene selected in the Assets tab. Save As carries no chord, like the
         // other chordless rows, because the menu and the palette reach it.
         CommandSpec::new("editor.scene_new", "Create Scene")
-            .menu(&["Create", "Create Scene"])
+            .with_menu_path(&["Create", "Create Scene"])
             .bind(Blender, "ctrl+n")
             .bind(Unity, "ctrl+n")
             .bind(Godot, "ctrl+n")
             .bind(Unreal, "ctrl+n"),
-        CommandSpec::new("editor.scene_open", "Open Scene").menu(&["File", "Open Scene"]),
+        CommandSpec::new("editor.scene_open", "Open Scene").with_menu_path(&["File", "Open Scene"]),
         CommandSpec::new("editor.scene_save", "Save Scene")
-            .menu(&["File", "Save Scene"])
+            .with_menu_path(&["File", "Save Scene"])
             .bind(Blender, "ctrl+s")
             .bind(Unity, "ctrl+s")
             .bind(Godot, "ctrl+s")
             .bind(Unreal, "ctrl+s"),
         CommandSpec::new("editor.scene_save_as", "Save Scene As")
-            .menu(&["File", "Save Scene As"])
+            .with_menu_path(&["File", "Save Scene As"])
             .separator(),
         // The Assets dialogs' buttons. Create keeps its menu row beside the
         // entity and scene creates; Rename has none, because it acts on the file
         // whose dialog opened it.
         CommandSpec::new("editor.asset.create", "Create Asset...")
-            .menu(&["Create", "Create Asset..."]),
+            .with_menu_path(&["Create", "Create Asset..."]),
         CommandSpec::new("editor.asset.rename", "Rename Asset"),
         // File's trailing rows: the sidecar write, the Preferences tab and
         // quitting.
         CommandSpec::new("editor.asset_write_meta", "Write Asset Meta")
-            .menu(&["File", "Write Asset Meta"]),
+            .with_menu_path(&["File", "Write Asset Meta"]),
         CommandSpec::new("editor.preferences_open", "Editor Preferences")
-            .menu(&["File", "Editor Preferences"])
+            .with_menu_path(&["File", "Editor Preferences"])
             .separator(),
         // Edit's row for the settings tab: every declared project and module
         // setting, with the file each value comes from.
         CommandSpec::new("editor.project_settings_open", "Project Settings")
-            .menu(&["Edit", "Project Settings"]),
+            .with_menu_path(&["Edit", "Project Settings"]),
         CommandSpec::new("editor.quit", "Quit Editor")
-            .menu(&["File", "Quit Editor"])
+            .with_menu_path(&["File", "Quit Editor"])
             .separator(),
         // Help's one row.
-        CommandSpec::new("editor.about", "About Pill Editor").menu(&["Help", "About Pill Editor"]),
+        CommandSpec::new("editor.about", "About Pill Editor")
+            .with_menu_path(&["Help", "About Pill Editor"]),
         // One more scene view, ahead of the Window menu's tab rows: no chord,
         // because the menu and the palette can reach it.
         CommandSpec::new("editor.scene_new_view", "New Scene View")
-            .menu(&["Window", "New Scene View"])
+            .with_menu_path(&["Window", "New Scene View"])
             .separator(),
     ];
     // Window: one row per built-in tab, in `EditorPanel::ALL` order, and the id
@@ -1048,8 +1054,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
     for tab in EditorPanel::ALL {
         let title = tab.title();
         commands.push(
-            CommandSpec::new(&format!("editor.window_{}", tab.name()), title.as_str())
-                .menu(&["Window", title.as_str()]),
+            CommandSpec::new(
+                &format!("editor.window_{}", tab.wire_name()),
+                title.as_str(),
+            )
+            .with_menu_path(&["Window", title.as_str()]),
         );
     }
     commands
@@ -1076,7 +1085,8 @@ pub struct KeybindingsFile {
 }
 
 /// The typed view of the preferences file: the theme layer, the gizmo entry,
-/// the snapping steps, the code editor command and the history limits.
+/// the snapping steps, the viewport settings, the code editor command and the
+/// history limits.
 ///
 /// The Preferences tab reads and writes the same document key by key through
 /// [`crate::preferences`]; the two owners only ever change their own keys.
@@ -1144,7 +1154,7 @@ fn default_scale_step() -> f32 {
 }
 
 /// The scene viewport's persisted settings: the camera's field of view, its
-/// background colour and the grid's line colour.
+/// background colour, the grid's line colour and the grid's line width.
 ///
 /// The colours are `#rrggbbaa` text in the file, and the grid colour's alpha is
 /// the grid's visibility.
@@ -1165,9 +1175,9 @@ pub struct ViewportPreferences {
     pub grid_line_width: Option<f32>,
 }
 
-/// The scene viewport's settings resolved against their defaults: the camera's
-/// vertical field of view in degrees, the background colour and the grid's line
-/// colour, both in linear channels, and the grid's line width in pixels.
+/// The scene viewport's settings with their defaults applied: the camera's
+/// vertical field of view in degrees, the background colour and the grid's
+/// line colour (both in linear channels), and the grid's line width in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewportSettings {
     /// The scene camera's vertical field of view, in degrees.
@@ -1197,15 +1207,15 @@ impl ViewportSettings {
         self.grid_colour[3] > 0.0
     }
 
-    /// Resolves the viewport settings a preferences document holds, using the
-    /// default for any value the document leaves out or spells unusably.
+    /// Builds the viewport settings a preferences document describes, using
+    /// the default for any value the document leaves out or writes as invalid.
     pub fn from_preferences(preferences: &EditorPreferences) -> Self {
         let Some(viewport) = &preferences.viewport else {
             return Self::default();
         };
-        let mut resolved = Self::default();
+        let mut viewport_settings = Self::default();
         if let Some(fov) = viewport.fov.filter(|fov| fov.is_finite()) {
-            resolved.fov = fov.clamp(
+            viewport_settings.fov = fov.clamp(
                 crate::preferences::VIEWPORT_FOV_RANGE.0,
                 crate::preferences::VIEWPORT_FOV_RANGE.1,
             );
@@ -1215,25 +1225,25 @@ impl ViewportSettings {
             .as_deref()
             .and_then(crate::preferences::parse_preference_color)
         {
-            resolved.background = background;
+            viewport_settings.background = background;
         }
         if let Some(grid_colour) = viewport
             .grid_colour
             .as_deref()
             .and_then(crate::preferences::parse_preference_color)
         {
-            resolved.grid_colour = grid_colour;
+            viewport_settings.grid_colour = grid_colour;
         }
         if let Some(grid_line_width) = viewport
             .grid_line_width
             .filter(|grid_line_width| grid_line_width.is_finite())
         {
-            resolved.grid_line_width = grid_line_width.clamp(
+            viewport_settings.grid_line_width = grid_line_width.clamp(
                 crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.0,
                 crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
             );
         }
-        resolved
+        viewport_settings
     }
 }
 
@@ -1311,8 +1321,8 @@ pub const PREFERENCES_FILE: &str = "preferences.yaml";
 /// The keybindings file's name, next to the layout file.
 ///
 /// The executable watches it and applies every change through
-/// [`CommandRegistry::apply_file`]; the preset and the overrides it holds
-/// decide what each shortcut does.
+/// [`CommandRegistry::apply_keybindings_file`]; the preset and the overrides
+/// it holds decide what each shortcut does.
 pub const KEYBINDINGS_FILE: &str = "keybindings.yaml";
 
 /// Reads the gizmo settings a project starts a session with.
@@ -1320,11 +1330,11 @@ pub const KEYBINDINGS_FILE: &str = "keybindings.yaml";
 /// The file's last-used values are applied first, then the project's own
 /// remembered entry, then the defaults for anything neither sets. The snapping
 /// steps come from the file alone, one set for every project. A missing or
-/// unreadable file gives the defaults and never an error. The tool has to work
+/// unreadable file gives the defaults and never an error, so the tool works
 /// before anyone edits preferences.
 pub fn read_gizmo_settings(
     directory: &std::path::Path,
-    project: &str,
+    project_directory_name: &str,
 ) -> crate::gizmo::GizmoSettings {
     // Step 1: read the file, treating a missing or unreadable one as empty.
     let preferences =
@@ -1359,7 +1369,7 @@ pub fn read_gizmo_settings(
         gizmo_settings.snap_angle = snap_angle;
     }
     // Step 3: let this project's own entry win.
-    if let Some(project_entry) = gizmo.projects.get(project) {
+    if let Some(project_entry) = gizmo.projects.get(project_directory_name) {
         if let Some(mode) = project_entry.mode {
             gizmo_settings.mode = mode;
         }
@@ -1385,9 +1395,9 @@ pub fn read_gizmo_settings(
 /// This reads the document, changes only the gizmo keys and writes it back,
 /// so every other key survives. The top-level fields hold the values written
 /// last. A project without an entry of its own starts from those values; a
-/// project with an entry starts its next session from that entry. The write
-/// goes through a temporary file and a rename, so the live reload reader never
-/// sees a half-written document.
+/// project with an entry starts from them with its own entry applied on top.
+/// The write goes through a temporary file and a rename, so the live reload
+/// reader never sees a half-written document.
 ///
 /// # Errors
 ///
@@ -1395,39 +1405,39 @@ pub fn read_gizmo_settings(
 /// cannot be written back.
 pub fn write_gizmo_preferences(
     directory: &std::path::Path,
-    project: &str,
-    settings: &crate::gizmo::GizmoSettings,
+    project_directory_name: &str,
+    gizmo_settings: &crate::gizmo::GizmoSettings,
 ) -> Result<(), String> {
     // Edit the document rather than writing a new one. A document that cannot
     // be read stops the save; overwriting it with one holding only `gizmo`
     // would erase every other key.
-    crate::preferences::update(directory, |document| {
+    crate::preferences::update_document(directory, |document| {
         let mut gizmo = document
             .get("gizmo")
-            .and_then(|value| value.as_object().cloned())
+            .and_then(|gizmo_value| gizmo_value.as_object().cloned())
             .unwrap_or_default();
-        gizmo.insert("mode".to_string(), serde_json::json!(settings.mode));
-        gizmo.insert("space".to_string(), serde_json::json!(settings.space));
+        gizmo.insert("mode".to_string(), serde_json::json!(gizmo_settings.mode));
+        gizmo.insert("space".to_string(), serde_json::json!(gizmo_settings.space));
         gizmo.insert(
             "snap_grid".to_string(),
-            serde_json::json!(settings.snap_grid),
+            serde_json::json!(gizmo_settings.snap_grid),
         );
         gizmo.insert(
             "snap_angle".to_string(),
-            serde_json::json!(settings.snap_angle),
+            serde_json::json!(gizmo_settings.snap_angle),
         );
         gizmo.remove("snap");
         let mut projects = gizmo
             .get("projects")
-            .and_then(|value| value.as_object().cloned())
+            .and_then(|projects_value| projects_value.as_object().cloned())
             .unwrap_or_default();
         projects.insert(
-            project.to_string(),
+            project_directory_name.to_string(),
             serde_json::json!({
-                "mode": settings.mode,
-                "space": settings.space,
-                "snap_grid": settings.snap_grid,
-                "snap_angle": settings.snap_angle,
+                "mode": gizmo_settings.mode,
+                "space": gizmo_settings.space,
+                "snap_grid": gizmo_settings.snap_grid,
+                "snap_angle": gizmo_settings.snap_angle,
             }),
         );
         gizmo.insert("projects".to_string(), serde_json::Value::Object(projects));
@@ -1451,10 +1461,10 @@ pub fn write_gizmo_hidden_types(
     directory: &std::path::Path,
     hidden_types: &[String],
 ) -> Result<(), String> {
-    crate::preferences::update(directory, |document| {
+    crate::preferences::update_document(directory, |document| {
         let mut gizmo = document
             .get("gizmo")
-            .and_then(|value| value.as_object().cloned())
+            .and_then(|gizmo_value| gizmo_value.as_object().cloned())
             .unwrap_or_default();
         gizmo.insert(
             "hidden_types".to_string(),
@@ -1508,7 +1518,7 @@ pub struct CommandInvocation {
 impl CommandInvocation {
     /// An invocation of `id` with no subject, which is what a menu row, the
     /// palette and a shortcut produce.
-    pub fn plain(id: impl Into<String>) -> Self {
+    pub fn without_target(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             target: CommandTarget::None,
@@ -1524,7 +1534,7 @@ impl CommandInvocation {
     }
 
     /// The component the invocation is about, when the place is per component.
-    pub fn component(&self) -> Option<&str> {
+    pub fn component_name(&self) -> Option<&str> {
         match &self.target {
             CommandTarget::Entity { component, .. } => component.as_deref(),
             _ => None,
@@ -1538,8 +1548,8 @@ impl CommandInvocation {
 /// A module reads its own ids in a system of its own. The shell cannot call
 /// into a module's code, and a reloadable module must not hand function
 /// pointers across the reload boundary. An invocation no module takes within
-/// [`COMMAND_INVOCATION_LIFETIME`] frames is dropped, so the queue cannot grow
-/// without bound.
+/// [`COMMAND_INVOCATION_LIFETIME_FRAMES`] frames is dropped, so the queue
+/// cannot grow without bound.
 #[derive(Clone, Debug, Default)]
 pub struct CommandInbox {
     /// The invocations, oldest first, each with the number of frames it has
@@ -1548,7 +1558,7 @@ pub struct CommandInbox {
 }
 
 /// How many frames an invocation waits for its module to take it.
-pub const COMMAND_INVOCATION_LIFETIME: u32 = 120;
+pub const COMMAND_INVOCATION_LIFETIME_FRAMES: u32 = 120;
 
 impl CommandInbox {
     /// Queues one invocation, as the executable does when a place reports it.
@@ -1573,12 +1583,12 @@ impl CommandInbox {
     /// Ages every waiting invocation by one frame and drops the ones nobody
     /// took, returning how many were dropped.
     pub fn age(&mut self) -> usize {
-        let earlier_pending_count = self.pending_invocations.len();
+        let earlier_pending_invocation_count = self.pending_invocations.len();
         self.pending_invocations.retain_mut(|(_, frames_waited)| {
             *frames_waited += 1;
-            *frames_waited < COMMAND_INVOCATION_LIFETIME
+            *frames_waited < COMMAND_INVOCATION_LIFETIME_FRAMES
         });
-        earlier_pending_count - self.pending_invocations.len()
+        earlier_pending_invocation_count - self.pending_invocations.len()
     }
 
     /// Returns how many invocations are waiting.
@@ -1605,7 +1615,7 @@ impl pill_engine::Resource for CommandInbox {
 ///
 /// The shell has no `Engine`, so its handlers queue [`EditorCommand`]s
 /// instead; the executable applies each batch at the frame boundary through
-/// [`crate::drain::apply_pending`].
+/// [`crate::drain::apply_pending_batches`].
 #[derive(Clone, Debug, Default)]
 pub struct PendingEditorCommands {
     /// The queued batches, drained by the executable.
@@ -1617,11 +1627,11 @@ pub struct PendingEditorCommands {
     /// there is nothing to undo. The shell also cannot reach the asset root;
     /// only the executable knows where the project lives and which file
     /// manager the OS has.
-    pub reveals: Vec<String>,
+    pub reveal_asset_keys: Vec<String>,
     /// Keys the shell asked the editor to show in the Assets panel, in request
     /// order. Not commands either: moving a selection changes nothing in the
     /// world, and only the executable owns the panel's open folder.
-    pub focuses: Vec<String>,
+    pub focus_asset_keys: Vec<String>,
     /// Entities the shell asked the editor to show in the Entities panel, in
     /// request order. Not commands either: revealing a row changes nothing in
     /// the world, and only the executable owns the panels.
@@ -1633,7 +1643,7 @@ pub struct PendingEditorCommands {
     /// not to a world component, so the shared drain cannot apply them. The
     /// executable takes them off this list the same way it takes the focus
     /// requests.
-    pub scene_cameras: Vec<(u8, crate::navigation::SceneCameraRequest)>,
+    pub scene_camera_requests: Vec<(u8, crate::navigation::SceneCameraRequest)>,
     /// Preference-key previews the Preferences tab queued while a control is
     /// dragged: one `(key, text)` pair per previewed row. The executable
     /// applies them over the file document without writing the file and takes
@@ -1647,61 +1657,61 @@ impl PendingEditorCommands {
     pub fn push(&mut self, commands: Vec<EditorCommand>) {
         self.batches.push(PendingCommandBatch {
             commands,
-            record: false,
-            label: String::new(),
+            is_recorded: false,
+            history_label: String::new(),
             coalesce_key: None,
-            replay: None,
+            replay_direction: None,
             replay_label: None,
-            phase: FieldEditPhase::Committed,
+            field_edit_phase: FieldEditPhase::Committed,
         });
     }
 
     /// Queues the batch that replays one step of the undo history.
     ///
-    /// The batch keeps `direction` because the step is popped before its
-    /// commands run. When a replay fails, the executable puts the step back on
-    /// the side it came from; without that, the history would claim an edit
-    /// that never happened. `label` is the step's own label, which the
+    /// The batch keeps `replay_direction` because the step is popped before
+    /// its commands run. When a replay fails, the executable puts the step back
+    /// on the side it came from; without that, the history would claim an edit
+    /// that never happened. `history_label` is the step's own label, which the
     /// editor API's history callback reports.
     pub fn push_replay(
         &mut self,
         commands: Vec<EditorCommand>,
-        direction: HistoryDirection,
-        label: Option<&str>,
+        replay_direction: HistoryDirection,
+        history_label: Option<&str>,
     ) {
         self.batches.push(PendingCommandBatch {
             commands,
-            record: false,
-            label: String::new(),
+            is_recorded: false,
+            history_label: String::new(),
             coalesce_key: None,
-            replay: Some(direction),
-            replay_label: label.map(str::to_string),
-            phase: FieldEditPhase::Committed,
+            replay_direction: Some(replay_direction),
+            replay_label: history_label.map(str::to_string),
+            field_edit_phase: FieldEditPhase::Committed,
         });
     }
 
-    /// Asks the executable to show `path` in the platform's file manager.
-    /// `path` is an asset key, relative to the asset root that holds it (the
-    /// project's `res` or a module's resources).
-    pub fn reveal(&mut self, path: impl Into<String>) {
-        self.reveals.push(path.into());
+    /// Asks the executable to show `asset_key` in the platform's file manager.
+    /// It is relative to the asset root that holds it (the project's `res` or
+    /// a module's resources).
+    pub fn reveal_asset(&mut self, asset_key: impl Into<String>) {
+        self.reveal_asset_keys.push(asset_key.into());
     }
 
     /// Takes the reveal requests that are waiting for the executable.
-    pub fn take_reveals(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.reveals)
+    pub fn take_reveal_asset_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reveal_asset_keys)
     }
 
-    /// Asks the editor to show `key` in the Assets panel: the panel opens the
-    /// folder that holds the asset and flashes it, without moving the
+    /// Asks the editor to show `asset_key` in the Assets panel: the panel opens
+    /// the folder that holds the asset and flashes it, without moving the
     /// selection.
-    pub fn focus_asset(&mut self, key: impl Into<String>) {
-        self.focuses.push(key.into());
+    pub fn focus_asset(&mut self, asset_key: impl Into<String>) {
+        self.focus_asset_keys.push(asset_key.into());
     }
 
     /// Takes the focus requests that are waiting for the executable.
-    pub fn take_focuses(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.focuses)
+    pub fn take_focus_asset_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.focus_asset_keys)
     }
 
     /// Asks the editor to show `entity` in the Entities panel: the panel
@@ -1715,25 +1725,29 @@ impl PendingEditorCommands {
         std::mem::take(&mut self.entity_focuses)
     }
 
-    /// Asks one scene view's camera to do something. `view` is the scene view's
-    /// index, the same one its tab carries.
+    /// Asks one scene view's camera to do something. `view_index` is the scene
+    /// view's index, the same one its tab carries.
     pub fn request_scene_camera(
         &mut self,
-        view: usize,
-        request: crate::navigation::SceneCameraRequest,
+        view_index: usize,
+        scene_camera_request: crate::navigation::SceneCameraRequest,
     ) {
-        self.scene_cameras.push((view as u8, request));
+        self.scene_camera_requests
+            .push((view_index as u8, scene_camera_request));
     }
 
     /// Takes the camera requests that are waiting for the executable.
-    pub fn take_scene_cameras(&mut self) -> Vec<(u8, crate::navigation::SceneCameraRequest)> {
-        std::mem::take(&mut self.scene_cameras)
+    pub fn take_scene_camera_requests(
+        &mut self,
+    ) -> Vec<(u8, crate::navigation::SceneCameraRequest)> {
+        std::mem::take(&mut self.scene_camera_requests)
     }
 
     /// Queues a preference preview `(key, text)` for the running editor. The
     /// pair is never written to the preferences file.
-    pub fn push_preference_preview(&mut self, key: String, text: String) {
-        self.preference_previews.push((key, text));
+    pub fn push_preference_preview(&mut self, preference_key: String, preview_text: String) {
+        self.preference_previews
+            .push((preference_key, preview_text));
     }
 
     /// Takes the preference previews that are waiting for the executable.
@@ -1748,10 +1762,15 @@ impl PendingEditorCommands {
     pub fn push_recorded(
         &mut self,
         commands: Vec<EditorCommand>,
-        label: impl Into<String>,
+        history_label: impl Into<String>,
         coalesce_key: Option<String>,
     ) {
-        self.push_recorded_with_phase(commands, label, coalesce_key, FieldEditPhase::Committed);
+        self.push_recorded_with_phase(
+            commands,
+            history_label,
+            coalesce_key,
+            FieldEditPhase::Committed,
+        );
     }
 
     /// [`Self::push_recorded`] with the interaction phase its field edits
@@ -1763,18 +1782,18 @@ impl PendingEditorCommands {
     pub fn push_recorded_with_phase(
         &mut self,
         commands: Vec<EditorCommand>,
-        label: impl Into<String>,
+        history_label: impl Into<String>,
         coalesce_key: Option<String>,
-        phase: FieldEditPhase,
+        field_edit_phase: FieldEditPhase,
     ) {
         self.batches.push(PendingCommandBatch {
             commands,
-            record: true,
-            label: label.into(),
+            is_recorded: true,
+            history_label: history_label.into(),
             coalesce_key,
-            replay: None,
+            replay_direction: None,
             replay_label: None,
-            phase,
+            field_edit_phase,
         });
     }
 }
@@ -1786,19 +1805,19 @@ pub struct PendingCommandBatch {
     /// The commands to apply, in order.
     pub commands: Vec<EditorCommand>,
     /// Whether the batch is an edit the history records.
-    pub record: bool,
+    pub is_recorded: bool,
     /// History label, when recorded.
-    pub label: String,
+    pub history_label: String,
     /// Continuous-edit key, when recorded.
     pub coalesce_key: Option<String>,
     /// The history move this batch replays, when it is one.
-    pub replay: Option<HistoryDirection>,
+    pub replay_direction: Option<HistoryDirection>,
     /// The label of the history step this batch replays, when the replay
     /// came from one.
     pub replay_label: Option<String>,
     /// The interaction phase its field edits report to the editor API's
     /// callbacks.
-    pub phase: FieldEditPhase,
+    pub field_edit_phase: FieldEditPhase,
 }
 
 impl pill_engine::Resource for PendingEditorCommands {
@@ -1812,9 +1831,9 @@ impl pill_engine::Resource for PendingEditorCommands {
 /// Registers `T` and inserts the value `build_initial_value` builds when the
 /// world holds none, then returns the stored value.
 ///
-/// Registering the type is the half a reload depends on: a generation that
-/// finds the previous generation's value keeps it and still declares the type
-/// in the world's resource table. The insert happens only when nothing is
+/// Registering the type is what a reload depends on: a generation that finds
+/// the previous generation's value keeps it and still declares the type in
+/// the world's resource table. The insert happens only when nothing is
 /// stored, so a reload keeps the value the previous generation set.
 ///
 /// # Panics
@@ -1858,11 +1877,11 @@ pub fn ensure_command_resources(world: &mut pill_engine::World) {
     ensure_resource::<crate::editor_state::EntityPickRequest>(world);
     crate::history::CommandHistory::ensure(world);
     crate::scene_workflow::SceneSession::ensure(world);
-    // The editor API's callbacks: the registry the executable binds requests
-    // into, the queue modules register through, the notices a callback posted,
-    // and the state the watch compares to report selection and tool changes.
-    // All of them exist before the first frame, so a module's `register` has
-    // somewhere to queue and the shell has something to read.
+    // The editor API's callbacks: a registry for the requests the executable
+    // binds, the queue modules register through, the notices a callback
+    // posted, and the state the watch compares to report selection and tool
+    // changes. All of them exist before the first frame, so a module's
+    // `register` has somewhere to queue and the shell has something to read.
     crate::hooks::EditorHookRegistry::ensure(world);
     crate::hooks::EditorHookRequests::ensure(world);
     crate::hooks::HookNotices::ensure(world);
@@ -1881,10 +1900,10 @@ pub fn ensure_command_resources(world: &mut pill_engine::World) {
 mod tests {
     use super::*;
 
-    /// A file whose snapping block holds only the translation step - what the
-    /// toolbar's grid-steps popup writes - still reads as a whole: the missing
-    /// steps take the gizmo's defaults and the viewport settings beside them
-    /// apply.
+    /// A file whose snapping block holds only the translation step still reads
+    /// as a whole. The toolbar's grid-steps popup writes such a block: the
+    /// missing steps take the gizmo's defaults, and the viewport settings
+    /// beside them still apply.
     #[test]
     fn a_partial_snapping_block_keeps_the_rest_of_the_file_readable() {
         let file_text = "snapping_steps:\n  translation: 0.25\nviewport:\n  fov: 75\n  background: '#9c6c6cff'\n";
@@ -1936,11 +1955,11 @@ mod tests {
         };
         write_gizmo_preferences(&directory, "italian_brainrot", &gizmo_settings).unwrap();
         // A second project's write keeps the first project's entry.
-        let second_project_settings = crate::gizmo::GizmoSettings {
+        let other_project_settings = crate::gizmo::GizmoSettings {
             mode: crate::gizmo::GizmoMode::Scale,
             ..crate::gizmo::GizmoSettings::default()
         };
-        write_gizmo_preferences(&directory, "project_rs", &second_project_settings).unwrap();
+        write_gizmo_preferences(&directory, "project_rs", &other_project_settings).unwrap();
         let preferences_bytes = std::fs::read(directory.join(PREFERENCES_FILE)).unwrap();
         let document: serde_json::Value =
             crate::editor_files::parse_yaml(&preferences_bytes).unwrap();
@@ -1963,7 +1982,7 @@ mod tests {
             unknown_project_settings.mode,
             crate::gizmo::GizmoMode::Scale
         );
-        // And no file at all is the defaults.
+        // And no file at all gives the defaults.
         let empty_directory = std::env::temp_dir().join("ecs-gizmo-nonexistent-dir");
         let default_settings = read_gizmo_settings(&empty_directory, "anything");
         assert_eq!(default_settings, crate::gizmo::GizmoSettings::default());
@@ -2043,8 +2062,8 @@ mod tests {
     }
 
     /// The viewport settings start at their defaults, take the file's values
-    /// when it holds them, and keep the default for a value it spells
-    /// unusably.
+    /// when it holds them, and keep the default for a value it writes as
+    /// invalid.
     #[test]
     fn viewport_settings_resolve_from_preferences_with_defaults() {
         assert_eq!(
@@ -2064,12 +2083,12 @@ mod tests {
             }),
             ..EditorPreferences::default()
         };
-        let mut resolved = ViewportSettings::from_preferences(&preferences);
-        assert_eq!(resolved.fov, 42.0);
-        assert_eq!(resolved.background[3], 0.0);
-        assert!((resolved.grid_colour[0] - 1.0).abs() < 0.001);
-        assert_eq!(resolved.grid_line_width, 2.5);
-        assert!(resolved.is_grid_visible());
+        let mut viewport_settings = ViewportSettings::from_preferences(&preferences);
+        assert_eq!(viewport_settings.fov, 42.0);
+        assert_eq!(viewport_settings.background[3], 0.0);
+        assert!((viewport_settings.grid_colour[0] - 1.0).abs() < 0.001);
+        assert_eq!(viewport_settings.grid_line_width, 2.5);
+        assert!(viewport_settings.is_grid_visible());
 
         preferences.viewport = Some(ViewportPreferences {
             fov: Some(500.0),
@@ -2077,19 +2096,22 @@ mod tests {
             grid_colour: Some("#ff000000".to_string()),
             grid_line_width: Some(100.0),
         });
-        resolved = ViewportSettings::from_preferences(&preferences);
-        assert_eq!(resolved.fov, crate::preferences::VIEWPORT_FOV_RANGE.1);
+        viewport_settings = ViewportSettings::from_preferences(&preferences);
         assert_eq!(
-            resolved.grid_line_width,
+            viewport_settings.fov,
+            crate::preferences::VIEWPORT_FOV_RANGE.1
+        );
+        assert_eq!(
+            viewport_settings.grid_line_width,
             crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
             "a line width past the range is clamped to its widest"
         );
         assert_eq!(
-            resolved.background,
+            viewport_settings.background,
             crate::preferences::VIEWPORT_BACKGROUND_DEFAULT
         );
         assert!(
-            !resolved.is_grid_visible(),
+            !viewport_settings.is_grid_visible(),
             "a grid colour with no alpha hides the grid"
         );
     }
@@ -2097,11 +2119,11 @@ mod tests {
     #[test]
     fn chords_parse_and_format_round_trip() {
         let chord: Chord = "ctrl+shift+p".parse().unwrap();
-        assert!(chord.ctrl && chord.shift && !chord.alt);
+        assert!(chord.control && chord.shift && !chord.alt);
         assert_eq!(chord.key, KeyName::P);
         assert_eq!(chord.to_string(), "ctrl+shift+p");
         let plain_chord: Chord = "space".parse().unwrap();
-        assert_eq!(plain_chord, Chord::plain(KeyName::Space));
+        assert_eq!(plain_chord, Chord::without_modifiers(KeyName::Space));
         assert!("ctrl+".parse::<Chord>().is_err());
         assert!("ctrl+bogus".parse::<Chord>().is_err());
         assert!("hyper+x".parse::<Chord>().is_err());
@@ -2114,13 +2136,13 @@ mod tests {
         // Blender is the default: Space pauses.
         assert_eq!(
             registry.effective_chords(pause_command_id),
-            vec![Chord::plain(KeyName::Space)]
+            vec![Chord::without_modifiers(KeyName::Space)]
         );
         // Switching the preset rebinds without touching any command. Unity
         // gives Ctrl+P to Play, so Pause answers to Ctrl+Alt+P there.
         let keybindings: KeybindingsFile =
             serde_json::from_str(r#"{ "preset": "unity" }"#).unwrap();
-        assert!(registry.apply_file(&keybindings).is_empty());
+        assert!(registry.apply_keybindings_file(&keybindings).is_empty());
         assert_eq!(
             registry.effective_chords(pause_command_id),
             vec![Chord::with(KeyName::P, true, false, true)]
@@ -2130,19 +2152,21 @@ mod tests {
             vec![Chord::with(KeyName::P, true, false, false)]
         );
         // A single override wins on top of the preset.
-        let keybindings: KeybindingsFile = serde_json::from_str(
+        let override_keybindings: KeybindingsFile = serde_json::from_str(
             r#"{ "preset": "unity", "overrides": { "editor.pause_toggle": ["ctrl+j"] } }"#,
         )
         .unwrap();
-        assert!(registry.apply_file(&keybindings).is_empty());
+        assert!(registry
+            .apply_keybindings_file(&override_keybindings)
+            .is_empty());
         assert_eq!(
             registry.effective_chords(pause_command_id),
             vec![Chord::with(KeyName::J, true, false, false)]
         );
         // An empty list unbinds it.
-        let keybindings: KeybindingsFile =
+        let unbinding_keybindings: KeybindingsFile =
             serde_json::from_str(r#"{ "overrides": { "editor.pause_toggle": [] } }"#).unwrap();
-        registry.apply_file(&keybindings);
+        registry.apply_keybindings_file(&unbinding_keybindings);
         assert!(registry.effective_chords(pause_command_id).is_empty());
     }
 
@@ -2156,18 +2180,20 @@ mod tests {
         for preset in ["blender", "unity", "godot", "unreal"] {
             let keybindings: KeybindingsFile =
                 serde_json::from_str(&format!(r#"{{ "preset": "{preset}" }}"#)).unwrap();
-            assert!(registry.apply_file(&keybindings).is_empty());
+            assert!(registry.apply_keybindings_file(&keybindings).is_empty());
             assert_eq!(
                 registry.effective_chords(release_command_id),
-                vec![Chord::plain(KeyName::F1)],
+                vec![Chord::without_modifiers(KeyName::F1)],
                 "the release command answers to F1 in {preset}"
             );
             assert!(registry.conflicts().is_empty(), "F1 is free in {preset}");
         }
-        let overrides: KeybindingsFile =
+        let override_keybindings: KeybindingsFile =
             serde_json::from_str(r#"{ "overrides": { "editor.game_input_release": ["ctrl+r"] } }"#)
                 .unwrap();
-        assert!(registry.apply_file(&overrides).is_empty());
+        assert!(registry
+            .apply_keybindings_file(&override_keybindings)
+            .is_empty());
         assert_eq!(
             registry.effective_chords(release_command_id),
             vec![Chord::with(KeyName::R, true, false, false)]
@@ -2188,38 +2214,40 @@ mod tests {
             r#"{ "overrides": { "editor.pause_toggle": ["f10"], "editor.nope": ["x"] } }"#,
         )
         .unwrap();
-        let problems = registry.apply_file(&keybindings);
+        let problems = registry.apply_keybindings_file(&keybindings);
         assert!(problems
             .iter()
             .any(|problem| problem.contains("editor.nope")));
         // The second file replaces the first one's overrides. Step takes
         // space, which the Blender preset still gives to pause, so both
         // commands answer to one chord.
-        let keybindings: KeybindingsFile =
+        let conflicting_keybindings: KeybindingsFile =
             serde_json::from_str(r#"{ "overrides": { "editor.step": ["space"] } }"#).unwrap();
-        assert!(registry.apply_file(&keybindings).is_empty());
+        assert!(registry
+            .apply_keybindings_file(&conflicting_keybindings)
+            .is_empty());
         let conflicts = registry.conflicts();
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].0, Chord::plain(KeyName::Space));
+        assert_eq!(conflicts[0].0, Chord::without_modifiers(KeyName::Space));
         assert!(conflicts[0].1.contains(&"editor.pause_toggle".to_string()));
         assert!(conflicts[0].1.contains(&"editor.step".to_string()));
     }
 
     #[test]
-    fn owners_replace_their_own_set_only() {
+    fn command_owners_replace_their_own_set_only() {
         let mut registry = CommandRegistry::with_builtins();
         registry.register(
             "pill_gadget_editor",
             vec![
                 CommandSpec::new("spline_editor.reset_offset", "Reset Spline Offset")
-                    .menu(&["Spline", "Reset Offset"])
+                    .with_menu_path(&["Spline", "Reset Offset"])
                     .bind(KeymapPreset::Blender, "ctrl+j"),
             ],
         );
         assert!(registry.command("spline_editor.reset_offset").is_some());
         assert!(registry.command("editor.pause_toggle").is_some());
         // The menu tree lists it under its top segment, beside the built-ins.
-        let menus = menu_tree(&registry);
+        let menus = build_menu_tree(&registry);
         assert!(menus.contains_key("Spline"));
         assert!(menus.contains_key("View"));
         assert!(!menus.contains_key("editor.command_palette"));
@@ -2268,7 +2296,7 @@ mod tests {
         for preset in ["blender", "unity", "godot", "unreal"] {
             let keybindings: KeybindingsFile =
                 serde_json::from_str(&format!(r#"{{ "preset": "{preset}" }}"#)).unwrap();
-            assert!(registry.apply_file(&keybindings).is_empty());
+            assert!(registry.apply_keybindings_file(&keybindings).is_empty());
             for command_id in command_ids {
                 let chords = registry.effective_chords(command_id);
                 assert_eq!(chords.len(), 1, "{command_id} has one chord in {preset}");
@@ -2279,7 +2307,7 @@ mod tests {
                     .expect("the chord names an engine key");
                 let modifiers = pill_engine::Modifiers {
                     shift: chord.shift,
-                    control: chord.ctrl,
+                    control: chord.control,
                     alt: chord.alt,
                     super_key: false,
                 };
@@ -2295,31 +2323,36 @@ mod tests {
     }
 
     #[test]
-    fn views_carry_the_owner_and_a_forgotten_owner_loses_its_rows() {
+    fn views_carry_the_command_owner_and_a_forgotten_command_owner_loses_its_rows() {
         let mut registry = CommandRegistry::with_builtins();
         registry.register(
             "pill_gadget_editor",
-            vec![CommandSpec::new("gadget.snap", "Snap to Gadget").menu(&["Gadget", "Snap"])],
+            vec![CommandSpec::new("gadget.snap", "Snap to Gadget")
+                .with_menu_path(&["Gadget", "Snap"])],
         );
-        let gadget = registry
+        let gadget_view = registry
             .views()
             .into_iter()
             .find(|view| view.id == "gadget.snap")
             .expect("the module's command is a view");
-        assert_eq!(gadget.owner, "pill_gadget_editor");
-        assert!(!gadget.is_builtin());
-        let built_in = registry
+        assert_eq!(gadget_view.command_owner, "pill_gadget_editor");
+        assert!(!gadget_view.is_builtin());
+        let built_in_view = registry
             .views()
             .into_iter()
             .find(|view| view.id == "editor.pause_toggle")
             .expect("the built-ins are views");
-        assert!(built_in.is_builtin());
+        assert!(built_in_view.is_builtin());
         // The owners list is what the executable prunes against its markers.
-        assert!(registry.owners().any(|owner| owner == "pill_gadget_editor"));
+        assert!(registry
+            .command_owners()
+            .any(|command_owner| command_owner == "pill_gadget_editor"));
         registry.forget("pill_gadget_editor");
         assert!(registry.command("gadget.snap").is_none());
         assert!(registry.command("editor.pause_toggle").is_some());
-        assert!(!registry.owners().any(|owner| owner == "pill_gadget_editor"));
+        assert!(!registry
+            .command_owners()
+            .any(|command_owner| command_owner == "pill_gadget_editor"));
     }
 
     /// A menu row shows the active keymap's chord, so a preset change, a
@@ -2330,7 +2363,7 @@ mod tests {
             find_command_shortcut(&registry.views(), command_id).map(str::to_owned)
         };
         let mut registry = CommandRegistry::with_builtins();
-        registry.apply_file(&KeybindingsFile {
+        registry.apply_keybindings_file(&KeybindingsFile {
             preset: Some(KeymapPreset::Unity),
             overrides: BTreeMap::new(),
         });
@@ -2343,7 +2376,7 @@ mod tests {
             Some("W")
         );
         assert_eq!(shortcut_of(&registry, "editor.entity_create"), None);
-        registry.apply_file(&KeybindingsFile {
+        registry.apply_keybindings_file(&KeybindingsFile {
             preset: Some(KeymapPreset::Blender),
             overrides: [
                 ("editor.undo".to_owned(), vec!["alt+f5".to_owned()]),
@@ -2367,7 +2400,7 @@ mod tests {
     fn an_invocation_waiting_for_its_module_ages_out() {
         let entity = pill_engine::Entity::from_raw(1, 0);
         let mut inbox = CommandInbox::default();
-        inbox.push(CommandInvocation::plain("gadget.snap"));
+        inbox.push(CommandInvocation::without_target("gadget.snap"));
         inbox.push(CommandInvocation {
             id: "gadget.open".to_string(),
             target: CommandTarget::Entity {
@@ -2379,7 +2412,7 @@ mod tests {
         let taken_invocations = inbox.take("gadget.snap");
         assert_eq!(
             taken_invocations,
-            vec![CommandInvocation::plain("gadget.snap")]
+            vec![CommandInvocation::without_target("gadget.snap")]
         );
         assert_eq!(inbox.len(), 1);
         assert_eq!(taken_invocations[0].entity(), None);
@@ -2388,9 +2421,9 @@ mod tests {
         while !inbox.is_empty() {
             inbox.age();
             waited_frame_count += 1;
-            assert!(waited_frame_count <= COMMAND_INVOCATION_LIFETIME);
+            assert!(waited_frame_count <= COMMAND_INVOCATION_LIFETIME_FRAMES);
         }
-        assert_eq!(waited_frame_count, COMMAND_INVOCATION_LIFETIME);
+        assert_eq!(waited_frame_count, COMMAND_INVOCATION_LIFETIME_FRAMES);
     }
 
     #[test]
@@ -2404,12 +2437,12 @@ mod tests {
             },
         };
         assert_eq!(invocation.entity(), Some(entity));
-        assert_eq!(invocation.component(), Some("GadgetComponent"));
+        assert_eq!(invocation.component_name(), Some("GadgetComponent"));
         assert_eq!(CommandTarget::default(), CommandTarget::None);
     }
 
     /// A focus request queues no command: it only asks the executable to show
-    /// the item in its panel, so the selection it never touches stays put.
+    /// the item in its panel, and it never changes the selection.
     #[test]
     fn a_focus_request_queues_no_command() {
         let mut pending = PendingEditorCommands::default();
@@ -2421,16 +2454,19 @@ mod tests {
             "a focus request is no edit to apply"
         );
         assert_eq!(
-            pending.take_focuses(),
+            pending.take_focus_asset_keys(),
             vec!["materials/cube.material".to_string()]
         );
         assert_eq!(pending.take_entity_focuses(), vec![entity]);
-        assert!(pending.take_focuses().is_empty(), "a taken request is gone");
+        assert!(
+            pending.take_focus_asset_keys().is_empty(),
+            "a taken request is gone"
+        );
         assert!(pending.take_entity_focuses().is_empty());
     }
 
-    /// One resource the ensure test creates, with a shared name so the
-    /// registration half is observable.
+    /// One resource the ensure test creates. It declares a shared name like
+    /// the editor's own resources, so its id stays the same across generations.
     #[derive(Debug, Default, PartialEq)]
     struct EnsureProbe {
         /// A number that tells the stored copy apart from the default.
@@ -2448,13 +2484,13 @@ mod tests {
     #[test]
     fn ensuring_a_resource_registers_it_and_keeps_the_stored_value() {
         let mut world = pill_engine::World::new();
-        let first_registrations = world.resource_registration_sequence();
+        let first_registration_sequence = world.resource_registration_sequence();
         assert_eq!(
             *ensure_resource::<EnsureProbe>(&mut world),
             EnsureProbe::default()
         );
         assert!(
-            world.resource_registration_sequence() > first_registrations,
+            world.resource_registration_sequence() > first_registration_sequence,
             "the ensure registers the resource type"
         );
 
@@ -2462,14 +2498,14 @@ mod tests {
             .get_resource_mut::<EnsureProbe>()
             .expect("the probe")
             .stored_number = 7;
-        let second_registrations = world.resource_registration_sequence();
+        let second_registration_sequence = world.resource_registration_sequence();
         assert_eq!(
             ensure_resource::<EnsureProbe>(&mut world).stored_number,
             7,
             "the stored value survives the second call"
         );
         assert!(
-            world.resource_registration_sequence() > second_registrations,
+            world.resource_registration_sequence() > second_registration_sequence,
             "the second ensure registers the type again"
         );
     }

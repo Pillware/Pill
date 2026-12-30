@@ -10,34 +10,36 @@
 //! - [`PreferencesView`]: the file's values as display strings, plus the parsed
 //!   icon size and the project's remembered gizmo entry. The tab seeds its
 //!   buffers from this view.
-//! - [`parse_value`], [`set_key`], [`read_document`], [`write_document`]: the
-//!   text-to-JSON rule and the dotted-key document access the `SetPreferences`
-//!   command applies.
-//! - [`keymap_preset`]: the navigation preset the file selects, or Blender
+//! - [`parse_preference_value`], [`set_key`], [`read_document`],
+//!   [`write_document`]: the text-to-JSON rule and the dotted-key document
+//!   access the `SetPreferences` command applies.
+//! - [`read_keymap_preset`]: the navigation preset the file selects, or Blender
 //!   when the file says nothing usable.
 //! - [`NumberPreference`]: the one parse-clamp rule for numeric preferences,
-//!   and the four readers that apply it: [`gizmo_scale`], [`gizmo_hit_radius`],
-//!   [`gizmo_icon_size`] and [`read_fly_speed`].
+//!   and the four readers that apply it: [`read_gizmo_scale`],
+//!   [`read_gizmo_hit_radius`], [`read_gizmo_icon_size`] and
+//!   [`read_fly_speed`].
 //! - [`StartupPreferences`], [`read_startup_preferences`]: the three switches
 //!   the editor reads once, before its first window: continuous redraw, the
 //!   UI overlay and detached view windows.
-//! - [`update`]: reads, edits and writes the document in one step, for a caller
-//!   that updates only the keys it owns.
+//! - [`update_document`]: reads, edits and writes the document in one step, for
+//!   a caller that updates only the keys it owns.
 //! - [`parse_preference_color`] and [`format_preference_color`]: the
 //!   `#rrggbbaa` text a colour preference stores, in lowercase, over the value
 //!   field's own conversion.
 //!
 //! # Design
 //!
-//! The preferences file is a YAML mapping, and the editor does not own it
-//! alone. The tab's save writes the editor-wide rows, and the executable
-//! writes the per-project gizmo entry. Every write therefore reads the
-//! document first and changes only the keys its owner owns, so a key the other
-//! writer left behind survives the save.
+//! The preferences file is a YAML mapping with more than one writer. The
+//! `SetPreferences` command writes the editor-wide rows, and the executable
+//! writes the `gizmo` entry: the tool's choices, per project too, and the
+//! hidden gizmo types. Every write therefore reads the document first and
+//! changes only its own keys, so a key another writer left behind survives the
+//! save.
 //!
-//! A row writes the text of its value. [`parse_value`] tries that text as
-//! bare JSON first, so a number or a boolean round-trips, and stores it as a
-//! string otherwise. Blank text removes the key ([`remove_key`]), which is
+//! A row writes the text of its value. [`parse_preference_value`] tries that
+//! text as bare JSON first, so a number or a boolean round-trips, and stores it
+//! as a string otherwise. Blank text removes the key ([`remove_key`]), which is
 //! what a row's reset sends, so the key's reader goes back to its own
 //! default.
 
@@ -105,8 +107,8 @@ pub const GIZMO_ICON_SIZE_KEY: &str = "editor.gizmo_icon_size";
 pub const CONTINUOUS_REDRAW_KEY: &str = "editor.continuous_redraw";
 
 /// The preference key that decides whether the UI is drawn on an overlay
-/// above the scene views. `false` draws it on the window's own surface, the
-/// posture for a machine whose compositor refuses the overlay.
+/// above the scene views. `false` draws it on the window's own surface, for a
+/// machine whose compositor refuses the overlay.
 pub const UI_OVERLAY_KEY: &str = "editor.ui_overlay";
 
 /// The preference key that opens every scene and game view in a top-level
@@ -124,7 +126,7 @@ pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 29.0;
 pub const GIZMO_ICON_SIZE_RANGE: (f32, f32) = (8.0, 64.0);
 
 /// The keymap presets the keymap row offers, in the order its dropdown lists
-/// them. [`keymap_preset`] reads the same names.
+/// them. [`read_keymap_preset`] reads the same names.
 pub const KEYMAP_PRESET_NAMES: &[&str] = &["blender", "unity", "godot", "unreal"];
 
 /// The preference key the scene viewport's camera field of view lives under, in
@@ -359,7 +361,7 @@ impl NumberPreference {
     }
 }
 
-/// The four numeric preferences, one description each.
+/// The gizmo hit radius preference.
 pub const GIZMO_HIT_RADIUS_PREFERENCE: NumberPreference = NumberPreference {
     key: GIZMO_HIT_RADIUS_KEY,
     default: GIZMO_HIT_RADIUS_DEFAULT,
@@ -411,7 +413,7 @@ pub struct PreferenceField {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesView {
     /// One display string per editable field, keyed like the fields.
-    pub values: BTreeMap<String, String>,
+    pub row_text_by_key: BTreeMap<String, String>,
     /// The editable keys the file holds a value for. A key outside it shows
     /// its field's fallback, and its row has nothing to reset.
     pub stored_keys: BTreeSet<String>,
@@ -420,10 +422,10 @@ pub struct PreferencesView {
     /// document the rows come from.
     pub gizmo_icon_size: f32,
     /// The project key the per-project entry is remembered under.
-    pub project: Option<String>,
+    pub project_name: Option<String>,
     /// The project's remembered gizmo entry, as the file holds it. A file with
     /// no entry for this project leaves it at the defaults.
-    pub project_gizmo: GizmoProjectPreferences,
+    pub project_gizmo_preferences: GizmoProjectPreferences,
     /// Whether the file carries the project's entry at all.
     pub project_remembered: bool,
 }
@@ -431,11 +433,11 @@ pub struct PreferencesView {
 impl Default for PreferencesView {
     fn default() -> Self {
         Self {
-            values: BTreeMap::new(),
+            row_text_by_key: BTreeMap::new(),
             stored_keys: BTreeSet::new(),
             gizmo_icon_size: GIZMO_ICON_SIZE_DEFAULT,
-            project: None,
-            project_gizmo: GizmoProjectPreferences::default(),
+            project_name: None,
+            project_gizmo_preferences: GizmoProjectPreferences::default(),
             project_remembered: false,
         }
     }
@@ -444,36 +446,37 @@ impl Default for PreferencesView {
 impl PreferencesView {
     /// Builds the view from one parsed document.
     ///
-    /// `project` names the per-project entry to read from `gizmo.projects`. A
-    /// name the file does not hold leaves `project_gizmo` at its defaults and
-    /// `project_remembered` false.
-    pub fn from_document(document: &Map<String, Value>, project: Option<&str>) -> Self {
+    /// `project_name` names the per-project entry to read from
+    /// `gizmo.projects`. A name the file does not hold leaves
+    /// `project_gizmo_preferences` at its defaults and `project_remembered`
+    /// false.
+    pub fn from_document(document: &Map<String, Value>, project_name: Option<&str>) -> Self {
         // Step 1: build one display text per editable row, or use the row's
         // fallback.
         let row_text_by_key = PREFERENCE_FIELDS
             .iter()
             .map(|field| {
-                let text = lookup(document, field.key)
-                    .map(display_value)
+                let row_text = lookup(document, field.key)
+                    .map(format_json_value)
                     .unwrap_or_else(|| field.fallback.to_string());
-                (field.key.to_string(), text)
+                (field.key.to_string(), row_text)
             })
             .collect();
         let stored_keys = collect_stored_keys(document);
         // Step 2: the project's own entry, when the file holds one.
-        let project_entry = project.and_then(|name| {
+        let project_entry = project_name.and_then(|name| {
             let projects = lookup(document, "gizmo.projects")?.as_object()?;
             projects.get(name)
         });
-        let project_gizmo = project_entry
+        let project_gizmo_preferences = project_entry
             .and_then(|entry| serde_json::from_value(entry.clone()).ok())
             .unwrap_or_default();
         Self {
-            values: row_text_by_key,
+            row_text_by_key,
             stored_keys,
-            gizmo_icon_size: gizmo_icon_size(document),
-            project: project.map(str::to_string),
-            project_gizmo,
+            gizmo_icon_size: read_gizmo_icon_size(document),
+            project_name: project_name.map(str::to_string),
+            project_gizmo_preferences,
             project_remembered: project_entry.is_some(),
         }
     }
@@ -481,12 +484,12 @@ impl PreferencesView {
     /// Builds the view from the effective document (the file document with
     /// any live preview over it), taking `stored_keys` from the file's own
     /// document so a previewed key the file does not hold offers no reset.
-    pub fn from_document_with_stored(
-        document: &Map<String, Value>,
+    pub fn from_document_with_stored_keys(
+        effective_document: &Map<String, Value>,
         stored_document: &Map<String, Value>,
-        project: Option<&str>,
+        project_name: Option<&str>,
     ) -> Self {
-        let mut view = Self::from_document(document, project);
+        let mut view = Self::from_document(effective_document, project_name);
         view.stored_keys = collect_stored_keys(stored_document);
         view
     }
@@ -509,8 +512,11 @@ impl PreferencesView {
 
     /// Returns one row's display text, or an empty string when the table has
     /// no such row.
-    pub fn text(&self, key: &str) -> &str {
-        self.values.get(key).map(String::as_str).unwrap_or("")
+    pub fn find_row_text(&self, key: &str) -> &str {
+        self.row_text_by_key
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("")
     }
 }
 
@@ -522,11 +528,11 @@ impl PreferencesView {
 ///
 /// A key that is absent, blank or unknown selects the default, Blender. The
 /// viewport navigation chords are resolved from the result.
-pub fn keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
-    let Some(Value::String(name)) = lookup(document, KEYMAP_PRESET_KEY) else {
+pub fn read_keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
+    let Some(Value::String(preset_name)) = lookup(document, KEYMAP_PRESET_KEY) else {
         return KeymapPreset::default();
     };
-    match name.trim().to_ascii_lowercase().as_str() {
+    match preset_name.trim().to_ascii_lowercase().as_str() {
         "blender" => KeymapPreset::Blender,
         "unity" => KeymapPreset::Unity,
         "godot" => KeymapPreset::Godot,
@@ -543,7 +549,7 @@ pub fn keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
 /// unparsable value keeps the default, and a value outside
 /// [`GIZMO_SCALE_RANGE`] is clamped: a zero or negative scale would draw
 /// nothing to grab.
-pub fn gizmo_scale(document: &Map<String, Value>) -> f32 {
+pub fn read_gizmo_scale(document: &Map<String, Value>) -> f32 {
     GIZMO_SCALE_PREFERENCE.read(document)
 }
 
@@ -555,7 +561,7 @@ pub fn gizmo_scale(document: &Map<String, Value>) -> f32 {
 /// unparsable value keeps the default, and a value outside
 /// [`GIZMO_HIT_RADIUS_RANGE`] is clamped: a zero radius would make the gizmo
 /// ungrabbable.
-pub fn gizmo_hit_radius(document: &Map<String, Value>) -> f32 {
+pub fn read_gizmo_hit_radius(document: &Map<String, Value>) -> f32 {
     GIZMO_HIT_RADIUS_PREFERENCE.read(document)
 }
 
@@ -565,11 +571,11 @@ pub fn gizmo_hit_radius(document: &Map<String, Value>) -> f32 {
 /// component type names. Entries that are not strings are skipped, and a key
 /// holding something other than an array hides nothing: a file the editor
 /// cannot read that way leaves every gizmo drawing.
-pub fn hidden_gizmo_types(document: &Map<String, Value>) -> Vec<String> {
-    let Some(Value::Array(entries)) = lookup(document, GIZMO_HIDDEN_TYPES_KEY) else {
+pub fn read_hidden_gizmo_types(document: &Map<String, Value>) -> Vec<String> {
+    let Some(Value::Array(hidden_type_entries)) = lookup(document, GIZMO_HIDDEN_TYPES_KEY) else {
         return Vec::new();
     };
-    entries
+    hidden_type_entries
         .iter()
         .filter_map(|entry| entry.as_str())
         .map(str::to_string)
@@ -582,7 +588,7 @@ pub fn hidden_gizmo_types(document: &Map<String, Value>) -> Vec<String> {
 /// A missing, blank or unparsable value keeps the default, and a value outside
 /// [`GIZMO_ICON_SIZE_RANGE`] is clamped: a zero or negative size would draw
 /// nothing to click on.
-pub fn gizmo_icon_size(document: &Map<String, Value>) -> f32 {
+pub fn read_gizmo_icon_size(document: &Map<String, Value>) -> f32 {
     GIZMO_ICON_SIZE_PREFERENCE.read(document)
 }
 
@@ -607,21 +613,21 @@ pub fn format_fly_speed(fly_speed: f32) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartupPreferences {
     /// Whether every frame is drawn ([`CONTINUOUS_REDRAW_KEY`]).
-    pub continuous_redraw: bool,
+    pub is_continuous_redraw_enabled: bool,
     /// Whether the UI is drawn on an overlay above the scene views
     /// ([`UI_OVERLAY_KEY`]).
-    pub ui_overlay: bool,
+    pub is_ui_overlay_enabled: bool,
     /// Whether every view opens in a top-level window of its own
     /// ([`DETACHED_VIEWS_KEY`]).
-    pub detached_views: bool,
+    pub should_detach_views: bool,
 }
 
 impl Default for StartupPreferences {
     fn default() -> Self {
         Self {
-            continuous_redraw: false,
-            ui_overlay: true,
-            detached_views: false,
+            is_continuous_redraw_enabled: false,
+            is_ui_overlay_enabled: true,
+            should_detach_views: false,
         }
     }
 }
@@ -632,28 +638,31 @@ impl StartupPreferences {
     pub fn from_document(document: &Map<String, Value>) -> Self {
         let defaults = Self::default();
         Self {
-            continuous_redraw: flag(document, CONTINUOUS_REDRAW_KEY)
-                .unwrap_or(defaults.continuous_redraw),
-            ui_overlay: flag(document, UI_OVERLAY_KEY).unwrap_or(defaults.ui_overlay),
-            detached_views: flag(document, DETACHED_VIEWS_KEY).unwrap_or(defaults.detached_views),
+            is_continuous_redraw_enabled: read_boolean(document, CONTINUOUS_REDRAW_KEY)
+                .unwrap_or(defaults.is_continuous_redraw_enabled),
+            is_ui_overlay_enabled: read_boolean(document, UI_OVERLAY_KEY)
+                .unwrap_or(defaults.is_ui_overlay_enabled),
+            should_detach_views: read_boolean(document, DETACHED_VIEWS_KEY)
+                .unwrap_or(defaults.should_detach_views),
         }
     }
 }
 
 /// Reads the switches the editor starts with from the preferences file in
-/// `directory`.
+/// `layout_directory`.
 ///
 /// A missing file gives the defaults. So does one that does not read, which
 /// the editor reports once its preferences watch reads the same file.
-pub fn read_startup_preferences(directory: &Path) -> StartupPreferences {
-    read_document(directory)
+pub fn read_startup_preferences(layout_directory: &Path) -> StartupPreferences {
+    read_document(layout_directory)
         .map(|document| StartupPreferences::from_document(&document))
         .unwrap_or_default()
 }
 
-/// Reads `key` as a flag: a boolean, the text `true` or `false`, or the
-/// number `1` or `0`. Returns `None` for a missing key or any other value.
-fn flag(document: &Map<String, Value>, key: &str) -> Option<bool> {
+/// Reads `key` as a flag: a boolean, the number `1` or `0`, or one of the
+/// texts `true`, `false`, `1` and `0` (letter case and surrounding spaces are
+/// ignored). Returns `None` for a missing key or any other value.
+fn read_boolean(document: &Map<String, Value>, key: &str) -> Option<bool> {
     match lookup(document, key)? {
         Value::Bool(enabled) => Some(*enabled),
         Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
@@ -689,7 +698,7 @@ pub fn lookup<'a>(document: &'a Map<String, Value>, key: &str) -> Option<&'a Val
 
 /// Returns one JSON value as the tab's text: a string verbatim, and anything
 /// else as compact JSON.
-fn display_value(json_value: &Value) -> String {
+fn format_json_value(json_value: &Value) -> String {
     match json_value {
         Value::String(text) => text.clone(),
         other => other.to_string(),
@@ -702,7 +711,7 @@ fn display_value(json_value: &Value) -> String {
 /// array round-trips. When that fails, the text is quoted and parsed as a JSON
 /// string. Text that still does not parse (it holds an unescaped quote, for
 /// example) is returned as plain text.
-pub fn parse_value(text: &str) -> Value {
+pub fn parse_preference_value(text: &str) -> Value {
     let trimmed = text.trim();
     serde_json::from_str::<Value>(trimmed)
         .or_else(|_| serde_json::from_str::<Value>(&format!("\"{trimmed}\"")))
@@ -715,27 +724,31 @@ pub fn parse_value(text: &str) -> Value {
 ///
 /// Returns a message when the key is empty, or when a segment on the way is
 /// present and holds something other than an object.
-pub fn set_key(document: &mut Map<String, Value>, key: &str, value: Value) -> Result<(), String> {
+pub fn set_key(
+    document: &mut Map<String, Value>,
+    key: &str,
+    json_value: Value,
+) -> Result<(), String> {
     // Step 1: refuse a key with nothing in it.
     if key.is_empty() {
         return Err(format!("`{key}` is empty"));
     }
     let segments: Vec<&str> = key.split('.').collect();
-    let Some((last, parents)) = segments.split_last() else {
+    let Some((last_segment, parent_segments)) = segments.split_last() else {
         return Err(format!("`{key}` is empty"));
     };
-    // Step 2: walk the parent segments, creating each object that is missing.
-    let mut current = document;
-    for segment in parents {
-        let intermediate_object = current
+    // Step 2: follow the parent segments, creating each object that is missing.
+    let mut current_object = document;
+    for segment in parent_segments {
+        let intermediate_object = current_object
             .entry(segment.to_string())
             .or_insert_with(|| Value::Object(Map::new()));
-        current = intermediate_object
+        current_object = intermediate_object
             .as_object_mut()
             .ok_or_else(|| format!("`{segment}` in `{key}` is not an object"))?;
     }
     // Step 3: write the value under the last segment.
-    current.insert(last.to_string(), value);
+    current_object.insert(last_segment.to_string(), json_value);
     Ok(())
 }
 
@@ -767,11 +780,11 @@ pub fn remove_key(document: &mut Map<String, Value>, key: &str) {
             document.remove(key);
         }
         Some((parent, rest)) => {
-            let Some(Value::Object(child)) = document.get_mut(parent) else {
+            let Some(Value::Object(parent_object)) = document.get_mut(parent) else {
                 return;
             };
-            remove_key(child, rest);
-            if child.is_empty() {
+            remove_key(parent_object, rest);
+            if parent_object.is_empty() {
                 document.remove(parent);
             }
         }
@@ -795,7 +808,7 @@ pub fn merge_preference_previews(
             remove_key(&mut overlaid_document, key);
             continue;
         }
-        let _ = set_key(&mut overlaid_document, key, parse_value(text));
+        let _ = set_key(&mut overlaid_document, key, parse_preference_value(text));
     }
     overlaid_document
 }
@@ -811,9 +824,9 @@ pub fn merge_preference_previews(
 ///
 /// Returns a message naming the file when it cannot be read, is not YAML, or is
 /// not a YAML mapping.
-pub fn read_document(directory: &Path) -> Result<Map<String, Value>, String> {
-    let path = directory.join(PREFERENCES_FILE);
-    match crate::editor_files::read_yaml::<Value>(&path) {
+pub fn read_document(layout_directory: &Path) -> Result<Map<String, Value>, String> {
+    let preferences_path = layout_directory.join(PREFERENCES_FILE);
+    match crate::editor_files::read_yaml::<Value>(&preferences_path) {
         Ok(Some(Value::Object(document))) => Ok(document),
         Ok(Some(_)) => Err(format!("{PREFERENCES_FILE} is not a YAML mapping")),
         Ok(None) => Ok(Map::new()),
@@ -828,9 +841,9 @@ pub fn read_document(directory: &Path) -> Result<Map<String, Value>, String> {
 /// Returns a message naming the file when the text is not YAML or is not a YAML
 /// mapping.
 pub fn parse_document(text: &str) -> Result<Map<String, Value>, String> {
-    let value: Value = crate::editor_files::parse_yaml(text.as_bytes())
+    let parsed_document: Value = crate::editor_files::parse_yaml(text.as_bytes())
         .map_err(|message| format!("{PREFERENCES_FILE} is {message}"))?;
-    match value {
+    match parsed_document {
         Value::Object(document) => Ok(document),
         _ => Err(format!("{PREFERENCES_FILE} is not a YAML mapping")),
     }
@@ -844,9 +857,12 @@ pub fn parse_document(text: &str) -> Result<Map<String, Value>, String> {
 ///
 /// Returns a message when the document cannot be serialized or the file cannot
 /// be written.
-pub fn write_document(directory: &Path, document: &Map<String, Value>) -> Result<(), String> {
-    let path = directory.join(PREFERENCES_FILE);
-    crate::editor_files::write_yaml(&path, &Value::Object(document.clone()))
+pub fn write_document(
+    layout_directory: &Path,
+    document: &Map<String, Value>,
+) -> Result<(), String> {
+    let preferences_path = layout_directory.join(PREFERENCES_FILE);
+    crate::editor_files::write_yaml(&preferences_path, &Value::Object(document.clone()))
         .map_err(|error| error.message())
 }
 
@@ -860,13 +876,13 @@ pub fn write_document(directory: &Path, document: &Map<String, Value>) -> Result
 ///
 /// Returns the read's or the write's message, or the edit's own error when it
 /// refuses.
-pub fn update(
-    directory: &Path,
+pub fn update_document(
+    layout_directory: &Path,
     edit: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut document = read_document(directory)?;
+    let mut document = read_document(layout_directory)?;
     edit(&mut document)?;
-    write_document(directory, &document)
+    write_document(layout_directory, &document)
 }
 
 // =============================================================================
@@ -879,7 +895,7 @@ mod tests {
 
     /// Creates a scratch directory of this test's own under the system temp
     /// directory, named so parallel runs do not collide.
-    fn scratch_directory(label: &str) -> std::path::PathBuf {
+    fn create_scratch_directory(label: &str) -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "ecs-preferences-{label}-{}-{}",
             std::process::id(),
@@ -909,7 +925,12 @@ mod tests {
                 field.key
             );
             let view = PreferencesView::from_document(&document, None);
-            assert_eq!(view.text(field.key), "probe", "{} has no row", field.key);
+            assert_eq!(
+                view.find_row_text(field.key),
+                "probe",
+                "{} has no row",
+                field.key
+            );
         }
     }
 
@@ -928,9 +949,9 @@ mod tests {
         assert_eq!(
             StartupPreferences::from_document(&document),
             StartupPreferences {
-                continuous_redraw: true,
-                ui_overlay: false,
-                detached_views: true,
+                is_continuous_redraw_enabled: true,
+                is_ui_overlay_enabled: false,
+                should_detach_views: true,
             }
         );
         set_key(
@@ -939,7 +960,7 @@ mod tests {
             Value::String("sometimes".into()),
         )
         .unwrap();
-        assert!(StartupPreferences::from_document(&document).ui_overlay);
+        assert!(StartupPreferences::from_document(&document).is_ui_overlay_enabled);
     }
 
     #[test]
@@ -988,31 +1009,34 @@ mod tests {
 
     #[test]
     fn text_parses_as_bare_json_first_then_a_string() {
-        assert_eq!(parse_value("0.3"), serde_json::json!(0.3));
-        assert_eq!(parse_value("42"), serde_json::json!(42));
-        assert_eq!(parse_value("true"), serde_json::json!(true));
-        assert_eq!(parse_value("code ."), serde_json::json!("code ."));
-        assert_eq!(parse_value(""), serde_json::json!(""));
+        assert_eq!(parse_preference_value("0.3"), serde_json::json!(0.3));
+        assert_eq!(parse_preference_value("42"), serde_json::json!(42));
+        assert_eq!(parse_preference_value("true"), serde_json::json!(true));
+        assert_eq!(
+            parse_preference_value("code ."),
+            serde_json::json!("code .")
+        );
+        assert_eq!(parse_preference_value(""), serde_json::json!(""));
     }
 
     #[test]
     fn the_gizmo_scale_defaults_and_clamps() {
         let mut document = Map::new();
         // With no key, the default scale is used.
-        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
+        assert_eq!(read_gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
         // Both a number and a numeric string are read.
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(2)).unwrap();
-        assert_eq!(gizmo_scale(&document), 2.0);
+        assert_eq!(read_gizmo_scale(&document), 2.0);
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!("1.5")).unwrap();
-        assert_eq!(gizmo_scale(&document), 1.5);
+        assert_eq!(read_gizmo_scale(&document), 1.5);
         // A value outside the range is clamped, and text that is not a number
         // keeps the default.
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(0)).unwrap();
-        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_RANGE.0);
+        assert_eq!(read_gizmo_scale(&document), GIZMO_SCALE_RANGE.0);
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(9)).unwrap();
-        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_RANGE.1);
+        assert_eq!(read_gizmo_scale(&document), GIZMO_SCALE_RANGE.1);
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!("huge")).unwrap();
-        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
+        assert_eq!(read_gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
         // The Preferences tab offers the row, and its fallback text shows the
         // size the default draws.
         let row = PREFERENCE_FIELDS
@@ -1028,52 +1052,52 @@ mod tests {
     fn the_gizmo_hit_radius_reads_numbers_strings_and_clamps() {
         let mut document = Map::new();
         // With no key, the default is used.
-        assert_eq!(gizmo_hit_radius(&document), GIZMO_HIT_RADIUS_DEFAULT);
+        assert_eq!(read_gizmo_hit_radius(&document), GIZMO_HIT_RADIUS_DEFAULT);
         // Both a number and a numeric string are read.
         set_key(&mut document, GIZMO_HIT_RADIUS_KEY, serde_json::json!(0.12)).unwrap();
-        assert_eq!(gizmo_hit_radius(&document), 0.12);
+        assert_eq!(read_gizmo_hit_radius(&document), 0.12);
         set_key(
             &mut document,
             GIZMO_HIT_RADIUS_KEY,
             serde_json::json!("0.2"),
         )
         .unwrap();
-        assert_eq!(gizmo_hit_radius(&document), 0.2);
+        assert_eq!(read_gizmo_hit_radius(&document), 0.2);
         // A value outside the range is clamped, and text that is not a number
         // keeps the default.
         set_key(&mut document, GIZMO_HIT_RADIUS_KEY, serde_json::json!(40.0)).unwrap();
-        assert_eq!(gizmo_hit_radius(&document), GIZMO_HIT_RADIUS_RANGE.1);
+        assert_eq!(read_gizmo_hit_radius(&document), GIZMO_HIT_RADIUS_RANGE.1);
         set_key(
             &mut document,
             GIZMO_HIT_RADIUS_KEY,
             serde_json::json!("wide"),
         )
         .unwrap();
-        assert_eq!(gizmo_hit_radius(&document), GIZMO_HIT_RADIUS_DEFAULT);
+        assert_eq!(read_gizmo_hit_radius(&document), GIZMO_HIT_RADIUS_DEFAULT);
     }
 
     #[test]
     fn the_gizmo_icon_size_defaults_and_clamps() {
         let mut document = Map::new();
         // With no key, the default is used.
-        assert_eq!(gizmo_icon_size(&document), GIZMO_ICON_SIZE_DEFAULT);
+        assert_eq!(read_gizmo_icon_size(&document), GIZMO_ICON_SIZE_DEFAULT);
         // Both a number and a numeric string are read.
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!(28)).unwrap();
-        assert_eq!(gizmo_icon_size(&document), 28.0);
+        assert_eq!(read_gizmo_icon_size(&document), 28.0);
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!("36")).unwrap();
-        assert_eq!(gizmo_icon_size(&document), 36.0);
+        assert_eq!(read_gizmo_icon_size(&document), 36.0);
         // A value outside the range is clamped, and text that is not a number
         // keeps the default.
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!(0)).unwrap();
-        assert_eq!(gizmo_icon_size(&document), GIZMO_ICON_SIZE_RANGE.0);
+        assert_eq!(read_gizmo_icon_size(&document), GIZMO_ICON_SIZE_RANGE.0);
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!(900)).unwrap();
-        assert_eq!(gizmo_icon_size(&document), GIZMO_ICON_SIZE_RANGE.1);
+        assert_eq!(read_gizmo_icon_size(&document), GIZMO_ICON_SIZE_RANGE.1);
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!("big")).unwrap();
-        assert_eq!(gizmo_icon_size(&document), GIZMO_ICON_SIZE_DEFAULT);
+        assert_eq!(read_gizmo_icon_size(&document), GIZMO_ICON_SIZE_DEFAULT);
         // The view carries the parsed size beside the row's text.
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!(24)).unwrap();
         let view = PreferencesView::from_document(&document, None);
-        assert_eq!(view.text(GIZMO_ICON_SIZE_KEY), "24");
+        assert_eq!(view.find_row_text(GIZMO_ICON_SIZE_KEY), "24");
         assert_eq!(view.gizmo_icon_size, 24.0);
         assert_eq!(
             PreferencesView::default().gizmo_icon_size,
@@ -1081,7 +1105,7 @@ mod tests {
         );
         // A file with no icon size shows the fallback the badges draw at.
         assert_eq!(
-            PreferencesView::from_document(&Map::new(), None).text(GIZMO_ICON_SIZE_KEY),
+            PreferencesView::from_document(&Map::new(), None).find_row_text(GIZMO_ICON_SIZE_KEY),
             "29"
         );
     }
@@ -1091,7 +1115,7 @@ mod tests {
         let mut document = Map::new();
         assert_eq!(read_fly_speed(&document), FLY_SPEED_DEFAULT);
         assert_eq!(
-            PreferencesView::from_document(&document, None).text(FLY_SPEED_KEY),
+            PreferencesView::from_document(&document, None).find_row_text(FLY_SPEED_KEY),
             "1"
         );
         set_key(&mut document, FLY_SPEED_KEY, serde_json::json!(2.5)).unwrap();
@@ -1237,11 +1261,14 @@ mod tests {
             Some(&serde_json::json!(0.5))
         );
         assert!(lookup(&file_document, FLY_SPEED_KEY).is_none());
-        let view =
-            PreferencesView::from_document_with_stored(&overlaid_document, &file_document, None);
+        let view = PreferencesView::from_document_with_stored_keys(
+            &overlaid_document,
+            &file_document,
+            None,
+        );
         assert!(view.is_stored(GIZMO_SCALE_KEY));
         assert!(!view.is_stored(FLY_SPEED_KEY));
-        assert_eq!(view.text(FLY_SPEED_KEY), "3.5");
+        assert_eq!(view.find_row_text(FLY_SPEED_KEY), "3.5");
     }
 
     #[test]
@@ -1347,30 +1374,33 @@ mod tests {
         )
         .unwrap();
         let view = PreferencesView::from_document(&document, Some("italian_brainrot"));
-        assert_eq!(view.text("keymap_preset"), "preset");
-        assert_eq!(view.text("snapping_steps.translation"), "0.25");
+        assert_eq!(view.find_row_text("keymap_preset"), "preset");
+        assert_eq!(view.find_row_text("snapping_steps.translation"), "0.25");
         // Keys the file does not have show the row's fallback text.
-        assert_eq!(view.text("snapping_steps.rotation_degrees"), "15");
-        assert_eq!(view.text("history_step_cap"), "500");
-        assert_eq!(view.text("code_editor_command"), "");
+        assert_eq!(view.find_row_text("snapping_steps.rotation_degrees"), "15");
+        assert_eq!(view.find_row_text("history_step_cap"), "500");
+        assert_eq!(view.find_row_text("code_editor_command"), "");
         // Only the keys the file holds have something to reset.
         assert!(view.is_stored("keymap_preset"));
         assert!(!view.is_stored("history_step_cap"));
         assert!(view.project_remembered);
         assert_eq!(
-            view.project_gizmo.mode,
+            view.project_gizmo_preferences.mode,
             Some(crate::gizmo::GizmoMode::Rotate)
         );
         // A project the file never saw reads as unremembered defaults.
         let other_project_view = PreferencesView::from_document(&document, Some("project_rs"));
         assert!(!other_project_view.project_remembered);
-        assert_eq!(other_project_view.project_gizmo.mode, None);
-        assert_eq!(other_project_view.project.as_deref(), Some("project_rs"));
+        assert_eq!(other_project_view.project_gizmo_preferences.mode, None);
+        assert_eq!(
+            other_project_view.project_name.as_deref(),
+            Some("project_rs")
+        );
     }
 
     #[test]
     fn the_document_round_trips_through_the_file() {
-        let directory = scratch_directory("round-trip");
+        let directory = create_scratch_directory("round-trip");
         let mut document = read_document(&directory).unwrap();
         assert!(document.is_empty());
         set_key(&mut document, "theme", serde_json::json!("dark")).unwrap();
@@ -1392,11 +1422,11 @@ mod tests {
     fn a_corrupt_document_is_refused_rather_than_read_as_empty() {
         // Reading "not YAML" as an empty document would let the next save erase
         // every key the file held, including the ones this write never touched.
-        let directory = scratch_directory("corrupt");
+        let directory = create_scratch_directory("corrupt");
         std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(PREFERENCES_FILE);
+        let preferences_path = directory.join(PREFERENCES_FILE);
         let corrupt_text = "theme: [dark\n";
-        std::fs::write(&path, corrupt_text).unwrap();
+        std::fs::write(&preferences_path, corrupt_text).unwrap();
 
         let error = read_document(&directory).expect_err("an open sequence is not a document");
         assert!(
@@ -1404,14 +1434,14 @@ mod tests {
             "unexpected message: {error}"
         );
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&preferences_path).unwrap(),
             corrupt_text,
             "the file is left exactly as it was"
         );
 
         // A missing file is still an empty document, so the first save creates
         // it.
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&preferences_path).unwrap();
         assert!(read_document(&directory)
             .expect("missing reads empty")
             .is_empty());
@@ -1435,7 +1465,7 @@ mod tests {
     /// Two saves in a row land: the second document replaces the first.
     #[test]
     fn a_second_save_replaces_the_first_document() {
-        let directory = scratch_directory("second-save");
+        let directory = create_scratch_directory("second-save");
         let mut first_document = Map::new();
         first_document.insert("theme".to_owned(), Value::String("dark".to_owned()));
         write_document(&directory, &first_document).expect("the first save");
@@ -1457,13 +1487,13 @@ mod tests {
     /// An update writes its own key and leaves every other key alone.
     #[test]
     fn an_update_keeps_the_keys_it_does_not_own() {
-        let directory = scratch_directory("update");
+        let directory = create_scratch_directory("update");
         std::fs::write(
             directory.join(PREFERENCES_FILE),
             "theme: dark\neditor.history_step_cap: 42\n",
         )
         .expect("the seeded document");
-        update(&directory, |document| {
+        update_document(&directory, |document| {
             document.insert("gizmo".to_owned(), Value::String("written".to_owned()));
             Ok(())
         })
@@ -1482,11 +1512,11 @@ mod tests {
     /// the caller's own text, and no partial document replaces it.
     #[test]
     fn an_update_refuses_a_document_it_cannot_read() {
-        let directory = scratch_directory("update-corrupt");
-        let path = directory.join(PREFERENCES_FILE);
+        let directory = create_scratch_directory("update-corrupt");
+        let preferences_path = directory.join(PREFERENCES_FILE);
         let broken_text = "theme: [dark\n";
-        std::fs::write(&path, broken_text).expect("the broken document");
-        let error = update(&directory, |document| {
+        std::fs::write(&preferences_path, broken_text).expect("the broken document");
+        let error = update_document(&directory, |document| {
             document.insert("gizmo".to_owned(), Value::String("written".to_owned()));
             Ok(())
         })
@@ -1496,7 +1526,7 @@ mod tests {
             "unexpected message: {error}"
         );
         assert_eq!(
-            std::fs::read_to_string(&path).expect("the document"),
+            std::fs::read_to_string(&preferences_path).expect("the document"),
             broken_text,
             "the failed update rewrote the document"
         );

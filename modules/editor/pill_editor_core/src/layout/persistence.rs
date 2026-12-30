@@ -44,13 +44,13 @@ use crate::error::LayoutPersistenceError;
 /// back with this version. Any other one - older than the oldest rule, or
 /// newer than this build - is replaced by the default layout, with one log
 /// line.
-pub const LAYOUT_SCHEMA_VERSION: u32 = 15;
+pub const LAYOUT_SCHEMA_VERSION: u32 = 16;
 
 /// The application directory inside the per-user state directory.
-const APPLICATION_DIRECTORY: &str = "RustHybridEcs";
+const APPLICATION_DIRECTORY_NAME: &str = "RustHybridEcs";
 
 /// The dock document's file name in the layout directory.
-const LAYOUT_FILE: &str = "editor_egui_layout.yaml";
+const LAYOUT_FILE_NAME: &str = "editor_egui_layout.yaml";
 
 // =============================================================================
 // Types
@@ -74,22 +74,24 @@ pub enum LayoutError {
 
 /// Load the saved dock, falling back to the default on any invalid document.
 pub fn load_or_default() -> EditorDock {
-    load_from_path(&layout_directory().join(LAYOUT_FILE))
+    load_from_path(&layout_directory().join(LAYOUT_FILE_NAME))
 }
 
-/// Load the dock document at `path`, falling back to the default on any
+/// Load the dock document at `layout_path`, falling back to the default on any
 /// document this build cannot read.
 ///
-/// An older document that [`migrate`] has a rule for is upgraded and written
-/// back before it is returned. Any other document this build cannot use - a
-/// schema it does not know, a file that cannot be read or does not parse - is
-/// replaced by the default layout, so the editor always opens.
+/// An older document that [`migrate`] has a rule for is upgraded and saved
+/// before it is returned. The save goes through [`save`], so it writes the
+/// per-user layout file, whatever `layout_path` is. Any other document this
+/// build cannot use - a schema it does not know, a file that cannot be read or
+/// does not parse - is replaced by the default layout, so the editor always
+/// opens. A missing file gives the default layout too, without a log line.
 ///
 /// A replacement is logged once, at info, as `[editor] layout reset`, with the
 /// reason in its own field: the message is the stable token a suite can match,
 /// and the reason is what a person reads.
-fn load_from_path(path: &Path) -> EditorDock {
-    match crate::editor_files::read_yaml::<EditorDock>(path) {
+fn load_from_path(layout_path: &Path) -> EditorDock {
+    match crate::editor_files::read_yaml::<EditorDock>(layout_path) {
         Ok(Some(dock)) if dock.is_current() => dock,
         Ok(Some(mut dock)) => match migrate(&mut dock) {
             Some(previous_schema_version) => {
@@ -98,7 +100,7 @@ fn load_from_path(path: &Path) -> EditorDock {
                 save(&dock);
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
-                    path = %path.display(),
+                    path = %layout_path.display(),
                     from = previous_schema_version,
                     to = LAYOUT_SCHEMA_VERSION,
                     "layout migrated"
@@ -106,8 +108,8 @@ fn load_from_path(path: &Path) -> EditorDock {
                 dock
             }
             None => {
-                reset_layout(
-                    path,
+                log_layout_reset(
+                    layout_path,
                     &format!(
                         "schema {} where this build writes {}",
                         dock.schema_version(),
@@ -119,7 +121,10 @@ fn load_from_path(path: &Path) -> EditorDock {
         },
         Ok(None) => EditorDock::new(),
         Err(error) => {
-            reset_layout(path, &format!("unreadable document: {}", error.message()));
+            log_layout_reset(
+                layout_path,
+                &format!("unreadable document: {}", error.message()),
+            );
             EditorDock::new()
         }
     }
@@ -133,7 +138,7 @@ fn load_from_path(path: &Path) -> EditorDock {
 /// several versions old gets every missing tab in one pass, in tab-strip
 /// order, and no tab the user arranged moves.
 fn migrate(dock: &mut EditorDock) -> Option<u32> {
-    const TAB_ADDITIONS: [(u32, super::EditorPanel, super::EditorPanel); 5] = [
+    const TAB_ADDITIONS: [(u32, super::EditorPanel, super::EditorPanel); 6] = [
         (7, super::EditorPanel::Assets, super::EditorPanel::Console),
         (8, super::EditorPanel::Console, super::EditorPanel::Problems),
         (
@@ -151,27 +156,36 @@ fn migrate(dock: &mut EditorDock) -> Option<u32> {
             super::EditorPanel::Statistics,
             super::EditorPanel::EditorUiDebugger,
         ),
+        (
+            15,
+            super::EditorPanel::EditorUiDebugger,
+            super::EditorPanel::WidgetsGallery,
+        ),
     ];
     let previous_schema_version = dock.schema_version();
     if !(7..LAYOUT_SCHEMA_VERSION).contains(&previous_schema_version) {
         return None;
     }
-    for (version, anchor, tab) in TAB_ADDITIONS {
+    for (version, anchor_tab, tab) in TAB_ADDITIONS {
         if previous_schema_version <= version && !dock.contains(tab) {
-            append_beside(dock, anchor, tab);
+            append_tab_beside(dock, anchor_tab, tab);
         }
     }
     dock.set_schema_version(LAYOUT_SCHEMA_VERSION);
     Some(previous_schema_version)
 }
 
-/// Append `tab` to the leaf that holds `anchor` (the tab group it is docked
-/// in), or to the focused leaf when the anchor is not docked, so an unusual
-/// layout keeps the rest of its tabs.
-fn append_beside(dock: &mut EditorDock, anchor: super::EditorPanel, tab: super::EditorPanel) {
+/// Append `tab` to the leaf that holds `anchor_tab` (the tab group it is
+/// docked in), or to the focused leaf when the anchor is not docked, so an
+/// unusual layout keeps the rest of its tabs.
+fn append_tab_beside(
+    dock: &mut EditorDock,
+    anchor_tab: super::EditorPanel,
+    tab: super::EditorPanel,
+) {
     let leaf_path = dock
         .state_mut()
-        .find_tab(&anchor)
+        .find_tab(&anchor_tab)
         .map(|tab_path| tab_path.node_path());
     match leaf_path {
         Some(leaf_path) => {
@@ -183,11 +197,12 @@ fn append_beside(dock: &mut EditorDock, anchor: super::EditorPanel, tab: super::
     }
 }
 
-/// Log that the document at `path` was replaced, and the reason it was.
-fn reset_layout(path: &Path, reason: &str) {
+/// Log that the default layout replaced the document at `layout_path`, and the
+/// `reason` it did.
+fn log_layout_reset(layout_path: &Path, reason: &str) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        path = %path.display(),
+        path = %layout_path.display(),
         reason,
         "layout reset"
     );
@@ -198,8 +213,8 @@ fn reset_layout(path: &Path, reason: &str) {
 /// A failed write leaves the previous document untouched and is logged as a
 /// warning, since the caller has nothing to do about it.
 pub fn save(dock: &EditorDock) {
-    let path = layout_directory().join(LAYOUT_FILE);
-    if let Err(error) = save_to_path(dock, path) {
+    let layout_path = layout_directory().join(LAYOUT_FILE_NAME);
+    if let Err(error) = save_to_path(dock, layout_path) {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             "Cannot save dock layout: {}",
@@ -208,30 +223,32 @@ pub fn save(dock: &EditorDock) {
     }
 }
 
-/// Write `dock` as a YAML document at `path`, replacing the file there.
+/// Write `dock` as a YAML document at `layout_path`, replacing the file there.
 ///
-/// The document is written from [`EditorDock::settled`], which replaces the
-/// infinite placeholder rectangles of a dock that was never laid out with
-/// zeros, since no document format can hold them and the next show recomputes
-/// them.
+/// The document is written from [`EditorDock::with_finite_geometry`]. A dock
+/// that was never laid out holds infinite placeholder rectangles, which a saved
+/// document cannot be read back with. That method replaces them with zeros, and
+/// the next show recomputes them.
 ///
 /// # Errors
 ///
 /// [`LayoutPersistenceError::Serialization`] when the dock cannot be turned
 /// into YAML, and [`LayoutPersistenceError::Filesystem`] when the directory,
 /// the temporary file or the target cannot be written.
-fn save_to_path(dock: &EditorDock, path: PathBuf) -> Result<(), LayoutPersistenceError> {
-    crate::editor_files::write_yaml(&path, &dock.settled()).map_err(|error| match error {
-        crate::editor_files::FileError::Serialize { message, .. } => {
-            LayoutPersistenceError::Serialization { detail: message }
+fn save_to_path(dock: &EditorDock, layout_path: PathBuf) -> Result<(), LayoutPersistenceError> {
+    crate::editor_files::write_yaml(&layout_path, &dock.with_finite_geometry()).map_err(|error| {
+        match error {
+            crate::editor_files::FileError::Serialize { message, .. } => {
+                LayoutPersistenceError::Serialization { detail: message }
+            }
+            crate::editor_files::FileError::Write { path, source } => {
+                LayoutPersistenceError::Filesystem { path, source }
+            }
+            other_file_error => LayoutPersistenceError::Filesystem {
+                path: layout_path.display().to_string(),
+                source: io::Error::other(other_file_error.message()),
+            },
         }
-        crate::editor_files::FileError::Write { path, source } => {
-            LayoutPersistenceError::Filesystem { path, source }
-        }
-        other_file_error => LayoutPersistenceError::Filesystem {
-            path: path.display().to_string(),
-            source: io::Error::other(other_file_error.message()),
-        },
     })
 }
 
@@ -239,7 +256,7 @@ fn save_to_path(dock: &EditorDock, path: PathBuf) -> Result<(), LayoutPersistenc
 /// preferences (which also hold the gizmo settings), the keybindings and the
 /// recovery snapshot.
 pub fn layout_directory() -> PathBuf {
-    editor_state_directory().join(APPLICATION_DIRECTORY)
+    editor_state_directory().join(APPLICATION_DIRECTORY_NAME)
 }
 
 /// The per-user directory that editor state belongs in.
@@ -250,8 +267,8 @@ pub fn layout_directory() -> PathBuf {
 /// unset too.
 ///
 /// A browser has no environment and no filesystem, so this function is
-/// compiled out there. The web posture answers a fixed relative directory, and
-/// every load fails into the default dock.
+/// compiled out there. The web build returns a fixed relative directory
+/// instead, and every load there falls back to the default dock.
 #[cfg(not(target_arch = "wasm32"))]
 fn editor_state_directory() -> PathBuf {
     if cfg!(windows) {
@@ -291,34 +308,37 @@ mod tests {
     const V6_LAYOUT: &str = include_str!("fixtures/layout_v6.yaml");
 
     /// A directory of this test's own under the temp directory.
-    fn scratch_directory(label: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("pill_layout_test_{label}"));
+    fn create_scratch_directory(test_label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("pill_layout_test_{test_label}"));
         std::fs::create_dir_all(&directory).expect("the temp directory is writable");
         directory
     }
 
     #[test]
     fn a_missing_layout_loads_the_default_without_creating_a_file() {
-        let directory = scratch_directory("missing");
-        let path = directory.join(LAYOUT_FILE);
+        let directory = create_scratch_directory("missing");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
 
-        let dock = load_from_path(&path);
+        let dock = load_from_path(&layout_path);
 
         assert!(dock.is_current());
-        assert!(!path.exists(), "a missing layout stays missing");
+        assert!(!layout_path.exists(), "a missing layout stays missing");
         std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
     fn an_unreadable_layout_is_replaced_by_the_default() {
-        let directory = scratch_directory("unreadable");
-        let path = directory.join(LAYOUT_FILE);
-        std::fs::create_dir_all(&path).expect("the layout path becomes a directory");
+        let directory = create_scratch_directory("unreadable");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
+        std::fs::create_dir_all(&layout_path).expect("the layout path becomes a directory");
 
-        let dock = load_from_path(&path);
+        let dock = load_from_path(&layout_path);
 
         assert!(dock.is_current());
-        assert!(path.is_dir(), "the unreadable path is left as it was");
+        assert!(
+            layout_path.is_dir(),
+            "the unreadable path is left as it was"
+        );
         std::fs::remove_dir_all(&directory).ok();
     }
 
@@ -331,18 +351,20 @@ mod tests {
             assert_eq!(dock.schema_version(), 6);
             assert!(!dock.is_current());
         }
-        let directory = scratch_directory("v6");
-        let path = directory.join(LAYOUT_FILE);
-        std::fs::write(&path, V6_LAYOUT).expect("the fixture writes");
+        let directory = create_scratch_directory("v6");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
+        std::fs::write(&layout_path, V6_LAYOUT).expect("the fixture writes");
 
-        let dock = load_from_path(&path);
+        let dock = load_from_path(&layout_path);
 
         assert!(dock.is_current());
-        // The default layout holds one scene view; Window > New Scene View adds
-        // the others, so only the first is expected here.
+        // The default layout holds one scene view and no widgets gallery;
+        // Window > New Scene View adds the other views, so only the first is
+        // expected here.
         for tab in EditorPanel::ALL
             .into_iter()
-            .filter(|tab| tab.scene_view().unwrap_or(0) == 0)
+            .filter(|tab| tab.scene_view_index().unwrap_or(0) == 0)
+            .filter(|tab| *tab != EditorPanel::WidgetsGallery)
         {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
@@ -351,25 +373,25 @@ mod tests {
 
     #[test]
     fn a_layout_written_by_this_build_loads_back_unchanged() {
-        let directory = scratch_directory("round_trip");
-        let path = directory.join(LAYOUT_FILE);
+        let directory = create_scratch_directory("round_trip");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
         // A dock that differs from the default, so a load that fell back to
         // `EditorDock::new()` could not pass this test.
-        let mut saved = EditorDock::new();
-        saved.pop_out(EditorPanel::Console);
-        save_to_path(&saved, path.clone()).expect("the layout saves");
+        let mut saved_dock = EditorDock::new();
+        saved_dock.pop_out(EditorPanel::Console);
+        save_to_path(&saved_dock, layout_path.clone()).expect("the layout saves");
 
-        let loaded = load_from_path(&path);
+        let loaded_dock = load_from_path(&layout_path);
 
-        assert_eq!(loaded.schema_version(), LAYOUT_SCHEMA_VERSION);
+        assert_eq!(loaded_dock.schema_version(), LAYOUT_SCHEMA_VERSION);
         assert!(
-            loaded.is_popped_out(EditorPanel::Console),
+            loaded_dock.is_popped_out(EditorPanel::Console),
             "the loaded layout lost the popped-out tab"
         );
         for tab in EditorPanel::ALL {
             assert_eq!(
-                saved.state().find_tab(&tab),
-                loaded.state().find_tab(&tab),
+                saved_dock.state().find_tab(&tab),
+                loaded_dock.state().find_tab(&tab),
                 "{tab:?} moved between the file and the load"
             );
         }
@@ -381,21 +403,21 @@ mod tests {
     /// beside the layout.
     #[test]
     fn a_second_save_replaces_the_first_layout() {
-        let directory = scratch_directory("second_save");
-        let path = directory.join(LAYOUT_FILE);
-        save_to_path(&EditorDock::new(), path.clone()).expect("the first save");
+        let directory = create_scratch_directory("second_save");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
+        save_to_path(&EditorDock::new(), layout_path.clone()).expect("the first save");
         let mut popped_out_dock = EditorDock::new();
         popped_out_dock.pop_out(EditorPanel::Console);
-        save_to_path(&popped_out_dock, path.clone()).expect("the second save");
+        save_to_path(&popped_out_dock, layout_path.clone()).expect("the second save");
 
-        let loaded = load_from_path(&path);
+        let loaded_dock = load_from_path(&layout_path);
 
         assert!(
-            loaded.is_popped_out(EditorPanel::Console),
+            loaded_dock.is_popped_out(EditorPanel::Console),
             "the second save did not land"
         );
         assert!(
-            !path.with_extension("yaml.bak").exists(),
+            !layout_path.with_extension("yaml.bak").exists(),
             "the writer kept a backup file"
         );
         std::fs::remove_dir_all(&directory).ok();
@@ -403,25 +425,27 @@ mod tests {
 
     #[test]
     fn a_document_from_a_newer_schema_is_replaced_too() {
-        let directory = scratch_directory("newer");
-        let path = directory.join(LAYOUT_FILE);
+        let directory = create_scratch_directory("newer");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
         let mut document: serde_json::Value =
             serde_json::to_value(EditorDock::new()).expect("the dock serializes to a value");
         document["schema_version"] = serde_json::Value::from(LAYOUT_SCHEMA_VERSION + 1);
         std::fs::write(
-            &path,
+            &layout_path,
             pill_engine::asset_document::render(&document).expect("the document renders"),
         )
         .expect("the document writes");
 
-        let dock = load_from_path(&path);
+        let dock = load_from_path(&layout_path);
 
         assert!(dock.is_current());
-        // The default layout holds one scene view; Window > New Scene View adds
-        // the others, so only the first is expected here.
+        // The default layout holds one scene view and no widgets gallery;
+        // Window > New Scene View adds the other views, so only the first is
+        // expected here.
         for tab in EditorPanel::ALL
             .into_iter()
-            .filter(|tab| tab.scene_view().unwrap_or(0) == 0)
+            .filter(|tab| tab.scene_view_index().unwrap_or(0) == 0)
+            .filter(|tab| *tab != EditorPanel::WidgetsGallery)
         {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
@@ -431,8 +455,8 @@ mod tests {
     /// Removes the editor UI debugger tab from a serialized dock document, the
     /// way a schema-14 document lacks it.
     fn strip_debugger_panel(dock: &EditorDock) -> serde_json::Value {
-        fn strip_panel(json: &mut serde_json::Value) {
-            match json {
+        fn strip_panel(document_part: &mut serde_json::Value) {
+            match document_part {
                 serde_json::Value::Array(nodes) => {
                     for node in nodes {
                         strip_panel(node);
@@ -449,8 +473,8 @@ mod tests {
                 _ => {}
             }
         }
-        let mut document =
-            serde_json::to_value(dock.settled()).expect("the dock serializes to a value");
+        let mut document = serde_json::to_value(dock.with_finite_geometry())
+            .expect("the dock serializes to a value");
         strip_panel(&mut document);
         document
     }
@@ -459,34 +483,136 @@ mod tests {
     /// it beside the Statistics tab and writes the document back current.
     #[test]
     fn a_schema_14_document_gains_the_editor_ui_debugger_beside_statistics() {
-        let directory = scratch_directory("debugger_tab");
-        let path = directory.join(LAYOUT_FILE);
+        let directory = create_scratch_directory("debugger_tab");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
         let mut document = strip_debugger_panel(&EditorDock::new());
         document["schema_version"] = serde_json::Value::from(14);
         std::fs::write(
-            &path,
+            &layout_path,
             pill_engine::asset_document::render(&document).expect("the document renders"),
         )
         .expect("the document writes");
 
         assert!(
-            load_from_path(&path).is_current(),
+            load_from_path(&layout_path).is_current(),
             "the migrated document is this build's"
         );
         assert!(
-            load_from_path(&path).contains(EditorPanel::EditorUiDebugger),
+            load_from_path(&layout_path).contains(EditorPanel::EditorUiDebugger),
             "the migration did not add the editor UI debugger tab"
         );
         assert_eq!(
-            load_from_path(&path)
+            load_from_path(&layout_path)
                 .state()
                 .find_tab(&EditorPanel::Statistics)
-                .map(|path| path.node_path()),
-            load_from_path(&path)
+                .map(|tab_path| tab_path.node_path()),
+            load_from_path(&layout_path)
                 .state()
                 .find_tab(&EditorPanel::EditorUiDebugger)
-                .map(|path| path.node_path()),
+                .map(|tab_path| tab_path.node_path()),
             "the debugger tab did not join the Statistics tab's leaf"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// Removes the named tabs from a serialized dock document, the way an
+    /// older schema lacks them.
+    fn strip_tabs(dock: &EditorDock, tab_names: &[&str]) -> serde_json::Value {
+        fn strip_panel(document_part: &mut serde_json::Value, tab_names: &[&str]) {
+            match document_part {
+                serde_json::Value::Array(nodes) => {
+                    for node in nodes {
+                        strip_panel(node, tab_names);
+                    }
+                }
+                serde_json::Value::Object(fields) => {
+                    if let Some(serde_json::Value::Array(tabs)) = fields.get_mut("tabs") {
+                        tabs.retain(|tab| {
+                            !tab.as_str()
+                                .is_some_and(|tab_name| tab_names.contains(&tab_name))
+                        });
+                    }
+                    for field in fields.values_mut() {
+                        strip_panel(field, tab_names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut document = serde_json::to_value(dock.with_finite_geometry())
+            .expect("the dock serializes to a value");
+        strip_panel(&mut document, tab_names);
+        document
+    }
+
+    /// A schema-15 document has no widgets gallery tab: the migration adds it
+    /// beside the editor UI debugger and writes the document back current.
+    #[test]
+    fn a_schema_15_document_gains_the_widgets_gallery_beside_the_ui_debugger() {
+        let directory = create_scratch_directory("gallery_tab");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
+        let mut document = strip_tabs(&EditorDock::new(), &["WidgetsGallery"]);
+        document["schema_version"] = serde_json::Value::from(15);
+        std::fs::write(
+            &layout_path,
+            pill_engine::asset_document::render(&document).expect("the document renders"),
+        )
+        .expect("the document writes");
+
+        let loaded_dock = load_from_path(&layout_path);
+        assert!(
+            loaded_dock.is_current(),
+            "the migrated document is this build's"
+        );
+        assert!(
+            loaded_dock.contains(EditorPanel::WidgetsGallery),
+            "the migration did not add the widgets gallery tab"
+        );
+        assert_eq!(
+            loaded_dock
+                .state()
+                .find_tab(&EditorPanel::EditorUiDebugger)
+                .map(|tab_path| tab_path.node_path()),
+            loaded_dock
+                .state()
+                .find_tab(&EditorPanel::WidgetsGallery)
+                .map(|tab_path| tab_path.node_path()),
+            "the gallery tab did not join the editor UI debugger's leaf"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A schema-14 document lacks both the editor UI debugger and the widgets
+    /// gallery: one migration pass adds both, each beside the tab it names.
+    #[test]
+    fn a_schema_14_document_gains_the_debugger_and_the_gallery_in_one_pass() {
+        let directory = create_scratch_directory("debugger_and_gallery");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
+        let mut document = strip_tabs(&EditorDock::new(), &["EditorUiDebugger", "WidgetsGallery"]);
+        document["schema_version"] = serde_json::Value::from(14);
+        std::fs::write(
+            &layout_path,
+            pill_engine::asset_document::render(&document).expect("the document renders"),
+        )
+        .expect("the document writes");
+
+        let loaded_dock = load_from_path(&layout_path);
+        assert!(
+            loaded_dock.is_current(),
+            "the migrated document is this build's"
+        );
+        assert!(loaded_dock.contains(EditorPanel::EditorUiDebugger));
+        assert!(loaded_dock.contains(EditorPanel::WidgetsGallery));
+        assert_eq!(
+            loaded_dock
+                .state()
+                .find_tab(&EditorPanel::Statistics)
+                .map(|tab_path| tab_path.node_path()),
+            loaded_dock
+                .state()
+                .find_tab(&EditorPanel::WidgetsGallery)
+                .map(|tab_path| tab_path.node_path()),
+            "the gallery tab did not join the Statistics tab's leaf"
         );
         std::fs::remove_dir_all(&directory).ok();
     }

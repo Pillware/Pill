@@ -8,6 +8,8 @@
 //! - [`clear_number_drafts`]: drops every text that is still being typed.
 //! - [`add_axis_tab_cell`]: the axis tab on its own, for a vector component
 //!   whose control is not a number field.
+//! - [`add_number_field_in_state`] and [`add_axis_tab_cell_in_state`]: the same
+//!   two in a widgets-gallery preview state.
 //!
 //! # Design
 //!
@@ -28,6 +30,7 @@ use egui::{
 // Current crate
 use crate::hooks::FieldEditPhase;
 use crate::inspector::axis_label;
+use crate::preview::{draw_in_preview_state, PreviewState};
 use crate::style;
 use crate::value_field::{add_stretched_drag_value, read_continuous_phase, NumberShape};
 
@@ -63,11 +66,37 @@ struct AxisTabColors {
 ///
 /// A drag writes `number` on every frame it moves and commits on release. A
 /// typed number is written once, when the field gives up the keyboard focus,
-/// and kept inside the bounds of `shape`. Escape leaves `number` as it was.
+/// and kept inside the bounds of `number_shape`. Escape leaves `number` as it
+/// was.
 pub fn add_number_field(
     ui: &mut Ui,
     number: &mut f64,
-    shape: &NumberShape,
+    number_shape: &NumberShape,
+) -> (Response, Option<FieldEditPhase>) {
+    add_number_field_with_preview(ui, number, number_shape, None)
+}
+
+/// Draws `number` as a field in the fixed preview `preview_state`, for the
+/// widgets gallery: the same field as [`add_number_field`], with its axis tab
+/// filled under `Active` and its border the danger colour under `Invalid` or
+/// `Refused`.
+pub fn add_number_field_in_state(
+    ui: &mut Ui,
+    number: &mut f64,
+    number_shape: &NumberShape,
+    preview_state: PreviewState,
+) -> (Response, Option<FieldEditPhase>) {
+    draw_in_preview_state(preview_state, || {
+        add_number_field_with_preview(ui, number, number_shape, Some(preview_state))
+    })
+}
+
+/// Draws the number field, optionally fixed to a preview state.
+fn add_number_field_with_preview(
+    ui: &mut Ui,
+    number: &mut f64,
+    number_shape: &NumberShape,
+    preview_state: Option<PreviewState>,
 ) -> (Response, Option<FieldEditPhase>) {
     let field_id = ui.next_auto_id();
     let draft_id = build_draft_id(field_id);
@@ -78,9 +107,9 @@ pub fn add_number_field(
         // undo or another panel changed that value, the text is out of date.
         .filter(|draft| is_focused || draft.original_bits == number.to_bits());
     if is_focused || kept_draft.is_some() {
-        add_typing_field(ui, field_id, kept_draft, number, shape)
+        add_typing_field(ui, field_id, kept_draft, number, number_shape)
     } else {
-        add_resting_field(ui, number, shape)
+        add_resting_field(ui, number, number_shape, preview_state)
     }
 }
 
@@ -97,6 +126,17 @@ pub fn clear_number_drafts(egui_context: &egui::Context) {
 /// Adds an axis tab as a cell of its own, before the control of a vector
 /// component that is not a number field.
 pub fn add_axis_tab_cell(ui: &mut Ui, axis_index: usize) -> Response {
+    add_axis_tab_cell_in_state(ui, axis_index, PreviewState::Idle)
+}
+
+/// Adds an axis tab in the fixed preview `preview_state`: `Active` fills the
+/// tab with the axis colour, the look the tab takes while its value is
+/// dragged.
+pub fn add_axis_tab_cell_in_state(
+    ui: &mut Ui,
+    axis_index: usize,
+    preview_state: PreviewState,
+) -> Response {
     let editor_tokens = style::editor_tokens();
     let (tab_rect, response) = ui.allocate_exact_size(
         vec2(
@@ -110,7 +150,7 @@ pub fn add_axis_tab_cell(ui: &mut Ui, axis_index: usize) -> Response {
         tab_rect,
         CornerRadius::same(editor_tokens.field.corner_radius),
         axis_index,
-        false,
+        preview_state == PreviewState::Active,
     );
     response
 }
@@ -128,29 +168,48 @@ fn build_draft_id(field_id: Id) -> Id {
 fn add_resting_field(
     ui: &mut Ui,
     number: &mut f64,
-    shape: &NumberShape,
+    number_shape: &NumberShape,
+    preview_state: Option<PreviewState>,
 ) -> (Response, Option<FieldEditPhase>) {
-    let mut drag_value = egui::DragValue::new(number).speed(shape.speed);
-    drag_value = if shape.is_whole {
+    let mut drag_value = egui::DragValue::new(number).speed(number_shape.drag_speed);
+    drag_value = if number_shape.is_whole {
         drag_value.fixed_decimals(0)
     } else {
-        drag_value.max_decimals(shape.max_decimals)
+        drag_value.max_decimals(number_shape.max_decimals)
     };
-    if shape.minimum.is_some() || shape.maximum.is_some() {
+    if number_shape.minimum.is_some() || number_shape.maximum.is_some() {
         drag_value = drag_value.range(
-            shape.minimum.unwrap_or(f64::NEG_INFINITY)..=shape.maximum.unwrap_or(f64::INFINITY),
+            number_shape.minimum.unwrap_or(f64::NEG_INFINITY)
+                ..=number_shape.maximum.unwrap_or(f64::INFINITY),
         );
     }
-    if shape.axis_index.is_some() {
-        let tab_room = (measure_text_offset() - ui.spacing().button_padding.x).max(0.0);
+    if number_shape.axis_index.is_some() {
+        let reserved_tab_width = (measure_text_offset() - ui.spacing().button_padding.x).max(0.0);
         drag_value = drag_value.prefix(egui::Atom::custom(
             Id::new("axis_tab_room"),
-            vec2(tab_room, 0.0),
+            vec2(reserved_tab_width, 0.0),
         ));
     }
     let response = add_stretched_drag_value(ui, drag_value);
-    if let Some(axis_index) = shape.axis_index {
-        paint_inner_axis_tab(ui, response.rect, axis_index, response.dragged());
+    if let Some(axis_index) = number_shape.axis_index {
+        paint_inner_axis_tab(
+            ui,
+            response.rect,
+            axis_index,
+            response.dragged() || preview_state == Some(PreviewState::Active),
+        );
+    }
+    if matches!(
+        preview_state,
+        Some(PreviewState::Invalid | PreviewState::Refused)
+    ) {
+        let field_style = style::editor_tokens().field;
+        ui.painter().rect_stroke(
+            response.rect.intersect(ui.max_rect()),
+            field_style.corner_radius,
+            Stroke::new(field_style.border_width, style::danger()),
+            StrokeKind::Inside,
+        );
     }
     let phase = read_continuous_phase(&response);
     (response, phase)
@@ -163,14 +222,14 @@ fn add_typing_field(
     field_id: Id,
     kept_draft: Option<NumberDraft>,
     number: &mut f64,
-    shape: &NumberShape,
+    number_shape: &NumberShape,
 ) -> (Response, Option<FieldEditPhase>) {
     let draft_id = build_draft_id(field_id);
 
     // Step 1: start from the value with its whole text selected, so the first
     // key replaces it.
     let mut draft = kept_draft.unwrap_or_else(|| {
-        let text = shape.format(*number);
+        let text = number_shape.format(*number);
         let mut text_state =
             egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
         text_state.cursor.set_char_range(Some(CCursorRange::two(
@@ -188,7 +247,7 @@ fn add_typing_field(
     // the number does at rest.
     let field_width = ui.available_width();
     let side_padding = ui.spacing().button_padding.x;
-    let left_padding = if shape.axis_index.is_some() {
+    let left_padding = if number_shape.axis_index.is_some() {
         measure_text_offset()
     } else {
         side_padding
@@ -206,16 +265,16 @@ fn add_typing_field(
             })
             .desired_width(field_width),
     );
-    if let Some(axis_index) = shape.axis_index {
+    if let Some(axis_index) = number_shape.axis_index {
         paint_inner_axis_tab(ui, response.rect, axis_index, false);
     }
     let typed_number = parse_number(&draft.text);
     if typed_number.is_none() {
-        let field = style::editor_tokens().field;
+        let field_style = style::editor_tokens().field;
         ui.painter().rect_stroke(
             response.rect.intersect(ui.max_rect()),
-            field.corner_radius,
-            Stroke::new(field.border_width, style::danger()),
+            field_style.corner_radius,
+            Stroke::new(field_style.border_width, style::danger()),
             StrokeKind::Inside,
         );
     }
@@ -235,8 +294,8 @@ fn add_typing_field(
     }
     ui.data_mut(|memory_data| memory_data.remove::<NumberDraft>(draft_id));
     let written_number = typed_number
-        .filter(|_| !is_cancelled && draft.text != shape.format(*number))
-        .map(|typed_number| shape.clamp(typed_number));
+        .filter(|_| !is_cancelled && draft.text != number_shape.format(*number))
+        .map(|typed_number| number_shape.clamp(typed_number));
     let phase = written_number.map(|written_number| {
         *number = written_number;
         FieldEditPhase::Committed
@@ -244,10 +303,11 @@ fn add_typing_field(
     (response, phase)
 }
 
-/// Returns the number `text` spells, or `None` when it spells none. Spaces are
-/// ignored, and the typographic minus sign counts as a minus.
-fn parse_number(text: &str) -> Option<f64> {
-    let digits: String = text
+/// Returns the number `number_text` spells, or `None` when it spells no finite
+/// number. Spaces are ignored, and the typographic minus sign counts as a
+/// minus.
+fn parse_number(number_text: &str) -> Option<f64> {
+    let normalized_text: String = number_text
         .chars()
         .filter(|character| !character.is_whitespace())
         .map(|character| {
@@ -258,7 +318,7 @@ fn parse_number(text: &str) -> Option<f64> {
             }
         })
         .collect();
-    digits
+    normalized_text
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
@@ -317,10 +377,10 @@ fn select_axis_tab_colors(axis_index: usize, is_dragged: bool) -> AxisTabColors 
 /// Paints the axis tab inside the left edge of the field at `field_rect`, its
 /// left corners following the field's.
 fn paint_inner_axis_tab(ui: &Ui, field_rect: Rect, axis_index: usize, is_dragged: bool) {
-    let field = style::editor_tokens().field;
-    let inner_radius = field
+    let field_style = style::editor_tokens().field;
+    let inner_radius = field_style
         .corner_radius
-        .saturating_sub(field.border_width.round() as u8);
+        .saturating_sub(field_style.border_width.round() as u8);
     paint_axis_tab(
         ui,
         locate_axis_tab(field_rect),
@@ -377,7 +437,7 @@ mod tests {
     struct FieldFixture {
         egui_context: Context,
         number: f64,
-        shape: NumberShape,
+        number_shape: NumberShape,
     }
 
     /// What one pass over the field produced.
@@ -389,13 +449,13 @@ mod tests {
 
     impl FieldFixture {
         /// Creates a field for `number` in the editor's style.
-        fn new(number: f64, shape: NumberShape) -> Self {
+        fn new(number: f64, number_shape: NumberShape) -> Self {
             let egui_context = Context::default();
-            style::apply(&egui_context);
+            style::apply_current_theme(&egui_context);
             Self {
                 egui_context,
                 number,
-                shape,
+                number_shape,
             }
         }
 
@@ -424,7 +484,7 @@ mod tests {
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
                     let (response, field_phase) =
-                        add_number_field(&mut field_ui, &mut self.number, &self.shape);
+                        add_number_field(&mut field_ui, &mut self.number, &self.number_shape);
                     phase = field_phase;
                     field_rect = response.rect;
                 },
@@ -562,8 +622,8 @@ mod tests {
 
     #[test]
     fn a_typed_number_stays_inside_the_bounds() {
-        let shape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), Some(10.0));
-        let mut fixture = FieldFixture::new(1.0, shape);
+        let number_shape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), Some(10.0));
+        let mut fixture = FieldFixture::new(1.0, number_shape);
         fixture.type_text("99");
         fixture.press_key(Key::Enter);
         assert_eq!(fixture.number, 10.0);
@@ -574,8 +634,8 @@ mod tests {
     #[test]
     fn typing_keeps_the_fields_rectangle() {
         for axis_index in [None, Some(0)] {
-            let shape = NumberShape::FRACTIONAL.with_axis_tab(axis_index);
-            let mut fixture = FieldFixture::new(1.0, shape);
+            let number_shape = NumberShape::FRACTIONAL.with_axis_tab(axis_index);
+            let mut fixture = FieldFixture::new(1.0, number_shape);
             let resting_rect = fixture.draw(Vec::new()).field_rect;
             let typing_rect = fixture.type_text("2").field_rect;
             assert_eq!(resting_rect, typing_rect, "{axis_index:?}");
@@ -586,8 +646,8 @@ mod tests {
     /// number does.
     #[test]
     fn a_drag_from_the_axis_tab_changes_the_value() {
-        let shape = NumberShape::FRACTIONAL.with_axis_tab(Some(0));
-        let mut fixture = FieldFixture::new(1.0, shape);
+        let number_shape = NumberShape::FRACTIONAL.with_axis_tab(Some(0));
+        let mut fixture = FieldFixture::new(1.0, number_shape);
         let field_rect = fixture.draw(Vec::new()).field_rect;
         let tab_center = locate_axis_tab(field_rect).center();
         fixture.draw(vec![
@@ -634,5 +694,41 @@ mod tests {
         assert_eq!(parse_number(""), None);
         assert_eq!(parse_number("12..5"), None);
         assert_eq!(parse_number("inf"), None);
+    }
+
+    /// The preview states pick the axis tab colours the live drag does:
+    /// `Active` fills the tab with the axis colour and `Idle` keeps the resting
+    /// fill.
+    #[test]
+    fn the_preview_states_pick_the_axis_tab_colours() {
+        let egui_context = Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut painted_tabs = Vec::new();
+        let mut frame_output = egui_context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                ..RawInput::default()
+            },
+            |ui| {
+                for preview_state in [PreviewState::Idle, PreviewState::Active] {
+                    let response = add_axis_tab_cell_in_state(ui, 0, preview_state);
+                    painted_tabs.push((preview_state, response.rect));
+                }
+            },
+        );
+        frame_output.textures_delta.clear();
+        let find_fill_at = |tab_rect: Rect| {
+            frame_output
+                .shapes
+                .iter()
+                .find_map(|clipped_shape| match &clipped_shape.shape {
+                    egui::Shape::Rect(rect_shape) if rect_shape.rect == tab_rect => {
+                        Some(rect_shape.fill)
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(find_fill_at(painted_tabs[0].1), Some(style::axis_x_fill()));
+        assert_eq!(find_fill_at(painted_tabs[1].1), Some(style::axis_x()));
     }
 }

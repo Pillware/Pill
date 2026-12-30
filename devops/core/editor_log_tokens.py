@@ -453,6 +453,10 @@ GIZMO_PREFERENCES_WRITTEN_TOKEN = "gizmo preferences written"
 HISTORY_TRIMMED_TOKEN = "history trimmed"
 GAME_VIEW_RECT_TOKEN = "game view rect"
 PANEL_ACTIVATED_TOKEN = "panel activated"
+# A panel the dock did not hold yet joins the focused leaf: the scripted `panel
+# <name>` command and the Window menu put a tab such as the Widgets Gallery
+# there, and report this line instead of the activation one.
+PANEL_DOCKED_TOKEN = "panel docked"
 POPOUT_MOVED_TOKEN = "popout moved"
 POPOUT_OPENED_TOKEN = "popout opened"
 POPOUT_CLOSED_TOKEN = "popout closed"
@@ -642,6 +646,16 @@ NAVIGATION_ITEM_PATTERN = log_layout.message_then_fields_pattern(
 # What a press on the figure queued, as the executable logs it.
 NAVIGATION_CLICK_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(NAVIGATION_CLICK_TOKEN), r'\s+view=(\d+)\s+request="([^"]*)"'
+)
+# One widgets gallery cell, in the field order the shell logs it: the widget
+# and the state the cell shows, then the cell's rectangle in logical points.
+WIDGETS_GALLERY_CELL_TOKEN = "widgets gallery cell"
+WIDGETS_GALLERY_CELL_PATTERN = (
+    log_layout.message_then_fields_pattern(
+        re.escape(WIDGETS_GALLERY_CELL_TOKEN),
+        r'\s+widget="([^"]+)"\s+state="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)',
+    )
+    + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 # One scene view's camera as `dump cameras` reports it.
 CAMERA_PATTERN = log_layout.message_then_fields_pattern(

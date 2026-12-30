@@ -655,6 +655,21 @@ token_group! {
 }
 
 token_group! {
+    /// The widgets gallery: the fixed size of a preview cell and the gaps
+    /// between its rows and widget blocks.
+    WidgetsGalleryMetrics, WidgetsGalleryMetricsOverrides, "editor.widgets_gallery" {
+        /// The fixed width of one preview cell.
+        cell_width: f32 = 160.0,
+        /// The fixed height of one preview cell.
+        cell_height: f32 = 28.0,
+        /// The gap between the rows of one widget block.
+        row_gap: f32 = 4.0,
+        /// The gap above each widget block.
+        block_gap: f32 = 10.0,
+    }
+}
+
+token_group! {
     /// A command button placed in a panel or header.
     PlacedCommandMetrics, PlacedCommandMetricsOverrides, "editor.placed_command" {
         /// The button's side.
@@ -1138,6 +1153,8 @@ editor_sections! {
     reference_field: ReferenceFieldMetrics / ReferenceFieldMetricsOverrides,
     /// Panels floating over a viewport.
     floating_panel: FloatingPanelMetrics / FloatingPanelMetricsOverrides,
+    /// The widgets gallery's cells.
+    widgets_gallery: WidgetsGalleryMetrics / WidgetsGalleryMetricsOverrides,
     /// Placed command buttons.
     placed_command: PlacedCommandMetrics / PlacedCommandMetricsOverrides,
     /// The dock's tab strip.

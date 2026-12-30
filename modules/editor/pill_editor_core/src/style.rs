@@ -7,16 +7,17 @@
 //! - [`ThemeLayer`] and [`UserThemeSelection`]: where a theme layer comes
 //!   from - the code default, the user's file, the project's - and the merge
 //!   that applies them in order.
-//! - [`apply_theme`] and [`apply`]: the one entry point that installs a theme,
-//!   and the re-install a pop-out window or the no-shell fallback needs.
+//! - [`apply_theme`] and [`apply_current_theme`]: the one entry point that
+//!   installs a theme, and the re-install a pop-out window or the no-shell
+//!   fallback needs.
 //! - [`palette`] and the role accessors ([`text`], [`panel`], [`accent`], ...):
 //!   the colours the shell needs beyond egui's own visuals.
-//! - [`editor_tokens`], [`metrics`] and [`icon_metrics`]: the theme's
+//! - [`editor_tokens`], [`editor_metrics`] and [`icon_metrics`]: the theme's
 //!   `editor` section, which the widgets and the shell's dock style read.
-//! - [`draw_in_field_style`], [`draw_in_check_box_style`], [`draw_in_menu_row_style`]
-//!   and [`apply_editor_menu_style`]: the look of each kind of control egui
-//!   draws through one shared set of widget states, written over a `Ui`'s
-//!   style for the controls of that kind.
+//! - [`draw_in_field_style`], [`draw_in_check_box_style`],
+//!   [`draw_in_menu_row_style`] and [`apply_editor_menu_style`]: the look of
+//!   each kind of control egui draws through one shared set of widget states,
+//!   written over a `Ui`'s style for the controls of that kind.
 //!
 //! # Design
 //!
@@ -45,6 +46,7 @@ use pill_ui_theme::{
 
 // Current crate
 use crate::kit;
+use crate::preview::PreviewState;
 
 // =============================================================================
 // Constants
@@ -181,17 +183,17 @@ struct ResolvedTheme {
     /// The editor section's colour roles as egui colours.
     editor_colors: EditorColors,
     /// The layers [`ResolvedTheme::theme`] was merged from, in apply order.
-    layers: Vec<ThemeLayerInfo>,
+    layers: Vec<ThemeLayerSource>,
     /// The font bytes the layers resolved.
-    fonts: kit::style::ThemeFonts,
+    theme_fonts: kit::style::ThemeFonts,
     /// The executable's layer generation. When it changes, there is a new
     /// theme to install.
     generation: u64,
     /// How many context installs have run. The log line's `contexts` field
     /// carries it.
-    contexts: u64,
+    context_install_count: u64,
     /// Whether a theme has ever been installed, so the first one logs.
-    installed: bool,
+    has_installed_theme: bool,
 }
 
 /// The one record every accessor reads.
@@ -208,11 +210,11 @@ fn resolved_theme() -> &'static RwLock<ResolvedTheme> {
             theme,
             palette,
             editor_colors,
-            layers: vec![ThemeLayerInfo::code()],
-            fonts: kit::style::ThemeFonts::default(),
+            layers: vec![ThemeLayerSource::code_default()],
+            theme_fonts: kit::style::ThemeFonts::default(),
             generation: 1,
-            contexts: 0,
-            installed: false,
+            context_install_count: 0,
+            has_installed_theme: false,
         })
     })
 }
@@ -235,7 +237,7 @@ pub fn palette() -> Palette {
 ///
 /// The executable's window frame follows the theme before any context has
 /// installed it, so it reads the colours from the theme it just resolved.
-pub fn palette_of(theme: &Theme) -> Palette {
+pub fn build_theme_palette(theme: &Theme) -> Palette {
     Palette::from_theme(theme)
 }
 
@@ -244,15 +246,14 @@ pub fn current_theme() -> Theme {
     read_resolved_theme(|resolved| resolved.theme.clone())
 }
 
-/// The generation of the theme the editor last installed. A shell compares it
-/// with the generation it already installed, so it knows when the executable
-/// has resolved a new theme.
-pub fn generation() -> u64 {
+/// The generation of the theme the editor last installed: the number the
+/// executable gave that theme when it resolved it.
+pub fn current_theme_generation() -> u64 {
     read_resolved_theme(|resolved| resolved.generation)
 }
 
 /// The layers the installed theme was merged from.
-pub fn current_layers() -> Vec<ThemeLayerInfo> {
+pub fn current_layers() -> Vec<ThemeLayerSource> {
     read_resolved_theme(|resolved| resolved.layers.clone())
 }
 
@@ -526,7 +527,7 @@ pub fn editor_tokens() -> EditorTokens {
 }
 
 /// The measures many editor widgets share, from the last installed theme.
-pub fn metrics() -> EditorMetrics {
+pub fn editor_metrics() -> EditorMetrics {
     read_resolved_theme(|resolved| resolved.theme.editor.metrics)
 }
 
@@ -582,14 +583,58 @@ pub fn apply_field_style(style: &mut egui::Style, field: &FieldStyle) {
     style.visuals.text_edit_bg_color = Some(to_egui_color(field.fill));
     style.visuals.selection.stroke = egui::Stroke::new(0.0, to_egui_color(field.text_hover));
     style.spacing.interact_size.y = field.height;
+    // The gallery's preview state fixes the look whatever the pointer does:
+    // every widget state takes the preview's look, so a stray pointer changes
+    // nothing, and the text box's own background follows the preview's fill.
+    let preview_state = crate::preview::active_preview_state();
+    if let Some(preview_state) = preview_state {
+        match preview_state {
+            PreviewState::Hovered => {
+                widgets.inactive = widgets.hovered;
+                widgets.active = widgets.hovered;
+                widgets.open = widgets.hovered;
+            }
+            PreviewState::Active => {
+                widgets.inactive = widgets.active;
+                widgets.hovered = widgets.active;
+                widgets.open = widgets.active;
+            }
+            PreviewState::Idle => {
+                widgets.hovered = widgets.inactive;
+                widgets.active = widgets.inactive;
+                widgets.open = widgets.inactive;
+            }
+            PreviewState::Invalid | PreviewState::Refused => {
+                let danger_stroke = egui::Stroke::new(field.border_width, danger());
+                for widget_state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                    &mut widgets.open,
+                ] {
+                    widget_state.bg_stroke = danger_stroke;
+                }
+            }
+            _ => {}
+        }
+    }
+    match preview_state {
+        Some(PreviewState::Hovered) => {
+            style.visuals.text_edit_bg_color = Some(to_egui_color(field.fill_hover));
+        }
+        Some(PreviewState::Active) => {
+            style.visuals.text_edit_bg_color = Some(to_egui_color(field.fill_active));
+        }
+        _ => {}
+    }
 }
 
 /// Writes a check box's look over `style`: the box's fill, border and corners
 /// per state, the mark's colour and the box's size.
 ///
 /// A ticked box keeps its ticked fill in every state, because egui gives a
-/// check box no state of its own for being ticked; only its border follows the
-/// pointer.
+/// check box no state of its own for being ticked. Only its border and its
+/// mark's colour follow the pointer.
 pub fn apply_check_box_style(style: &mut egui::Style, check_box: &CheckBoxStyle, is_checked: bool) {
     let widgets = &mut style.visuals.widgets;
     let [rest_fill, hover_fill, pressed_fill] = if is_checked {
@@ -620,6 +665,23 @@ pub fn apply_check_box_style(style: &mut egui::Style, check_box: &CheckBoxStyle,
     );
     style.spacing.icon_width = check_box.size;
     style.spacing.icon_width_inner = check_box.check_size;
+    // The gallery's preview state fixes the box's look whatever the pointer
+    // does, the same way it fixes a field's.
+    match crate::preview::active_preview_state() {
+        Some(PreviewState::Hovered) => {
+            widgets.inactive = widgets.hovered;
+            widgets.active = widgets.hovered;
+        }
+        Some(PreviewState::Active) => {
+            widgets.inactive = widgets.active;
+            widgets.hovered = widgets.active;
+        }
+        Some(PreviewState::Idle) => {
+            widgets.hovered = widgets.inactive;
+            widgets.active = widgets.inactive;
+        }
+        _ => {}
+    }
 }
 
 /// Writes a menu row's look over `style`: the fill under the pointer, while
@@ -660,7 +722,7 @@ pub fn apply_editor_menu_style(style: &mut egui::Style) {
 
 /// The menu configuration a menu button opens its menu with, so the menu and
 /// its submenus are drawn with [`apply_editor_menu_style`].
-pub fn build_editor_menu_config() -> egui::containers::menu::MenuConfig {
+pub fn build_editor_menu_configuration() -> egui::containers::menu::MenuConfig {
     egui::containers::menu::MenuConfig::new().style(apply_editor_menu_style)
 }
 
@@ -699,7 +761,8 @@ pub fn draw_field_text_edit(ui: &mut egui::Ui, text_edit: egui::TextEdit<'_>) ->
             )
         },
     );
-    if response.has_focus() {
+    if response.has_focus() || crate::preview::active_preview_state() == Some(PreviewState::Active)
+    {
         ui.painter().rect_stroke(
             response.rect,
             field.corner_radius,
@@ -751,7 +814,7 @@ pub fn draw_in_list_row_style<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let list_metrics = metrics();
+    let list_metrics = editor_metrics();
     draw_in_style(
         ui,
         |style| {
@@ -765,7 +828,7 @@ pub fn draw_in_list_row_style<R>(
 /// Draws a panel's tool row: `add_contents` left to right across the panel,
 /// centred in a row `editor.metrics.tool_row_height` tall.
 pub fn draw_tool_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let tool_row_height = metrics().tool_row_height;
+    let tool_row_height = editor_metrics().tool_row_height;
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), tool_row_height),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -785,11 +848,11 @@ fn draw_in_style<R>(
     apply_look: impl FnOnce(&mut egui::Style),
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let outer_style = ui.style().clone();
+    let previous_style = ui.style().clone();
     apply_look(ui.style_mut());
-    let added = add_contents(ui);
-    ui.set_style(outer_style);
-    added
+    let contents_return_value = add_contents(ui);
+    ui.set_style(previous_style);
+    contents_return_value
 }
 
 /// One state's fills, border, text colour and corners, written over
@@ -798,24 +861,24 @@ fn write_widget_state(
     widget_state: &mut egui::style::WidgetVisuals,
     fill: Rgba,
     border: egui::Stroke,
-    text: Rgba,
+    text_color: Rgba,
     corner_radius: u8,
 ) {
     widget_state.bg_fill = to_egui_color(fill);
     widget_state.weak_bg_fill = to_egui_color(fill);
     widget_state.bg_stroke = border;
-    widget_state.fg_stroke.color = to_egui_color(text);
+    widget_state.fg_stroke.color = to_egui_color(text_color);
     widget_state.corner_radius = egui::CornerRadius::same(corner_radius);
 }
 
 /// A border as egui draws it. A colour with zero alpha is no border at all,
 /// width included, because egui takes a border's width out of a widget's
 /// inner margin.
-fn build_border_stroke(width: f32, border_color: Rgba) -> egui::Stroke {
+fn build_border_stroke(border_width: f32, border_color: Rgba) -> egui::Stroke {
     if border_color.0[3] == 0 {
         egui::Stroke::NONE
     } else {
-        egui::Stroke::new(width, to_egui_color(border_color))
+        egui::Stroke::new(border_width, to_egui_color(border_color))
     }
 }
 
@@ -824,23 +887,26 @@ fn build_border_stroke(width: f32, border_color: Rgba) -> egui::Stroke {
 /// The module owns these values, so the theme does not: it names a status in
 /// RGBA and the editor paints it as given. The conversion stays here, beside
 /// the token-to-egui one, so the shell never spells a colour itself.
-pub fn published(rgba: [u8; 4]) -> Color32 {
+pub fn build_published_color(rgba: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
-/// Two roles mixed, `along` being how far from `from` towards `to` (0..=1).
+/// Mixes two role colours. `mix_fraction` is how far the result lies from
+/// `from_color` towards `to_color`, clamped to 0..=1.
 ///
 /// A gradient between two theme colours is not a token of its own, so the
 /// mixing lives here with the token-to-egui conversion: the one place allowed
 /// to build a colour, and the place a caller looks for the roles it may use.
-pub fn mix(from: Color32, to: Color32, along: f32) -> Color32 {
-    let along = along.clamp(0.0, 1.0);
-    let channel = |a: u8, b: u8| (f32::from(a) * (1.0 - along) + f32::from(b) * along) as u8;
+pub fn mix_colors(from_color: Color32, to_color: Color32, mix_fraction: f32) -> Color32 {
+    let clamped_fraction = mix_fraction.clamp(0.0, 1.0);
+    let mix_channel = |a: u8, b: u8| {
+        (f32::from(a) * (1.0 - clamped_fraction) + f32::from(b) * clamped_fraction) as u8
+    };
     Color32::from_rgba_unmultiplied(
-        channel(from.r(), to.r()),
-        channel(from.g(), to.g()),
-        channel(from.b(), to.b()),
-        channel(from.a(), to.a()),
+        mix_channel(from_color.r(), to_color.r()),
+        mix_channel(from_color.g(), to_color.g()),
+        mix_channel(from_color.b(), to_color.b()),
+        mix_channel(from_color.a(), to_color.a()),
     )
 }
 
@@ -850,36 +916,36 @@ pub fn mix(from: Color32, to: Color32, along: f32) -> Color32 {
 /// linear light, so every colour that leaves this crate for a renderer goes
 /// through here - the one conversion, next to the one place allowed to build a
 /// colour.
-pub fn linear(color: Color32) -> [f32; 4] {
+pub fn to_linear_color(color: Color32) -> [f32; 4] {
     /// One sRGB-encoded channel as linear light.
-    fn channel(value: u8) -> f32 {
-        let srgb = f32::from(value) / 255.0;
-        if srgb <= 0.04045 {
-            srgb / 12.92
+    fn decode_srgb_channel(encoded_channel: u8) -> f32 {
+        let encoded_fraction = f32::from(encoded_channel) / 255.0;
+        if encoded_fraction <= 0.04045 {
+            encoded_fraction / 12.92
         } else {
-            ((srgb + 0.055) / 1.055).powf(2.4)
+            ((encoded_fraction + 0.055) / 1.055).powf(2.4)
         }
     }
     [
-        channel(color.r()),
-        channel(color.g()),
-        channel(color.b()),
+        decode_srgb_channel(color.r()),
+        decode_srgb_channel(color.g()),
+        decode_srgb_channel(color.b()),
         f32::from(color.a()) / 255.0,
     ]
 }
 
 /// One linear-light RGBA colour as the sRGB colour egui paints with.
 ///
-/// The inverse of [`linear`]: colour channels are gamma-encoded and alpha is
-/// scaled, so a scene colour converted through here matches the renderer's own
-/// copy of the constant.
-pub fn from_linear(linear_color: [f32; 4]) -> Color32 {
-    let clamped = linear_color.map(|channel| channel.clamp(0.0, 1.0));
+/// The inverse of [`to_linear_color`]: colour channels are gamma-encoded and
+/// alpha is only scaled, so egui paints a scene colour converted here the way
+/// the renderer draws it.
+pub fn from_linear_color(linear_color: [f32; 4]) -> Color32 {
+    let clamped_color = linear_color.map(|channel| channel.clamp(0.0, 1.0));
     Color32::from_rgba_unmultiplied(
-        egui::ecolor::gamma_u8_from_linear_f32(clamped[0]),
-        egui::ecolor::gamma_u8_from_linear_f32(clamped[1]),
-        egui::ecolor::gamma_u8_from_linear_f32(clamped[2]),
-        egui::ecolor::linear_u8_from_linear_f32(clamped[3]),
+        egui::ecolor::gamma_u8_from_linear_f32(clamped_color[0]),
+        egui::ecolor::gamma_u8_from_linear_f32(clamped_color[1]),
+        egui::ecolor::gamma_u8_from_linear_f32(clamped_color[2]),
+        egui::ecolor::linear_u8_from_linear_f32(clamped_color[3]),
     )
 }
 
@@ -887,35 +953,36 @@ pub fn from_linear(linear_color: [f32; 4]) -> Color32 {
 ///
 /// The shell paints the marquee in this colour, so a marquee and the selection
 /// marks it encloses use the renderer's one selection orange.
-pub fn scene_selection() -> Color32 {
-    from_linear(pill_renderer_api::editor::SELECTION_COLOR)
+pub fn scene_selection_color() -> Color32 {
+    from_linear_color(pill_renderer_api::editor::SELECTION_COLOR)
 }
 
 /// Paints the selected row's tinted background and its left accent bar over
-/// `rect`.
+/// `row_rect`.
 ///
 /// The background is the `selection` colour and the bar the `selection_bar`
-/// one, the theme's `shape.selected_row_bar_width` wide. A widget that already fills its row with the
-/// `selection` colour calls [`selected_row_bar`] instead.
-pub fn selected_row(ui: &egui::Ui, rect: egui::Rect) {
+/// one, the theme's `shape.selected_row_bar_width` wide. A widget that already
+/// fills its row with the `selection` colour calls [`paint_selected_row_bar`]
+/// instead.
+pub fn paint_selected_row(ui: &egui::Ui, row_rect: egui::Rect) {
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, palette().selection);
-    selected_row_bar(ui, rect);
+        .rect_filled(row_rect, egui::CornerRadius::ZERO, palette().selection);
+    paint_selected_row_bar(ui, row_rect);
 }
 
 /// Paints only the selected row's left accent bar.
 ///
 /// Use it for a widget that already fills its row with the `selection` colour,
 /// as the Entities list does.
-pub fn selected_row_bar(ui: &egui::Ui, rect: egui::Rect) {
+pub fn paint_selected_row_bar(ui: &egui::Ui, row_rect: egui::Rect) {
     let selected_row_bar_width =
         read_resolved_theme(|resolved| resolved.theme.shape.selected_row_bar_width);
-    let bar = egui::Rect::from_min_size(
-        rect.left_top(),
-        egui::vec2(selected_row_bar_width, rect.height()),
+    let bar_rect = egui::Rect::from_min_size(
+        row_rect.left_top(),
+        egui::vec2(selected_row_bar_width, row_rect.height()),
     );
     ui.painter()
-        .rect_filled(bar, egui::CornerRadius::ZERO, palette().selection_bar);
+        .rect_filled(bar_rect, egui::CornerRadius::ZERO, palette().selection_bar);
 }
 
 // =============================================================================
@@ -978,38 +1045,39 @@ pub fn default_theme() -> Theme {
     theme.shape.tab_underline_width = 2.0;
     theme.shape.selected_row_bar_width = 3.0;
 
-    // The five widget states are the button's: the fill shows the state and
-    // no state draws an outline. A button's fill is the weak fill
+    // The four interactive states are the button's: the fill shows the state
+    // and none of them draws an outline. `noninteractive` is not a button's
+    // and keeps one, in the `line` colour. A button's fill is the weak fill
     // (`control`, then `control_hover`). The strong fill is the scroll bar
     // handle's: `control_hover` at rest, `line_hover` under the pointer and
     // `line_strong` while dragged. Few other egui widgets read it, and the
     // editor's own fields, check boxes and sliders set their fills themselves.
     theme.widgets = WidgetStates {
-        noninteractive: widget_style(
+        noninteractive: build_widget_style(
             Rgba::rgb(26, 26, 29),
             Rgba::rgb(26, 26, 29),
             Some((1.0, Rgba::rgb(46, 46, 52))),
             Rgba::rgb(201, 201, 208),
         ),
-        inactive: widget_style(
+        inactive: build_widget_style(
             theme.editor.palette.control_hover,
             Rgba::rgb(42, 42, 48),
             None,
             Rgba::rgb(201, 201, 208),
         ),
-        hovered: widget_style(
+        hovered: build_widget_style(
             theme.editor.palette.line_hover,
             Rgba::rgb(52, 52, 58),
             None,
             Rgba::rgb(240, 240, 244),
         ),
-        active: widget_style(
+        active: build_widget_style(
             theme.editor.palette.line_strong,
             Rgba::rgb(52, 52, 58),
             None,
             Rgba::rgb(240, 240, 244),
         ),
-        open: widget_style(
+        open: build_widget_style(
             Rgba::rgb(52, 52, 58),
             Rgba::rgb(52, 52, 58),
             None,
@@ -1099,8 +1167,9 @@ pub enum ThemeLayer {
     Code,
     /// The user's file, named by the `theme` preference.
     User,
-    /// The project's `res/editor/` theme, named by `editor.theme` in the
-    /// project's settings.
+    /// The project's theme under `res/editor/`: the file `editor.theme` names
+    /// in the project's settings, or `editor/editor.theme` when the project
+    /// has that file and the setting names none.
     Project,
 }
 
@@ -1124,16 +1193,16 @@ impl std::fmt::Display for ThemeLayer {
 /// One layer of a resolved theme: where it came from and, for a file, which
 /// path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThemeLayerInfo {
+pub struct ThemeLayerSource {
     /// Which layer this is.
     pub layer: ThemeLayer,
     /// The file the layer loaded, when it loaded one.
     pub path: Option<String>,
 }
 
-impl ThemeLayerInfo {
+impl ThemeLayerSource {
     /// The code default, which has no file.
-    pub fn code() -> Self {
+    pub fn code_default() -> Self {
         Self {
             layer: ThemeLayer::Code,
             path: None,
@@ -1141,7 +1210,7 @@ impl ThemeLayerInfo {
     }
 
     /// The user's file at `path`.
-    pub fn user(path: impl Into<String>) -> Self {
+    pub fn from_user_file(path: impl Into<String>) -> Self {
         Self {
             layer: ThemeLayer::User,
             path: Some(path.into()),
@@ -1149,7 +1218,7 @@ impl ThemeLayerInfo {
     }
 
     /// The project's file at `path`.
-    pub fn project(path: impl Into<String>) -> Self {
+    pub fn from_project_file(path: impl Into<String>) -> Self {
         Self {
             layer: ThemeLayer::Project,
             path: Some(path.into()),
@@ -1164,10 +1233,10 @@ impl ThemeLayerInfo {
 
 /// The layer names joined as the logs and `dump theme` print them
 /// (`code,user,project`).
-pub fn layers_text(layers: &[ThemeLayerInfo]) -> String {
+pub fn format_layer_names(layers: &[ThemeLayerSource]) -> String {
     layers
         .iter()
-        .map(|info| info.layer.name())
+        .map(|layer_source| layer_source.layer.name())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -1181,7 +1250,7 @@ pub enum UserThemeSelection {
     /// A bare theme name such as `dark` or `light`, left over from a preference
     /// that named a theme instead of a file. The executable warns about it and
     /// adds no layer.
-    Legacy(String),
+    LegacyName(String),
     /// A theme file, absolute or relative to the editor's state directory.
     File(std::path::PathBuf),
 }
@@ -1214,7 +1283,7 @@ impl UserThemeSelection {
                 state_directory.join(path)
             });
         }
-        Self::Legacy(preference_text.to_string())
+        Self::LegacyName(preference_text.to_string())
     }
 }
 
@@ -1225,45 +1294,47 @@ pub struct ThemeMerge {
     pub theme: Theme,
     /// The layers that were merged, in apply order; the code default is always
     /// first.
-    pub layers: Vec<ThemeLayerInfo>,
-    /// The layers a refused override dropped, with the reason.
-    pub refused: Vec<(ThemeLayer, String)>,
+    pub layers: Vec<ThemeLayerSource>,
+    /// The layers that were refused and left out, each with the reason.
+    pub refused_layers: Vec<(ThemeLayer, String)>,
 }
 
-/// Merges `user` and then `project` over `code` and refuses a bad layer on its
-/// own.
+/// Merges `user_layer` and then `project_layer` over `code_theme` and refuses
+/// a bad layer on its own.
 ///
-/// A refused layer is skipped and named in [`ThemeMerge::refused`], so one
-/// broken item never costs the other layer's values.
+/// A refused layer is skipped and named in [`ThemeMerge::refused_layers`], so
+/// one broken item never costs the other layer's values.
 /// [`ThemeMerge::layers`] lists only the layers that were applied.
 pub fn merge_layers(
-    code: &Theme,
-    user: Option<(&ThemeLayerInfo, &pill_ui_theme::ThemeOverrides)>,
-    project: Option<(&ThemeLayerInfo, &pill_ui_theme::ThemeOverrides)>,
+    code_theme: &Theme,
+    user_layer: Option<(&ThemeLayerSource, &pill_ui_theme::ThemeOverrides)>,
+    project_layer: Option<(&ThemeLayerSource, &pill_ui_theme::ThemeOverrides)>,
 ) -> ThemeMerge {
-    let mut merge = ThemeMerge {
-        theme: code.clone(),
-        layers: vec![ThemeLayerInfo::code()],
-        refused: Vec::new(),
+    let mut theme_merge = ThemeMerge {
+        theme: code_theme.clone(),
+        layers: vec![ThemeLayerSource::code_default()],
+        refused_layers: Vec::new(),
     };
-    for (info, overrides) in [user, project].into_iter().flatten() {
-        match merge.theme.merged_with(overrides) {
+    for (layer_source, overrides) in [user_layer, project_layer].into_iter().flatten() {
+        match theme_merge.theme.merged_with(overrides) {
             Ok(theme) => {
-                merge.theme = theme;
-                merge.layers.push(info.clone());
+                theme_merge.theme = theme;
+                theme_merge.layers.push(layer_source.clone());
             }
-            Err(error) => merge.refused.push((info.layer, error.to_string())),
+            Err(error) => theme_merge
+                .refused_layers
+                .push((layer_source.layer, error.to_string())),
         }
     }
-    merge
+    theme_merge
 }
 
 /// One widget state's look: fills, an optional outline and a text colour.
-fn widget_style(
+fn build_widget_style(
     bg_fill: Rgba,
     weak_bg_fill: Rgba,
     outline: Option<(f32, Rgba)>,
-    fg_color: Rgba,
+    text_color: Rgba,
 ) -> WidgetStyle {
     WidgetStyle {
         bg_fill,
@@ -1272,7 +1343,7 @@ fn widget_style(
             Some((width, outline_color)) => TokenStroke::new(width, outline_color),
             None => TokenStroke::new(0.0, Rgba::with_alpha(0, 0, 0, 0)),
         },
-        fg_stroke: TokenStroke::new(1.0, fg_color),
+        fg_stroke: TokenStroke::new(1.0, text_color),
         // The button's and the field's corner radius.
         corner_radius: 4,
         expansion: 0.0,
@@ -1290,60 +1361,61 @@ pub fn to_egui_color(theme_color: Rgba) -> Color32 {
 // Applying the theme
 // =============================================================================
 
-/// Installs `theme` on `context` and records it as the editor's look.
+/// Installs `theme` on `egui_context` and records it as the editor's look.
 ///
 /// The executable merges the layers and the shell installs the result, passing
 /// the layers and the generation the theme came from. A context created later
-/// (a pop-out window, the no-shell fallback) calls [`apply`] to install the
-/// recorded theme. The install goes through the UI kit with `append_fonts` as
-/// its callback: a font a theme layer names leads each UI family, the editor's
-/// own fonts follow it, and each icon family leads with its Phosphor face.
+/// (a pop-out window, the no-shell fallback) calls [`apply_current_theme`] to
+/// install the recorded theme. The install goes through the UI kit with
+/// `append_editor_fonts` as its callback: a font a theme layer names leads each
+/// UI family, the editor's own fonts follow it, and each icon family leads with
+/// its Phosphor face.
 pub fn apply_theme(
-    context: &Context,
+    egui_context: &Context,
     theme: &Theme,
-    layers: &[ThemeLayerInfo],
+    layers: &[ThemeLayerSource],
     generation: u64,
-    fonts: &kit::style::ThemeFonts,
+    theme_fonts: &kit::style::ThemeFonts,
 ) {
     // Step 1: store the theme in the record when it changed, and count this
     // install.
-    let (contexts, first) = {
+    let (contexts, should_log) = {
         let mut record = resolved_theme()
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let changed = record.theme != *theme
+        let has_theme_changed = record.theme != *theme
             || record.layers != layers
             || record.generation != generation
-            || record.fonts != *fonts;
-        if changed {
+            || record.theme_fonts != *theme_fonts;
+        if has_theme_changed {
             record.theme = theme.clone();
             record.palette = Palette::from_theme(theme);
             record.editor_colors = EditorColors::from_theme(theme);
             record.layers = layers.to_vec();
             record.generation = generation;
-            record.fonts = fonts.clone();
+            record.theme_fonts = theme_fonts.clone();
         }
-        record.contexts += 1;
-        let first = !record.installed || changed;
-        record.installed = true;
-        (record.contexts, first)
+        record.context_install_count += 1;
+        let should_log = !record.has_installed_theme || has_theme_changed;
+        record.has_installed_theme = true;
+        (record.context_install_count, should_log)
     };
     // Step 2: log once per resolved theme, not once per context, so a pop-out
     // that registers the same theme joins the count without logging again.
-    if first {
-        let user = layers
+    if should_log {
+        let user_layer_path = layers
             .iter()
-            .find(|info| info.layer == ThemeLayer::User)
-            .map_or("none", ThemeLayerInfo::path_text);
-        let project = layers
+            .find(|layer_source| layer_source.layer == ThemeLayer::User)
+            .map_or("none", ThemeLayerSource::path_text);
+        let project_layer_path = layers
             .iter()
-            .find(|info| info.layer == ThemeLayer::Project)
-            .map_or("none", ThemeLayerInfo::path_text);
+            .find(|layer_source| layer_source.layer == ThemeLayer::Project)
+            .map_or("none", ThemeLayerSource::path_text);
         pill_core::info!(
             target: telemetry_target::EDITOR,
-            layers = %layers_text(layers),
-            user = %user,
-            project = %project,
+            layers = %format_layer_names(layers),
+            user = %user_layer_path,
+            project = %project_layer_path,
             generation,
             contexts,
             accent = %theme.palette.accent.hex(),
@@ -1354,36 +1426,43 @@ pub fn apply_theme(
     // Step 3: install `theme` and its fonts on this context. The signature is
     // new for each context. Fonts belong to the context, so a pop-out gets
     // them even when the main context already had them.
-    let mut signature = kit::style::FontSignature::default();
-    let fonts_installed = kit::style::install(context, theme, fonts, append_fonts, &mut signature);
+    let mut font_signature = kit::style::FontSignature::default();
+    let fonts_installed = kit::style::install(
+        egui_context,
+        theme,
+        theme_fonts,
+        append_editor_fonts,
+        &mut font_signature,
+    );
     if fonts_installed {
         pill_core::info!(
             target: telemetry_target::EDITOR,
-            signature = %signature,
+            signature = %font_signature,
             "fonts installed"
         );
     }
 }
 
-/// Appends the editor's own families to `fonts`: Inter for the UI, JetBrains
-/// Mono for code and numbers, then the icon families and the logo's own family.
+/// Appends the editor's own families to `font_definitions`: Inter for the UI,
+/// JetBrains Mono for code and numbers, then the icon families and the logo's
+/// own family.
 /// Phosphor joins no UI family, because its regular font also maps the
 /// lowercase Latin letters, with empty glyphs.
-pub(crate) fn append_fonts(fonts: &mut egui::FontDefinitions) {
-    fonts.font_data.insert(
+pub(crate) fn append_editor_fonts(font_definitions: &mut egui::FontDefinitions) {
+    font_definitions.font_data.insert(
         BODY_FONT_KEY.to_owned(),
         Arc::new(egui::FontData::from_static(BODY_FONT_BYTES)),
     );
-    fonts.font_data.insert(
+    font_definitions.font_data.insert(
         MONOSPACE_FONT_KEY.to_owned(),
         Arc::new(egui::FontData::from_static(MONOSPACE_FONT_BYTES)),
     );
-    fonts
+    font_definitions
         .font_data
         .insert(SEMIBOLD_FONT_KEY.to_owned(), Arc::new(semibold_font_data()));
     // The kit builds the semibold family after this callback: the theme's
     // semibold font, then this face, then the proportional family.
-    fonts
+    font_definitions
         .families
         .entry(egui::FontFamily::Name(kit::style::SEMIBOLD_FAMILY.into()))
         .or_default()
@@ -1392,18 +1471,18 @@ pub(crate) fn append_fonts(fonts: &mut egui::FontDefinitions) {
         (egui::FontFamily::Proportional, BODY_FONT_KEY),
         (egui::FontFamily::Monospace, MONOSPACE_FONT_KEY),
     ] {
-        let names = fonts.families.entry(family).or_default();
+        let family_font_keys = font_definitions.families.entry(family).or_default();
         // A theme layer's font is what the layer asked for. Inter and
         // JetBrains Mono are the fallback the editor ships, so they go behind
         // it and ahead of egui's default fonts.
-        let index = names
+        let insertion_index = family_font_keys
             .iter()
             .take_while(|name| kit::style::is_theme_font(name))
             .count();
-        names.insert(index, key.to_owned());
+        family_font_keys.insert(insertion_index, key.to_owned());
     }
-    crate::icons::append_font_definitions(fonts);
-    crate::brand::append_font_definitions(fonts);
+    crate::icons::append_font_definitions(font_definitions);
+    crate::brand::append_font_definitions(font_definitions);
 }
 
 /// Inter's variable font drawn at the semibold weight.
@@ -1414,20 +1493,20 @@ fn semibold_font_data() -> egui::FontData {
     })
 }
 
-/// Installs the theme the editor last resolved on `context`.
+/// Installs the theme the editor last recorded on `egui_context`.
 ///
 /// A pop-out window and the no-shell fallback call this, so every context
 /// paints with the same tokens as the main one.
-pub fn apply(context: &Context) {
+pub fn apply_current_theme(egui_context: &Context) {
     let (theme, layers, generation, fonts) = read_resolved_theme(|resolved| {
         (
             resolved.theme.clone(),
             resolved.layers.clone(),
             resolved.generation,
-            resolved.fonts.clone(),
+            resolved.theme_fonts.clone(),
         )
     });
-    apply_theme(context, &theme, &layers, generation, &fonts);
+    apply_theme(egui_context, &theme, &layers, generation, &fonts);
 }
 
 // =============================================================================
@@ -1437,13 +1516,12 @@ pub fn apply(context: &Context) {
 /// The colour of the line along the caption strip's bottom edge, while there is
 /// one to draw.
 ///
-/// `None` while the editor is being edited: the caption is plain chrome and
-/// nothing marks it. A running session draws the theme's
-/// [`Palette::caption_accent`] along that edge, which is the one place the
-/// editor says a game is live - everything else keeps the colour the theme
-/// chose. A paused session is still a running one, and the play controls
-/// already say it is paused.
-pub fn caption_line(theme: &Theme, run_mode: RunMode) -> Option<Color32> {
+/// Returns `None` in edit mode, where the caption has no line. While a session
+/// runs, the line is the theme's [`Palette::caption_accent`]. It is the only
+/// colour the editor adds to show that a game is live. A paused session is
+/// still a running one, so it keeps the line; the play controls already show
+/// that it is paused.
+pub fn select_caption_line_color(theme: &Theme, run_mode: RunMode) -> Option<Color32> {
     if run_mode != RunMode::Playing {
         return None;
     }
@@ -1463,31 +1541,31 @@ mod tests {
     /// state that another test is checking.
     static RECORD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn record_guard() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_theme_record() -> std::sync::MutexGuard<'static, ()> {
         RECORD_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// A fresh context with the code default installed.
-    fn themed_context() -> Context {
-        let context = Context::default();
+    fn build_themed_context() -> Context {
+        let egui_context = Context::default();
         apply_theme(
-            &context,
+            &egui_context,
             &default_theme(),
-            &[ThemeLayerInfo::code()],
+            &[ThemeLayerSource::code_default()],
             1,
             &kit::style::ThemeFonts::default(),
         );
-        context
+        egui_context
     }
 
     #[test]
     fn the_installed_style_carries_the_theme_tokens() {
-        let _record_guard = record_guard();
-        let context = themed_context();
+        let _record_guard = lock_theme_record();
+        let egui_context = build_themed_context();
         let theme = default_theme();
-        let style = context.style_of(egui::Theme::Dark);
+        let style = egui_context.style_of(egui::Theme::Dark);
         let visuals = &style.visuals;
         assert_eq!(visuals.panel_fill, to_egui_color(theme.palette.panel));
         assert_eq!(visuals.window_fill, to_egui_color(theme.palette.panel));
@@ -1527,10 +1605,10 @@ mod tests {
 
     #[test]
     fn the_installed_style_carries_the_widget_states() {
-        let _record_guard = record_guard();
-        let context = themed_context();
+        let _record_guard = lock_theme_record();
+        let egui_context = build_themed_context();
         let theme = default_theme();
-        let style = context.style_of(egui::Theme::Dark);
+        let style = egui_context.style_of(egui::Theme::Dark);
         let widgets = &style.visuals.widgets;
         assert_eq!(
             widgets.noninteractive.bg_fill,
@@ -1568,7 +1646,7 @@ mod tests {
             widgets.open.bg_fill,
             to_egui_color(theme.widgets.open.bg_fill)
         );
-        for state in [
+        for widget_state in [
             &widgets.noninteractive,
             &widgets.inactive,
             &widgets.hovered,
@@ -1576,7 +1654,7 @@ mod tests {
             &widgets.open,
         ] {
             assert_eq!(
-                state.corner_radius,
+                widget_state.corner_radius,
                 egui::CornerRadius::same(theme.widgets.inactive.corner_radius)
             );
         }
@@ -1584,10 +1662,10 @@ mod tests {
 
     #[test]
     fn the_installed_style_carries_the_metrics_and_text() {
-        let _record_guard = record_guard();
-        let context = themed_context();
+        let _record_guard = lock_theme_record();
+        let egui_context = build_themed_context();
         let theme = default_theme();
-        let style = context.style_of(egui::Theme::Dark);
+        let style = egui_context.style_of(egui::Theme::Dark);
         assert_eq!(
             style.spacing.item_spacing,
             egui::vec2(theme.spacing.item_spacing[0], theme.spacing.item_spacing[1])
@@ -1634,10 +1712,13 @@ mod tests {
             ("heading", egui::TextStyle::Heading),
             ("small", egui::TextStyle::Small),
         ] {
-            let token = &theme.text_styles[name];
-            assert_eq!(style.text_styles[&key].size, token.size, "{name}");
+            let text_style_token = &theme.text_styles[name];
+            assert_eq!(
+                style.text_styles[&key].size, text_style_token.size,
+                "{name}"
+            );
         }
-        assert_eq!(context.theme(), egui::Theme::Dark);
+        assert_eq!(egui_context.theme(), egui::Theme::Dark);
     }
 
     /// The default theme's representative values: a crimson accent on
@@ -1657,13 +1738,13 @@ mod tests {
 
     #[test]
     fn the_recorded_palette_is_the_installed_theme() {
-        let _record_guard = record_guard();
-        let context = Context::default();
+        let _record_guard = lock_theme_record();
+        let egui_context = Context::default();
         let theme = default_theme();
         apply_theme(
-            &context,
+            &egui_context,
             &theme,
-            &[ThemeLayerInfo::code()],
+            &[ThemeLayerSource::code_default()],
             1,
             &kit::style::ThemeFonts::default(),
         );
@@ -1688,34 +1769,34 @@ mod tests {
     /// directory), a bare theme name, or nothing.
     #[test]
     fn the_user_layer_reads_a_preference_value() {
-        let directory = std::path::Path::new("C:/state");
+        let state_directory = std::path::Path::new("C:/state");
         assert_eq!(
-            UserThemeSelection::from_preference(None, directory),
+            UserThemeSelection::from_preference(None, state_directory),
             UserThemeSelection::None
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("   "), directory),
+            UserThemeSelection::from_preference(Some("   "), state_directory),
             UserThemeSelection::None
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("dark"), directory),
-            UserThemeSelection::Legacy("dark".to_string())
+            UserThemeSelection::from_preference(Some("dark"), state_directory),
+            UserThemeSelection::LegacyName("dark".to_string())
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("theme.yaml"), directory),
-            UserThemeSelection::File(directory.join("theme.yaml"))
+            UserThemeSelection::from_preference(Some("theme.yaml"), state_directory),
+            UserThemeSelection::File(state_directory.join("theme.yaml"))
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("mine.theme"), directory),
-            UserThemeSelection::File(directory.join("mine.theme"))
+            UserThemeSelection::from_preference(Some("mine.theme"), state_directory),
+            UserThemeSelection::File(state_directory.join("mine.theme"))
         );
         #[cfg(windows)]
-        const ABSOLUTE_THEME: &str = "C:/elsewhere/mine.theme";
+        const ABSOLUTE_THEME_PATH: &str = "C:/elsewhere/mine.theme";
         #[cfg(not(windows))]
-        const ABSOLUTE_THEME: &str = "/elsewhere/mine.theme";
+        const ABSOLUTE_THEME_PATH: &str = "/elsewhere/mine.theme";
         assert_eq!(
-            UserThemeSelection::from_preference(Some(ABSOLUTE_THEME), directory),
-            UserThemeSelection::File(std::path::PathBuf::from(ABSOLUTE_THEME))
+            UserThemeSelection::from_preference(Some(ABSOLUTE_THEME_PATH), state_directory),
+            UserThemeSelection::File(std::path::PathBuf::from(ABSOLUTE_THEME_PATH))
         );
     }
 
@@ -1724,95 +1805,107 @@ mod tests {
     /// stays where only the user named it.
     #[test]
     fn the_layers_merge_user_then_project() {
-        let code = default_theme();
-        let user = pill_ui_theme::ThemeOverrides::from_yaml_str(
+        let code_theme = default_theme();
+        let user_overrides = pill_ui_theme::ThemeOverrides::from_yaml_str(
             "palette:\n  accent: \"#ff488c\"\n  panel: \"#101820\"\n",
         )
         .expect("user document");
-        let project =
+        let project_overrides =
             pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: \"#33d17a\"\n")
                 .expect("project document");
-        let user_info = ThemeLayerInfo::user("theme.json");
-        let project_info = ThemeLayerInfo::project("editor/editor.theme");
+        let user_layer = ThemeLayerSource::from_user_file("theme.json");
+        let project_layer = ThemeLayerSource::from_project_file("editor/editor.theme");
 
-        let merged = merge_layers(
-            &code,
-            Some((&user_info, &user)),
-            Some((&project_info, &project)),
+        let theme_merge = merge_layers(
+            &code_theme,
+            Some((&user_layer, &user_overrides)),
+            Some((&project_layer, &project_overrides)),
         );
 
-        assert_eq!(merged.theme.palette.accent, Rgba::parse("#33d17a").unwrap());
-        assert_eq!(merged.theme.palette.panel, Rgba::parse("#101820").unwrap());
-        assert!(merged.refused.is_empty());
         assert_eq!(
-            merged.layers,
+            theme_merge.theme.palette.accent,
+            Rgba::parse("#33d17a").unwrap()
+        );
+        assert_eq!(
+            theme_merge.theme.palette.panel,
+            Rgba::parse("#101820").unwrap()
+        );
+        assert!(theme_merge.refused_layers.is_empty());
+        assert_eq!(
+            theme_merge.layers,
             vec![
-                ThemeLayerInfo::code(),
-                ThemeLayerInfo::user("theme.json"),
-                ThemeLayerInfo::project("editor/editor.theme"),
+                ThemeLayerSource::code_default(),
+                ThemeLayerSource::from_user_file("theme.json"),
+                ThemeLayerSource::from_project_file("editor/editor.theme"),
             ]
         );
-        assert_eq!(layers_text(&merged.layers), "code,user,project");
+        assert_eq!(format_layer_names(&theme_merge.layers), "code,user,project");
     }
 
     /// A layer the merge refuses is named and skipped. The other layer still
     /// applies, and the code default it fell back to is still there.
     #[test]
     fn a_refused_layer_is_skipped_and_named() {
-        let code = default_theme();
-        let user =
+        let code_theme = default_theme();
+        let user_overrides =
             pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: not-a-colour\n")
                 .expect("the document parses; the colour does not");
-        let project =
+        let project_overrides =
             pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: \"#33d17a\"\n")
                 .expect("project document");
-        let user_info = ThemeLayerInfo::user("broken.theme");
-        let project_info = ThemeLayerInfo::project("editor/editor.theme");
+        let user_layer = ThemeLayerSource::from_user_file("broken.theme");
+        let project_layer = ThemeLayerSource::from_project_file("editor/editor.theme");
 
-        let merged = merge_layers(
-            &code,
-            Some((&user_info, &user)),
-            Some((&project_info, &project)),
+        let theme_merge = merge_layers(
+            &code_theme,
+            Some((&user_layer, &user_overrides)),
+            Some((&project_layer, &project_overrides)),
         );
 
-        assert_eq!(merged.theme.palette.accent, Rgba::parse("#33d17a").unwrap());
-        assert_eq!(merged.refused.len(), 1);
-        assert_eq!(merged.refused[0].0, ThemeLayer::User);
-        assert!(merged.refused[0].1.contains("palette.accent"));
-        assert_eq!(merged.layers.len(), 2);
+        assert_eq!(
+            theme_merge.theme.palette.accent,
+            Rgba::parse("#33d17a").unwrap()
+        );
+        assert_eq!(theme_merge.refused_layers.len(), 1);
+        assert_eq!(theme_merge.refused_layers[0].0, ThemeLayer::User);
+        assert!(theme_merge.refused_layers[0].1.contains("palette.accent"));
+        assert_eq!(theme_merge.layers.len(), 2);
     }
 
     /// The record follows the layer set. A new generation with the same tokens
-    /// still counts as a theme to install, and `apply` re-installs the recorded
-    /// theme.
+    /// still counts as a theme to install, and `apply_current_theme`
+    /// re-installs the recorded theme.
     #[test]
     fn the_record_follows_the_layer_set() {
-        let _record_guard = record_guard();
-        let context = Context::default();
+        let _record_guard = lock_theme_record();
+        let egui_context = Context::default();
         let theme = default_theme();
-        let layers = vec![ThemeLayerInfo::code(), ThemeLayerInfo::user("theme.json")];
+        let layers = vec![
+            ThemeLayerSource::code_default(),
+            ThemeLayerSource::from_user_file("theme.json"),
+        ];
         apply_theme(
-            &context,
+            &egui_context,
             &theme,
             &layers,
             7,
             &kit::style::ThemeFonts::default(),
         );
-        let recorded =
+        let recorded_generation_and_layers =
             read_resolved_theme(|resolved| (resolved.generation, resolved.layers.clone()));
-        assert_eq!(recorded.0, 7);
-        assert_eq!(recorded.1, layers);
+        assert_eq!(recorded_generation_and_layers.0, 7);
+        assert_eq!(recorded_generation_and_layers.1, layers);
         // A second context installs the same record without moving it.
-        let popout = Context::default();
-        apply(&popout);
-        let after = read_resolved_theme(|resolved| resolved.generation);
-        assert_eq!(after, 7);
+        let popout_context = Context::default();
+        apply_current_theme(&popout_context);
+        let generation_after_popout = read_resolved_theme(|resolved| resolved.generation);
+        assert_eq!(generation_after_popout, 7);
     }
 
     #[test]
     fn the_tab_underline_width_reads_the_theme_shape() {
-        let _record_guard = record_guard();
-        let _context = themed_context();
+        let _record_guard = lock_theme_record();
+        let _context = build_themed_context();
         assert_eq!(
             tab_underline_width(),
             default_theme().shape.tab_underline_width
@@ -1822,28 +1915,30 @@ mod tests {
     #[test]
     fn the_built_in_families_are_inter_jetbrains_mono_then_phosphor() {
         let definitions =
-            kit::style::font_definitions(&kit::style::ThemeFonts::default(), append_fonts);
-        let proportional = &definitions.families[&egui::FontFamily::Proportional];
+            kit::style::font_definitions(&kit::style::ThemeFonts::default(), append_editor_fonts);
+        let proportional_font_keys = &definitions.families[&egui::FontFamily::Proportional];
         assert_eq!(
-            proportional.first().map(String::as_str),
+            proportional_font_keys.first().map(String::as_str),
             Some(BODY_FONT_KEY),
             "Inter leads the proportional family"
         );
-        let monospace = &definitions.families[&egui::FontFamily::Monospace];
+        let monospace_font_keys = &definitions.families[&egui::FontFamily::Monospace];
         assert_eq!(
-            monospace.first().map(String::as_str),
+            monospace_font_keys.first().map(String::as_str),
             Some(MONOSPACE_FONT_KEY),
             "JetBrains Mono leads the monospace family"
         );
-        let duotone =
+        let duotone_font_keys =
             &definitions.families[&egui::FontFamily::Name(crate::icons::DUOTONE_FAMILY.into())];
         assert_eq!(
-            duotone.first().map(String::as_str),
-            Some(crate::icons::DUOTONE_KEY),
+            duotone_font_keys.first().map(String::as_str),
+            Some(crate::icons::DUOTONE_FONT_KEY),
             "Phosphor's duotone face leads its own family"
         );
         assert!(
-            duotone.iter().any(|name| name == BODY_FONT_KEY),
+            duotone_font_keys
+                .iter()
+                .any(|font_key| font_key == BODY_FONT_KEY),
             "Inter follows it as the label's fallback"
         );
     }
@@ -1854,41 +1949,42 @@ mod tests {
     /// icon listed behind them would draw as a letter.
     #[test]
     fn a_theme_font_leads_the_editors_own_families() {
-        let fonts = kit::style::ThemeFonts {
+        let theme_fonts = kit::style::ThemeFonts {
             body: Some(vec![0, 1, 2, 3]),
             monospace: Some(vec![4, 5, 6, 7]),
             ..kit::style::ThemeFonts::default()
         };
-        let definitions = kit::style::font_definitions(&fonts, append_fonts);
+        let definitions = kit::style::font_definitions(&theme_fonts, append_editor_fonts);
 
-        let proportional = &definitions.families[&egui::FontFamily::Proportional];
+        let proportional_font_keys = &definitions.families[&egui::FontFamily::Proportional];
         assert_eq!(
-            proportional.first().map(String::as_str),
+            proportional_font_keys.first().map(String::as_str),
             Some(kit::style::THEME_BODY_KEY),
             "the theme's body font leads"
         );
         assert_eq!(
-            proportional.get(1).map(String::as_str),
+            proportional_font_keys.get(1).map(String::as_str),
             Some(BODY_FONT_KEY),
             "Inter is the fallback behind it"
         );
-        let monospace = &definitions.families[&egui::FontFamily::Monospace];
+        let monospace_font_keys = &definitions.families[&egui::FontFamily::Monospace];
         assert_eq!(
-            monospace.first().map(String::as_str),
+            monospace_font_keys.first().map(String::as_str),
             Some(kit::style::THEME_MONOSPACE_KEY)
         );
         assert_eq!(
-            monospace.get(1).map(String::as_str),
+            monospace_font_keys.get(1).map(String::as_str),
             Some(MONOSPACE_FONT_KEY)
         );
-        let icons = &definitions.families[&egui::FontFamily::Name(crate::icons::FAMILY.into())];
+        let icon_font_keys =
+            &definitions.families[&egui::FontFamily::Name(crate::icons::REGULAR_FAMILY.into())];
         assert_eq!(
-            icons.first().map(String::as_str),
-            Some(crate::icons::REGULAR_KEY),
+            icon_font_keys.first().map(String::as_str),
+            Some(crate::icons::REGULAR_FONT_KEY),
             "Phosphor's regular face leads the icon family"
         );
         assert_eq!(
-            icons.get(1).map(String::as_str),
+            icon_font_keys.get(1).map(String::as_str),
             Some(kit::style::THEME_BODY_KEY),
             "the theme's body font follows it as the fallback"
         );
@@ -1899,15 +1995,17 @@ mod tests {
     #[test]
     fn the_semibold_family_draws_inter_at_the_semibold_weight() {
         let definitions =
-            kit::style::font_definitions(&kit::style::ThemeFonts::default(), append_fonts);
+            kit::style::font_definitions(&kit::style::ThemeFonts::default(), append_editor_fonts);
 
-        let semibold =
+        let semibold_font_keys =
             &definitions.families[&egui::FontFamily::Name(kit::style::SEMIBOLD_FAMILY.into())];
         assert_eq!(
-            semibold.first().map(String::as_str),
+            semibold_font_keys.first().map(String::as_str),
             Some(SEMIBOLD_FONT_KEY)
         );
-        assert!(semibold.iter().any(|font_key| font_key == BODY_FONT_KEY));
+        assert!(semibold_font_keys
+            .iter()
+            .any(|font_key| font_key == BODY_FONT_KEY));
         let semibold_face = &definitions.font_data[SEMIBOLD_FONT_KEY];
         assert_eq!(
             semibold_face.tweak.coords,
@@ -1921,9 +2019,9 @@ mod tests {
     fn the_caption_line_appears_only_while_a_session_runs() {
         let theme = default_theme();
         let palette = Palette::from_theme(&theme);
-        assert_eq!(caption_line(&theme, RunMode::Editing), None);
+        assert_eq!(select_caption_line_color(&theme, RunMode::Editing), None);
         assert_eq!(
-            caption_line(&theme, RunMode::Playing),
+            select_caption_line_color(&theme, RunMode::Playing),
             Some(palette.caption_accent)
         );
         // A blue line: it marks a live session, not the editor's own accent.
@@ -1944,14 +2042,17 @@ mod tests {
             theme.shape.popup_shadow,
             TokenShadow::new([0, 8], 24, 0, Rgba::with_alpha(0, 0, 0, 115))
         );
-        let editor = &theme.editor;
+        let editor_tokens = &theme.editor;
         assert_eq!(
-            editor.palette.modal_backdrop,
+            editor_tokens.palette.modal_backdrop,
             Rgba::with_alpha(0, 0, 0, 102)
         );
-        assert_eq!(editor.toasts.corner_radius, 6);
-        assert_eq!(editor.scene.overlay_corner_radius, 12);
-        assert_eq!(editor.menu_row.fill_hover, theme.palette.panel_raised);
+        assert_eq!(editor_tokens.toasts.corner_radius, 6);
+        assert_eq!(editor_tokens.scene.overlay_corner_radius, 12);
+        assert_eq!(
+            editor_tokens.menu_row.fill_hover,
+            theme.palette.panel_raised
+        );
     }
 
     /// The named text styles resolve to the design board's sizes and faces:
@@ -1960,7 +2061,7 @@ mod tests {
     #[test]
     fn the_named_text_styles_resolve_to_their_board_faces() {
         let egui_context = egui::Context::default();
-        apply(&egui_context);
+        apply_current_theme(&egui_context);
         let style = egui_context.global_style();
         let semibold_family = egui::FontFamily::Name(kit::style::SEMIBOLD_FAMILY.into());
         for (style_name, size, family) in [
@@ -1985,12 +2086,12 @@ mod tests {
     #[test]
     fn the_default_icon_sizes_have_the_board_values() {
         let theme = default_theme();
-        let icons = &theme.editor.icons;
-        assert_eq!(icons.header, 15.0);
-        assert_eq!(icons.caret, 12.0);
-        assert_eq!(icons.toolbar, 15.0);
-        assert_eq!(icons.combo_chevron, 9.0);
-        assert_eq!(icons.tag, 8.0);
+        let icon_metrics = &theme.editor.icons;
+        assert_eq!(icon_metrics.header, 15.0);
+        assert_eq!(icon_metrics.caret, 12.0);
+        assert_eq!(icon_metrics.toolbar, 15.0);
+        assert_eq!(icon_metrics.combo_chevron, 9.0);
+        assert_eq!(icon_metrics.tag, 8.0);
         let panel_title = &theme.editor.panel_title;
         let tab_title_size = theme.text_styles["button"].size - panel_title.text_size_decrease;
         assert_eq!(tab_title_size, 11.5);
@@ -2001,24 +2102,24 @@ mod tests {
     #[test]
     fn the_default_sizes_have_the_board_values() {
         let theme = default_theme();
-        let editor = &theme.editor;
-        assert_eq!(editor.field.height, 25.0);
-        assert_eq!(editor.metrics.row_height, 31.0);
-        assert_eq!(editor.metrics.list_row_height, 28.0);
-        assert_eq!(editor.metrics.list_row_gap, 1.0);
-        assert_eq!(editor.metrics.tool_row_height, 30.0);
-        assert_eq!(editor.metrics.label_column_min_width, 84.0);
-        assert_eq!(editor.metrics.icon_label_gap, 6.0);
-        assert_eq!(editor.section.header_height, 28.0);
-        assert_eq!(editor.menu_row.height, 24.0);
-        assert_eq!(editor.menu_row.gap, 2.0);
-        assert_eq!(editor.icon_button.size, 22.0);
-        assert_eq!(editor.icon_button.row_size, 20.0);
-        assert_eq!(editor.toolbar.item_height, 24.0);
-        assert_eq!(editor.toolbar.margin, 4.0);
-        assert_eq!(editor.assets.tree_first_indent, 8.0);
-        assert_eq!(editor.assets.tree_indent, 16.0);
-        assert_eq!(editor.panel_title.icon_gap, 6.0);
+        let editor_tokens = &theme.editor;
+        assert_eq!(editor_tokens.field.height, 25.0);
+        assert_eq!(editor_tokens.metrics.row_height, 31.0);
+        assert_eq!(editor_tokens.metrics.list_row_height, 28.0);
+        assert_eq!(editor_tokens.metrics.list_row_gap, 1.0);
+        assert_eq!(editor_tokens.metrics.tool_row_height, 30.0);
+        assert_eq!(editor_tokens.metrics.label_column_min_width, 84.0);
+        assert_eq!(editor_tokens.metrics.icon_label_gap, 6.0);
+        assert_eq!(editor_tokens.section.header_height, 28.0);
+        assert_eq!(editor_tokens.menu_row.height, 24.0);
+        assert_eq!(editor_tokens.menu_row.gap, 2.0);
+        assert_eq!(editor_tokens.icon_button.size, 22.0);
+        assert_eq!(editor_tokens.icon_button.row_size, 20.0);
+        assert_eq!(editor_tokens.toolbar.item_height, 24.0);
+        assert_eq!(editor_tokens.toolbar.margin, 4.0);
+        assert_eq!(editor_tokens.assets.tree_first_indent, 8.0);
+        assert_eq!(editor_tokens.assets.tree_indent, 16.0);
+        assert_eq!(editor_tokens.panel_title.icon_gap, 6.0);
         assert_eq!(theme.spacing.menu_margin, 4.0);
         assert_eq!(theme.spacing.window_margin, 10.0);
     }
@@ -2028,7 +2129,7 @@ mod tests {
     #[test]
     fn a_list_row_and_a_tool_row_take_their_heights() {
         let egui_context = egui::Context::default();
-        apply(&egui_context);
+        apply_current_theme(&egui_context);
         let mut list_row_rect = egui::Rect::NOTHING;
         let mut tool_row_rect = egui::Rect::NOTHING;
         let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
@@ -2042,8 +2143,8 @@ mod tests {
             });
         });
         frame_output.textures_delta.clear();
-        assert_eq!(list_row_rect.height(), metrics().list_row_height);
-        assert_eq!(tool_row_rect.height(), metrics().tool_row_height);
+        assert_eq!(list_row_rect.height(), editor_metrics().list_row_height);
+        assert_eq!(tool_row_rect.height(), editor_metrics().tool_row_height);
     }
 
     /// The egui style the code default builds, before any kind's look.
@@ -2052,7 +2153,8 @@ mod tests {
     }
 
     /// The field look writes each state's token fill, border, text and
-    /// corners, the text box's fill, the typing border and the field's height.
+    /// corners, the text box's fill, a selection stroke without a width and
+    /// the field's height.
     #[test]
     fn the_field_look_writes_the_field_tokens() {
         let field = default_theme().editor.field;
@@ -2140,8 +2242,8 @@ mod tests {
         let mut menu_style = build_shared_style();
         egui::containers::menu::menu_style(&mut menu_style);
         let mut editor_menu_style = build_shared_style();
-        let _record_guard = record_guard();
-        themed_context();
+        let _record_guard = lock_theme_record();
+        build_themed_context();
         apply_editor_menu_style(&mut editor_menu_style);
         let widgets = &editor_menu_style.visuals.widgets;
         assert_eq!(
@@ -2188,6 +2290,64 @@ mod tests {
         );
     }
 
+    /// The gallery's preview state fixes the field and check-box looks
+    /// whatever the pointer does: `Hovered` puts the hover look on every
+    /// state, `Active` the pressed look, `Invalid` the danger border.
+    #[test]
+    fn the_preview_state_fixes_the_field_and_check_box_look() {
+        let _record_guard = lock_theme_record();
+        let _context = build_themed_context();
+        let field = default_theme().editor.field;
+        let check_box = default_theme().editor.check_box;
+        let mut field_style = egui::Style::default();
+        crate::preview::draw_in_preview_state(PreviewState::Hovered, || {
+            apply_field_style(&mut field_style, &field)
+        });
+        assert_eq!(
+            field_style.visuals.widgets.inactive.weak_bg_fill,
+            to_egui_color(field.fill_hover)
+        );
+        assert_eq!(
+            field_style.visuals.text_edit_bg_color,
+            Some(to_egui_color(field.fill_hover))
+        );
+
+        let mut active_style = egui::Style::default();
+        crate::preview::draw_in_preview_state(PreviewState::Active, || {
+            apply_field_style(&mut active_style, &field)
+        });
+        assert_eq!(
+            active_style.visuals.widgets.hovered.weak_bg_fill,
+            to_egui_color(field.fill_active)
+        );
+        assert_eq!(
+            active_style.visuals.widgets.inactive.bg_stroke.color,
+            to_egui_color(field.border_active)
+        );
+
+        let mut invalid_style = egui::Style::default();
+        crate::preview::draw_in_preview_state(PreviewState::Invalid, || {
+            apply_field_style(&mut invalid_style, &field)
+        });
+        assert_eq!(
+            invalid_style.visuals.widgets.inactive.bg_stroke.color,
+            danger()
+        );
+        assert_eq!(
+            invalid_style.visuals.widgets.hovered.bg_stroke.color,
+            danger()
+        );
+
+        let mut check_box_style = egui::Style::default();
+        crate::preview::draw_in_preview_state(PreviewState::Hovered, || {
+            apply_check_box_style(&mut check_box_style, &check_box, false)
+        });
+        assert_eq!(
+            check_box_style.visuals.widgets.inactive.bg_fill,
+            to_egui_color(check_box.fill_hover)
+        );
+    }
+
     /// A border colour with zero alpha is no border, width included, so a
     /// state without an outline keeps egui's inner margin.
     #[test]
@@ -2206,21 +2366,26 @@ mod tests {
     /// back afterwards.
     #[test]
     fn a_scope_gives_the_ui_its_style_back() {
-        let _record_guard = record_guard();
-        let context = themed_context();
+        let _record_guard = lock_theme_record();
+        let egui_context = build_themed_context();
         let mut inside_fill = None;
         let mut after_fill = None;
         let mut theme = default_theme();
         theme.editor.field.fill = Rgba::rgb(255, 0, 0);
         apply_theme(
-            &context,
+            &egui_context,
             &theme,
-            &[ThemeLayerInfo::code()],
+            &[ThemeLayerSource::code_default()],
             2,
             &kit::style::ThemeFonts::default(),
         );
-        let outer_fill = context.global_style().visuals.widgets.inactive.weak_bg_fill;
-        let mut frame_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let context_fill = egui_context
+            .global_style()
+            .visuals
+            .widgets
+            .inactive
+            .weak_bg_fill;
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
             draw_in_field_style(ui, |ui| {
                 inside_fill = Some(ui.visuals().widgets.inactive.weak_bg_fill);
             });
@@ -2229,9 +2394,9 @@ mod tests {
         frame_output.textures_delta.clear();
         // The record is shared, so the code default goes back before the
         // checks can fail.
-        themed_context();
+        build_themed_context();
         assert_eq!(inside_fill, Some(to_egui_color(Rgba::rgb(255, 0, 0))));
-        assert_eq!(after_fill, Some(outer_fill));
+        assert_eq!(after_fill, Some(context_fill));
     }
 
     /// A linear scene colour converts to the sRGB colour egui paints with and
@@ -2240,14 +2405,14 @@ mod tests {
     #[test]
     fn a_linear_scene_colour_round_trips_through_egui() {
         let selection_color = pill_renderer_api::editor::SELECTION_COLOR;
-        let painted = from_linear(selection_color);
-        let linear_again = linear(painted);
-        for axis in 0..4 {
+        let painted_color = from_linear_color(selection_color);
+        let round_tripped_color = to_linear_color(painted_color);
+        for channel_index in 0..4 {
             assert!(
-                (linear_again[axis] - selection_color[axis]).abs() < 0.01,
-                "channel {axis} round-tripped to {} from {}",
-                linear_again[axis],
-                selection_color[axis]
+                (round_tripped_color[channel_index] - selection_color[channel_index]).abs() < 0.01,
+                "channel {channel_index} round-tripped to {} from {}",
+                round_tripped_color[channel_index],
+                selection_color[channel_index]
             );
         }
     }

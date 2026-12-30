@@ -4,14 +4,15 @@
 //!
 //! - [`draw_viewport_toolbar`]: the toolbar of one scene viewport, drawn as
 //!   pills of joined cells. The left side holds one pill for the three built-in
-//!   tools, one for the space, one for each snapping toggle with its step popup,
-//!   one for the component tools and one for the modules' placed commands. The right
-//!   side holds the viewport popup, which carries the gizmos switch and the
-//!   viewport's field of view, background colour, grid colour and grid line
-//!   width. The pills float over the scene and the gaps between them stay scene.
-//! - [`describe_toolbar_cell`]: the tooltip each icon-only button shows - the
-//!   tool's name, a toggle's state, what a popup holds. A module's placed
-//!   command shows its published tooltip or its title.
+//!   tools, one for the transform space, one for each snapping toggle with its
+//!   step popup, one for the component-tool toggle with its picker, and one for
+//!   the modules' placed commands. A placed command shows its published
+//!   tooltip or its title. The right side holds the viewport popup, which
+//!   carries the gizmos switch and the viewport's field of view, background
+//!   colour, grid colour and grid line width. The pills float over the scene,
+//!   and the gaps between them still belong to the scene.
+//! - [`describe_toolbar_cell`]: the tooltip each built-in icon-only button
+//!   shows: what the button does, a toggle's state, or what its popup holds.
 //! - [`draw_toolbar_popup`]: the popup one pill's arrow or button opens.
 //! - The pill and cell geometry ([`build_toolbar_pill`],
 //!   [`build_toolbar_side`]): cells of one height that touch each other, wider
@@ -25,11 +26,12 @@
 //! file's top-level `use` lines, so a `super::`-relative glob would not
 //! resolve there.
 //!
-//! The toolbar draws inside the Scene tab's own ui. Each pill's rectangle joins
-//! the frame's overlay regions and the gaps between pills do not, so a press on
-//! a pill belongs to the UI and a press on a gap still reaches the scene. Each
-//! side's bounds and its cells are logged once per placement, and every click
-//! logs the cell that took it, which is what the scripted suite clicks.
+//! The toolbar draws inside the Scene tab's own ui. Each pill's rectangle is
+//! added to the frame's overlay regions, and the gaps between pills are not.
+//! So a press on a pill belongs to the UI, and a press on a gap still reaches
+//! the scene. Each side's bounds and its cells are logged once per placement,
+//! and every click logs the cell that took it. The scripted suite reads these
+//! records to find the cells and check the clicks.
 
 // Current crate
 use pill_editor_core::combo_button::{self, ComboButton, ComboButtonResponse};
@@ -44,34 +46,34 @@ use pill_editor_shell::shell::*;
 // Geometry
 // =============================================================================
 
-/// The chevron cells drawn as the right half of a combo button over the toggle
-/// cell before them.
+/// The chevron cells, each drawn as the right half of a combo button whose
+/// left half is the toggle cell before it.
 pub const COMBO_ARROW_CELLS: [&str; 2] = ["snap_grid_steps", "snap_angle_steps"];
 
 /// The chevron cell that opens the component tool picker.
 pub const TOOL_PICKER_CELL: &str = "editor_tool_picker";
 
-/// Returns how far below the viewport's top edge the navigation gizmo starts:
-/// the toolbar's margin, its height and the gap under it, so the gizmo sits
-/// below the toolbar's right side and never under it.
+/// Returns the top inset the navigation gizmo uses to start below the
+/// viewport toolbar on the right: the toolbar's margin, its height and the gap
+/// under it.
 pub fn measure_navigation_top_inset() -> f32 {
     let toolbar_metrics = style::editor_tokens().toolbar;
     toolbar_metrics.margin + toolbar_metrics.item_height + toolbar_metrics.navigation_gizmo_gap
 }
 
-/// One cell the toolbar draws: its name, its rectangle and what its place in
-/// the pill gives it.
+/// One cell the toolbar draws, holding its name, its rectangle, its corner
+/// rounding and its icon's horizontal offset.
 pub struct ToolbarCell<'a> {
-    /// The cell's name, which is what the rect and click logs report it
-    /// under.
+    /// The cell's name, reported as `item` in the cell rectangle and click log
+    /// entries.
     pub name: &'a str,
     /// The cell's rectangle, in logical points.
     pub rect: egui::Rect,
-    /// The corners the cell shares with its pill: round at the pill's ends,
-    /// square elsewhere.
+    /// The cell's corner rounding: round at the pill's ends, square where
+    /// cells meet.
     pub corner_radius: egui::CornerRadius,
-    /// How far the icon sits right of the cell's centre, or left when negative:
-    /// away from the pill's rounded end.
+    /// How far the icon is moved right of the cell's centre, or left when
+    /// negative, to move it away from the pill's rounded end.
     pub icon_shift: f32,
 }
 
@@ -83,9 +85,9 @@ pub struct ToolbarPill<'a> {
     pub cells: Vec<ToolbarCell<'a>>,
 }
 
-/// Returns the width of the cell called `cell_name`, which is wider where it
-/// `is_first` or `is_last` in its pill. A pill's only cell is as wide as it is
-/// tall, so the pill is a circle.
+/// Returns the width of the cell called `cell_name`. A pill's end cells, marked
+/// by `is_first` or `is_last`, are wider; the chevron cells take the chevron
+/// width. A pill's only cell is as wide as it is tall, so the pill is a circle.
 pub fn measure_cell_width(cell_name: &str, is_first: bool, is_last: bool) -> f32 {
     let toolbar_metrics = style::editor_tokens().toolbar;
     let is_chevron = COMBO_ARROW_CELLS.contains(&cell_name) || cell_name == TOOL_PICKER_CELL;
@@ -96,15 +98,16 @@ pub fn measure_cell_width(cell_name: &str, is_first: bool, is_last: bool) -> f32
     }
 }
 
-/// Builds one pill at `origin` from its cells' names: the cells run left to
-/// right with no space between or around them.
-pub fn build_toolbar_pill<'a>(origin: egui::Pos2, cell_names: &[&'a str]) -> ToolbarPill<'a> {
+/// Builds one pill at `pill_origin` from its cells' names: the cells run left
+/// to right with no space between or around them.
+pub fn build_toolbar_pill<'a>(pill_origin: egui::Pos2, cell_names: &[&'a str]) -> ToolbarPill<'a> {
     let editor_tokens = style::editor_tokens();
     let toolbar_metrics = editor_tokens.toolbar;
     let end_radius = editor_tokens.scene.overlay_corner_radius;
-    let end_shift = (toolbar_metrics.end_button_width - toolbar_metrics.button_width) * 0.5;
+    let end_cell_icon_shift =
+        (toolbar_metrics.end_button_width - toolbar_metrics.button_width) * 0.5;
     let mut cells = Vec::with_capacity(cell_names.len());
-    let mut cell_left = origin.x;
+    let mut cell_left = pill_origin.x;
     for (cell_index, cell_name) in cell_names.iter().enumerate() {
         let is_first = cell_index == 0;
         let is_last = cell_index + 1 == cell_names.len();
@@ -114,7 +117,7 @@ pub fn build_toolbar_pill<'a>(origin: egui::Pos2, cell_names: &[&'a str]) -> Too
         cells.push(ToolbarCell {
             name: cell_name,
             rect: egui::Rect::from_min_size(
-                egui::pos2(cell_left, origin.y),
+                egui::pos2(cell_left, pill_origin.y),
                 egui::vec2(cell_width, toolbar_metrics.item_height),
             ),
             corner_radius: egui::CornerRadius {
@@ -124,8 +127,8 @@ pub fn build_toolbar_pill<'a>(origin: egui::Pos2, cell_names: &[&'a str]) -> Too
                 se: right_radius,
             },
             icon_shift: match (is_first, is_last) {
-                (true, false) => end_shift,
-                (false, true) => -end_shift,
+                (true, false) => end_cell_icon_shift,
+                (false, true) => -end_cell_icon_shift,
                 _ => 0.0,
             },
         });
@@ -133,21 +136,21 @@ pub fn build_toolbar_pill<'a>(origin: egui::Pos2, cell_names: &[&'a str]) -> Too
     }
     ToolbarPill {
         rect: egui::Rect::from_min_max(
-            origin,
-            egui::pos2(cell_left, origin.y + toolbar_metrics.item_height),
+            pill_origin,
+            egui::pos2(cell_left, pill_origin.y + toolbar_metrics.item_height),
         ),
         cells,
     }
 }
 
-/// Builds one side of the toolbar from `origin`: a pill for each entry of
+/// Builds one side of the toolbar from `side_origin`: a pill for each entry of
 /// `pill_cell_names`, `editor.toolbar.pill_gap` apart.
 pub fn build_toolbar_side<'a>(
-    origin: egui::Pos2,
+    side_origin: egui::Pos2,
     pill_cell_names: &[Vec<&'a str>],
 ) -> Vec<ToolbarPill<'a>> {
     let pill_gap = style::editor_tokens().toolbar.pill_gap;
-    let mut pill_origin = origin;
+    let mut pill_origin = side_origin;
     let mut pills = Vec::with_capacity(pill_cell_names.len());
     for cell_names in pill_cell_names {
         let pill = build_toolbar_pill(pill_origin, cell_names);
@@ -166,7 +169,7 @@ pub fn measure_side_bounds(pills: &[ToolbarPill<'_>]) -> egui::Rect {
 
 /// Returns the rectangle of the cell called `cell_name`, when one of the pills
 /// drew it.
-pub fn find_cell(pills: &[ToolbarPill<'_>], cell_name: &str) -> Option<egui::Rect> {
+pub fn find_cell_rect(pills: &[ToolbarPill<'_>], cell_name: &str) -> Option<egui::Rect> {
     pills
         .iter()
         .flat_map(|pill| &pill.cells)
@@ -183,13 +186,13 @@ pub fn find_pill_rect(pills: &[ToolbarPill<'_>], cell_name: &str) -> Option<egui
         .map(|pill| pill.rect)
 }
 
-/// Returns the left side's pills as their cells' names: the three built-in
-/// tools, the space toggle, each snapping toggle with its step chevron, then
-/// the component tools and the modules' commands.
+/// Returns the left side's pills as their cells' names, in order: the three
+/// built-in tools, the space toggle, each snapping toggle with its step
+/// chevron, then the component tools and the modules' commands.
 ///
 /// The component-tool pill is there when `show_tool_toggle` is set, with its
 /// picker when `show_tool_picker` is set too. The last pill holds
-/// `placed_cell_names` and is left out when there are none.
+/// `placed_cell_names` and is left out when that list is empty.
 pub fn build_left_pill_layout<'a>(
     show_tool_toggle: bool,
     show_tool_picker: bool,
@@ -256,7 +259,7 @@ pub fn paint_pill_lines(egui_ui: &egui::Ui, pill: &ToolbarPill<'_>) {
 /// Draws one toolbar button filling `cell`, with `cell_tooltip` shown while
 /// the pointer rests on it, and returns its response.
 ///
-/// The buttons show only an icon, so the tooltip is where a reader learns
+/// The buttons show only an icon, so the tooltip is the only place that says
 /// what a button does.
 pub fn draw_toolbar_button(
     egui_ui: &mut egui::Ui,
@@ -272,7 +275,7 @@ pub fn draw_toolbar_button(
                     .hover_fill(style::overlay_hover())
                     .rest_color(style::text())
                     .corner_radius(cell.corner_radius)
-                    .content_shift(cell.icon_shift)
+                    .horizontal_content_shift(cell.icon_shift)
                     .fixed_size(cell.rect.size()),
             );
             tooltip::on_hover_text(response, cell_tooltip)
@@ -280,9 +283,9 @@ pub fn draw_toolbar_button(
         .inner
 }
 
-/// Draws one combo button filling `combo_rect`, the toggle cell and its
-/// chevron cell together, with `main_tooltip` on the toggle half and
-/// `arrow_tooltip` on the chevron half, and returns both halves' responses.
+/// Draws one combo button filling `combo_rect`, which covers the toggle cell
+/// and its chevron cell together. `main_tooltip` shows on the toggle half and
+/// `arrow_tooltip` on the chevron half. Returns both halves' responses.
 pub fn draw_toolbar_combo_button(
     egui_ui: &mut egui::Ui,
     combo_rect: egui::Rect,
@@ -299,19 +302,19 @@ pub fn draw_toolbar_combo_button(
                     .fixed_size(combo_rect.size()),
             );
             ComboButtonResponse {
-                main: tooltip::on_hover_text(response.main, main_tooltip),
-                arrow: tooltip::on_hover_text(response.arrow, arrow_tooltip),
+                main_response: tooltip::on_hover_text(response.main_response, main_tooltip),
+                arrow_response: tooltip::on_hover_text(response.arrow_response, arrow_tooltip),
             }
         })
         .inner
 }
 
 /// Returns the tooltip of the built-in cell called `cell_name`: what the
-/// button does, and for a toggle the state it is in.
+/// button does and, for a toggle, the state it is in.
 ///
-/// `active_tool_label` is the label of the component tool that is active, or
-/// `None` while a built-in tool is. A cell name the toolbar does not draw
-/// answers with the name itself.
+/// `active_tool_label` is the label of the active component tool, or `None`
+/// when a built-in tool or no tool is active. A cell name the toolbar does
+/// not draw answers with the name itself.
 pub fn describe_toolbar_cell(
     cell_name: &str,
     toolbox_state: &gizmo_controls::GizmoControlsState<'_>,
@@ -334,12 +337,12 @@ pub fn describe_toolbar_cell(
         ),
         "snap_grid" => format!(
             "Grid snapping for move and scale: {}",
-            describe_switch(toolbox_state.gizmo.snap_grid)
+            describe_switch(toolbox_state.gizmo_settings.snap_grid)
         ),
         "snap_grid_steps" => "Grid snapping steps".to_owned(),
         "snap_angle" => format!(
             "Angle snapping for rotate: {}",
-            describe_switch(toolbox_state.gizmo.snap_angle)
+            describe_switch(toolbox_state.gizmo_settings.snap_angle)
         ),
         "snap_angle_steps" => "Angle snapping step".to_owned(),
         "editor_tool" => match active_tool_label {
@@ -389,33 +392,35 @@ pub fn log_toolbar_cell(
     }
 }
 
-/// Draws one labelled number field a toolbar popup edits, answering the text
+/// Draws one labelled number field a toolbar popup edits. It returns the text
 /// to write on every frame a drag changes the number and when the field
 /// commits.
 ///
-/// Every popup field is one row of the shared row layout ([`row`]): the label
-/// in the tab's label column, painted as capitalized words, and the control in
-/// the column beside it, the way the panels draw their fields. A popup opened
-/// from a tab is inside that tab's row scope, so its rows share the tab's
-/// fitted column. `label` itself keys the draft.
+/// Every popup field is one row of the shared row layout ([`draw_row`]): the
+/// label sits in the tab's label column, painted as capitalized words, and the
+/// control sits in the column beside it, the way the panels draw their fields.
+/// A popup opened from a tab draws inside that tab's row scope, so its rows
+/// share the tab's fitted column. `label` itself keys the draft.
 ///
 /// While a drag runs, the number is kept as a draft in egui's memory, keyed by
-/// the popup and `label`. The stored text comes back from the preferences file
-/// a frame or more after a write, so a drag that started from it on every
-/// frame would lose each frame's movement and never move the number.
+/// the popup and `label`. The preferences file sends the stored text back a
+/// frame or more after a write. If a drag started from that stored text on
+/// every frame, each frame's movement would be lost and the number would never
+/// move.
 pub fn draw_popup_number_field(
     popup_ui: &mut egui::Ui,
     label: &str,
     stored_text: &str,
-    bounds: (f64, f64),
+    number_bounds: (f64, f64),
 ) -> Option<String> {
     let draft_id = popup_ui.id().with(("popup_number_draft", label));
     let draft_number = popup_ui.data(|memory_data| memory_data.get_temp::<f64>(draft_id));
     let mut number =
         draft_number.unwrap_or_else(|| stored_text.trim().parse::<f64>().unwrap_or_default());
-    let shape = value_field::NumberShape::FRACTIONAL.with_bounds(Some(bounds.0), Some(bounds.1));
+    let shape = value_field::NumberShape::FRACTIONAL
+        .with_bounds(Some(number_bounds.0), Some(number_bounds.1));
     let mut phase = None;
-    row(popup_ui, label, None, &mut |control_ui| {
+    draw_row(popup_ui, label, None, &mut |control_ui| {
         phase = value_field::draw_number_field(control_ui, &mut number, &shape);
     });
     match phase {
@@ -432,8 +437,8 @@ pub fn draw_popup_number_field(
 }
 
 /// Draws one labelled four-channel colour field a toolbar popup edits, as one
-/// row of the shared row layout ([`row`]), answering the colour to write when
-/// the field changed and the picker popup's rectangle while it is open.
+/// row of the shared row layout ([`draw_row`]). Returns the colour to write
+/// when the field changed and the picker popup's rectangle while it is open.
 pub fn draw_popup_color_field(
     popup_ui: &mut egui::Ui,
     field_id: egui::Id,
@@ -443,7 +448,7 @@ pub fn draw_popup_color_field(
     let mut channels = stored_channels;
     let mut is_changed = false;
     let mut picker_rect = None;
-    row(popup_ui, label, None, &mut |control_ui| {
+    draw_row(popup_ui, label, None, &mut |control_ui| {
         let response = value_field::draw_color_field(control_ui, field_id, &mut channels, 4);
         is_changed = response.is_changed;
         picker_rect = response.picker_rect;
@@ -452,38 +457,37 @@ pub fn draw_popup_color_field(
 }
 
 /// Draws one labelled checkbox a toolbar popup edits, as one row of the shared
-/// row layout ([`row`]): the label in the label column and the box in the
-/// control column, the way the panels draw a switch. It answers the state to
-/// write when the box was toggled and the checkbox's own rectangle so the
-/// caller can report it.
+/// row layout ([`draw_row`]): the label in the label column and the box in the
+/// control column, the way the panels draw a switch. It returns the state to
+/// write when the box was toggled, plus the checkbox's own rectangle so the
+/// caller can log it.
 pub fn draw_popup_checkbox_row(
     popup_ui: &mut egui::Ui,
     label: &str,
     checked: bool,
 ) -> (Option<bool>, egui::Rect) {
-    let mut box_state = checked;
+    let mut is_box_checked = checked;
     let mut phase = None;
     let mut checkbox_rect = egui::Rect::NOTHING;
-    row(popup_ui, label, None, &mut |control_ui| {
+    draw_row(popup_ui, label, None, &mut |control_ui| {
         let column = control_ui.max_rect();
-        phase = value_field::draw_bool_field(control_ui, &mut box_state);
-        // The control column centres its content in the row's height from its
-        // left edge, so the box is one interact height square there.
+        phase = value_field::draw_bool_field(control_ui, &mut is_box_checked);
+        // The control column starts at its left edge and centres its content
+        // vertically, so the checkbox is a square of `interact_size.y` there.
         let side = control_ui.spacing().interact_size.y;
         checkbox_rect = egui::Rect::from_min_size(
             egui::pos2(column.left(), column.center().y - side * 0.5),
             egui::vec2(side, side),
         );
     });
-    (phase.map(|_| box_state), checkbox_rect)
+    (phase.map(|_| is_box_checked), checkbox_rect)
 }
 
 // =============================================================================
 // The toolbar
 // =============================================================================
 
-/// Draws the viewport toolbar over one scene viewport and handles the clicks
-/// it takes.
+/// Draws the viewport toolbar over one scene viewport and handles its clicks.
 #[pill_hot_fn]
 pub fn draw_viewport_toolbar(
     viewer: &mut EditorPanelViewer<'_>,
@@ -499,10 +503,10 @@ pub fn draw_viewport_toolbar(
     let snapshot = viewer.snapshot;
     let gizmo = snapshot.gizmo;
     let toolbox_state = gizmo_controls::GizmoControlsState {
-        gizmo,
-        grid: snapshot.viewport.is_grid_visible(),
+        gizmo_settings: gizmo,
+        is_grid_visible: snapshot.viewport.is_grid_visible(),
         grid_colour: snapshot.viewport.grid_colour,
-        frame: snapshot.gizmo_frame.as_deref(),
+        tool_frame_name: snapshot.gizmo_frame.as_deref(),
         component_tools: &snapshot.component_tools,
     };
     let component_tool_active = snapshot
@@ -512,8 +516,8 @@ pub fn draw_viewport_toolbar(
     let offered_tools = &snapshot.component_tools;
     let show_tool_toggle = component_tool_active || !offered_tools.is_empty();
     // The active component tool's label names it in the toggle's tooltip. A
-    // tool the selection no longer offers keeps running, so its registered
-    // name stands in for the label it has no row for.
+    // tool the selection no longer offers stays active and has no offered row
+    // to take a label from, so its registered name is used instead.
     let active_tool_label: Option<&str> = if component_tool_active {
         offered_tools
             .iter()
@@ -523,8 +527,8 @@ pub fn draw_viewport_toolbar(
     } else {
         None
     };
-    // Step 2: Lay the left side's pills out and the right side's from the
-    // viewport's right edge.
+    // Step 2: Lay out the left side's pills from the viewport's left edge and
+    // the right side's from its right edge.
     let command_target = CommandTarget::View(view as u8);
     let placed_commands =
         collect_viewport_toolbar_rows(&snapshot.commands, viewer.command_states, &command_target);
@@ -541,16 +545,16 @@ pub fn draw_viewport_toolbar(
             &placed_cell_names,
         ),
     );
-    let right_layout = build_right_pill_layout();
+    let right_pill_layout = build_right_pill_layout();
     let right_width =
-        measure_side_bounds(&build_toolbar_side(egui::Pos2::ZERO, &right_layout)).width();
+        measure_side_bounds(&build_toolbar_side(egui::Pos2::ZERO, &right_pill_layout)).width();
     let right_origin = egui::pos2(
         viewport_bounds.right() - toolbar_metrics.margin - right_width,
         left_origin.y,
     );
-    let right_pills = build_toolbar_side(right_origin, &right_layout);
-    // Step 3: Paint the pills' backgrounds and report where they are: the pills
-    // are overlay regions, the gaps between them are not. The log names one
+    let right_pills = build_toolbar_side(right_origin, &right_pill_layout);
+    // Step 3: Paint the pills' backgrounds and add their rectangles to the
+    // overlay regions. The gaps between pills are not added. The log names one
     // rectangle for each side, around all of its pills.
     for (side_name, side_pills) in [("left", &left_pills), ("right", &right_pills)] {
         for pill in side_pills {
@@ -582,18 +586,19 @@ pub fn draw_viewport_toolbar(
             .iter()
             .find(|placed_command| placed_command.id == cell.name)
         {
-            let published = viewer
+            let published_state = viewer
                 .command_states
-                .state(&placed_command.id, &command_target);
-            let checked = is_placed_command_checked(published);
+                .find_state(&placed_command.id, &command_target);
+            let checked = is_placed_command_checked(published_state);
             let placed_icon = placed_command.icon.unwrap_or(icons::Icon::PencilSimple);
             let placed_button = icons::IconButton::new(placed_icon, "")
                 .active(checked)
                 .icon_size(style::icon_metrics().toolbar);
-            let placed_tooltip = format_placed_command_tooltip(published, &placed_command.title);
+            let placed_tooltip =
+                format_placed_command_tooltip(published_state, &placed_command.title);
             if draw_toolbar_button(egui_ui, cell, placed_button, &placed_tooltip).clicked() {
                 push_placed_invocation(
-                    &mut viewer.requests.invocations,
+                    &mut viewer.shell_requests.invocations,
                     &placed_command.id,
                     &command_target,
                 );
@@ -602,7 +607,7 @@ pub fn draw_viewport_toolbar(
             continue;
         }
         // Each snapping toggle and its step chevron draw as one combo button
-        // over their two joined cells; the chevron cell itself draws nothing.
+        // over their two joined cells. The chevron cell itself draws nothing.
         let snapping_combo = match cell.name {
             "snap_grid" => Some((
                 "snap_grid_steps",
@@ -619,7 +624,7 @@ pub fn draw_viewport_toolbar(
             _ => None,
         };
         if let Some((arrow_cell_name, snap_icon, is_snap_on, step_popup)) = snapping_combo {
-            let arrow_rect = find_cell(&left_pills, arrow_cell_name).unwrap_or(cell_rect);
+            let arrow_rect = find_cell_rect(&left_pills, arrow_cell_name).unwrap_or(cell_rect);
             let is_popup_open = viewer.viewport_toolbar.get_popup(view) == Some(step_popup);
             let mut combo = ComboButton::new(
                 icons::IconButton::new(snap_icon, "")
@@ -633,10 +638,10 @@ pub fn draw_viewport_toolbar(
             .end_shift(cell.icon_shift)
             .arrow_width(arrow_rect.width())
             .arrow_active(is_snap_on || is_popup_open);
-            // The chevron shares its toggle's tint while that is on, and shows
-            // its open popup in the overlay's own fill.
+            // The chevron shares its toggle's tint while the toggle is on, and
+            // uses the open-overlay fill while its popup is open.
             if is_popup_open {
-                combo = combo.arrow_active_fill(style::overlay_open());
+                combo = combo.select_arrow_active_fill(style::overlay_open());
             }
             let main_tooltip = describe_toolbar_cell(cell.name, &toolbox_state, active_tool_label);
             let arrow_tooltip =
@@ -648,17 +653,19 @@ pub fn draw_viewport_toolbar(
                 &main_tooltip,
                 &arrow_tooltip,
             );
-            if combo_response.main.clicked() {
+            if combo_response.main_response.clicked() {
                 let is_grid_toggle = cell.name == "snap_grid";
-                viewer.pending.push(vec![EditorCommand::SetGizmoTool {
-                    mode: None,
-                    space: None,
-                    snap_grid: is_grid_toggle.then_some(!is_snap_on),
-                    snap_angle: (!is_grid_toggle).then_some(!is_snap_on),
-                }]);
+                viewer
+                    .pending_editor_commands
+                    .push(vec![EditorCommand::SetGizmoSettings {
+                        mode: None,
+                        space: None,
+                        snap_grid: is_grid_toggle.then_some(!is_snap_on),
+                        snap_angle: (!is_grid_toggle).then_some(!is_snap_on),
+                    }]);
                 log_toolbar_click(view, cell.name);
             }
-            if combo_response.arrow.clicked() {
+            if combo_response.arrow_response.clicked() {
                 toggle_toolbar_popup(viewer, view, step_popup);
                 log_toolbar_click(view, arrow_cell_name);
             }
@@ -697,8 +704,8 @@ pub fn draw_viewport_toolbar(
                 .active_fill(style::overlay_open()),
             _ => continue,
         };
-        // The picker cell is a chevron and takes the chevron's size; every
-        // other cell's icon is the toolbar's.
+        // The picker cell is a chevron and takes the chevron's size. Every
+        // other cell's icon takes the toolbar's icon size.
         let icon_metrics = style::icon_metrics();
         let cell_icon_size = if cell.name == TOOL_PICKER_CELL {
             icon_metrics.combo_chevron
@@ -718,36 +725,42 @@ pub fn draw_viewport_toolbar(
         match cell.name {
             "translate" => {
                 viewer
-                    .pending
-                    .push(vec![gizmo_controls::mode_command(GizmoMode::Translate)]);
+                    .pending_editor_commands
+                    .push(vec![gizmo_controls::build_mode_command(
+                        GizmoMode::Translate,
+                    )]);
                 log_toolbar_click(view, cell.name);
             }
             "rotate" => {
                 viewer
-                    .pending
-                    .push(vec![gizmo_controls::mode_command(GizmoMode::Rotate)]);
+                    .pending_editor_commands
+                    .push(vec![gizmo_controls::build_mode_command(GizmoMode::Rotate)]);
                 log_toolbar_click(view, cell.name);
             }
             "scale" => {
                 viewer
-                    .pending
-                    .push(vec![gizmo_controls::mode_command(GizmoMode::Scale)]);
+                    .pending_editor_commands
+                    .push(vec![gizmo_controls::build_mode_command(GizmoMode::Scale)]);
                 log_toolbar_click(view, cell.name);
             }
             "space" => {
-                viewer.pending.push(vec![EditorCommand::CycleGizmoSpace]);
+                viewer
+                    .pending_editor_commands
+                    .push(vec![EditorCommand::CycleGizmoSpace]);
                 log_toolbar_click(view, cell.name);
             }
             "editor_tool" => {
                 if component_tool_active {
                     let return_mode = snapshot.last_builtin_mode.unwrap_or(GizmoMode::Translate);
                     viewer
-                        .pending
-                        .push(vec![gizmo_controls::mode_command(return_mode)]);
+                        .pending_editor_commands
+                        .push(vec![gizmo_controls::build_mode_command(return_mode)]);
                 } else if let Some(first_tool) = offered_tools.first() {
-                    viewer.pending.push(vec![EditorCommand::SetTool {
-                        tool: Some(first_tool.name.clone()),
-                    }]);
+                    viewer
+                        .pending_editor_commands
+                        .push(vec![EditorCommand::SetTool {
+                            tool: Some(first_tool.name.clone()),
+                        }]);
                 }
                 log_toolbar_click(view, cell.name);
             }
@@ -830,10 +843,12 @@ pub fn draw_toolbar_popup(
     let popup_id = egui::Id::new(("viewport-toolbar-popup", view));
     let snapshot = viewer.snapshot;
     let mut preference_writes: Vec<(String, String)> = Vec::new();
-    let floating = match popup {
+    let floating_popup = match popup {
         ViewportToolbarPopup::GridSnapSteps => {
-            let translate_text = snapshot.preferences.text("snapping_steps.translation");
-            let scale_text = snapshot.preferences.text("snapping_steps.scale");
+            let translate_text = snapshot
+                .preferences
+                .find_row_text("snapping_steps.translation");
+            let scale_text = snapshot.preferences.find_row_text("snapping_steps.scale");
             popup::draw_floating_popup(
                 egui_ui,
                 popup_id,
@@ -858,7 +873,9 @@ pub fn draw_toolbar_popup(
             )
         }
         ViewportToolbarPopup::AngleSnapSteps => {
-            let rotate_text = snapshot.preferences.text("snapping_steps.rotation_degrees");
+            let rotate_text = snapshot
+                .preferences
+                .find_row_text("snapping_steps.rotation_degrees");
             popup::draw_floating_popup(
                 egui_ui,
                 popup_id,
@@ -881,7 +898,7 @@ pub fn draw_toolbar_popup(
         ViewportToolbarPopup::ToolPicker => {
             let offered_tools = &snapshot.component_tools;
             let mut picked_tool: Option<String> = None;
-            let tool_floating = popup::draw_floating_popup(
+            let tool_picker_floating_popup = popup::draw_floating_popup(
                 egui_ui,
                 popup_id,
                 anchor,
@@ -901,16 +918,18 @@ pub fn draw_toolbar_popup(
                 },
             );
             if let Some(tool_name) = picked_tool {
-                viewer.pending.push(vec![EditorCommand::SetTool {
-                    tool: Some(tool_name),
-                }]);
+                viewer
+                    .pending_editor_commands
+                    .push(vec![EditorCommand::SetTool {
+                        tool: Some(tool_name),
+                    }]);
                 log_toolbar_click(view, TOOL_PICKER_CELL);
                 viewer.viewport_toolbar.set_popup(view, None);
             }
-            tool_floating
+            tool_picker_floating_popup
         }
         ViewportToolbarPopup::Viewport => {
-            let mut toggled_gizmos: Option<bool> = None;
+            let mut gizmos_change: Option<bool> = None;
             let mut checkbox_bounds: Option<egui::Rect> = None;
             let fov_text = format!("{}", snapshot.viewport.fov);
             let grid_line_width_text = format!("{}", snapshot.viewport.grid_line_width);
@@ -922,7 +941,7 @@ pub fn draw_toolbar_popup(
                 f64::from(preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.0),
                 f64::from(preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1),
             );
-            let viewport_floating = popup::draw_floating_popup(
+            let viewport_floating_popup = popup::draw_floating_popup(
                 egui_ui,
                 popup_id,
                 anchor,
@@ -932,7 +951,7 @@ pub fn draw_toolbar_popup(
                     // Step 1: what the viewport draws over the scene.
                     let (toggled_gizmos_state, checkbox_rect) =
                         draw_popup_checkbox_row(popup_ui, "gizmos", snapshot.gizmos_enabled);
-                    toggled_gizmos = toggled_gizmos_state;
+                    gizmos_change = toggled_gizmos_state;
                     checkbox_bounds = Some(checkbox_rect);
                     popup_ui.separator();
                     // Step 2: the viewport's camera and colours. A colour
@@ -987,21 +1006,23 @@ pub fn draw_toolbar_popup(
             if let Some(checkbox_rect) = checkbox_bounds {
                 log_toolbar_cell(viewer, view, "gizmos", checkbox_rect);
             }
-            if let Some(enabled) = toggled_gizmos {
+            if let Some(enabled) = gizmos_change {
                 viewer
-                    .pending
+                    .pending_editor_commands
                     .push(vec![EditorCommand::SetGizmos { enabled }]);
                 log_toolbar_click(view, "gizmos");
             }
-            viewport_floating
+            viewport_floating_popup
         }
     };
     if !preference_writes.is_empty() {
-        viewer.pending.push(vec![EditorCommand::SetPreferences {
-            values: preference_writes,
-        }]);
+        viewer
+            .pending_editor_commands
+            .push(vec![EditorCommand::SetPreferences {
+                values: preference_writes,
+            }]);
     }
-    if floating.pressed_outside {
+    if floating_popup.pressed_outside {
         viewer.viewport_toolbar.set_popup(view, None);
     }
 }
@@ -1055,22 +1076,23 @@ mod tests {
                         asset_dialog: &mut None,
                         hot_badge: None,
                         pressed_badge: None,
-                        pending,
+                        pending_editor_commands: pending,
                         viewport_toolbar: session,
                         navigation: &mut NavigationSession::default(),
                         sections: &mut section::SectionSession::default(),
                         browser: &mut ProjectBrowser::default(),
                         inspector: &mut InspectorSession::default(),
                         reveal: &mut RevealSession::default(),
+                        widgets_gallery: &mut WidgetsGallerySession::default(),
                         scene_rects: Vec::new(),
                         game_rect: None,
                         overlay_regions: Vec::new(),
                         frames_per_second: 60.0,
-                        deferred: &mut FrameRequests::default(),
+                        deferred_frame_requests: &mut FrameRequests::default(),
                         console_filters: &mut ConsoleFilterSettings::default(),
                         console_session: &mut ConsoleSession::default(),
-                        requests: &mut ShellRequests::default(),
-                        stats: &mut StatisticsSession::default(),
+                        shell_requests: &mut ShellRequests::default(),
+                        statistics_session: &mut StatisticsSession::default(),
                         panels: &PanelRegistry::default(),
                         panel_budget: &mut PanelBudget::default(),
                         panel_commands: &mut Vec::new(),
@@ -1097,18 +1119,18 @@ mod tests {
         frame_output.textures_delta.clear();
     }
 
-    /// A left-button click at `position`, as one egui pass sees it.
-    fn build_click_events(position: egui::Pos2) -> Vec<egui::Event> {
+    /// A left-button click at `click_position`, as one egui pass sees it.
+    fn build_click_events(click_position: egui::Pos2) -> Vec<egui::Event> {
         vec![
-            egui::Event::PointerMoved(position),
+            egui::Event::PointerMoved(click_position),
             egui::Event::PointerButton {
-                pos: position,
+                pos: click_position,
                 button: egui::PointerButton::Primary,
                 pressed: true,
                 modifiers: egui::Modifiers::NONE,
             },
             egui::Event::PointerButton {
-                pos: position,
+                pos: click_position,
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
@@ -1149,7 +1171,7 @@ mod tests {
             &mut regions,
         );
         let left_pills = build_left_pills_for(snapshot);
-        let cell_center = find_cell(&left_pills, cell_name)
+        let cell_center = find_cell_rect(&left_pills, cell_name)
             .unwrap_or_else(|| panic!("the {cell_name} cell drew"))
             .center();
         pending.batches.clear();
@@ -1186,7 +1208,7 @@ mod tests {
     fn the_pills_are_overlay_regions_and_the_gaps_are_not() {
         let toolbar_metrics = style::editor_tokens().toolbar;
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let engine = pill_engine::Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut regions = Vec::new();
@@ -1312,7 +1334,7 @@ mod tests {
     fn a_snapping_tooltip_names_its_state() {
         let mut toolbox_state = gizmo_controls::GizmoControlsState::default();
         assert!(describe_toolbar_cell("snap_grid", &toolbox_state, None).ends_with(": off"));
-        toolbox_state.gizmo.snap_grid = true;
+        toolbox_state.gizmo_settings.snap_grid = true;
         assert!(describe_toolbar_cell("snap_grid", &toolbox_state, None).ends_with(": on"));
         assert!(describe_toolbar_cell("snap_angle", &toolbox_state, None).ends_with(": off"));
     }
@@ -1320,7 +1342,7 @@ mod tests {
     #[test]
     fn the_snapping_toggles_queue_their_own_flag() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let engine = pill_engine::Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut session = ViewportToolbarSession::default();
@@ -1333,7 +1355,7 @@ mod tests {
                 &mut pending,
                 "snap_grid"
             ),
-            vec![EditorCommand::SetGizmoTool {
+            vec![EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
                 snap_grid: Some(true),
@@ -1349,7 +1371,7 @@ mod tests {
                 &mut pending,
                 "snap_angle"
             ),
-            vec![EditorCommand::SetGizmoTool {
+            vec![EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
                 snap_grid: None,
@@ -1360,7 +1382,7 @@ mod tests {
     }
 
     /// Each snapping toggle's step chevron sits against the toggle's right
-    /// edge, in a pill of its own.
+    /// edge, in the same pill as the toggle.
     #[test]
     fn the_snapping_chevrons_join_their_toggles() {
         let toolbar_metrics = style::editor_tokens().toolbar;
@@ -1371,16 +1393,16 @@ mod tests {
             ("snap_grid", "snap_grid_steps"),
             ("snap_angle", "snap_angle_steps"),
         ] {
-            let toggle_rect = find_cell(&left_pills, toggle_name).expect("the toggle drew");
-            let arrow_rect = find_cell(&left_pills, arrow_name).expect("the chevron drew");
+            let toggle_rect = find_cell_rect(&left_pills, toggle_name).expect("the toggle drew");
+            let arrow_rect = find_cell_rect(&left_pills, arrow_name).expect("the chevron drew");
             assert_eq!(
                 toggle_rect.right(),
                 arrow_rect.left(),
                 "{arrow_name} touches {toggle_name}"
             );
         }
-        let space_rect = find_cell(&left_pills, "space").expect("the space cell drew");
-        let snap_grid_rect = find_cell(&left_pills, "snap_grid").expect("the toggle drew");
+        let space_rect = find_cell_rect(&left_pills, "space").expect("the space cell drew");
+        let snap_grid_rect = find_cell_rect(&left_pills, "snap_grid").expect("the toggle drew");
         assert_eq!(
             snap_grid_rect.left() - space_rect.right(),
             toolbar_metrics.pill_gap
@@ -1392,7 +1414,7 @@ mod tests {
     #[test]
     fn a_snapping_chevron_opens_its_step_popup() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let engine = pill_engine::Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut session = ViewportToolbarSession::default();
@@ -1414,7 +1436,7 @@ mod tests {
     #[test]
     fn the_tool_mode_toggle_enters_and_leaves_the_component_tool() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut snapshot = offered_tool_snapshot();
         snapshot.last_builtin_mode = Some(GizmoMode::Rotate);
         let mut session = ViewportToolbarSession::default();
@@ -1442,7 +1464,7 @@ mod tests {
                 &mut pending,
                 "editor_tool"
             ),
-            vec![EditorCommand::SetGizmoTool {
+            vec![EditorCommand::SetGizmoSettings {
                 mode: Some(GizmoMode::Rotate),
                 space: None,
                 snap_grid: None,
@@ -1455,7 +1477,7 @@ mod tests {
     #[test]
     fn the_tool_mode_toggle_appears_only_when_a_component_tool_is_offered() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut snapshot = offered_tool_snapshot();
         snapshot.component_tools.clear();
         snapshot.active_tool = None;
@@ -1505,7 +1527,7 @@ mod tests {
     #[test]
     fn the_viewport_popup_stays_open_across_an_inside_press() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let engine = pill_engine::Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut session = ViewportToolbarSession::default();
@@ -1526,13 +1548,13 @@ mod tests {
         }
         assert_eq!(regions.len(), 6, "the popup claims its own overlay region");
         let popup_region = regions[5];
-        let inside_press = egui::pos2(
+        let inside_press_position = egui::pos2(
             popup_region.x + popup_region.width * 0.5,
             popup_region.y + 10.0,
         );
         run_toolbar_pass(
             &egui_context,
-            build_click_events(inside_press),
+            build_click_events(inside_press_position),
             &snapshot,
             &mut session,
             &mut pending,
@@ -1573,22 +1595,22 @@ mod tests {
         (row_rect, written_text)
     }
 
-    /// A drag on a popup number field keeps moving the number from frame to
-    /// frame while the stored text, which comes back from the preferences
-    /// file later, still holds the value the drag started from. The release
-    /// writes the final number once more.
+    /// A drag on a popup number field moves the number on every frame, even
+    /// though the stored text still holds the value the drag started from.
+    /// The preferences file sends that stored text back later. Releasing the
+    /// drag writes the final number once more.
     #[test]
     fn a_popup_number_drag_moves_on_every_frame() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let (row_rect, _) = draw_fov_field_pass(&egui_context, Vec::new());
-        let drag_start = egui::pos2(row_rect.max.x - 10.0, row_rect.center().y);
+        let drag_start_position = egui::pos2(row_rect.max.x - 10.0, row_rect.center().y);
         draw_fov_field_pass(
             &egui_context,
             vec![
-                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerMoved(drag_start_position),
                 egui::Event::PointerButton {
-                    pos: drag_start,
+                    pos: drag_start_position,
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: egui::Modifiers::NONE,
@@ -1597,7 +1619,7 @@ mod tests {
         );
         let mut dragged_numbers = Vec::new();
         for step in 1..=4 {
-            let pointer = drag_start + egui::vec2(20.0 * step as f32, 0.0);
+            let pointer = drag_start_position + egui::vec2(20.0 * step as f32, 0.0);
             let (_, written_text) =
                 draw_fov_field_pass(&egui_context, vec![egui::Event::PointerMoved(pointer)]);
             if let Some(text) = written_text {
@@ -1612,11 +1634,11 @@ mod tests {
             dragged_numbers.windows(2).all(|pair| pair[1] > pair[0]),
             "each frame moves on from the last one, not from the stored 60: {dragged_numbers:?}"
         );
-        let release_pointer = drag_start + egui::vec2(80.0, 0.0);
+        let release_pointer_position = drag_start_position + egui::vec2(80.0, 0.0);
         let (_, written_text) = draw_fov_field_pass(
             &egui_context,
             vec![egui::Event::PointerButton {
-                pos: release_pointer,
+                pos: release_pointer_position,
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,

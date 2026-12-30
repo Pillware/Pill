@@ -9,11 +9,10 @@
 //!
 //! # Design
 //!
-//! `apply_one` only dispatches: the arms live in `world`, `asset`,
-//! `selection`, `engine` and `document`. Each of those modules has one `match`
+//! `apply_one` only dispatches. The arms live in the `world`, `asset`,
+//! `selection`, `engine` and `document` modules. Each of those has one `match`
 //! over its own family and answers `unreachable!` for any other command, so a
-//! family module never calls another one, and a reviewer opening the asset
-//! commands reads only the asset commands.
+//! family module never calls another one.
 
 // External crates
 use pill_engine::Engine;
@@ -30,30 +29,32 @@ mod world;
 impl EditorCommand {
     /// Applies a batch at the frame boundary.
     ///
-    /// Returns one `(index, message)` per failed command, in batch order. The
-    /// drain logs each failure for the Console panel. A failure never stops
-    /// the rest of the batch. Engine state is all-or-nothing per command, and
-    /// the commands that change structure check their input before they
-    /// commit. The asset-file commands are the exception: a rollback that
-    /// cannot finish lists the files it left behind in the message.
+    /// Returns one `(index, message)` pair for each failed command, in batch
+    /// order. The drain logs each failure for the Console panel. A failure
+    /// never stops the rest of the batch.
+    ///
+    /// Engine state is all-or-nothing per command, and the commands that change
+    /// structure check their input before they commit. The asset-file commands
+    /// are the exception: when a rollback cannot finish, the message lists the
+    /// files it left on disk.
     pub fn apply(engine: &mut Engine, commands: &[EditorCommand]) -> Vec<(usize, String)> {
         Self::apply_recorded(engine, commands).failures
     }
 
-    /// Applies a batch and computes the inverse of every edit it performed.
+    /// Applies a batch and records the inverse of every edit it performed.
     ///
-    /// This is the single application path: [`Self::apply`] only discards the
+    /// This is the single application path; [`Self::apply`] only discards the
     /// recording. A batch becomes one history step only when every command is
-    /// an undoable edit that succeeded and produced an inverse;
-    /// [`RecordedApply::fully_invertible`] reports whether that held.
+    /// an undoable edit that succeeded and produced an inverse.
+    /// [`RecordedApplyOutcome::fully_invertible`] reports whether that held.
     ///
-    /// The batch runs against its own copy because a restore gives its entity
-    /// a new handle mid-batch. The commands after it, and the inverses already
-    /// collected, are moved to that handle, exactly like the history entries
-    /// are. Without that, undoing a delete would restore the entity under a
-    /// new handle while the selection restore still named the destroyed one,
-    /// so the selection would come back pointing at nothing.
-    pub fn apply_recorded(engine: &mut Engine, commands: &[EditorCommand]) -> RecordedApply {
+    /// The batch runs on its own copy of the command list, because a restore
+    /// gives its entity a new handle mid-batch. The commands after it and the
+    /// inverses already collected are moved to that handle, the same way the
+    /// history entries are. Without that, undoing a delete would restore the
+    /// entity under a new handle while the selection restore still named the
+    /// destroyed one, and the selection would come back pointing at nothing.
+    pub fn apply_recorded(engine: &mut Engine, commands: &[EditorCommand]) -> RecordedApplyOutcome {
         Self::apply_recorded_observed(engine, commands, &mut NoopObserver)
     }
 
@@ -67,10 +68,10 @@ impl EditorCommand {
         engine: &mut Engine,
         commands: &[EditorCommand],
         observer: &mut dyn CommandObserver,
-    ) -> RecordedApply {
-        let mut recorded = RecordedApply {
+    ) -> RecordedApplyOutcome {
+        let mut recorded = RecordedApplyOutcome {
             fully_invertible: true,
-            ..RecordedApply::default()
+            ..RecordedApplyOutcome::default()
         };
         let mut working_commands = commands.to_vec();
         // Step 1: Apply each command in order and record what undoes it. A
@@ -90,20 +91,23 @@ impl EditorCommand {
                     {
                         crate::scene_workflow::mark_dirty(engine.world_mut());
                     }
-                    let CommandOutcome { inverse, remap } = command_outcome;
+                    let CommandOutcome {
+                        inverse,
+                        entity_remap: remap,
+                    } = command_outcome;
                     if let Some(inverse) = &inverse {
                         recorded.inverses.push(inverse.clone());
                     } else {
                         recorded.fully_invertible = false;
                     }
                     if let Some((previous, assigned)) = remap {
-                        for later in &mut working_commands[index + 1..] {
-                            later.remap_entity(previous, assigned);
+                        for later_command in &mut working_commands[index + 1..] {
+                            later_command.remap_entity(previous, assigned);
                         }
-                        for inverse in &mut recorded.inverses {
-                            inverse.remap_entity(previous, assigned);
+                        for recorded_inverse in &mut recorded.inverses {
+                            recorded_inverse.remap_entity(previous, assigned);
                         }
-                        recorded.remaps.push((previous, assigned));
+                        recorded.entity_remaps.push((previous, assigned));
                     }
                     // Step 1a: report the command, then run the follow-ups its
                     // callback queued. They run inside this batch, so one undo
@@ -114,7 +118,7 @@ impl EditorCommand {
                         &working_commands[index],
                         inverse.as_ref(),
                     );
-                    for followup in observer.take_followups() {
+                    for followup in observer.take_followup_commands() {
                         Self::apply_followup(engine, &followup, index, &mut recorded);
                     }
                 }
@@ -130,17 +134,18 @@ impl EditorCommand {
         recorded
     }
 
-    /// Applies one command a callback queued, recording its inverse into the
+    /// Applies one command a callback queued and records its inverse in the
     /// same batch.
     ///
-    /// A follow-up that re-creates an entity cannot be part of one step: its
-    /// fresh handle would have to move the command that queued it. The batch
-    /// reports itself as not fully invertible instead of recording half of it.
+    /// A follow-up that re-creates an entity cannot be part of one step,
+    /// because its new handle would have to move the command that queued it.
+    /// In that case the batch reports itself as not fully invertible rather
+    /// than keep a partial step.
     fn apply_followup(
         engine: &mut Engine,
         command: &EditorCommand,
-        index: usize,
-        recorded: &mut RecordedApply,
+        command_index: usize,
+        recorded: &mut RecordedApplyOutcome,
     ) {
         if !command.recordable() {
             recorded.fully_invertible = false;
@@ -154,14 +159,14 @@ impl EditorCommand {
                     Some(inverse) => recorded.inverses.push(inverse),
                     None => recorded.fully_invertible = false,
                 }
-                if outcome.remap.is_some() {
+                if outcome.entity_remap.is_some() {
                     recorded.fully_invertible = false;
                 }
             }
             Err(message) => {
                 recorded
                     .failures
-                    .push((index, format!("follow-up {command:?}: {message}")));
+                    .push((command_index, format!("follow-up {command:?}: {message}")));
                 recorded.fully_invertible = false;
             }
         }
@@ -188,7 +193,7 @@ impl EditorCommand {
                 .fields
                 .iter()
                 .map(|descriptor| descriptor.name.to_string())
-                .zip(view.values.iter().cloned())
+                .zip(view.field_values.iter().cloned())
                 .collect();
             seeds.push(ComponentSeed {
                 type_name: view.type_name,

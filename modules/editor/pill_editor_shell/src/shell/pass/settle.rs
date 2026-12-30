@@ -13,9 +13,10 @@
 //! The order of the steps is the contract, which is why this stage is one
 //! function instead of blocks scattered through `run_frame`:
 //!
-//! 1. a tab that left the popout set loses its context first. A context that
-//!    nothing draws into would otherwise be cleared on the first frame of
-//!    every generation and kept for the session's life.
+//! 1. a tab that left the popout set loses its context first, so the map holds
+//!    only windows that are still open. A context that nothing draws into
+//!    would otherwise stay for the session's life and be cleared again on the
+//!    first frame of every generation.
 //! 2. each remaining popped-out tab runs its own pass with the same viewer,
 //!    because its window has its own widget state and input record.
 //! 3. a tab menu's pop-out runs after those passes, so a tab that asked to
@@ -31,17 +32,19 @@
 //!    drew.
 //! 9. a panel that went over its frame budget gets its toast after every pass
 //!    that timed a panel, because the budget is only complete then.
-//! 10. the asks the pass raised for the executable - a Problems row, undo/redo
-//!    and a dock tab - move onto the frame in one take, beside the drag path
-//!    and the menu's quit.
+//! 10. the asks the pass raised for the executable - the whole
+//!    [`ShellRequests`] value: a Problems row, undo/redo, a dock tab, module
+//!    commands, window controls and a source line to open - move onto the frame
+//!    in one take, beside the drag path and the menu's quit.
 //!
 //! Only step 2 draws, and it draws inside a popped-out tab's own window.
 //! Every other step edits state that the next frame reads, which is what
 //! makes the stage safe to run at the boundary.
 
 // Current crate
-// Deliberately unused in this compilation: a patch crate replays this file's
-// opening, and the first sibling this body names resolves through it.
+// The shell's shared names and sibling modules. A generated patch repeats this
+// file's top-level `use` lines, so the body it copies still sees the same
+// names.
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
@@ -57,24 +60,24 @@ use pill_editor_shell::shell::*;
 /// Each field holds one request: a tab that asked to pop out, come back or
 /// close, a menu item that asked for one more scene view or a quit, a tile
 /// drag that left the windows. The tabs and menus write the value where they
-/// raise the request, through `EditorPanelViewer::deferred`, and this stage
-/// reads it back from there. So a request has one home, and nothing is copied
-/// between the pass and the stage that applies it.
+/// raise the request, through `EditorPanelViewer::deferred_frame_requests`,
+/// and this stage reads it back from there. So a request has one home, and
+/// nothing is copied between the pass and the stage that applies it.
 #[derive(Default)]
 pub struct FrameRequests {
     /// The asset path a tile drag handed over. The shell cannot start an OLE
     /// drag itself (a drag the OS carries into another application), so the
     /// executable does it.
-    pub drag_out: Option<String>,
+    pub drag_out_asset_path: Option<String>,
     /// The tab a tab menu asked to move out into its own window.
     pub panel_popout: Option<EditorPanel>,
     /// The floating surface whose tabs a tab menu asked to bring back into
     /// the dock.
-    pub panel_redock: Option<SurfaceIndex>,
+    pub floating_surface_redock: Option<SurfaceIndex>,
     /// The tab a tab menu's Close row or a middle click asked to close.
     pub panel_close: Option<EditorPanel>,
     /// Whether the Window menu asked for one more scene view.
-    pub new_scene_view: bool,
+    pub scene_view_requested: bool,
     /// Whether a menu asked the editor to quit. The executable saves the dock
     /// layout and then ends the run.
     pub quit_requested: bool,
@@ -90,16 +93,17 @@ pub struct FrameRequests {
 /// The order of the steps is the contract; the module docs say why each step
 /// sits where it does. `viewer` is the pass's own viewer: the popped-out
 /// windows draw through it, so it is passed whole instead of field by field.
-// The arguments are distinct borrows of the shell's state, taken apart for
-// this one call. Grouping them would name a type that exists only to satisfy
-// the lint, and would hide which parts of the state this stage changes.
+///
+/// The arguments are distinct borrows of the shell's state, taken apart for
+/// this one call. Grouping them would name a type that exists only to satisfy
+/// the lint, and would hide which parts of the state this stage changes.
 #[allow(clippy::too_many_arguments)]
 pub fn settle_pass(
     dock: &mut pill_editor_core::layout::EditorDock,
     popout_contexts: &mut std::collections::BTreeMap<EditorPanel, egui::Context>,
     popout_inputs: &pill_editor_core::boundary::EguiPopoutInputs,
     windows: &mut PanelWindowSession,
-    window_ping: &mut Option<(u16, String)>,
+    pending_panel_window: &mut Option<(u16, String)>,
     toasts: &mut ToastSession,
     panels: &PanelRegistry,
     viewer: &mut EditorPanelViewer<'_>,
@@ -114,49 +118,49 @@ pub fn settle_pass(
     // Step 3: the tab a tab menu asked to pop out. The dock was borrowed
     // while that menu drew, so the move waits until now, after the passes
     // that draw the tab in the dock.
-    if let Some(tab) = viewer.deferred.panel_popout {
+    if let Some(tab) = viewer.deferred_frame_requests.panel_popout {
         if dock.pop_out(tab) {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                panel = tab.name().as_str(),
+                panel = tab.wire_name().as_str(),
                 "popout moved"
             );
         }
     }
     // Step 4: a re-dock follows the pop-out, because both change the dock
     // tree, and neither may change it while a widget draws from it.
-    if let Some(surface) = viewer.deferred.panel_redock {
-        pill_editor_shell::shell::apply_panel_redock(dock.state_mut(), surface);
+    if let Some(surface) = viewer.deferred_frame_requests.floating_surface_redock {
+        pill_editor_shell::shell::redock_floating_surface(dock.state_mut(), surface);
     }
     // Step 5: the tab a tab menu's Close row or a middle click asked to
     // close. The dock was borrowed while the tab drew, so the removal waits
     // until now.
-    if let Some(tab) = viewer.deferred.panel_close {
+    if let Some(tab) = viewer.deferred_frame_requests.panel_close {
         if dock.close_tab(tab) {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                panel = tab.name().as_str(),
+                panel = tab.wire_name().as_str(),
                 "panel closed"
             );
         }
     }
     // Step 6: the Window menu's "New Scene View". It waits for the same
     // reason, and the executable activates the tab through its own path.
-    if viewer.deferred.new_scene_view {
+    if viewer.deferred_frame_requests.scene_view_requested {
         let tab = dock.next_scene_view();
         if dock.contains(tab) {
             // Already docked: bring that tab to the front instead of adding
             // a view.
-            viewer.requests.pending_panel = Some(tab);
+            viewer.shell_requests.pending_panel = Some(tab);
         } else if dock.can_open_scene_view() {
             dock.state_mut().push_to_focused_leaf(tab);
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                panel = tab.name().as_str(),
-                view = tab.scene_view().unwrap_or_default(),
+                panel = tab.wire_name().as_str(),
+                view = tab.scene_view_index().unwrap_or_default(),
                 "scene view added"
             );
-            viewer.requests.pending_panel = Some(tab);
+            viewer.shell_requests.pending_panel = Some(tab);
         } else {
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
@@ -174,31 +178,31 @@ pub fn settle_pass(
     // Step 8: the panel a scripted window request named drew this pass, so
     // the request is spent.
     if viewer.pending_panel_window_used {
-        *window_ping = None;
+        *pending_panel_window = None;
     }
     // Step 9: a panel the budget marked as too slow gets one toast, named
     // after its tab so the person can tell which panel it is. The budget is
-    // complete only after the passes that timed the panels, and `toasted`
+    // complete only after the passes that timed the panels, and `has_queued_toast`
     // keeps the line to one.
-    for entry in &mut viewer.panel_budget.entries {
-        if !entry.warned || entry.toasted {
+    for panel_timing in &mut viewer.panel_budget.panel_timings {
+        if !panel_timing.warned || panel_timing.has_queued_toast {
             continue;
         }
-        entry.toasted = true;
-        let title = panels.panel_title(entry.slot);
-        let text = format!(
+        panel_timing.has_queued_toast = true;
+        let title = panels.format_panel_title(panel_timing.slot);
+        let warning_message = format!(
             "Panel {} is over its frame budget ({:.1} ms)",
             title,
-            entry.micros / 1000.0
+            panel_timing.mean_microseconds / 1000.0
         );
-        toasts.push_local(Notification::warning(text));
+        toasts.push_local(Notification::warning(warning_message));
     }
     // Step 10: the asks this pass raised for the executable leave on the
     // frame. One take moves the whole value, so no request is left behind by
     // a caller that answered one and forgot another.
-    shell_frame.requests = std::mem::take(viewer.requests);
+    shell_frame.requests = std::mem::take(viewer.shell_requests);
     // The tile drag's path and the menu's quit travel on the same frame.
-    shell_frame.drag_out = viewer.deferred.drag_out.take();
-    shell_frame.quit_requested = viewer.deferred.quit_requested;
+    shell_frame.drag_out = viewer.deferred_frame_requests.drag_out_asset_path.take();
+    shell_frame.quit_requested = viewer.deferred_frame_requests.quit_requested;
     shell_frame
 }

@@ -2,7 +2,8 @@
 //!
 //! # Responsibilities
 //!
-//! - The bar's menus and their items, drawn from the shell's mark and the frame's menu model.
+//! - The bar's menus and their items, drawn from the frame's menu model, with
+//!   the shell's mark at the left.
 //! - The actions a menu item runs (`File > Quit Editor`, the Window tab rows,
 //!   the gizmo rows), all through [`run_menu_action`], which the command
 //!   palette also calls.
@@ -19,28 +20,28 @@ use pill_editor_shell::shell::*;
 // Free Functions
 // =============================================================================
 
-/// Draws the menu bar above the dock: the Pill logo, then Unity's six titles.
+/// Draws the menu bar above the dock: the Pill logo, then the six menu titles.
 ///
 /// The bar is a top panel drawn before the dock, so the dock and every viewport
 /// rectangle the frame reports start below it. Each title's rectangle is
 /// logged once per placement, and an open menu's entries log theirs the same
-/// way, so a suite can click a menu row without knowing the font or the theme
-/// metrics.
+/// way. A test suite can then click a menu row without knowing the font or the
+/// theme metrics.
 ///
 /// Public because a hot patch of [`run_frame`] calls it through the package
 /// path, like every other function a patch can reach.
-pub fn menu_bar(
+pub fn draw_menu_bar(
     ui: &mut egui::Ui,
-    session: &mut MenubarSession,
+    menubar_session: &mut MenubarSession,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
     let menu_bar_metrics = style::editor_tokens().menu_bar;
     let style = ui.ctx().global_style();
     let mark_tint = style.visuals.text_color();
-    // The vertical margins centre the menu row's band in the bar, on the
-    // middle line the play controls and the window caption are centred on.
-    // The panel reserves its separator line's width inside its bottom edge,
-    // so the bottom margin is that much smaller.
+    // The vertical margins centre the menu row's band in the bar, on the same
+    // middle line as the play controls and the window caption. The panel
+    // reserves room for its separator line inside its bottom edge, so the
+    // bottom margin is that much smaller.
     let row_top = menubar::measure_row_top(&menu_bar_metrics) as i8;
     let separator_width = style.visuals.widgets.noninteractive.bg_stroke.width.round() as i8;
     let row_margin = egui::Margin {
@@ -62,7 +63,10 @@ pub fn menu_bar(
             // Step 1: Log the strip's rectangle when it moved.
             let bar_rect = ui.max_rect();
             let mut open_menu: Option<menubar::Menu> = None;
-            if session.geometry.remember_exact(MenubarSlot::Bar, bar_rect) {
+            if menubar_session
+                .slot_rects
+                .remember_exact(MenubarSlot::Bar, bar_rect)
+            {
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     x = bar_rect.min.x,
@@ -76,7 +80,7 @@ pub fn menu_bar(
             // rectangle when it moved.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                // Unity's strip: plain labels at rest, the raised band under
+                // The title strip: plain labels at rest, the raised band under
                 // the pointer and the control fill behind the open menu - not
                 // resting buttons.
                 let title_widgets = &mut ui.visuals_mut().widgets;
@@ -93,17 +97,20 @@ pub fn menu_bar(
                     menu_bar_metrics.mark_height,
                 );
                 ui.allocate_exact_size(mark_size, egui::Sense::hover());
-                let mark_rect = menubar::mark_rect(bar_rect);
-                let logo = ui.painter().layout_no_wrap(
-                    pill_editor_core::brand::GLYPH.to_string(),
+                let mark_rect = menubar::measure_mark_rect(bar_rect);
+                let logo_galley = ui.painter().layout_no_wrap(
+                    pill_editor_core::brand::LOGO_GLYPH.to_string(),
                     make_logo_font(menu_bar_metrics.mark_height),
                     mark_tint,
                 );
-                let baseline = mark_rect.top()
+                let title_baseline_y = mark_rect.top()
                     + menu_bar_metrics.mark_height * pill_editor_core::brand::MARK_BASELINE_SHARE;
                 ui.painter().galley(
-                    egui::pos2(mark_rect.left(), baseline - measure_galley_baseline(&logo)),
-                    logo,
+                    egui::pos2(
+                        mark_rect.left(),
+                        title_baseline_y - measure_galley_baseline(&logo_galley),
+                    ),
+                    logo_galley,
                     mark_tint,
                 );
                 ui.add_space(menu_bar_metrics.mark_gap);
@@ -115,15 +122,15 @@ pub fn menu_bar(
                     // menu style.
                     let (title_response, opened) =
                         egui::containers::menu::MenuButton::new(menu.title())
-                            .config(style::build_editor_menu_config())
+                            .config(style::build_editor_menu_configuration())
                             .ui(ui, |ui| {
-                                menu_body(ui, *menu, session, viewer);
+                                draw_menu_body(ui, *menu, menubar_session, viewer);
                             });
                     if opened.is_some() {
                         open_menu = Some(*menu);
                     }
-                    if session
-                        .geometry
+                    if menubar_session
+                        .slot_rects
                         .remember_exact(MenubarSlot::Title(index), title_response.rect)
                     {
                         pill_core::debug!(
@@ -141,12 +148,12 @@ pub fn menu_bar(
             // Step 3: the lit band the controls sit in while a session
             // runs, then the controls themselves over the strip, centred. The
             // group's rectangle is remembered so a suite can click it.
-            play_band(ui, session, viewer);
-            play_toolbar(ui, session, viewer);
+            draw_play_band(ui, menubar_session, viewer);
+            draw_play_toolbar(ui, menubar_session, viewer);
             // Step 4: Remember which menu is open, and log a change once.
             if let Some(menu) = open_menu {
-                if session.open != Some(menu) {
-                    session.open = Some(menu);
+                if menubar_session.open_menu != Some(menu) {
+                    menubar_session.open_menu = Some(menu);
                     pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         menu = menu.name(),
@@ -154,7 +161,7 @@ pub fn menu_bar(
                     );
                 }
             } else {
-                session.open = None;
+                menubar_session.open_menu = None;
             }
         });
 }
@@ -162,12 +169,12 @@ pub fn menu_bar(
 /// The font the logo's glyph is drawn from at `height_points` points.
 ///
 /// The logo font's em is the mark's box, so the point size is the box's
-/// height: the glyph fills the box's ascent and descent the way its design
-/// placed the ink.
+/// height. The glyph's ascender holds the ink's top and its descender the
+/// ink's bottom, each with a sixteenth of an em of padding.
 pub fn make_logo_font(height_points: f32) -> egui::FontId {
     egui::FontId::new(
         height_points,
-        egui::FontFamily::Name(pill_editor_core::brand::FAMILY.into()),
+        egui::FontFamily::Name(pill_editor_core::brand::LOGO_FONT_FAMILY.into()),
     )
 }
 
@@ -175,8 +182,8 @@ pub fn make_logo_font(height_points: f32) -> egui::FontId {
 ///
 /// egui rounds a row's ascent to the pixel grid when it lays the row out, so
 /// the baseline is read back from the layout rather than derived from the
-/// font's metrics: a frame that draws the logo by this offset puts the
-/// wordmark's baseline exactly where it draws its text on.
+/// font's metrics. A caller that subtracts this offset from the line it wants
+/// puts the wordmark's baseline exactly on that line.
 pub fn measure_galley_baseline(galley: &egui::Galley) -> f32 {
     galley
         .rows
@@ -192,22 +199,19 @@ pub fn measure_galley_baseline(galley: &egui::Galley) -> f32 {
 }
 
 /// Returns the band a running session lights behind the play controls: the
-/// group's own rectangle, `editor.menu_bar.play_band_padding` wider on each side, and the
-/// caption strip's full height.
-///
-/// It is the same colour as the line along the strip's bottom edge, so the
-/// caption says a game is live in one block rather than two marks.
+/// group's own rectangle, `editor.menu_bar.play_band_padding` wider on each
+/// side, and the caption strip's full height.
 #[must_use]
-pub fn play_band_rect(strip: egui::Rect, toolbar: egui::Rect) -> egui::Rect {
+pub fn play_band_rect(caption_strip_rect: egui::Rect, play_toolbar_rect: egui::Rect) -> egui::Rect {
     let menu_bar_metrics = style::editor_tokens().menu_bar;
     egui::Rect::from_min_max(
         egui::pos2(
-            toolbar.left() - menu_bar_metrics.play_band_padding,
-            strip.top(),
+            play_toolbar_rect.left() - menu_bar_metrics.play_band_padding,
+            caption_strip_rect.top(),
         ),
         egui::pos2(
-            toolbar.right() + menu_bar_metrics.play_band_padding,
-            strip.bottom(),
+            play_toolbar_rect.right() + menu_bar_metrics.play_band_padding,
+            caption_strip_rect.bottom(),
         ),
     )
 }
@@ -216,8 +220,8 @@ pub fn play_band_rect(strip: egui::Rect, toolbar: egui::Rect) -> egui::Rect {
 /// square corners at the bottom, where the band meets the line along the
 /// strip's edge.
 ///
-/// The top rounding keeps the block from reading as a hard-cut hole in the bar;
-/// the bottom stays square so the band and the line join without a seam.
+/// The top rounding keeps the block from looking like a hard-cut hole in the
+/// bar; the bottom stays square so the band and the line join without a seam.
 #[must_use]
 pub fn play_band_corners(radius: egui::CornerRadius) -> egui::CornerRadius {
     egui::CornerRadius {
@@ -230,44 +234,53 @@ pub fn play_band_corners(radius: egui::CornerRadius) -> egui::CornerRadius {
 
 /// Paints the play colour behind the play controls while a session runs.
 ///
-/// The strip stays the panel's colour while the editor is being edited; a
-/// running session fills the part of it the controls sit in, so the group reads
-/// as one lit block of the caption bar. The buttons keep their own fills, and
-/// the band sits in the panel's layer, under them. Its width comes from the
-/// group's last placement, so the first frame of a session - before a group has
-/// ever been placed - draws none.
-pub fn play_band(ui: &egui::Ui, session: &MenubarSession, viewer: &EditorPanelViewer<'_>) {
-    let Some(colour) =
-        pill_editor_core::style::caption_line(&viewer.snapshot.theme, viewer.snapshot.run_mode)
-    else {
+/// The strip stays the panel's colour while no session runs. A running session
+/// fills the part of it the controls sit in, so the controls look like one lit
+/// block of the caption bar. The band is the same colour as the line along the
+/// strip's bottom edge, so the caption says a game is live in one block rather
+/// than two marks. The buttons keep their own fills, and the band sits in the
+/// panel's layer, under them. Its width comes from the group's last placement,
+/// so the first frame of a session, before a group has ever been placed, draws
+/// none.
+pub fn draw_play_band(
+    ui: &egui::Ui,
+    menubar_session: &MenubarSession,
+    viewer: &EditorPanelViewer<'_>,
+) {
+    let Some(colour) = pill_editor_core::style::select_caption_line_color(
+        &viewer.snapshot.theme,
+        viewer.snapshot.run_mode,
+    ) else {
         return;
     };
-    let Some(toolbar) = session.geometry.get(&MenubarSlot::Toolbar) else {
+    let Some(play_toolbar_rect) = menubar_session.slot_rects.get(&MenubarSlot::Toolbar) else {
         return;
     };
-    let strip = caption_strip(ui.ctx().content_rect());
+    let caption_strip_rect = caption_strip(ui.ctx().content_rect());
     // The buttons' own rounding, so the block has the same corners as the
     // controls standing on it.
     let corners = play_band_corners(ui.visuals().widgets.inactive.corner_radius);
-    ui.painter()
-        .with_clip_rect(strip)
-        .rect_filled(play_band_rect(strip, toolbar), corners, colour);
+    ui.painter().with_clip_rect(caption_strip_rect).rect_filled(
+        play_band_rect(caption_strip_rect, play_toolbar_rect),
+        corners,
+        colour,
+    );
 }
 
 /// Draws the play controls centred over the menu bar: Play or Stop, then
 /// Pause or Resume, then Step.
 ///
-/// The group's centre is the window's horizontal middle and the bar's vertical
-/// middle, so it lines up with the menu row and the window buttons whatever
-/// height the theme gives its buttons.
-/// The first button's label follows the run mode, so one control both starts a
-/// session and ends it. Every press queues the same command the View menu's row
-/// and the scripted channel queue, and none is recorded: a session is not an
-/// undo step. The group's rectangle joins the frame's overlay regions, so a
-/// click on it is the UI's and never a scene pick.
-pub fn play_toolbar(
+/// The group is centred on the window's horizontal middle and the bar's
+/// vertical middle, so it lines up with the menu row and the window buttons
+/// whatever height the theme gives its buttons. The first button's label
+/// follows the run mode, so one control both starts a session and ends it.
+/// Every press queues the same command as the View menu's row and the scripted
+/// channel queue. None of them is recorded, because a session is not an undo
+/// step. The group's rectangle joins the frame's overlay regions, so a click on
+/// it belongs to the UI and never picks in the scene.
+pub fn draw_play_toolbar(
     ui: &mut egui::Ui,
-    session: &mut MenubarSession,
+    menubar_session: &mut MenubarSession,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
     let menu_bar_metrics = style::editor_tokens().menu_bar;
@@ -283,10 +296,10 @@ pub fn play_toolbar(
         icons::Icon::Pause
     };
     let mut group_rect = None;
-    let screen = ui.ctx().content_rect();
+    let window_content_rect = ui.ctx().content_rect();
     let bar_middle = egui::pos2(
-        screen.center().x,
-        screen.top() + menu_bar_metrics.height * 0.5,
+        window_content_rect.center().x,
+        window_content_rect.top() + menu_bar_metrics.height * 0.5,
     );
     egui::Area::new(egui::Id::new("pill_editor_shell.play_toolbar"))
         .fixed_pos(bar_middle)
@@ -299,20 +312,25 @@ pub fn play_toolbar(
                 let play_shortcut = find_command_shortcut(commands, "editor.play_toggle");
                 let pause_shortcut = find_command_shortcut(commands, "editor.pause_toggle");
                 let step_shortcut = find_command_shortcut(commands, "editor.step");
-                if play_button(ui, play_icon, menubar::play_title(run_mode), play_shortcut) {
-                    let command = menubar::play_toggle_command(run_mode);
-                    run_play_control("play", command, viewer);
+                if draw_play_button(
+                    ui,
+                    play_icon,
+                    menubar::select_play_title(run_mode),
+                    play_shortcut,
+                ) {
+                    let play_toggle_command = menubar::build_play_toggle_command(run_mode);
+                    run_play_control("play", play_toggle_command, viewer);
                 }
-                if play_button(
+                if draw_play_button(
                     ui,
                     pause_icon,
-                    systems::pause_button_label(paused),
+                    systems::build_pause_button_label(paused),
                     pause_shortcut,
                 ) {
-                    let command = systems::pause_toggle_command(paused);
-                    run_play_control("pause", command, viewer);
+                    let pause_toggle_command = systems::build_pause_toggle_command(paused);
+                    run_play_control("pause", pause_toggle_command, viewer);
                 }
-                if play_button(ui, icons::Icon::SkipForward, "Step", step_shortcut) {
+                if draw_play_button(ui, icons::Icon::SkipForward, "Step", step_shortcut) {
                     run_play_control("step", EditorCommand::StepOnce, viewer);
                 }
                 // After the play controls, the commands modules placed here,
@@ -320,26 +338,33 @@ pub fn play_toolbar(
                 // draw function.
                 let target = CommandTarget::None;
                 let slot = UiSlot::Toolbar;
-                let matches = |slot: &UiSlot| matches!(slot, UiSlot::Toolbar);
+                let matches_slot = |slot: &UiSlot| matches!(slot, UiSlot::Toolbar);
                 let mut placements = PlacementHost {
                     commands: &viewer.snapshot.commands,
                     states: viewer.command_states,
                     draws: viewer.command_draws,
-                    invocations: &mut viewer.requests.invocations,
+                    invocations: &mut viewer.shell_requests.invocations,
                 };
-                let rows = rows_for_slot(placements.commands, placements.states, &matches, &target);
-                for placed_command in &rows {
-                    let Some(rect) = placements.draw(ui, placed_command, &slot, &target) else {
+                let placed_commands = rows_for_slot(
+                    placements.commands,
+                    placements.states,
+                    &matches_slot,
+                    &target,
+                );
+                for placed_command in &placed_commands {
+                    let Some(command_rect) =
+                        placements.draw_button(ui, placed_command, &slot, &target)
+                    else {
                         continue;
                     };
-                    let key = format!("toolbar@{}", placed_command.id);
+                    let rect_key = format!("toolbar@{}", placed_command.id);
                     remember_command_rect(
-                        &mut session.command_rects,
+                        &mut menubar_session.command_rects,
                         true,
-                        &key,
+                        &rect_key,
                         &placed_command.id,
                         &slot,
-                        rect,
+                        command_rect,
                     );
                 }
             });
@@ -348,8 +373,8 @@ pub fn play_toolbar(
     let Some(group_rect) = group_rect else {
         return;
     };
-    if session
-        .geometry
+    if menubar_session
+        .slot_rects
         .remember_exact(MenubarSlot::Toolbar, group_rect)
     {
         pill_core::debug!(
@@ -361,43 +386,43 @@ pub fn play_toolbar(
             "play toolbar rect"
         );
     }
-    claim_pointer(group_rect, &mut viewer.overlay_regions);
+    claim_overlay_region(group_rect, &mut viewer.overlay_regions);
 }
 
 /// Draws one toolbar button and reports whether it was pressed.
 ///
-/// The button shows only `icon`, centred, at one square size every play
-/// control shares, so the group stays put when a state swaps the icon. `label`
-/// is the action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`): the
-/// tooltip carries it with `shortcut`, when one is bound, and the editor UI
-/// debugger records it.
-pub fn play_button(
+/// The button shows only `icon`, centred, at one fixed size every play control
+/// shares, so the group stays put when a state swaps the icon. `label` is the
+/// action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`): the tooltip
+/// carries it with `shortcut`, when one is bound, and the editor UI debugger
+/// records it.
+pub fn draw_play_button(
     ui: &mut egui::Ui,
     icon: icons::Icon,
-    label: &str,
-    shortcut: Option<&str>,
+    button_label: &str,
+    shortcut_text: Option<&str>,
 ) -> bool {
     let text_height = ui.text_style_height(&egui::TextStyle::Button);
     let padding = ui.spacing().button_padding;
-    let side = (text_height + 2.0 * padding.y).max(ui.spacing().interact_size.y);
+    let button_side = (text_height + 2.0 * padding.y).max(ui.spacing().interact_size.y);
     let response = widgets::record_response(
         ElementRole::Button,
-        Some(label),
+        Some(button_label),
         ui.add(icons::IconButton::new(icon, "").fixed_size(egui::Vec2::new(
-            side + style::editor_tokens().menu_bar.play_button_extra_width,
-            side,
+            button_side + style::editor_tokens().menu_bar.play_button_extra_width,
+            button_side,
         ))),
     );
-    let response_with_tooltip = match shortcut {
-        Some(shortcut) => tooltip::on_hover_shortcut(response, label, shortcut),
-        None => tooltip::on_hover_text(response, label),
+    let response_with_tooltip = match shortcut_text {
+        Some(shortcut) => tooltip::on_hover_shortcut(response, button_label, shortcut),
+        None => tooltip::on_hover_text(response, button_label),
     };
     response_with_tooltip.clicked()
 }
 
 /// Queues one play control's command, unrecorded, and logs the press.
 pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut EditorPanelViewer<'_>) {
-    viewer.pending.push(vec![command]);
+    viewer.pending_editor_commands.push(vec![command]);
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         control,
@@ -407,21 +432,21 @@ pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut Edit
 
 /// Draws one open menu: the rows its model returns, each row's rectangle in
 /// the placement log, and the action a click runs.
-pub fn menu_body(
+pub fn draw_menu_body(
     ui: &mut egui::Ui,
     menu: menubar::Menu,
-    session: &mut MenubarSession,
+    menubar_session: &mut MenubarSession,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
     // Step 1: Build the view the model reads and draw the rows it returns.
-    let view = menubar::MenuView {
+    let menu_view = menubar::MenuView {
         snapshot: viewer.snapshot,
         selection: viewer.selection,
         commands: &viewer.snapshot.commands,
-        ui_debugger: viewer.ui_debugger.enabled,
+        is_ui_debugger_enabled: viewer.ui_debugger.enabled,
     };
-    for entry in menubar::entries(menu, &view) {
-        match entry {
+    for menu_entry in menubar::build_menu_entries(menu, &menu_view) {
+        match menu_entry {
             menubar::MenuEntry::Separator => add_menu_separator(ui),
             menubar::MenuEntry::Action {
                 label,
@@ -440,7 +465,10 @@ pub fn menu_body(
                 }
                 let row_response = add_menu_row(ui, row);
                 let entry_key = format!("{}/{}", menu.name(), label);
-                if session.entries.remember_exact(entry_key, row_response.rect) {
+                if menubar_session
+                    .entry_rects
+                    .remember_exact(entry_key, row_response.rect)
+                {
                     pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         menu = menu.name(),
@@ -453,7 +481,7 @@ pub fn menu_body(
                     );
                 }
                 if row_response.clicked() {
-                    run_menu_action(menu.name(), label.as_str(), action, session, viewer);
+                    run_menu_action(menu.name(), label.as_str(), action, menubar_session, viewer);
                     ui.close();
                 }
             }
@@ -461,7 +489,7 @@ pub fn menu_body(
     }
     // Step 2: Record the popup's rectangle as an overlay region, so a click on
     // it is the UI's and never a scene pick.
-    claim_pointer(ui.min_rect(), &mut viewer.overlay_regions);
+    claim_overlay_region(ui.min_rect(), &mut viewer.overlay_regions);
 }
 
 /// Runs one menu item through the same calls the tabs, the viewport toolbar and
@@ -472,21 +500,23 @@ pub fn menu_body(
 pub fn run_menu_action(
     menu_name: &str,
     label: &str,
-    action: menubar::MenuAction,
-    session: &mut MenubarSession,
+    menu_action: menubar::MenuAction,
+    menubar_session: &mut MenubarSession,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
     // Step 1: Run the action the row carries.
-    match action {
+    match menu_action {
         menubar::MenuAction::Inert => {}
         menubar::MenuAction::Queue {
             label: history_label,
             commands,
         } => {
-            viewer.pending.push_recorded(commands, history_label, None);
+            viewer
+                .pending_editor_commands
+                .push_recorded(commands, history_label, None);
         }
         menubar::MenuAction::CreateAsset => {
-            assets::open_create(
+            assets::open_create_dialog(
                 viewer.asset_dialog,
                 viewer.selection,
                 &viewer.snapshot.assets,
@@ -494,7 +524,7 @@ pub fn run_menu_action(
             );
         }
         menubar::MenuAction::CreateScene => {
-            assets::open_create_scene(
+            assets::open_create_scene_dialog(
                 viewer.asset_dialog,
                 viewer.selection,
                 &viewer.snapshot.assets,
@@ -503,7 +533,7 @@ pub fn run_menu_action(
             );
         }
         menubar::MenuAction::SaveSceneAs => {
-            assets::open_create_scene(
+            assets::open_create_scene_dialog(
                 viewer.asset_dialog,
                 viewer.selection,
                 &viewer.snapshot.assets,
@@ -512,27 +542,35 @@ pub fn run_menu_action(
             );
         }
         menubar::MenuAction::WriteAssetMeta => {
-            assets::write_meta_selection(viewer.pending, viewer.selection, &viewer.snapshot.assets);
+            assets::write_selected_asset_meta(
+                viewer.pending_editor_commands,
+                viewer.selection,
+                &viewer.snapshot.assets,
+            );
         }
         menubar::MenuAction::Undo => viewer
-            .requests
-            .history
+            .shell_requests
+            .history_requests
             .push(pill_editor_core::requests::HistoryRequest::Undo),
         menubar::MenuAction::Redo => viewer
-            .requests
-            .history
+            .shell_requests
+            .history_requests
             .push(pill_editor_core::requests::HistoryRequest::Redo),
-        menubar::MenuAction::ActivatePanel(tab) => viewer.requests.pending_panel = Some(tab),
+        menubar::MenuAction::ActivatePanel(tab) => viewer.shell_requests.pending_panel = Some(tab),
         // Play and Stop share one action, the same way the toolbar's first
         // button does.
         menubar::MenuAction::TogglePlay => {
             viewer
-                .pending
-                .push(vec![menubar::play_toggle_command(viewer.snapshot.run_mode)]);
+                .pending_editor_commands
+                .push(vec![menubar::build_play_toggle_command(
+                    viewer.snapshot.run_mode,
+                )]);
         }
         // The dock is borrowed by the `DockArea` while this menu draws, so the
         // new view is docked after the pass.
-        menubar::MenuAction::NewSceneView => viewer.deferred.new_scene_view = true,
+        menubar::MenuAction::NewSceneView => {
+            viewer.deferred_frame_requests.scene_view_requested = true
+        }
         // A command a module owns runs in that module. The shell cannot reach
         // it, so the invocation leaves with the pass and the executable hands
         // it to the inbox.
@@ -542,7 +580,7 @@ pub fn run_menu_action(
                 command = invocation.id.as_str(),
                 "command requested"
             );
-            viewer.requests.invoke(invocation);
+            viewer.shell_requests.queue_invocation(invocation);
         }
         // The debugger's toggle flips the session state and brings its tab
         // forward when it turns on.
@@ -550,11 +588,11 @@ pub fn run_menu_action(
             viewer.ui_debugger.toggle();
             log_ui_debugger_state(viewer.ui_debugger);
             if viewer.ui_debugger.enabled {
-                viewer.requests.pending_panel = Some(EditorPanel::EditorUiDebugger);
+                viewer.shell_requests.pending_panel = Some(EditorPanel::EditorUiDebugger);
             }
         }
-        menubar::MenuAction::About => session.about_open = true,
-        menubar::MenuAction::Quit => viewer.deferred.quit_requested = true,
+        menubar::MenuAction::About => menubar_session.about_open = true,
+        menubar::MenuAction::Quit => viewer.deferred_frame_requests.quit_requested = true,
         // The shell cannot reach the OS clipboard. This call builds the
         // payload and queues a request; the executable carries it out at the
         // frame boundary.
@@ -564,7 +602,7 @@ pub fn run_menu_action(
                 clipboard_action,
                 viewer.selection,
                 viewer.snapshot,
-                viewer.pending,
+                viewer.pending_editor_commands,
             );
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
@@ -591,8 +629,8 @@ pub fn run_menu_action(
 ///
 /// While the window is open its rectangle joins the frame's overlay regions,
 /// so a click on it is the UI's and never a scene pick.
-pub fn about_window(
-    context: &egui::Context,
+pub fn draw_about_window(
+    egui_context: &egui::Context,
     open: &mut bool,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
@@ -602,12 +640,12 @@ pub fn about_window(
     }
     // Step 1: Draw the window.
     let mut opened = *open;
-    let window = egui::Window::new("About Pill Editor")
+    let window_response = egui::Window::new("About Pill Editor")
         .open(&mut opened)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(context, |ui| {
+        .show(egui_context, |ui| {
             ui.horizontal(|ui| {
                 let mark_height = menu_bar_metrics.about_mark_height;
                 let mark_size = egui::vec2(
@@ -617,12 +655,12 @@ pub fn about_window(
                 );
                 let (slot, _response) = ui.allocate_exact_size(mark_size, egui::Sense::hover());
                 let logo_tint = ui.visuals().text_color();
-                let logo = ui.painter().layout_no_wrap(
-                    pill_editor_core::brand::GLYPH.to_string(),
+                let logo_galley = ui.painter().layout_no_wrap(
+                    pill_editor_core::brand::LOGO_GLYPH.to_string(),
                     make_logo_font(mark_height),
                     logo_tint,
                 );
-                ui.painter().galley(slot.min, logo, logo_tint);
+                ui.painter().galley(slot.min, logo_galley, logo_tint);
                 ui.vertical(|ui| {
                     ui.heading("Pill Editor");
                     ui.label(format!("shell {}", env!("CARGO_PKG_VERSION")));
@@ -632,8 +670,8 @@ pub fn about_window(
         });
     // Step 2: Record the window's rectangle as an overlay region, and keep
     // the open flag egui reports back.
-    if let Some(window) = window {
-        claim_pointer(window.response.rect, overlay_regions);
+    if let Some(window) = window_response {
+        claim_overlay_region(window.response.rect, overlay_regions);
     }
     *open = opened;
 }
@@ -654,16 +692,20 @@ mod tests {
     #[test]
     fn the_play_band_wraps_the_controls_at_the_strips_height() {
         let menu_bar_metrics = style::editor_tokens().menu_bar;
-        let strip = caption_strip(egui::Rect::from_min_size(
+        let caption_strip_rect = caption_strip(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
             egui::vec2(800.0, 600.0),
         ));
-        let toolbar = egui::Rect::from_min_max(egui::pos2(360.0, 4.0), egui::pos2(440.0, 26.0));
-        let band = play_band_rect(strip, toolbar);
-        assert_eq!(band.left(), 360.0 - menu_bar_metrics.play_band_padding);
-        assert_eq!(band.right(), 440.0 + menu_bar_metrics.play_band_padding);
-        assert_eq!(band.top(), strip.top());
-        assert_eq!(band.bottom(), strip.bottom());
+        let play_toolbar_rect =
+            egui::Rect::from_min_max(egui::pos2(360.0, 4.0), egui::pos2(440.0, 26.0));
+        let band_rect = play_band_rect(caption_strip_rect, play_toolbar_rect);
+        assert_eq!(band_rect.left(), 360.0 - menu_bar_metrics.play_band_padding);
+        assert_eq!(
+            band_rect.right(),
+            440.0 + menu_bar_metrics.play_band_padding
+        );
+        assert_eq!(band_rect.top(), caption_strip_rect.top());
+        assert_eq!(band_rect.bottom(), caption_strip_rect.bottom());
     }
 
     /// The band is rounded on its top two corners only, so it meets the line along
@@ -681,41 +723,48 @@ mod tests {
     }
 
     #[cfg(test)]
-    fn toolbar_pass(
-        context: &egui::Context,
-        snapshot: &EditorSnapshot,
-        pending: &mut PendingEditorCommands,
-        session: &mut MenubarSession,
+    fn run_toolbar_pass(
+        egui_context: &egui::Context,
+        editor_snapshot: &EditorSnapshot,
+        pending_editor_commands: &mut PendingEditorCommands,
+        menubar_session: &mut MenubarSession,
     ) -> Option<ShellRect> {
-        let mut debugger = EditorUiDebugger::default();
-        let (group, _painted_texts) =
-            run_toolbar_pass_with_debugger(context, snapshot, pending, session, &mut debugger);
+        let mut editor_ui_debugger = EditorUiDebugger::default();
+        let (group, _painted_texts) = run_toolbar_pass_with_debugger(
+            egui_context,
+            editor_snapshot,
+            pending_editor_commands,
+            menubar_session,
+            &mut editor_ui_debugger,
+        );
         group
     }
 
     #[cfg(test)]
-    fn collect_toolbar_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
-        let mut collected = Vec::new();
-        visit_painted_shapes(shapes, |shape| {
+    fn collect_toolbar_texts(
+        painted_shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(String, egui::Rect)> {
+        let mut toolbar_texts = Vec::new();
+        visit_painted_shapes(painted_shapes, |shape| {
             if let egui::Shape::Text(text) = shape {
-                collected.push((text.galley.text().to_string(), text.visual_bounding_rect()));
+                toolbar_texts.push((text.galley.text().to_string(), text.visual_bounding_rect()));
             }
         });
-        collected
+        toolbar_texts
     }
 
     /// Runs one pass of the bar with a viewer over the default sessions,
-    /// hands it to `paint`, and returns the shapes the pass painted.
+    /// hands it to `paint_bar`, and returns the shapes the pass painted.
     #[cfg(test)]
     fn run_bar_pass(
         egui_context: &egui::Context,
-        snapshot: &EditorSnapshot,
-        pending: &mut PendingEditorCommands,
-        session: &mut MenubarSession,
-        debugger: &mut EditorUiDebugger,
-        mut paint: impl FnMut(&mut egui::Ui, &mut MenubarSession, &mut EditorPanelViewer<'_>),
+        editor_snapshot: &EditorSnapshot,
+        pending_editor_commands: &mut PendingEditorCommands,
+        menubar_session: &mut MenubarSession,
+        editor_ui_debugger: &mut EditorUiDebugger,
+        mut paint_bar: impl FnMut(&mut egui::Ui, &mut MenubarSession, &mut EditorPanelViewer<'_>),
     ) -> Vec<egui::epaint::ClippedShape> {
-        let input = egui::RawInput {
+        let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 720.0),
@@ -723,49 +772,50 @@ mod tests {
             events: Vec::new(),
             ..Default::default()
         };
-        let mut frame_output = egui_context.run_ui(input, |ui| {
+        let mut frame_output = egui_context.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let mut inspector = InspectorSession::default();
-                let mut browser = ProjectBrowser::default();
-                let mut navigation = NavigationSession::default();
-                let mut dialog: Option<AssetDialog> = None;
-                let mut deferred = FrameRequests::default();
-                let mut console_filters = ConsoleFilterSettings::default();
-                let mut requests = ShellRequests::default();
-                let mut stats = StatisticsSession::default();
-                let panels = PanelRegistry::default();
-                let mut budget = PanelBudget::default();
+                let mut inspector_session = InspectorSession::default();
+                let mut project_browser = ProjectBrowser::default();
+                let mut navigation_session = NavigationSession::default();
+                let mut asset_dialog: Option<AssetDialog> = None;
+                let mut deferred_frame_requests = FrameRequests::default();
+                let mut console_filter_settings = ConsoleFilterSettings::default();
+                let mut shell_requests = ShellRequests::default();
+                let mut statistics_session = StatisticsSession::default();
+                let panel_registry = PanelRegistry::default();
+                let mut panel_budget = PanelBudget::default();
                 let mut panel_commands = Vec::new();
                 let mut panel_windows = Vec::new();
-                let mut clipboard = pill_editor_core::clipboard::EditorClipboard::default();
-                let mut previews = pill_editor_core::session::PreviewStates::default();
-                let mut selection = EditorSelection::default();
+                let mut editor_clipboard = pill_editor_core::clipboard::EditorClipboard::default();
+                let mut preview_states = pill_editor_core::session::PreviewStates::default();
+                let mut editor_selection = EditorSelection::default();
                 let mut viewer = EditorPanelViewer {
                     unfocused_front_tabs: Vec::new(),
-                    snapshot,
-                    selection: &mut selection,
-                    ui_debugger: debugger,
-                    asset_dialog: &mut dialog,
-                    pending,
+                    snapshot: editor_snapshot,
+                    selection: &mut editor_selection,
+                    ui_debugger: editor_ui_debugger,
+                    asset_dialog: &mut asset_dialog,
+                    pending_editor_commands,
                     viewport_toolbar: &mut ViewportToolbarSession::default(),
-                    navigation: &mut navigation,
+                    navigation: &mut navigation_session,
                     sections: &mut section::SectionSession::default(),
-                    browser: &mut browser,
-                    inspector: &mut inspector,
+                    browser: &mut project_browser,
+                    inspector: &mut inspector_session,
                     reveal: &mut RevealSession::default(),
+                    widgets_gallery: &mut WidgetsGallerySession::default(),
                     scene_rects: Vec::new(),
                     game_rect: None,
                     overlay_regions: Vec::new(),
                     hot_badge: None,
                     pressed_badge: None,
                     frames_per_second: 60.0,
-                    deferred: &mut deferred,
-                    console_filters: &mut console_filters,
+                    deferred_frame_requests: &mut deferred_frame_requests,
+                    console_filters: &mut console_filter_settings,
                     console_session: &mut ConsoleSession::default(),
-                    requests: &mut requests,
-                    stats: &mut stats,
-                    panels: &panels,
-                    panel_budget: &mut budget,
+                    shell_requests: &mut shell_requests,
+                    statistics_session: &mut statistics_session,
+                    panels: &panel_registry,
+                    panel_budget: &mut panel_budget,
                     panel_commands: &mut panel_commands,
                     command_states: &pill_editor_core::placements::CommandStates::default(),
                     command_draws: &pill_editor_core::placements::CommandDraws::default(),
@@ -775,14 +825,14 @@ mod tests {
                     panel_window_requests: &mut panel_windows,
                     pending_panel_window: None,
                     pending_panel_window_used: false,
-                    clipboard: &mut clipboard,
-                    previews: &mut previews,
+                    clipboard: &mut editor_clipboard,
+                    previews: &mut preview_states,
                     badges: &[],
                     marquee: None,
                     gizmo_label: None,
                     game_capture: None,
                 };
-                paint(ui, session, &mut viewer);
+                paint_bar(ui, menubar_session, &mut viewer);
             });
         });
         frame_output.textures_delta.clear();
@@ -792,111 +842,128 @@ mod tests {
     #[cfg(test)]
     fn run_toolbar_pass_with_debugger(
         egui_context: &egui::Context,
-        snapshot: &EditorSnapshot,
-        pending: &mut PendingEditorCommands,
-        session: &mut MenubarSession,
-        debugger: &mut EditorUiDebugger,
+        editor_snapshot: &EditorSnapshot,
+        pending_editor_commands: &mut PendingEditorCommands,
+        menubar_session: &mut MenubarSession,
+        editor_ui_debugger: &mut EditorUiDebugger,
     ) -> (Option<ShellRect>, Vec<(String, egui::Rect)>) {
-        let mut group = None;
-        let shapes = run_bar_pass(
+        let mut group_rect = None;
+        let painted_shapes = run_bar_pass(
             egui_context,
-            snapshot,
-            pending,
-            session,
-            debugger,
+            editor_snapshot,
+            pending_editor_commands,
+            menubar_session,
+            editor_ui_debugger,
             |ui, session, viewer| {
-                play_toolbar(ui, session, viewer);
-                group = viewer.overlay_regions.last().copied();
+                draw_play_toolbar(ui, session, viewer);
+                group_rect = viewer.overlay_regions.last().copied();
             },
         );
-        let collected_texts = collect_toolbar_texts(&shapes);
-        (group, collected_texts)
+        let toolbar_texts = collect_toolbar_texts(&painted_shapes);
+        (group_rect, toolbar_texts)
     }
 
     #[test]
     fn the_play_toolbar_claims_its_rectangle_over_the_bar() {
         let menu_bar_metrics = style::editor_tokens().menu_bar;
         let engine = Engine::new();
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let mut pending = PendingEditorCommands::default();
-        let mut session = MenubarSession::default();
-        let context = egui::Context::default();
-        style::apply(&context);
+        let editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let mut menubar_session = MenubarSession::default();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
 
         // The group is centred on its size from the pass before, so a first
         // pass measures it and the second is the settled placement.
-        toolbar_pass(&context, &snapshot, &mut pending, &mut session)
-            .expect("the toolbar claims its rectangle on the first pass");
-        let group = toolbar_pass(&context, &snapshot, &mut pending, &mut session)
-            .expect("the toolbar claims its rectangle");
+        run_toolbar_pass(
+            &egui_context,
+            &editor_snapshot,
+            &mut pending_editor_commands,
+            &mut menubar_session,
+        )
+        .expect("the toolbar claims its rectangle on the first pass");
+        let group_rect = run_toolbar_pass(
+            &egui_context,
+            &editor_snapshot,
+            &mut pending_editor_commands,
+            &mut menubar_session,
+        )
+        .expect("the toolbar claims its rectangle");
 
-        assert!(group.width > 0.0 && group.height > 0.0, "the bar drew");
-        let group_middle = group.y + group.height * 0.5;
+        assert!(
+            group_rect.width > 0.0 && group_rect.height > 0.0,
+            "the bar drew"
+        );
+        let group_middle = group_rect.y + group_rect.height * 0.5;
         assert!(
             (group_middle - menu_bar_metrics.height * 0.5).abs() <= 0.5,
             "the toolbar is centred on the bar's middle, but its middle is at {group_middle}"
         );
         assert!(
-            group.y < menu_bar_metrics.height,
+            group_rect.y < menu_bar_metrics.height,
             "the toolbar sits in the menu bar, but it starts at {}",
-            group.y
+            group_rect.y
         );
         assert!(
-            group.width < 600.0,
+            group_rect.width < 600.0,
             "three controls, not the whole strip: the group is {} wide",
-            group.width
+            group_rect.width
         );
-        assert!(pending.batches.is_empty(), "an idle pass queues nothing");
+        assert!(
+            pending_editor_commands.batches.is_empty(),
+            "an idle pass queues nothing"
+        );
     }
 
     #[cfg(test)]
-    fn run_control(
-        snapshot: &EditorSnapshot,
+    fn run_play_control_command(
+        editor_snapshot: &EditorSnapshot,
         control: &str,
         command: EditorCommand,
     ) -> Vec<EditorCommand> {
-        let mut pending = PendingEditorCommands::default();
-        let mut inspector = InspectorSession::default();
-        let mut browser = ProjectBrowser::default();
-        let mut navigation = NavigationSession::default();
-        let mut dialog: Option<AssetDialog> = None;
-        let mut deferred = FrameRequests::default();
-        let mut console_filters = ConsoleFilterSettings::default();
-        let mut requests = ShellRequests::default();
-        let mut stats = StatisticsSession::default();
-        let panels = PanelRegistry::default();
-        let mut budget = PanelBudget::default();
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let mut inspector_session = InspectorSession::default();
+        let mut project_browser = ProjectBrowser::default();
+        let mut navigation_session = NavigationSession::default();
+        let mut asset_dialog: Option<AssetDialog> = None;
+        let mut deferred_frame_requests = FrameRequests::default();
+        let mut console_filter_settings = ConsoleFilterSettings::default();
+        let mut shell_requests = ShellRequests::default();
+        let mut statistics_session = StatisticsSession::default();
+        let panel_registry = PanelRegistry::default();
+        let mut panel_budget = PanelBudget::default();
         let mut panel_commands = Vec::new();
         let mut panel_windows = Vec::new();
-        let mut clipboard = pill_editor_core::clipboard::EditorClipboard::default();
-        let mut previews = pill_editor_core::session::PreviewStates::default();
-        let mut selection = EditorSelection::default();
+        let mut editor_clipboard = pill_editor_core::clipboard::EditorClipboard::default();
+        let mut preview_states = pill_editor_core::session::PreviewStates::default();
+        let mut editor_selection = EditorSelection::default();
         let mut viewer = EditorPanelViewer {
             unfocused_front_tabs: Vec::new(),
-            snapshot,
-            selection: &mut selection,
+            snapshot: editor_snapshot,
+            selection: &mut editor_selection,
             ui_debugger: &mut EditorUiDebugger::default(),
-            asset_dialog: &mut dialog,
-            pending: &mut pending,
+            asset_dialog: &mut asset_dialog,
+            pending_editor_commands: &mut pending_editor_commands,
             viewport_toolbar: &mut ViewportToolbarSession::default(),
-            navigation: &mut navigation,
+            navigation: &mut navigation_session,
             sections: &mut section::SectionSession::default(),
-            browser: &mut browser,
-            inspector: &mut inspector,
+            browser: &mut project_browser,
+            inspector: &mut inspector_session,
             reveal: &mut RevealSession::default(),
+            widgets_gallery: &mut WidgetsGallerySession::default(),
             scene_rects: Vec::new(),
             game_rect: None,
             overlay_regions: Vec::new(),
             hot_badge: None,
             pressed_badge: None,
             frames_per_second: 60.0,
-            deferred: &mut deferred,
-            console_filters: &mut console_filters,
+            deferred_frame_requests: &mut deferred_frame_requests,
+            console_filters: &mut console_filter_settings,
             console_session: &mut ConsoleSession::default(),
-            requests: &mut requests,
-            stats: &mut stats,
-            panels: &panels,
-            panel_budget: &mut budget,
+            shell_requests: &mut shell_requests,
+            statistics_session: &mut statistics_session,
+            panels: &panel_registry,
+            panel_budget: &mut panel_budget,
             panel_commands: &mut panel_commands,
             command_states: &pill_editor_core::placements::CommandStates::default(),
             command_draws: &pill_editor_core::placements::CommandDraws::default(),
@@ -906,17 +973,21 @@ mod tests {
             panel_window_requests: &mut panel_windows,
             pending_panel_window: None,
             pending_panel_window_used: false,
-            clipboard: &mut clipboard,
-            previews: &mut previews,
+            clipboard: &mut editor_clipboard,
+            previews: &mut preview_states,
             badges: &[],
             marquee: None,
             gizmo_label: None,
             game_capture: None,
         };
         run_play_control(control, command, &mut viewer);
-        assert_eq!(pending.batches.len(), 1, "one press queues one batch");
-        let batch = &pending.batches[0];
-        assert!(!batch.record, "a session is not an undo step");
+        assert_eq!(
+            pending_editor_commands.batches.len(),
+            1,
+            "one press queues one batch"
+        );
+        let batch = &pending_editor_commands.batches[0];
+        assert!(!batch.is_recorded, "a session is not an undo step");
         batch.commands.clone()
     }
 
@@ -924,50 +995,50 @@ mod tests {
     fn the_play_controls_queue_their_commands_unrecorded() {
         let mut engine = Engine::new();
         engine.set_run_mode(pill_engine::RunMode::Editing);
-        let editing = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let editing_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert_eq!(
-            run_control(
-                &editing,
+            run_play_control_command(
+                &editing_snapshot,
                 "play",
-                pill_editor_core::menubar::play_toggle_command(pill_engine::RunMode::Editing),
+                pill_editor_core::menubar::build_play_toggle_command(pill_engine::RunMode::Editing),
             ),
             vec![EditorCommand::EnterPlay],
             "the first control starts a session while the editor is editing"
         );
 
         engine.set_run_mode(pill_engine::RunMode::Playing);
-        let mut playing = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let mut playing_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert_eq!(
-            run_control(
-                &playing,
+            run_play_control_command(
+                &playing_snapshot,
                 "play",
-                pill_editor_core::menubar::play_toggle_command(pill_engine::RunMode::Playing),
+                pill_editor_core::menubar::build_play_toggle_command(pill_engine::RunMode::Playing),
             ),
             vec![EditorCommand::ExitPlay],
             "the first control ends a running session"
         );
 
         assert_eq!(
-            run_control(
-                &playing,
+            run_play_control_command(
+                &playing_snapshot,
                 "pause",
-                pill_editor_core::systems::pause_toggle_command(false)
+                pill_editor_core::systems::build_pause_toggle_command(false)
             ),
             vec![EditorCommand::SetPaused { paused: true }],
             "a running session pauses"
         );
-        playing.paused = true;
+        playing_snapshot.paused = true;
         assert_eq!(
-            run_control(
-                &playing,
+            run_play_control_command(
+                &playing_snapshot,
                 "pause",
-                pill_editor_core::systems::pause_toggle_command(true)
+                pill_editor_core::systems::build_pause_toggle_command(true)
             ),
             vec![EditorCommand::SetPaused { paused: false }],
             "a paused session resumes"
         );
         assert_eq!(
-            run_control(&playing, "step", EditorCommand::StepOnce),
+            run_play_control_command(&playing_snapshot, "step", EditorCommand::StepOnce),
             vec![EditorCommand::StepOnce],
             "the third control steps one frame"
         );
@@ -976,36 +1047,36 @@ mod tests {
     #[test]
     fn the_play_controls_share_one_width_in_every_state() {
         let engine = Engine::new();
-        let base = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let base_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut rects_by_state = Vec::new();
         for (state, run_mode, paused) in [
             ("editing", pill_engine::RunMode::Editing, false),
             ("playing", pill_engine::RunMode::Playing, false),
             ("paused", pill_engine::RunMode::Playing, true),
         ] {
-            let mut snapshot = base.clone();
-            snapshot.run_mode = run_mode;
-            snapshot.paused = paused;
-            let mut pending = PendingEditorCommands::default();
-            let mut session = MenubarSession::default();
+            let mut editor_snapshot = base_snapshot.clone();
+            editor_snapshot.run_mode = run_mode;
+            editor_snapshot.paused = paused;
+            let mut pending_editor_commands = PendingEditorCommands::default();
+            let mut menubar_session = MenubarSession::default();
             let mut rects = Vec::new();
             // The anchored area settles on its second pass, the way it does in a
             // live editor; the first pass only measures its content.
             for _ in 0..2 {
-                let mut debugger = EditorUiDebugger::default();
-                debugger.set_enabled(true);
-                begin_pass(&debugger);
+                let mut editor_ui_debugger = EditorUiDebugger::default();
+                editor_ui_debugger.set_enabled(true);
+                begin_pass(&editor_ui_debugger);
                 let _ = run_toolbar_pass_with_debugger(
                     &egui_context,
-                    &snapshot,
-                    &mut pending,
-                    &mut session,
-                    &mut debugger,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
+                    &mut menubar_session,
+                    &mut editor_ui_debugger,
                 );
-                end_pass(&mut debugger);
-                rects = debugger
+                end_pass(&mut editor_ui_debugger);
+                rects = editor_ui_debugger
                     .elements
                     .iter()
                     .filter(|recorded| recorded.role == ElementRole::Button)
@@ -1036,9 +1107,9 @@ mod tests {
     #[test]
     fn the_play_controls_draw_the_states_icon() {
         let engine = Engine::new();
-        let base = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let base_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         for (state, run_mode, paused, expected_icons) in [
             (
                 "editing",
@@ -1071,75 +1142,78 @@ mod tests {
                 ],
             ),
         ] {
-            let mut snapshot = base.clone();
-            snapshot.run_mode = run_mode;
-            snapshot.paused = paused;
-            let mut pending = PendingEditorCommands::default();
-            let mut session = MenubarSession::default();
+            let mut editor_snapshot = base_snapshot.clone();
+            editor_snapshot.run_mode = run_mode;
+            editor_snapshot.paused = paused;
+            let mut pending_editor_commands = PendingEditorCommands::default();
+            let mut menubar_session = MenubarSession::default();
             let mut group_and_texts = (None, Vec::new());
             // The anchored area settles on its second pass, the way it does in a
             // live editor; the first pass only measures its content.
             for _ in 0..2 {
-                let mut debugger = EditorUiDebugger::default();
+                let mut editor_ui_debugger = EditorUiDebugger::default();
                 group_and_texts = run_toolbar_pass_with_debugger(
                     &egui_context,
-                    &snapshot,
-                    &mut pending,
-                    &mut session,
-                    &mut debugger,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
+                    &mut menubar_session,
+                    &mut editor_ui_debugger,
                 );
             }
             let (claimed_group, painted_texts) = group_and_texts;
-            let group = claimed_group.expect("the toolbar drew");
-            let toolbar = egui::Rect::from_min_size(
-                egui::pos2(group.x, group.y),
-                egui::vec2(group.width, group.height),
+            let group_rect = claimed_group.expect("the toolbar drew");
+            let play_toolbar_rect = egui::Rect::from_min_size(
+                egui::pos2(group_rect.x, group_rect.y),
+                egui::vec2(group_rect.width, group_rect.height),
             );
-            let inside: Vec<(String, egui::Rect)> = painted_texts
+            let inside_toolbar_texts: Vec<(String, egui::Rect)> = painted_texts
                 .into_iter()
-                .filter(|(_, rect)| toolbar.intersects(*rect))
+                .filter(|(_, rect)| play_toolbar_rect.intersects(*rect))
                 .collect();
             for icon in expected_icons {
-                let (_, line_glyph) = icon.duotone();
+                let (_, line_glyph) = icon.duotone_glyphs();
                 assert!(
-                    inside
+                    inside_toolbar_texts
                         .iter()
                         .any(|(text, _)| *text == line_glyph.to_string()),
-                    "{state}: the toolbar paints {icon:?}: {inside:?}"
+                    "{state}: the toolbar paints {icon:?}: {inside_toolbar_texts:?}"
                 );
             }
             for word in ["Play", "Stop", "Pause", "Resume", "Step"] {
                 assert!(
-                    !inside.iter().any(|(text, _)| text == word),
-                    "{state}: the toolbar paints the text {word}: {inside:?}"
+                    !inside_toolbar_texts.iter().any(|(text, _)| text == word),
+                    "{state}: the toolbar paints the text {word}: {inside_toolbar_texts:?}"
                 );
             }
         }
     }
 
-    /// Returns the rectangle and the baseline a pass painted `text` at, if it
-    /// painted it at all.
+    /// Returns the rectangle and the baseline a pass painted `searched_text`
+    /// at, if it painted it at all.
     #[cfg(test)]
     fn find_painted_text(
-        shapes: &[egui::epaint::ClippedShape],
-        text: &str,
+        painted_shapes: &[egui::epaint::ClippedShape],
+        searched_text: &str,
     ) -> Option<(egui::Rect, f32)> {
-        let mut painted_text = None;
-        visit_painted_shapes(shapes, |shape| match shape {
-            egui::Shape::Text(shape) if shape.galley.text() == text => {
-                let rect = egui::Rect::from_min_size(shape.pos, shape.galley.size());
-                painted_text = Some((rect, shape.pos.y + measure_galley_baseline(&shape.galley)));
+        let mut painted_text_rect_and_baseline = None;
+        visit_painted_shapes(painted_shapes, |shape| match shape {
+            egui::Shape::Text(shape) if shape.galley.text() == searched_text => {
+                let painted_text_rect = egui::Rect::from_min_size(shape.pos, shape.galley.size());
+                painted_text_rect_and_baseline = Some((
+                    painted_text_rect,
+                    shape.pos.y + measure_galley_baseline(&shape.galley),
+                ));
             }
             _ => {}
         });
-        painted_text
+        painted_text_rect_and_baseline
     }
 
     /// The About window draws the same logo glyph the menu bar does.
     #[test]
     fn the_about_window_paints_the_logo_glyph() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut open = true;
         let mut overlay_regions = Vec::new();
         let raw_input = egui::RawInput {
@@ -1151,19 +1225,19 @@ mod tests {
         };
         // The anchored window settles on its second pass, the way it does in a
         // live editor; the first pass only measures its content.
-        let mut passes = None;
+        let mut last_pass_output = None;
         for _ in 0..2 {
             let mut pass = egui_context.run_ui(raw_input.clone(), |_ui| {
-                about_window(&egui_context, &mut open, &mut overlay_regions);
+                draw_about_window(&egui_context, &mut open, &mut overlay_regions);
             });
             pass.textures_delta.clear();
-            passes = Some(pass);
+            last_pass_output = Some(pass);
         }
-        let settled = passes.expect("the passes ran");
+        let settled_pass_output = last_pass_output.expect("the passes ran");
 
-        let logo_text = pill_editor_core::brand::GLYPH.to_string();
+        let logo_text = pill_editor_core::brand::LOGO_GLYPH.to_string();
         assert!(
-            find_painted_text(&settled.shapes, &logo_text).is_some(),
+            find_painted_text(&settled_pass_output.shapes, &logo_text).is_some(),
             "the About window paints the logo glyph"
         );
         assert!(
@@ -1179,44 +1253,44 @@ mod tests {
     fn the_menu_bar_sets_the_logo_on_the_title_baseline() {
         let menu_bar_metrics = style::editor_tokens().menu_bar;
         let engine = Engine::new();
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let mut pending = PendingEditorCommands::default();
-        let mut session = MenubarSession::default();
-        let mut debugger = EditorUiDebugger::default();
+        let editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let mut pending_editor_commands = PendingEditorCommands::default();
+        let mut menubar_session = MenubarSession::default();
+        let mut editor_ui_debugger = EditorUiDebugger::default();
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let shapes = run_bar_pass(
+        style::apply_current_theme(&egui_context);
+        let painted_shapes = run_bar_pass(
             &egui_context,
-            &snapshot,
-            &mut pending,
-            &mut session,
-            &mut debugger,
-            menu_bar,
+            &editor_snapshot,
+            &mut pending_editor_commands,
+            &mut menubar_session,
+            &mut editor_ui_debugger,
+            draw_menu_bar,
         );
 
-        let logo_text = pill_editor_core::brand::GLYPH.to_string();
+        let logo_text = pill_editor_core::brand::LOGO_GLYPH.to_string();
         let (logo_rect, logo_baseline) =
-            find_painted_text(&shapes, &logo_text).expect("the logo is painted");
-        let band = session
-            .geometry
+            find_painted_text(&painted_shapes, &logo_text).expect("the logo is painted");
+        let bar_rect = menubar_session
+            .slot_rects
             .get(&MenubarSlot::Bar)
             .expect("the bar records the band it laid out");
         // The bar starts where the harness's panel places it, so its middle is
         // measured from the band's own top margin.
-        let bar_top = band.top() - menubar::measure_row_top(&menu_bar_metrics);
+        let bar_top = bar_rect.top() - menubar::measure_row_top(&menu_bar_metrics);
         assert!(
-            (band.height() - menu_bar_metrics.row_height).abs() <= 0.01,
-            "the menu row's band keeps its height: {band:?}"
+            (bar_rect.height() - menu_bar_metrics.row_height).abs() <= 0.01,
+            "the menu row's band keeps its height: {bar_rect:?}"
         );
         assert!(
-            (band.center().y - (bar_top + menu_bar_metrics.height * 0.5)).abs() <= 0.01,
-            "the menu row's band is centred in the bar: {band:?}"
+            (bar_rect.center().y - (bar_top + menu_bar_metrics.height * 0.5)).abs() <= 0.01,
+            "the menu row's band is centred in the bar: {bar_rect:?}"
         );
         assert!(
-            (logo_rect.left() - (band.left() + menu_bar_metrics.mark_left)).abs() < 0.01,
+            (logo_rect.left() - (bar_rect.left() + menu_bar_metrics.mark_left)).abs() < 0.01,
             "the logo starts at {} instead of {}",
             logo_rect.left(),
-            band.left() + menu_bar_metrics.mark_left
+            bar_rect.left() + menu_bar_metrics.mark_left
         );
         assert!(
             (logo_rect.width() - menubar::measure_mark_width(&menu_bar_metrics)).abs() < 0.01,
@@ -1225,15 +1299,15 @@ mod tests {
             menubar::measure_mark_width(&menu_bar_metrics)
         );
 
-        let collected_texts = collect_toolbar_texts(&shapes);
-        let (_, title) = collected_texts
+        let toolbar_texts = collect_toolbar_texts(&painted_shapes);
+        let (_, title_rect) = toolbar_texts
             .iter()
             .find(|(text, _)| text == menubar::Menu::ALL[0].title())
             .expect("the first title is painted");
         assert!(
-            (logo_baseline - title.bottom()).abs() <= 0.75,
+            (logo_baseline - title_rect.bottom()).abs() <= 0.75,
             "the wordmark's baseline sits at {logo_baseline}, the titles stand on {}",
-            title.bottom()
+            title_rect.bottom()
         );
     }
 }

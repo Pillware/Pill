@@ -6,10 +6,11 @@
 //! - The measured scene body rectangle the frontend places the scene's child
 //!   window at, and the game view's own rectangle.
 //! - The per-viewport overlay chip (the frame counter) and the region it marks.
-//! - The Game view's body and the hint naming the key that releases the game's
-//!   input, which takes no pointer.
-//! - The entity badges: the mark each entity gets, the shadow under it, and
-//!   the pick region it marks.
+//! - The Game view's body, and the hint naming the key that releases the
+//!   game's input. The hint takes no pointer input.
+//! - The entity badges: the pick rectangle each badge answers a hover and a
+//!   click on, and the hover and press state the frame carries to the
+//!   renderer.
 //! - The value a gizmo drag shows beside its handles, and the chip it draws in.
 //! - The marquee the executable holds open while a drag selects elements.
 //!
@@ -38,31 +39,31 @@ pub const SLOW_UPDATE_MICROS: u64 = 16_000;
 // =============================================================================
 
 /// Converts an egui rectangle into the boundary's plain rectangle.
-pub fn shell_rect(rect: egui::Rect) -> ShellRect {
-    ShellRect::from_rect(rect)
+pub fn to_shell_rect(egui_rect: egui::Rect) -> ShellRect {
+    ShellRect::from_rect(egui_rect)
 }
 
 /// Draws the marquee a drag in `view` is holding open, when one is.
 ///
 /// The rectangle is in the main window's logical points, the space the shell
-/// lays its overlay out in. It draws in the scene's selection orange, so a
-/// rectangle and the marks inside it read as one selection. It senses nothing:
-/// it is an indicator over a drag the executable owns, and that drag's release
+/// lays its overlay out in. It draws in the scene's selection orange, so the
+/// rectangle and the marks inside it read as one selection. It senses no
+/// pointer: it only shows a drag the executable owns, and that drag's release
 /// reaches the viewport's own press path.
-pub fn scene_marquee(ui: &egui::Ui, marquee: Option<&ShellMarquee>, view: usize) {
+pub fn draw_scene_marquee(ui: &egui::Ui, marquee: Option<&ShellMarquee>, view: usize) {
     let scene_metrics = style::editor_tokens().scene;
-    let Some(marquee) = marquee.filter(|marquee| marquee.view == view) else {
+    let Some(marquee) = marquee.filter(|marquee| marquee.view_index == view) else {
         return;
     };
     let rect = egui::Rect::from_min_size(
         egui::pos2(marquee.rect.x, marquee.rect.y),
         egui::vec2(marquee.rect.width, marquee.rect.height),
     );
-    let selection_color = style::scene_selection();
+    let selection_color = style::scene_selection_color();
     ui.painter().rect(
         rect,
         egui::CornerRadius::ZERO,
-        icons::with_alpha(selection_color, scene_metrics.marquee_fill_opacity),
+        icons::scale_alpha(selection_color, scene_metrics.marquee_fill_opacity),
         egui::Stroke::new(scene_metrics.marquee_stroke_width, selection_color),
         egui::StrokeKind::Inside,
     );
@@ -75,17 +76,17 @@ pub fn scene_marquee(ui: &egui::Ui, marquee: Option<&ShellMarquee>, view: usize)
 /// The chip is painted, not laid out, so it takes no space in the tab body and
 /// never senses a click: the drag it describes already owns the pointer. Its
 /// rectangle joins the frame's overlay regions, so a press on the chip belongs
-/// to the UI and never becomes a scene pick, and it is clamped inside the tab
-/// body so a point near an edge keeps the value on screen. Only a scene view
-/// draws it; the Game tab draws no overlay.
-pub fn scene_drag_label(
+/// to the UI and never becomes a scene pick. The chip is clamped inside the
+/// tab body, so a point near an edge keeps the value on screen. Only a scene
+/// view draws it; the Game tab draws no overlay.
+pub fn draw_scene_drag_label(
     ui: &egui::Ui,
-    label: Option<&ShellGizmoLabel>,
+    gizmo_label: Option<&ShellGizmoLabel>,
     view: usize,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
     let scene_metrics = style::editor_tokens().scene;
-    let Some(showing) = label.filter(|candidate| candidate.view == view) else {
+    let Some(showing) = gizmo_label.filter(|candidate| candidate.view_index == view) else {
         return;
     };
     let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -93,10 +94,12 @@ pub fn scene_drag_label(
         .painter()
         .layout_no_wrap(showing.text.clone(), font.clone(), style::text_strong())
         .size();
-    let size = text_size + egui::Vec2::from(scene_metrics.drag_label_padding) * 2.0;
+    let chip_size = text_size + egui::Vec2::from(scene_metrics.drag_label_padding) * 2.0;
     let anchor = egui::pos2(showing.x, showing.y - scene_metrics.drag_label_gap);
-    let mut rect =
-        egui::Rect::from_min_size(egui::pos2(anchor.x - size.x * 0.5, anchor.y - size.y), size);
+    let mut rect = egui::Rect::from_min_size(
+        egui::pos2(anchor.x - chip_size.x * 0.5, anchor.y - chip_size.y),
+        chip_size,
+    );
     let bounds = ui.max_rect();
     let shift_x = if rect.left() < bounds.left() {
         bounds.left() - rect.left()
@@ -113,7 +116,7 @@ pub fn scene_drag_label(
         0.0
     };
     rect = rect.translate(egui::vec2(shift_x, shift_y));
-    overlay_regions.push(shell_rect(rect));
+    overlay_regions.push(to_shell_rect(rect));
     ui.painter().rect(
         rect,
         egui::CornerRadius::same(scene_metrics.drag_label_corner_radius),
@@ -134,12 +137,12 @@ pub fn scene_drag_label(
 ///
 /// This is the tab body itself, not a grown one: how far a view's window may
 /// extend past it depends on what draws above that window, which the frontend
-/// knows and a shell module cannot. A composition overlay paints the UI over
-/// the child window and grows the window to hide the seam; the window surface
-/// has the child above the UI, where any growth covers the tab bar and the
-/// panels beside it.
+/// knows and a shell module cannot. The composition overlay paints the UI over
+/// the child window, so the window can grow to hide the seam. On the window
+/// surface the child sits above the UI, so growth there would cover the tab
+/// bar and the panels beside it.
 pub fn scene_body_rect(ui: &egui::Ui) -> ShellRect {
-    shell_rect(ui.max_rect())
+    to_shell_rect(ui.max_rect())
 }
 
 /// Draws a scene tab's overlay chip: the frame counter in the viewport's
@@ -149,13 +152,13 @@ pub fn scene_body_rect(ui: &egui::Ui) -> ShellRect {
 /// the counter shows over the viewport. Its rectangle joins the frame's
 /// overlay regions, so a click on it belongs to the UI and is never read as a
 /// scene pick.
-pub fn scene_overlay(
+pub fn draw_scene_overlay(
     ui: &mut egui::Ui,
     frames_per_second: f32,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
     let counter_rect = frame_counter_rect(ui);
-    overlay_regions.push(shell_rect(counter_rect));
+    overlay_regions.push(to_shell_rect(counter_rect));
     // The counter is painted, not laid out, so it takes no space in the tab
     // body. Its rectangle still senses clicks.
     let _ = ui.interact(
@@ -192,29 +195,30 @@ pub fn frame_counter_rect(ui: &egui::Ui) -> egui::Rect {
     )
 }
 
-/// Draws the Game tab's body: measures the hole the game's child window fills
-/// and puts the capture hint over it while the game holds the input.
+/// Draws the Game tab's body and returns the hole the game's child window
+/// fills, with the capture hint over it while the game holds the input.
 ///
 /// The hint adds no overlay region and senses no pointer: while the game holds
 /// the keyboard and mouse, nothing the shell draws over its window may take a
 /// press.
-pub fn draw_game_tab(ui: &mut egui::Ui, capture: Option<&ShellGameCapture>) -> ShellRect {
+pub fn draw_game_tab(ui: &mut egui::Ui, game_capture: Option<&ShellGameCapture>) -> ShellRect {
     let game_rect = scene_body_rect(ui);
-    if let Some(capture) = capture {
+    if let Some(capture) = game_capture {
         draw_game_capture_hint(ui, capture);
     }
     game_rect
 }
 
-/// Formats the capture hint's words: the key that releases the game's input.
-pub fn format_game_capture_hint(capture: &ShellGameCapture) -> String {
-    format!("{} releases input", capture.release_key)
+/// Formats the capture hint text, naming the key that releases the game's
+/// input.
+pub fn format_game_capture_hint(game_capture: &ShellGameCapture) -> String {
+    format!("{} releases input", game_capture.release_key)
 }
 
 /// Draws the capture hint chip in the Game view's bottom-left corner.
-pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
+pub fn draw_game_capture_hint(ui: &mut egui::Ui, game_capture: &ShellGameCapture) {
     let scene_metrics = style::editor_tokens().scene;
-    let hint = format_game_capture_hint(capture);
+    let hint = format_game_capture_hint(game_capture);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let hint_width = ui
         .painter()
@@ -250,26 +254,25 @@ pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
 }
 
 /// Draws one scene view's entity badges: for each point the executable
-/// projected, an invisible interaction rectangle the renderer's own mark sits
-/// under.
+/// projected, an invisible interaction rectangle over the renderer's own mark.
 ///
-/// The mark is drawn by the renderer, depth-tested, so geometry in front of an
+/// The renderer draws the mark, depth-tested, so geometry in front of an
 /// entity dims its icon the way it dims a gizmo. This side keeps what only the
-/// UI can own: the rectangle that answers a hover and a click, which is the
-/// `editor.gizmo_icon_size` preference wide plus its padding, and the frame's
-/// overlay region, so a click on a badge selects its entity instead of pressing
-/// the scene behind it.
+/// UI can own: the rectangle that answers a hover and a click, which is
+/// `editor.gizmo_icon_size` points wide plus its padding on both sides, and
+/// the frame's overlay region, so a click on a badge selects its entity
+/// instead of pressing the scene behind it.
 ///
 /// The state a hover and a press produce leaves through the frame
-/// ([`EditorShellFrame::hot_badge`] and its pressed sibling), which the
-/// executable applies to the next icons it publishes.
-pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
+/// ([`EditorShellFrame::hot_badge`] and [`EditorShellFrame::pressed_badge`]),
+/// which the executable applies to the next icons it publishes.
+pub fn draw_scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
     let scene_metrics = style::editor_tokens().scene;
     // Step 1: collect this view's badges. A view with none draws nothing.
     let badges: Vec<ShellBadge> = viewer
         .badges
         .iter()
-        .filter(|badge| badge.view == view)
+        .filter(|badge| badge.view_index == view)
         .copied()
         .collect();
     if badges.is_empty() {
@@ -299,7 +302,7 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
             viewer.pressed_badge = Some(badge.entity);
         }
         let badge_key = format!("{view}:{}", badge.entity);
-        viewer.inspector.badge_seen.insert(badge_key.clone());
+        viewer.inspector.drawn_badge_keys.insert(badge_key.clone());
         if log_rect_once(
             &mut viewer.inspector.badge_rects,
             true,
@@ -311,7 +314,7 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
         {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
-                view = badge.view,
+                view = badge.view_index,
                 entity = %badge.entity,
                 min_x = rect.min.x,
                 min_y = rect.min.y,
@@ -323,7 +326,7 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
         if response.clicked() {
             picked_entity = Some(badge.entity);
         }
-        viewer.overlay_regions.push(shell_rect(rect));
+        viewer.overlay_regions.push(to_shell_rect(rect));
     }
     // Step 3: select the entity whose badge was clicked.
     if let Some(entity) = picked_entity {
@@ -359,20 +362,20 @@ mod tests {
             .expect("entity builds");
         let badges = [
             ShellBadge {
-                view: 0,
+                view_index: 0,
                 x: 200.0,
                 y: 200.0,
                 entity,
             },
             ShellBadge {
-                view: 1,
+                view_index: 1,
                 x: 800.0,
                 y: 450.0,
                 entity,
             },
         ];
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut selection = EditorSelection::default();
         let mut ui_debugger = EditorUiDebugger::default();
@@ -401,22 +404,23 @@ mod tests {
             asset_dialog: &mut asset_dialog,
             hot_badge: None,
             pressed_badge: None,
-            pending: &mut pending,
+            pending_editor_commands: &mut pending,
             viewport_toolbar: &mut ViewportToolbarSession::default(),
             navigation: &mut navigation,
             sections: &mut sections,
             browser: &mut browser,
             inspector: &mut inspector,
             reveal: &mut RevealSession::default(),
+            widgets_gallery: &mut WidgetsGallerySession::default(),
             scene_rects: vec![None; 2],
             game_rect: None,
             overlay_regions: Vec::new(),
             frames_per_second: 60.0,
-            deferred: &mut deferred,
+            deferred_frame_requests: &mut deferred,
             console_filters: &mut console_filters,
             console_session: &mut ConsoleSession::default(),
-            requests: &mut requests,
-            stats: &mut stats,
+            shell_requests: &mut requests,
+            statistics_session: &mut stats,
             panels: &PanelRegistry::default(),
             panel_budget: &mut panel_budget,
             panel_commands: &mut panel_commands,
@@ -446,7 +450,7 @@ mod tests {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     for view in 0..2 {
-                        ui.push_id(view, |ui| scene_badges(&mut viewer, ui, view));
+                        ui.push_id(view, |ui| draw_scene_badges(&mut viewer, ui, view));
                     }
                 });
             },
@@ -470,7 +474,7 @@ mod tests {
     #[test]
     fn the_game_tab_shows_the_capture_hint_without_claiming_the_pointer() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let capture = ShellGameCapture {
             release_key: "f1".to_string(),
         };
@@ -505,7 +509,7 @@ mod tests {
     fn the_frame_counter_sits_in_the_viewports_bottom_right_corner() {
         let scene_metrics = style::editor_tokens().scene;
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut body_rect = egui::Rect::NOTHING;
         let mut counter_rect = egui::Rect::NOTHING;
         run_pass_with(&egui_context, Vec::new(), &mut |ui| {
@@ -527,15 +531,15 @@ mod tests {
                 && (counter_rect.height() - scene_metrics.counter_height).abs() < 0.01,
             "the counter keeps its size: {counter_rect:?}"
         );
-        let figure = navigation::NavigationLayout::at(
+        let navigation_layout = navigation::NavigationLayout::for_viewport(
             body_rect,
             &navigation::SceneCameraView::default(),
             0.0,
         );
         assert!(
-            !counter_rect.intersects(figure.circle),
+            !counter_rect.intersects(navigation_layout.circle_rect),
             "the counter {counter_rect:?} overlaps the navigation circle {:?}",
-            figure.circle
+            navigation_layout.circle_rect
         );
     }
 
@@ -546,9 +550,9 @@ mod tests {
     fn a_gizmo_drag_label_paints_above_its_point() {
         let scene_metrics = style::editor_tokens().scene;
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let label = ShellGizmoLabel {
-            view: 0,
+            view_index: 0,
             x: 300.0,
             y: 200.0,
             text: "X 1.25".to_string(),
@@ -566,7 +570,7 @@ mod tests {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     body_rect = ui.max_rect();
-                    scene_drag_label(ui, Some(&label), 0, &mut regions);
+                    draw_scene_drag_label(ui, Some(&label), 0, &mut regions);
                 });
             },
         );
@@ -598,15 +602,15 @@ mod tests {
     #[test]
     fn a_gizmo_drag_label_stays_inside_the_tab_body_near_an_edge() {
         let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let other_view = ShellGizmoLabel {
-            view: 1,
+        style::apply_current_theme(&egui_context);
+        let other_view_label = ShellGizmoLabel {
+            view_index: 1,
             x: 300.0,
             y: 200.0,
             text: "Y 2.00".to_string(),
         };
         let edge_label = ShellGizmoLabel {
-            view: 0,
+            view_index: 0,
             x: 4.0,
             y: 1.0,
             text: "Z 0.50".to_string(),
@@ -623,7 +627,7 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    scene_drag_label(ui, Some(&other_view), 0, &mut regions);
+                    draw_scene_drag_label(ui, Some(&other_view_label), 0, &mut regions);
                 });
             },
         );
@@ -647,7 +651,7 @@ mod tests {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     body_rect = ui.max_rect();
-                    scene_drag_label(ui, Some(&edge_label), 0, &mut regions);
+                    draw_scene_drag_label(ui, Some(&edge_label), 0, &mut regions);
                 });
             },
         );

@@ -15,10 +15,11 @@
 //! # Design
 //!
 //! Keys follow the OS focus, and the keymap sees every window's key press
-//! through [`EditorWindow::gizmo_shortcut`](super::transform_gizmo), so the
-//! filter lives where a chord resolves. The state is the executable's: the
-//! game's window, the routing of its events and the cursor are all owned here,
-//! and nothing crosses to the shell or to the engine.
+//! through [`EditorWindow::run_gizmo_shortcut`](super::transform_gizmo), so
+//! the filter lives where a chord resolves. The state is the executable's: the
+//! capture flag, the game's window, the routing of its events and the cursor
+//! are all owned here, so only the release-key hint goes to the shell and only
+//! the game's [`CursorRequest`] is read from the engine.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -43,8 +44,8 @@ use super::editor_window::EditorWindow;
 /// plain key, and a bare pause key such as Blender's Space belongs to the game.
 /// Every other shortcut, Step and the tool keys included, goes to the game.
 /// The filter reads the command the registry resolved, so a keybindings
-/// override that moves Pause to a bare key removes it from this list too.
-pub(super) fn game_shortcut_kept(command_id: &str, modifiers: EngineModifiers) -> bool {
+/// override that moves Pause to a bare key sends that chord to the game too.
+pub(super) fn is_editor_shortcut_kept(command_id: &str, modifiers: EngineModifiers) -> bool {
     if command_id == "editor.game_input_release" {
         return true;
     }
@@ -55,9 +56,12 @@ pub(super) fn game_shortcut_kept(command_id: &str, modifiers: EngineModifiers) -
 /// Returns the cursor the game view has to hold: the game's request while the
 /// input is captured, and a free, visible cursor otherwise. A session that
 /// asked for nothing confines the cursor and keeps it visible.
-pub(super) fn wanted_game_cursor(captured: bool, request: Option<CursorRequest>) -> CursorRequest {
-    if captured {
-        request.unwrap_or_default()
+pub(super) fn resolve_game_cursor(
+    game_input_captured: bool,
+    cursor_request: Option<CursorRequest>,
+) -> CursorRequest {
+    if game_input_captured {
+        cursor_request.unwrap_or_default()
     } else {
         CursorRequest {
             mode: CursorMode::Free,
@@ -67,8 +71,8 @@ pub(super) fn wanted_game_cursor(captured: bool, request: Option<CursorRequest>)
 }
 
 /// Translates the engine's cursor mode into the window's grab mode.
-pub(super) fn grab_mode(mode: CursorMode) -> CursorGrabMode {
-    match mode {
+pub(super) fn to_grab_mode(cursor_mode: CursorMode) -> CursorGrabMode {
+    match cursor_mode {
         CursorMode::Free => CursorGrabMode::None,
         CursorMode::Confined => CursorGrabMode::Confined,
         CursorMode::Locked => CursorGrabMode::Locked,
@@ -76,8 +80,8 @@ pub(super) fn grab_mode(mode: CursorMode) -> CursorGrabMode {
 }
 
 /// Writes the cursor mode as the logs spell it.
-pub(super) fn cursor_mode_name(mode: CursorMode) -> &'static str {
-    match mode {
+pub(super) fn cursor_mode_log_name(cursor_mode: CursorMode) -> &'static str {
+    match cursor_mode {
         CursorMode::Free => "free",
         CursorMode::Confined => "confined",
         CursorMode::Locked => "locked",
@@ -94,17 +98,17 @@ impl EditorWindow {
     /// Only a left press in the game window, while a session plays and is not
     /// paused, starts a capture; a press over the shell's own chips does not.
     /// The press that starts it still reaches the game.
-    pub(super) fn consider_game_capture(
+    pub(super) fn capture_game_input_on_press(
         &mut self,
-        event: &InputEvent,
+        input_event: &InputEvent,
         is_game_window: bool,
         pointer_over_ui: bool,
     ) {
-        if self.game_capture || !is_game_window || pointer_over_ui {
+        if self.game_input_captured || !is_game_window || pointer_over_ui {
             return;
         }
         let is_left_press = matches!(
-            event,
+            input_event,
             InputEvent::MouseButton {
                 button: MouseButton::Left,
                 state: ButtonState::Pressed,
@@ -128,10 +132,10 @@ impl EditorWindow {
 
     /// Gives the game the keyboard and mouse, and the cursor it asked for.
     pub(super) fn enter_game_capture(&mut self, via: &str) {
-        if self.game_capture {
+        if self.game_input_captured {
             return;
         }
-        self.game_capture = true;
+        self.game_input_captured = true;
         debug!(
             target: telemetry_target::EDITOR,
             via,
@@ -142,10 +146,10 @@ impl EditorWindow {
 
     /// Hands the keyboard and mouse back to the editor, and frees the cursor.
     pub(super) fn release_game_input(&mut self, reason: &str) {
-        if !self.game_capture {
+        if !self.game_input_captured {
             return;
         }
-        self.game_capture = false;
+        self.game_input_captured = false;
         debug!(
             target: telemetry_target::EDITOR,
             reason,
@@ -157,13 +161,15 @@ impl EditorWindow {
     /// Applies the cursor the game asked for to the game view's window, and a
     /// free, visible cursor when nothing is captured.
     ///
-    /// The request is the world's [`CursorRequest`], read after the frame ran;
-    /// a session that asked for nothing is confined and kept visible. The
-    /// record holds what the window accepted, never the wish, so a refused
-    /// grab reports `free`. A call that asks for the cursor already applied
-    /// makes no window call.
+    /// The request is the world's [`CursorRequest`]. It is applied when a
+    /// capture starts or ends, and again after each frame runs, so a change
+    /// the session makes during the frame reaches the window then. A session
+    /// that asked for nothing is confined and kept visible. The record holds
+    /// what the window accepted, not what was asked for, so a refused grab
+    /// reports `free`. A call that asks for the cursor already applied makes
+    /// no window call.
     pub(super) fn apply_game_cursor(&mut self) {
-        let requested = if self.game_capture {
+        let cursor_request = if self.game_input_captured {
             self.host
                 .host()
                 .engine()
@@ -173,33 +179,36 @@ impl EditorWindow {
         } else {
             None
         };
-        let game_cursor = wanted_game_cursor(self.game_capture, requested);
+        let game_cursor = resolve_game_cursor(self.game_input_captured, cursor_request);
         if game_cursor == self.applied_game_cursor {
             return;
         }
-        let Some(game) = &self.game_surface else {
+        let Some(game_surface) = &self.game_surface else {
             return;
         };
-        let applied_mode = match game.window.set_cursor_grab(grab_mode(game_cursor.mode)) {
+        let applied_cursor_mode = match game_surface
+            .window
+            .set_cursor_grab(to_grab_mode(game_cursor.mode))
+        {
             Ok(()) => game_cursor.mode,
             Err(error) => {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    mode = cursor_mode_name(game_cursor.mode),
+                    mode = cursor_mode_log_name(game_cursor.mode),
                     %error,
                     "game cursor grab refused"
                 );
                 CursorMode::Free
             }
         };
-        game.window.set_cursor_visible(game_cursor.visible);
+        game_surface.window.set_cursor_visible(game_cursor.visible);
         self.applied_game_cursor = CursorRequest {
-            mode: applied_mode,
+            mode: applied_cursor_mode,
             visible: game_cursor.visible,
         };
         debug!(
             target: telemetry_target::EDITOR,
-            mode = cursor_mode_name(applied_mode),
+            mode = cursor_mode_log_name(applied_cursor_mode),
             visible = game_cursor.visible,
             "game cursor"
         );
@@ -208,7 +217,7 @@ impl EditorWindow {
     /// Publishes the hint the Game view shows while the game holds the input:
     /// the key that releases it, as the keymap currently spells it.
     pub(super) fn shell_game_capture(&self) -> Option<ShellGameCapture> {
-        if !self.game_capture {
+        if !self.game_input_captured {
             return None;
         }
         let world = self.host.host().engine().world();
@@ -225,9 +234,10 @@ impl EditorWindow {
         Some(ShellGameCapture { release_key })
     }
 
-    /// Ends a capture the session or the host ended: Stop and Pause are noticed
-    /// here, once each, so every path that stops or pauses - the toolbar, the
-    /// menu, a shortcut and the scripted channel - releases the input.
+    /// Ends a capture when the session or the host ends it. Stop and Pause
+    /// are noticed here, once each, so every path that stops or pauses (the
+    /// toolbar, the menu, a shortcut and the scripted channel) releases the
+    /// input.
     pub(super) fn track_game_capture(&mut self) {
         let (run_mode, paused) = {
             let engine = self.host.host().engine();
@@ -235,7 +245,7 @@ impl EditorWindow {
         };
         let was_paused = self.last_paused;
         self.last_paused = paused;
-        if !self.game_capture {
+        if !self.game_input_captured {
             return;
         }
         if run_mode != RunMode::Playing {
@@ -255,7 +265,7 @@ mod tests {
     use super::*;
 
     /// A chord with no modifier held: the plain keys belong to the game.
-    fn plain() -> EngineModifiers {
+    fn plain_modifiers() -> EngineModifiers {
         EngineModifiers {
             shift: false,
             control: false,
@@ -268,40 +278,49 @@ mod tests {
     /// taken back.
     #[test]
     fn the_release_command_is_always_kept() {
-        assert!(game_shortcut_kept("editor.game_input_release", plain()));
+        assert!(is_editor_shortcut_kept(
+            "editor.game_input_release",
+            plain_modifiers()
+        ));
     }
 
     /// Play and Pause stay available while the game holds the input, on a chord
     /// with any modifier; their bare chords go to the game.
     #[test]
     fn play_and_pause_are_kept_only_with_a_modifier() {
-        let ctrl = EngineModifiers {
+        let control = EngineModifiers {
             control: true,
-            ..plain()
+            ..plain_modifiers()
         };
-        let ctrl_alt = EngineModifiers {
+        let control_alt = EngineModifiers {
             control: true,
             alt: true,
-            ..plain()
+            ..plain_modifiers()
         };
         let shift = EngineModifiers {
             shift: true,
-            ..plain()
+            ..plain_modifiers()
         };
-        assert!(game_shortcut_kept("editor.play_toggle", ctrl));
-        assert!(game_shortcut_kept("editor.pause_toggle", ctrl_alt));
-        assert!(game_shortcut_kept("editor.pause_toggle", shift));
-        assert!(!game_shortcut_kept("editor.play_toggle", plain()));
-        assert!(!game_shortcut_kept("editor.pause_toggle", plain()));
+        assert!(is_editor_shortcut_kept("editor.play_toggle", control));
+        assert!(is_editor_shortcut_kept("editor.pause_toggle", control_alt));
+        assert!(is_editor_shortcut_kept("editor.pause_toggle", shift));
+        assert!(!is_editor_shortcut_kept(
+            "editor.play_toggle",
+            plain_modifiers()
+        ));
+        assert!(!is_editor_shortcut_kept(
+            "editor.pause_toggle",
+            plain_modifiers()
+        ));
     }
 
     /// Every other shortcut reaches the game while it holds the input, even on
     /// a modified chord.
     #[test]
     fn every_other_shortcut_goes_to_the_game() {
-        let ctrl = EngineModifiers {
+        let control = EngineModifiers {
             control: true,
-            ..plain()
+            ..plain_modifiers()
         };
         for command_id in [
             "editor.step",
@@ -312,7 +331,7 @@ mod tests {
             "unbound",
         ] {
             assert!(
-                !game_shortcut_kept(command_id, ctrl),
+                !is_editor_shortcut_kept(command_id, control),
                 "{command_id} must go to the game"
             );
         }
@@ -323,20 +342,23 @@ mod tests {
     #[test]
     fn a_capture_without_a_request_confines_a_visible_cursor() {
         assert_eq!(
-            wanted_game_cursor(true, None),
+            resolve_game_cursor(true, None),
             CursorRequest {
                 mode: CursorMode::Confined,
                 visible: true,
             }
         );
 
-        let locked = CursorRequest {
+        let locked_cursor_request = CursorRequest {
             mode: CursorMode::Locked,
             visible: false,
         };
-        assert_eq!(wanted_game_cursor(true, Some(locked)), locked);
         assert_eq!(
-            wanted_game_cursor(false, Some(locked)),
+            resolve_game_cursor(true, Some(locked_cursor_request)),
+            locked_cursor_request
+        );
+        assert_eq!(
+            resolve_game_cursor(false, Some(locked_cursor_request)),
             CursorRequest {
                 mode: CursorMode::Free,
                 visible: true,
@@ -347,8 +369,8 @@ mod tests {
     /// Each engine cursor mode maps to the window's grab mode of the same name.
     #[test]
     fn every_cursor_mode_maps_to_its_grab_mode() {
-        assert_eq!(grab_mode(CursorMode::Free), CursorGrabMode::None);
-        assert_eq!(grab_mode(CursorMode::Confined), CursorGrabMode::Confined);
-        assert_eq!(grab_mode(CursorMode::Locked), CursorGrabMode::Locked);
+        assert_eq!(to_grab_mode(CursorMode::Free), CursorGrabMode::None);
+        assert_eq!(to_grab_mode(CursorMode::Confined), CursorGrabMode::Confined);
+        assert_eq!(to_grab_mode(CursorMode::Locked), CursorGrabMode::Locked);
     }
 }

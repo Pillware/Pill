@@ -14,10 +14,12 @@
 //! world and the view cameras, writes the transform fields and queues the
 //! recorded history step. Every move is computed from the transform at the
 //! press, not from the previous move, so a snapped drag cannot add up
-//! rounding errors. The release writes the press's value back before it
-//! queues that step, because the recorded command takes its inverse from the
-//! world's current value. Without the write, the inverse would be the final
-//! value and the first undo would change nothing.
+//! rounding errors.
+//!
+//! On release, the press's value is written back before the history step is
+//! queued. The recorded command takes its inverse from the world's current
+//! value; without that write the inverse would be the final value, and the
+//! first undo would change nothing.
 //!
 //! A drag over an element selection takes the other path: the same measurement
 //! turns into one world transform per element, and the active tool writes them
@@ -32,9 +34,9 @@ use super::*;
 // Free Functions
 // =============================================================================
 
-/// The four numbers a drag's last measurement reports, for its end log.
-fn drag_value_components(value: gizmo::DragValue) -> [f32; 4] {
-    match value {
+/// Returns a drag's last measurement as the four numbers its end log shows.
+fn drag_value_to_components(drag_value: gizmo::DragValue) -> [f32; 4] {
+    match drag_value {
         gizmo::DragValue::Distance(distance) => [distance, 0.0, 0.0, 0.0],
         gizmo::DragValue::Angle(radians) => [radians, 0.0, 0.0, 0.0],
         gizmo::DragValue::Plane(first, second) => [first, second, 0.0, 0.0],
@@ -48,16 +50,15 @@ fn drag_value_components(value: gizmo::DragValue) -> [f32; 4] {
 impl EditorWindow {
     /// Publishes the gizmo handles for the selection: their hover and drag
     /// states, the translation planes, the dynamic scale handles and the drag
-    /// guides.
+    /// guides. The geometry uses the renderer contract's own primitives, each
+    /// carrying its handle id.
     ///
-    /// The handles are the renderer contract's own primitives, with handle
-    /// ids set. The geometry that is drawn is also the geometry the hover
-    /// test reads, so a handle a drag grabs is always one that was on
-    /// screen. Each handle keeps a constant size on screen: its length in the
-    /// world follows the camera distance, so every scene view gets its own
-    /// copy, drawn on that view's surface alone. The debug drawing
-    /// holds only one frame's worth of gizmo geometry, so nothing has to be
-    /// cleared here.
+    /// The geometry stored here is the same one the hover test reads, so a
+    /// handle a drag grabs is always one that was on screen. Each handle keeps
+    /// a constant size on screen: its length in the world follows the camera
+    /// distance. Every scene view therefore gets its own copy, drawn on that
+    /// view's surface alone. The debug drawing holds only one frame's worth of
+    /// gizmo geometry, so nothing has to be cleared here.
     pub(super) fn publish_gizmo_geometry(&mut self) {
         // Step 1: read the frame's inputs. The borrow of the world must end
         // before the camera helpers run, because those borrow `self`.
@@ -69,7 +70,7 @@ impl EditorWindow {
                 .unwrap_or_default();
             let selected_entity = world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.primary());
+                .and_then(|selection| selection.primary_entity());
             match selected_entity.and_then(|entity| {
                 read_transform(world, entity).map(|transform| (entity, transform))
             }) {
@@ -108,23 +109,24 @@ impl EditorWindow {
             Some(press) => element_pivot(press, transform.translation),
             None => transform.translation,
         };
-        let view = self.active_view;
-        let handle_length = self.gizmo_length(view, gizmo_origin);
+        let view = self.active_view_index;
+        let handle_length = self.handle_length(view, gizmo_origin);
         let handle_states = HandleStates {
-            hovered: self.hovered_handle,
-            active: self.gizmo_drag.as_ref().map(|drag| drag.handle),
+            hovered_handle_id: self.hovered_handle,
+            active_handle_id: self.gizmo_drag.as_ref().map(|drag| drag.handle_id),
         };
         // A scale drag grows or shrinks the dragged axis' handle with the
-        // factor it is writing. The length is always computed from the scale
-        // at the press, never from the previous frame's, so it cannot drift.
+        // scale factor it is applying. The length is always computed from the
+        // scale at the press, never from the previous frame's, so it cannot
+        // drift.
         let handle_lengths = match self.gizmo_drag.as_ref() {
-            Some(drag) => match drag.kind {
+            Some(drag) => match drag.handle_kind {
                 HandleKind::Axis {
                     mode: GizmoMode::Scale,
                     axis,
                 } => gizmo::scale_handle_lengths(
-                    drag.reference,
-                    drag.original.scale,
+                    drag.reference_handle_length,
+                    drag.original_transform.scale,
                     transform.scale,
                     axis,
                 ),
@@ -142,7 +144,7 @@ impl EditorWindow {
             let Some(scene_view) = scene_view else {
                 continue;
             };
-            let view_handle_length = self.gizmo_length(view_index, gizmo_origin);
+            let view_handle_length = self.handle_length(view_index, gizmo_origin);
             let length_ratio = view_handle_length / handle_length.max(1e-6);
             view_gizmos[view_index] = ViewGizmo {
                 geometry: gizmo::build_geometry_styled(
@@ -160,19 +162,19 @@ impl EditorWindow {
             view_surfaces.push((view_index, scene_view.surface_id));
         }
         let screen_anchor = self.project_to_screen(gizmo_origin);
-        let guides = self.gizmo_drag.as_ref().map(|drag| {
+        let guide_inputs = self.gizmo_drag.as_ref().map(|drag| {
             (
-                drag.kind,
+                drag.handle_kind,
                 drag.basis,
                 drag.start_pivot,
                 drag.current_pivot,
-                drag.reference,
+                drag.reference_handle_length,
             )
         });
         let world = self.host.host_mut().engine_mut().world_mut();
         let debug_draw = ensure_resource_with::<DebugDraw>(world, || DebugDraw::new(true));
         // Each view's copy is drawn on that view's surface alone, so no view
-        // shows the handles another view's camera sized.
+        // shows handles sized for another view's camera.
         for (view_index, surface) in &view_surfaces {
             let geometry = &view_gizmos[*view_index].geometry;
             for (start, end, color, handle) in &geometry.lines {
@@ -193,7 +195,7 @@ impl EditorWindow {
                 });
             }
         }
-        if let Some((kind, drag_basis, start_pivot, current_pivot, reference)) = guides {
+        if let Some((kind, drag_basis, start_pivot, current_pivot, reference)) = guide_inputs {
             draw_gizmo_guides(
                 debug_draw,
                 kind,
@@ -203,11 +205,11 @@ impl EditorWindow {
                 reference,
             );
         }
-        let guide_kind = self.gizmo_drag.as_ref().map(|drag| drag.kind);
+        let guide_kind = self.gizmo_drag.as_ref().map(|drag| drag.handle_kind);
         let dotted = guide_kind.is_some_and(|kind| gizmo_drag_mode(kind) == GizmoMode::Translate);
         let dragged_axis = guide_kind.and_then(HandleKind::axis).map(|(_, axis)| axis);
-        if self.gizmo_guides != Some(guide_kind.is_some()) {
-            self.gizmo_guides = Some(guide_kind.is_some());
+        if self.gizmo_guides_drawn != Some(guide_kind.is_some()) {
+            self.gizmo_guides_drawn = Some(guide_kind.is_some());
             match dragged_axis {
                 Some(axis) => debug!(
                     target: telemetry_target::EDITOR,
@@ -236,7 +238,7 @@ impl EditorWindow {
                 self.gizmo_scale.to_bits(),
             );
             if self.gizmo_logged.as_ref() != Some(&anchor_key)
-                || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAMES)
+                || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAME_COUNT)
             {
                 self.gizmo_logged = Some(anchor_key);
                 let handle_count = self.gizmo_views.get(view).map_or(0, |view_gizmo| {
@@ -263,13 +265,15 @@ impl EditorWindow {
     /// commands switch the gizmo's mode.
     ///
     /// The command registry owns which key means what, so a preset or a
-    /// keybindings override changes the editor without a restart. A key with
-    /// no binding does nothing here, so the rest of the editor and the game
-    /// still receive it. Returns the key when the command ran while the game
-    /// held the input: the press then belongs to the editor alone and the
-    /// caller keeps it from the game.
-    pub(super) fn gizmo_shortcut(&mut self, event: &winit::event::KeyEvent) -> Option<KeyCode> {
-        if self.flight.is_some()
+    /// keybindings override changes the editor without a restart. A key that
+    /// neither an element tool takes nor the keymap binds does nothing here,
+    /// so the rest of the editor and the game still receive it.
+    ///
+    /// Returns the key when the command ran while the game held the input. The
+    /// press then belongs to the editor alone, and the caller keeps it from
+    /// the game.
+    pub(super) fn run_gizmo_shortcut(&mut self, event: &winit::event::KeyEvent) -> Option<KeyCode> {
+        if self.camera_flight.is_some()
             || event.state != winit::event::ElementState::Pressed
             || event.repeat
         {
@@ -280,12 +284,12 @@ impl EditorWindow {
         };
         let key = pill_input::winit_events::key_code(code)?;
         let held_modifiers = EngineModifiers {
-            shift: self.modifiers.shift,
-            control: self.modifiers.control,
-            alt: self.modifiers.alt,
+            shift: self.modifiers.shift_held,
+            control: self.modifiers.control_held,
+            alt: self.modifiers.alt_held,
             super_key: false,
         };
-        let was_captured = self.game_capture;
+        let was_captured = self.game_input_captured;
         let ran_command = self.run_bound_command(key, held_modifiers);
         (was_captured && ran_command).then_some(key)
     }
@@ -293,19 +297,20 @@ impl EditorWindow {
     /// Switches the gizmo's mode; the keyboard shortcuts and the scripted
     /// `gizmo` verb call this.
     ///
-    /// The switch is queued as the same [`EditorCommand::SetGizmoTool`] the
-    /// viewport toolbar rows, the viewport menu and the inspector queue, so the
-    /// editor API's tool event has one source and the shortcut cannot bypass it.
+    /// The switch is queued as the same [`EditorCommand::SetGizmoSettings`] that
+    /// the viewport toolbar rows, the viewport context menu and the
+    /// Preferences tab queue. The editor API's tool event therefore has one
+    /// source, and a shortcut cannot go around it.
     pub(super) fn set_gizmo_tool(&mut self, mode: GizmoMode) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let current_mode = world
             .get_resource::<GizmoState>()
-            .map(|state| state.settings.mode);
+            .map(|gizmo_state| gizmo_state.settings.mode);
         if current_mode == Some(mode) {
             return;
         }
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push(vec![EditorCommand::SetGizmoTool {
+            pending.push(vec![EditorCommand::SetGizmoSettings {
                 mode: Some(mode),
                 space: None,
                 snap_grid: None,
@@ -323,9 +328,9 @@ impl EditorWindow {
     /// `view`: a constant fraction of that view's camera distance scaled by
     /// the `editor.gizmo_scale` preference, clamped so the handles neither
     /// become too small to grab nor cover the scene.
-    pub(super) fn gizmo_length(&self, view: usize, gizmo_origin: [f32; 3]) -> f32 {
+    pub(super) fn handle_length(&self, view: usize, gizmo_origin: [f32; 3]) -> f32 {
         (gizmo::distance(self.cameras[view].eye(), gizmo_origin)
-            * GIZMO_SCREEN_FRACTION
+            * GIZMO_CAMERA_DISTANCE_FRACTION
             * self.gizmo_scale)
             .clamp(0.05, 50.0)
     }
@@ -366,7 +371,7 @@ impl EditorWindow {
             self.gizmo_label_logged = Some(key);
             debug!(
                 target: telemetry_target::EDITOR,
-                view = label.view,
+                view = label.view_index,
                 x = label.x,
                 y = label.y,
                 text = label.text.as_str(),
@@ -387,22 +392,22 @@ impl EditorWindow {
                     (drag.start_pivot[1] + drag.current_pivot[1]) * 0.5,
                     (drag.start_pivot[2] + drag.current_pivot[2]) * 0.5,
                 ];
-                self.project_to_screen_in(drag.view, midpoint)?
+                self.project_to_screen_in_view(drag.view_index, midpoint)?
             }
             gizmo::DragReadout::Rotate { .. } | gizmo::DragReadout::Scale { .. } => {
                 let (pivot_x, pivot_y) =
-                    self.project_to_screen_in(drag.view, drag.current_pivot)?;
+                    self.project_to_screen_in_view(drag.view_index, drag.current_pivot)?;
                 let world_per_pixel =
-                    self.measure_world_per_pixel(drag.view, drag.current_pivot)?;
+                    self.measure_world_per_pixel(drag.view_index, drag.current_pivot)?;
                 (
                     pivot_x,
-                    pivot_y - drag.reference / world_per_pixel.max(1e-6),
+                    pivot_y - drag.reference_handle_length / world_per_pixel.max(1e-6),
                 )
             }
         };
-        let (origin_x, origin_y) = self.view_origin(drag.view);
+        let (origin_x, origin_y) = self.view_origin(drag.view_index);
         Some(ShellGizmoLabel {
-            view: drag.view,
+            view_index: drag.view_index,
             x: (origin_x + x) / self.scale_factor,
             y: (origin_y + y) / self.scale_factor,
             text: gizmo::format_drag_readout(readout),
@@ -448,13 +453,17 @@ impl EditorWindow {
     /// surface, in physical pixels. Returns `None` when the view has no
     /// window or the point is at or behind the camera.
     pub(super) fn project_to_screen(&self, point: [f32; 3]) -> Option<(f32, f32)> {
-        self.project_to_screen_in(self.active_view, point)
+        self.project_to_screen_in_view(self.active_view_index, point)
     }
 
     /// Returns where a world point appears on one scene view's surface, in
     /// physical pixels. Returns `None` when the view has no window or the
     /// point is at or behind the camera.
-    pub(super) fn project_to_screen_in(&self, view: usize, point: [f32; 3]) -> Option<(f32, f32)> {
+    pub(super) fn project_to_screen_in_view(
+        &self,
+        view: usize,
+        point: [f32; 3],
+    ) -> Option<(f32, f32)> {
         self.screen_projection(view)?.project(point)
     }
 
@@ -488,7 +497,7 @@ impl EditorWindow {
         press_x: f32,
         press_y: f32,
     ) {
-        let Some(kind) = gizmo::handle_kind(handle) else {
+        let Some(handle_kind) = gizmo::handle_kind(handle) else {
             warn!(
                 target: telemetry_target::EDITOR,
                 handle,
@@ -496,9 +505,10 @@ impl EditorWindow {
             );
             return;
         };
-        // Step 1: read the press's inputs. The basis is resolved here, so a
-        // tool frame the handles were drawn in is the frame the drag measures
-        // its deltas in, and the subject decides what a move writes.
+        // Step 1: read the press's inputs. The basis is built here, so a drag
+        // measures its deltas in the same tool frame the handles were drawn
+        // in. The drag's subject (the entity or its selected elements)
+        // decides what a move writes.
         let (entity, original, basis, subject) = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let gizmo_state = world
@@ -507,7 +517,7 @@ impl EditorWindow {
                 .unwrap_or_default();
             let selected_entity = world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.primary());
+                .and_then(|selection| selection.primary_entity());
             let Some(entity) = selected_entity else {
                 return;
             };
@@ -535,7 +545,7 @@ impl EditorWindow {
             DragSubject::Elements { press, .. } => element_pivot(press, original.translation),
             DragSubject::Entity => original.translation,
         };
-        let (start_value, start_plane) = match kind {
+        let (start_measurement, start_plane) = match handle_kind {
             HandleKind::Axis {
                 mode: GizmoMode::Rotate,
                 axis,
@@ -552,16 +562,19 @@ impl EditorWindow {
                 (gizmo::plane_angle(gizmo_origin, basis[axis], point), None)
             }
             HandleKind::Axis { axis, .. } => {
-                let Some(value) =
-                    gizmo::closest_axis_point(gizmo_origin, basis[axis], ray_origin, ray_direction)
-                else {
+                let Some(press_distance_along_axis) = gizmo::closest_distance_along_axis(
+                    gizmo_origin,
+                    basis[axis],
+                    ray_origin,
+                    ray_direction,
+                ) else {
                     warn!(
                         target: telemetry_target::EDITOR,
                         "gizmo drag refused: the ray is parallel to the axis"
                     );
                     return;
                 };
-                (value, None)
+                (press_distance_along_axis, None)
             }
             HandleKind::Plane { first, second } => {
                 // The plane is the one the pair spans. Its normal is the
@@ -581,28 +594,28 @@ impl EditorWindow {
                 (0.0, Some((along_first, along_second)))
             }
         };
-        let reference = self.gizmo_length(view, gizmo_origin);
+        let reference_handle_length = self.handle_length(view, gizmo_origin);
         self.gizmo_drag = Some(GizmoDrag {
-            view,
-            handle,
-            kind,
+            view_index: view,
+            handle_id: handle,
+            handle_kind,
             entity,
-            original,
+            original_transform: original,
             basis,
-            start_value,
+            start_measurement,
             start_plane,
             start_pivot: gizmo_origin,
             current_pivot: gizmo_origin,
-            reference,
-            last_value: None,
+            reference_handle_length,
+            last_drag_value: None,
             readout: None,
-            written: None,
+            last_written_field_and_values: None,
             subject,
         });
         // The grabbed handle is the active one from here on, so it draws
         // dimmed for as long as the drag runs.
         self.set_hovered_handle(view, Some(handle));
-        match kind.plane() {
+        match handle_kind.plane() {
             Some((first, second)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(GizmoMode::Translate),
@@ -614,7 +627,7 @@ impl EditorWindow {
             None => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(gizmo::handle_axis(handle).map(|(mode, _)| mode).unwrap_or(GizmoMode::Translate)),
-                axis = gizmo_axis_name(kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = gizmo_axis_name(handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 entity = %entity,
                 handle,
                 "gizmo drag started"
@@ -634,10 +647,10 @@ impl EditorWindow {
         let Some(drag) = self.gizmo_drag.clone() else {
             return;
         };
-        let (view, kind, entity) = (drag.view, drag.kind, drag.entity);
-        let (original, basis) = (drag.original, drag.basis);
-        let (start_value, start_plane) = (drag.start_value, drag.start_plane);
-        let reference = drag.reference;
+        let (view, handle_kind, entity) = (drag.view_index, drag.handle_kind, drag.entity);
+        let (original, basis) = (drag.original_transform, drag.basis);
+        let (start_measurement, start_plane) = (drag.start_measurement, drag.start_plane);
+        let reference_handle_length = drag.reference_handle_length;
         let Some((ray_origin, ray_direction)) = self.scene_ray(view, cursor_x, cursor_y) else {
             return;
         };
@@ -649,7 +662,7 @@ impl EditorWindow {
             self.update_element_drag(&drag, ray_origin, ray_direction);
             return;
         }
-        let (written, pivot, readout) = match kind {
+        let (written, pivot, readout) = match handle_kind {
             HandleKind::Axis {
                 mode: GizmoMode::Rotate,
                 axis,
@@ -660,10 +673,10 @@ impl EditorWindow {
                     return;
                 };
                 let delta = gizmo::wrap_angle(
-                    gizmo::plane_angle(gizmo_origin, basis[axis], point) - start_value,
+                    gizmo::plane_angle(gizmo_origin, basis[axis], point) - start_measurement,
                 );
                 let degrees = if gizmo_settings.snap_angle {
-                    gizmo::snap_value(delta.to_degrees(), gizmo_settings.rotate_step_degrees)
+                    gizmo::snap_to_step(delta.to_degrees(), gizmo_settings.rotate_step_degrees)
                 } else {
                     delta.to_degrees()
                 };
@@ -683,14 +696,17 @@ impl EditorWindow {
                 mode: GizmoMode::Translate,
                 axis,
             } => {
-                let Some(value) =
-                    gizmo::closest_axis_point(gizmo_origin, basis[axis], ray_origin, ray_direction)
-                else {
+                let Some(distance_along_axis) = gizmo::closest_distance_along_axis(
+                    gizmo_origin,
+                    basis[axis],
+                    ray_origin,
+                    ray_direction,
+                ) else {
                     return;
                 };
-                let mut delta = value - start_value;
+                let mut delta = distance_along_axis - start_measurement;
                 if gizmo_settings.snap_grid {
-                    delta = gizmo::snap_value(delta, gizmo_settings.translate_step);
+                    delta = gizmo::snap_to_step(delta, gizmo_settings.translate_step);
                 }
                 // The displacement is along the handle's axis, not one world
                 // component. In local space the two differ as soon as the
@@ -711,15 +727,19 @@ impl EditorWindow {
                 mode: GizmoMode::Scale,
                 axis,
             } => {
-                let Some(value) =
-                    gizmo::closest_axis_point(gizmo_origin, basis[axis], ray_origin, ray_direction)
-                else {
+                let Some(distance_along_axis) = gizmo::closest_distance_along_axis(
+                    gizmo_origin,
+                    basis[axis],
+                    ray_origin,
+                    ray_direction,
+                ) else {
                     return;
                 };
-                let scale_factor = 1.0 + (value - start_value) / reference.max(1e-4);
+                let scale_factor = 1.0
+                    + (distance_along_axis - start_measurement) / reference_handle_length.max(1e-4);
                 let mut axis_scale = original.scale[axis] * scale_factor;
                 if gizmo_settings.snap_grid {
-                    axis_scale = gizmo::snap_value(axis_scale, gizmo_settings.scale_step);
+                    axis_scale = gizmo::snap_to_step(axis_scale, gizmo_settings.scale_step);
                 }
                 // A zero or negative scale would make the mesh degenerate, so
                 // the drag stops at the smallest positive value instead.
@@ -757,8 +777,8 @@ impl EditorWindow {
                 let (mut delta_first, mut delta_second) =
                     (along_first - start_first, along_second - start_second);
                 if gizmo_settings.snap_grid {
-                    delta_first = gizmo::snap_value(delta_first, gizmo_settings.translate_step);
-                    delta_second = gizmo::snap_value(delta_second, gizmo_settings.translate_step);
+                    delta_first = gizmo::snap_to_step(delta_first, gizmo_settings.translate_step);
+                    delta_second = gizmo::snap_to_step(delta_second, gizmo_settings.translate_step);
                 }
                 let translation = gizmo::add(
                     gizmo::add(
@@ -782,21 +802,21 @@ impl EditorWindow {
         };
         if let Some(drag) = self.gizmo_drag.as_mut() {
             if let Some(written) = written {
-                drag.last_value = Some(written);
+                drag.last_drag_value = Some(written);
                 drag.readout = Some(readout);
             }
             drag.current_pivot = pivot;
         }
     }
 
-    /// Applies one move of an element drag: measures this position against the
-    /// press the way the entity drag does, turns the measurement into world
-    /// transforms for every dragged element, and hands them to the active
-    /// tool's write-back.
+    /// Applies one move of an element drag. It measures the pointer against
+    /// the press the same way an entity drag does, turns the result into world
+    /// transforms for every dragged element, and passes them to the active
+    /// tool to write.
     ///
     /// The tool owns the component the elements live in, so nothing here names
-    /// a field and a move records nothing. The release queues the one recorded
-    /// step, through the same write-back an undo replays.
+    /// a field and a move records nothing in the history. The release queues
+    /// the single recorded step, through the same write an undo replays.
     fn update_element_drag(
         &mut self,
         drag: &GizmoDrag,
@@ -807,8 +827,9 @@ impl EditorWindow {
             return;
         };
         let gizmo_settings = self.gizmo_settings();
-        let (origin, basis, reference) = (drag.start_pivot, drag.basis, drag.reference);
-        let (drag_value, readout) = match drag.kind {
+        let (origin, basis, reference_handle_length) =
+            (drag.start_pivot, drag.basis, drag.reference_handle_length);
+        let (drag_value, readout) = match drag.handle_kind {
             HandleKind::Axis {
                 mode: GizmoMode::Rotate,
                 axis,
@@ -819,10 +840,10 @@ impl EditorWindow {
                     return;
                 };
                 let delta = gizmo::wrap_angle(
-                    gizmo::plane_angle(origin, basis[axis], point) - drag.start_value,
+                    gizmo::plane_angle(origin, basis[axis], point) - drag.start_measurement,
                 );
                 let degrees = if gizmo_settings.snap_angle {
-                    gizmo::snap_value(delta.to_degrees(), gizmo_settings.rotate_step_degrees)
+                    gizmo::snap_to_step(delta.to_degrees(), gizmo_settings.rotate_step_degrees)
                 } else {
                     delta.to_degrees()
                 };
@@ -835,14 +856,17 @@ impl EditorWindow {
                 mode: GizmoMode::Translate,
                 axis,
             } => {
-                let Some(translate_along) =
-                    gizmo::closest_axis_point(origin, basis[axis], ray_origin, ray_direction)
-                else {
+                let Some(translate_along) = gizmo::closest_distance_along_axis(
+                    origin,
+                    basis[axis],
+                    ray_origin,
+                    ray_direction,
+                ) else {
                     return;
                 };
-                let mut axis_delta = translate_along - drag.start_value;
+                let mut axis_delta = translate_along - drag.start_measurement;
                 if gizmo_settings.snap_grid {
-                    axis_delta = gizmo::snap_value(axis_delta, gizmo_settings.translate_step);
+                    axis_delta = gizmo::snap_to_step(axis_delta, gizmo_settings.translate_step);
                 }
                 (
                     gizmo::DragValue::Distance(axis_delta),
@@ -856,22 +880,26 @@ impl EditorWindow {
                 mode: GizmoMode::Scale,
                 axis,
             } => {
-                let Some(scale_along) =
-                    gizmo::closest_axis_point(origin, basis[axis], ray_origin, ray_direction)
-                else {
+                let Some(scale_along) = gizmo::closest_distance_along_axis(
+                    origin,
+                    basis[axis],
+                    ray_origin,
+                    ray_direction,
+                ) else {
                     return;
                 };
-                let measured_factor = 1.0 + (scale_along - drag.start_value) / reference.max(1e-4);
+                let measured_factor = 1.0
+                    + (scale_along - drag.start_measurement) / reference_handle_length.max(1e-4);
                 // Snapping rounds the factor, not each element's own scale, so
                 // every element grows by the same amount.
                 let snapped_factor = if gizmo_settings.snap_grid {
-                    gizmo::snap_value(measured_factor, gizmo_settings.scale_step)
+                    gizmo::snap_to_step(measured_factor, gizmo_settings.scale_step)
                 } else {
                     measured_factor
                 };
                 let scale_factor = snapped_factor.max(0.01);
                 (
-                    gizmo::DragValue::Distance((scale_factor - 1.0) * reference),
+                    gizmo::DragValue::Distance((scale_factor - 1.0) * reference_handle_length),
                     gizmo::DragReadout::Scale {
                         factor: scale_factor,
                     },
@@ -891,8 +919,8 @@ impl EditorWindow {
                 let (mut delta_first, mut delta_second) =
                     (along_first - start_first, along_second - start_second);
                 if gizmo_settings.snap_grid {
-                    delta_first = gizmo::snap_value(delta_first, gizmo_settings.translate_step);
-                    delta_second = gizmo::snap_value(delta_second, gizmo_settings.translate_step);
+                    delta_first = gizmo::snap_to_step(delta_first, gizmo_settings.translate_step);
+                    delta_second = gizmo::snap_to_step(delta_second, gizmo_settings.translate_step);
                 }
                 (
                     gizmo::DragValue::Plane(delta_first, delta_second),
@@ -905,23 +933,30 @@ impl EditorWindow {
                 )
             }
         };
-        let moves = gizmo::moved_elements(drag.kind, origin, basis, reference, press, drag_value);
+        let moves = gizmo::compute_element_moves(
+            drag.handle_kind,
+            origin,
+            basis,
+            reference_handle_length,
+            press,
+            drag_value,
+        );
         if moves.is_empty() {
             return;
         }
         // Step 2: the tool writes the world transforms, live and unrecorded.
-        // A copy of the registry keeps the report and the write apart, since
-        // the write needs the world mutably.
+        // The registry is copied first so the write can borrow the world
+        // mutably.
         let written = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let registry = tools::tool_registry_mut(world).clone();
-            registry.active_set_transforms(drag.entity, &moves, world)
+            registry.set_element_transforms(drag.entity, &moves, world)
         };
-        let moved: Vec<(u64, tools::ElementTransform)> = moves
+        let moved_elements: Vec<(u64, tools::ElementTransform)> = moves
             .iter()
-            .map(|movement| (movement.element, movement.transform))
+            .map(|movement| (movement.element_id, movement.transform))
             .collect();
-        let pivot = element_pivot(&moved, origin);
+        let pivot = element_pivot(&moved_elements, origin);
         if let Some(active_drag) = self.gizmo_drag.as_mut() {
             if written {
                 active_drag.subject = DragSubject::Elements {
@@ -929,7 +964,7 @@ impl EditorWindow {
                     press: press.clone(),
                     moves: Some(moves),
                 };
-                active_drag.last_value = Some(drag_value_components(drag_value));
+                active_drag.last_drag_value = Some(drag_value_to_components(drag_value));
                 active_drag.readout = Some(readout);
             }
             active_drag.current_pivot = pivot;
@@ -974,7 +1009,7 @@ impl EditorWindow {
         component_values: &[f32],
     ) {
         if let Some(drag) = self.gizmo_drag.as_mut() {
-            drag.written = Some((transform_field, component_values.to_vec()));
+            drag.last_written_field_and_values = Some((transform_field, component_values.to_vec()));
         }
     }
 
@@ -1045,10 +1080,10 @@ impl EditorWindow {
             let Some(moves) = moves else {
                 return;
             };
-            let restored: Vec<tools::ElementMove> = press
+            let press_moves: Vec<tools::ElementMove> = press
                 .iter()
                 .map(|(element, transform)| tools::ElementMove {
-                    element: *element,
+                    element_id: *element,
                     transform: *transform,
                 })
                 .collect();
@@ -1057,7 +1092,7 @@ impl EditorWindow {
             // recorded command takes its inverse from the world's current
             // value, which the drag has already overwritten.
             let registry = tools::tool_registry_mut(world).clone();
-            registry.active_set_transforms(drag.entity, &restored, world);
+            registry.set_element_transforms(drag.entity, &press_moves, world);
             let label = format!("gizmo {}", gizmo_mode_name(mode));
             let command = EditorCommand::SetElementTransforms {
                 entity: drag.entity,
@@ -1076,27 +1111,29 @@ impl EditorWindow {
             );
             return;
         }
-        let Some((transform_field, component_values)) = drag.written.as_ref() else {
+        let Some((transform_field, component_values)) = drag.last_written_field_and_values.as_ref()
+        else {
             return;
         };
-        let original = match *transform_field {
-            "rotation" => drag.original.rotation.to_vec(),
-            "scale" => drag.original.scale.to_vec(),
-            _ => drag.original.translation.to_vec(),
+        let pressed_values = match *transform_field {
+            "rotation" => drag.original_transform.rotation.to_vec(),
+            "scale" => drag.original_transform.scale.to_vec(),
+            _ => drag.original_transform.translation.to_vec(),
         };
-        let Some(edits) = gizmo::release_edits(&original, component_values) else {
+        let Some(edits) = gizmo::collect_released_drag_edits(&pressed_values, component_values)
+        else {
             return;
         };
-        self.write_transform_field(drag.entity, transform_field, &original);
+        self.write_transform_field(drag.entity, transform_field, &pressed_values);
         let recorded_commands = edits
             .into_iter()
-            .map(|(index, value)| {
-                inspector::element_edit(
+            .map(|(index, component_value)| {
+                inspector::build_element_edit(
                     drag.entity,
                     TRANSFORM_SHARED_NAME,
                     transform_field,
                     index,
-                    FieldValue::F32(value),
+                    FieldValue::F32(component_value),
                 )
                 .0
             })
@@ -1122,8 +1159,8 @@ impl EditorWindow {
             return;
         };
         let gizmo_settings = self.gizmo_settings();
-        let mode = gizmo_drag_mode(drag.kind);
-        match (drag.kind.plane(), drag.last_value) {
+        let mode = gizmo_drag_mode(drag.handle_kind);
+        match (drag.handle_kind.plane(), drag.last_drag_value) {
             (Some((first, second)), Some(value)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
@@ -1143,7 +1180,7 @@ impl EditorWindow {
             (None, Some(value)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
-                axis = gizmo_axis_name(drag.kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = gizmo_axis_name(drag.handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 entity = %drag.entity,
                 value = ?value,
                 snapped = gizmo_settings.is_snapping(mode),
@@ -1152,13 +1189,13 @@ impl EditorWindow {
             (None, None) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
-                axis = gizmo_axis_name(drag.kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = gizmo_axis_name(drag.handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 entity = %drag.entity,
                 "gizmo drag ended without a move"
             ),
         }
         self.record_gizmo_drag(&drag, mode);
-        self.set_hovered_handle(drag.view, None);
+        self.set_hovered_handle(drag.view_index, None);
     }
 
     /// Cancels the drag in flight. The transform from before the press is
@@ -1173,18 +1210,18 @@ impl EditorWindow {
         // goes out.
         let restored = match &drag.subject {
             DragSubject::Elements { press, .. } => {
-                let press: Vec<tools::ElementMove> = press
+                let press_moves: Vec<tools::ElementMove> = press
                     .iter()
                     .map(|(element, transform)| tools::ElementMove {
-                        element: *element,
+                        element_id: *element,
                         transform: *transform,
                     })
                     .collect();
                 let world = self.host.host_mut().engine_mut().world_mut();
                 let registry = tools::tool_registry_mut(world).clone();
-                registry.active_set_transforms(drag.entity, &press, world)
+                registry.set_element_transforms(drag.entity, &press_moves, world)
             }
-            DragSubject::Entity => self.restore_transform(drag.entity, &drag.original),
+            DragSubject::Entity => self.restore_transform(drag.entity, &drag.original_transform),
         };
         if !restored {
             warn!(
@@ -1195,11 +1232,11 @@ impl EditorWindow {
         }
         debug!(
             target: telemetry_target::EDITOR,
-            mode = gizmo_mode_name(gizmo_drag_mode(drag.kind)),
+            mode = gizmo_mode_name(gizmo_drag_mode(drag.handle_kind)),
             entity = %drag.entity,
             "gizmo drag canceled"
         );
-        self.set_hovered_handle(drag.view, None);
+        self.set_hovered_handle(drag.view_index, None);
     }
 
     /// Drops every interaction in flight. The focus was lost, so no press or
@@ -1221,17 +1258,21 @@ impl EditorWindow {
         self.left_button_down = false;
         self.press_pointer = None;
         self.end_resize_drag(reason);
-        self.set_hovered_handle(self.active_view, None);
+        self.set_hovered_handle(self.active_view_index, None);
     }
 
     /// Presses one handle of the active tool for the scripted channel. The
     /// press pixel is the handle's grab point projected, so the pick that
     /// answers it proves the same geometry the renderer draws.
-    pub(super) fn start_synthetic_gizmo_drag(&mut self, handle: u32, delta: Option<(f32, f32)>) {
+    pub(super) fn start_synthetic_gizmo_drag(
+        &mut self,
+        handle: u32,
+        pixel_delta: Option<(f32, f32)>,
+    ) {
         // Step 1: refuse the request when it cannot run. That covers an
         // unknown handle, another drag in flight, no visible view, and no
         // selected entity with a transform.
-        let Some(kind) = gizmo::handle_kind(handle) else {
+        let Some(handle_kind) = gizmo::handle_kind(handle) else {
             warn!(
                 target: telemetry_target::EDITOR,
                 handle,
@@ -1261,7 +1302,7 @@ impl EditorWindow {
                 .unwrap_or_default();
             let selected_entity = world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.primary());
+                .and_then(|selection| selection.primary_entity());
             let Some(entity) = selected_entity else {
                 warn!(
                     target: telemetry_target::EDITOR,
@@ -1289,9 +1330,9 @@ impl EditorWindow {
         // ring is grabbed at its radius on the diagonal between two axes,
         // clear of the other two rings. A plane square is grabbed at its
         // centre, and a straight handle just short of its tip.
-        let handle_length = self.gizmo_length(view, origin);
-        let grab_point = match kind {
-            HandleKind::Axis { axis, .. } => match gizmo_drag_mode(kind) {
+        let handle_length = self.handle_length(view, origin);
+        let grab_point = match handle_kind {
+            HandleKind::Axis { axis, .. } => match gizmo_drag_mode(handle_kind) {
                 GizmoMode::Rotate => gizmo::add(
                     origin,
                     gizmo::scale(
@@ -1313,7 +1354,7 @@ impl EditorWindow {
                 ),
             ),
         };
-        let Some((x, y)) = self.project_to_screen_in(view, grab_point) else {
+        let Some((x, y)) = self.project_to_screen_in_view(view, grab_point) else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "gizmo drag refused: the handle is behind the camera"
@@ -1323,7 +1364,7 @@ impl EditorWindow {
         // Step 3: press the handle the CPU hit test finds at the grab pixel,
         // then run the drag. A scripted grab needs no GPU pick: the CPU test is
         // the one a real press uses, and it answers without waiting a frame.
-        match kind.plane() {
+        match handle_kind.plane() {
             Some((first, second)) => debug!(
                 target: telemetry_target::EDITOR,
                 plane = gizmo_plane_name(first, second),
@@ -1333,7 +1374,7 @@ impl EditorWindow {
             ),
             None => debug!(
                 target: telemetry_target::EDITOR,
-                axis = gizmo_axis_name(kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = gizmo_axis_name(handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 x,
                 y,
                 "gizmo drag press"
@@ -1367,7 +1408,7 @@ impl EditorWindow {
         );
         self.set_hovered_handle(view, Some(handle));
         self.begin_gizmo_drag(view, handle, x, y);
-        if let Some((delta_x, delta_y)) = delta {
+        if let Some((delta_x, delta_y)) = pixel_delta {
             if self.gizmo_drag.is_some() {
                 // One frame's press, move and release, through the same
                 // projections a real drag uses.
@@ -1388,7 +1429,7 @@ impl EditorWindow {
         let world = self.host.host_mut().engine_mut().world_mut();
         world
             .get_resource::<GizmoState>()
-            .map(|state| state.settings)
+            .map(|gizmo_state| gizmo_state.settings)
             .unwrap_or_default()
     }
 }
@@ -1415,7 +1456,7 @@ impl ScreenProjection {
     /// Where `point` appears on the view's surface, in physical pixels, or
     /// `None` when it is at or behind the camera.
     pub(super) fn project(&self, point: [f32; 3]) -> Option<(f32, f32)> {
-        let eye_to_point = gizmo::sub(point, self.eye);
+        let eye_to_point = gizmo::subtract(point, self.eye);
         let depth = gizmo::dot(eye_to_point, self.forward);
         if depth <= 1e-4 {
             return None;

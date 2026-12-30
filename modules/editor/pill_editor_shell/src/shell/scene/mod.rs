@@ -7,14 +7,11 @@
 //!   overlay chips.
 //! - [`navigation_overlay`]: the navigation gizmo over a scene viewport.
 //! - [`viewport_toolbar`]: the toolbar over a scene viewport.
-//!
-//! # Design
-//!
 
 // Current crate
-// Unused in this build, but kept on purpose: a generated patch replays this
-// file's opening, and any shell sibling its body names resolves through this
-// glob.
+// Unused in this build, but kept on purpose. A generated patch replays this
+// file's opening lines, and any shell sibling its body names resolves through
+// this glob.
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
@@ -26,20 +23,20 @@ pub mod views;
 
 pub use views::draw_game_capture_hint;
 pub use views::draw_game_tab;
+pub use views::draw_scene_badges;
+pub use views::draw_scene_drag_label;
+pub use views::draw_scene_marquee;
+pub use views::draw_scene_overlay;
 pub use views::format_game_capture_hint;
 pub use views::frame_counter_rect;
-pub use views::scene_badges;
 pub use views::scene_body_rect;
-pub use views::scene_drag_label;
-pub use views::scene_marquee;
-pub use views::scene_overlay;
-pub use views::shell_rect;
+pub use views::to_shell_rect;
 pub use views::SLOW_UPDATE_MICROS;
 
 /// The [`navigation_overlay`] module: the navigation gizmo over a scene viewport.
 pub mod navigation_overlay;
 
-pub use navigation_overlay::navigation_overlay;
+pub use navigation_overlay::draw_navigation_overlay;
 
 /// The [`viewport_toolbar`] module: the toolbar over a scene viewport.
 pub mod viewport_toolbar;

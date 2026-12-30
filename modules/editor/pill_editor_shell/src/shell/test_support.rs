@@ -12,7 +12,8 @@
 //! - [`collect_painted_stroke_rects`]: the rectangles a pass outlined, with
 //!   the width of each outline.
 //! - [`draw_inspector_in_tab`]: the Inspector panel drawn in a fixed-size panel.
-//! - [`key_press`] and [`click_at`]: the synthetic key and pointer events.
+//! - [`key_press_event`] and [`click_events_at`]: the synthetic key and pointer
+//!   events.
 //! - [`browser_fixture`]: the asset listing the Assets panel tests draw.
 //!
 //! # Design
@@ -41,8 +42,8 @@ use pill_editor_shell::shell::*;
 /// inventory. Without it the inventory would hold the address of a function
 /// the library build does not contain, and the library would not compile.
 #[cfg(test)]
-pub fn run_pass(context: &egui::Context, draw_ui: &mut dyn FnMut(&mut egui::Ui)) {
-    let mut frame_output = context.run_ui(egui::RawInput::default(), draw_ui);
+pub fn run_pass(egui_context: &egui::Context, draw_ui: &mut dyn FnMut(&mut egui::Ui)) {
+    let mut frame_output = egui_context.run_ui(egui::RawInput::default(), draw_ui);
     frame_output.textures_delta.clear();
 }
 
@@ -52,7 +53,7 @@ pub fn run_pass(context: &egui::Context, draw_ui: &mut dyn FnMut(&mut egui::Ui))
 /// events at all.
 #[cfg(test)]
 pub fn run_pass_with(
-    context: &egui::Context,
+    egui_context: &egui::Context,
     events: Vec<egui::Event>,
     draw_ui: &mut dyn FnMut(&mut egui::Ui),
 ) {
@@ -64,7 +65,7 @@ pub fn run_pass_with(
         events,
         ..Default::default()
     };
-    let mut frame_output = context.run_ui(raw_input, draw_ui);
+    let mut frame_output = egui_context.run_ui(raw_input, draw_ui);
     frame_output.textures_delta.clear();
 }
 
@@ -173,7 +174,7 @@ pub fn draw_inspector_in_tab(
                             .inner_margin(egui::Margin::same(4))
                             .show(ui, |ui| {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                inspector_panel(
+                                draw_inspector_panel(
                                     ui,
                                     snapshot,
                                     selection,
@@ -206,7 +207,7 @@ pub fn draw_inspector_in_tab(
 ///
 /// Gated like [`run_pass`], so the hot-patch inventory never names it.
 #[cfg(test)]
-pub fn key_press(key: egui::Key) -> egui::Event {
+pub fn key_press_event(key: egui::Key) -> egui::Event {
     egui::Event::Key {
         key,
         physical_key: None,
@@ -216,19 +217,20 @@ pub fn key_press(key: egui::Key) -> egui::Event {
     }
 }
 
-/// A pointer click at `pos`: the press and the release the tests send.
+/// A pointer click at `pos`: a move there, then the primary press and release
+/// the tests send.
 #[cfg(test)]
-pub fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+pub fn click_events_at(position: egui::Pos2) -> Vec<egui::Event> {
     vec![
-        egui::Event::PointerMoved(pos),
+        egui::Event::PointerMoved(position),
         egui::Event::PointerButton {
-            pos,
+            pos: position,
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: egui::Modifiers::default(),
         },
         egui::Event::PointerButton {
-            pos,
+            pos: position,
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::default(),

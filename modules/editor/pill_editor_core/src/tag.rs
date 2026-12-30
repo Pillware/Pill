@@ -18,6 +18,7 @@ use egui::{Color32, FontId, Pos2, Rect, Response, Sense, Ui, Vec2, Widget};
 
 // Current crate
 use crate::icons::{paint_duotone, Icon};
+use crate::preview::{apply_preview_state, PreviewState};
 use crate::style;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
@@ -57,6 +58,9 @@ pub struct Tag<'a> {
     icon: Option<Icon>,
     /// The pill's colours.
     look: TagLook,
+    /// A fixed preview state the widgets gallery draws the tag in instead of
+    /// the pointer's state.
+    preview_state: Option<PreviewState>,
 }
 
 impl<'a> Tag<'a> {
@@ -66,7 +70,16 @@ impl<'a> Tag<'a> {
             label,
             icon: None,
             look: TagLook::Neutral,
+            preview_state: None,
         }
+    }
+
+    /// Draws the tag in the fixed preview `preview_state` instead of from
+    /// the pointer. A tag takes no pointer input, so every state keeps its
+    /// look.
+    pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
+        self.preview_state = Some(preview_state);
+        self
     }
 
     /// Puts `icon` before the word.
@@ -119,7 +132,11 @@ impl Widget for Tag<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let icon_size = style::editor_tokens().icons.tag;
         let (fill_color, text_color) = self.look.select_colors();
-        let (tag_rect, response) = ui.allocate_exact_size(self.measure_size(ui), Sense::hover());
+        let (tag_rect, mut response) =
+            ui.allocate_exact_size(self.measure_size(ui), Sense::hover());
+        if let Some(preview_state) = self.preview_state {
+            apply_preview_state(&mut response, preview_state);
+        }
         ui.painter()
             .rect_filled(tag_rect, tag_rect.height() / 2.0, fill_color);
         if let Some(icon) = self.icon {
@@ -172,7 +189,7 @@ mod tests {
     /// Runs `check` inside one egui pass in the editor's style.
     fn run_in_pass(mut check: impl FnMut(&mut Ui)) {
         let egui_context = Context::default();
-        style::apply(&egui_context);
+        style::apply_current_theme(&egui_context);
         let mut pass_output = egui_context.run_ui(RawInput::default(), |ui| check(ui));
         // Nothing paints here, so the font atlas has no texture to reach.
         pass_output.textures_delta.clear();
@@ -207,5 +224,46 @@ mod tests {
             TagLook::Warning.select_colors(),
             (style::tag_warn_fill(), style::warning())
         );
+    }
+
+    /// A tag takes no pointer input: a hovered preview flags the response the
+    /// way a hover does and paints the same colours as idle.
+    #[test]
+    fn a_hovered_preview_paints_the_idle_look() {
+        let egui_context = Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut responses = Vec::new();
+        let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+            for preview_state in [PreviewState::Idle, PreviewState::Hovered] {
+                let tag = Tag::new("Play")
+                    .with_look(TagLook::Play)
+                    .with_preview_state(preview_state);
+                responses.push((preview_state, ui.add(tag)));
+            }
+        });
+        frame_output.textures_delta.clear();
+        let idle_fill = frame_output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.rect == responses[0].1.rect => {
+                    Some(rect_shape.fill)
+                }
+                _ => None,
+            })
+            .expect("the idle tag painted its pill");
+        let hovered_fill = frame_output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.rect == responses[1].1.rect => {
+                    Some(rect_shape.fill)
+                }
+                _ => None,
+            })
+            .expect("the hovered tag painted its pill");
+        assert_eq!(idle_fill, hovered_fill);
+        assert!(!responses[0].1.hovered());
+        assert!(responses[1].1.hovered());
     }
 }
