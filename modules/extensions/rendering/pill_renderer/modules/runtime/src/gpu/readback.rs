@@ -237,6 +237,7 @@ pub(crate) fn read_mapped_buffer<T>(
 /// in order and its result is returned, or `None` when a map failed.
 ///
 /// This waits for the GPU, so only diagnostics use it - never a frame path.
+#[cfg(any(test, ray_tracing_enabled))]
 pub(crate) fn read_buffers_blocking<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

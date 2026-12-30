@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 // External crates
-use pill_asset_format::{ASSET_PACK_MAGIC, ASSET_PACK_VERSION};
+use pill_asset_format::{ASSET_PACK_MAGIC, ASSET_PACK_VERSION, ENGINE_ENTRY_PREFIX};
 
 /// The cooking rules this crate ships, including the [`default_rules`] set
 /// that every pipeline runs.
@@ -490,32 +490,8 @@ pub fn write_asset_pack(source: &Path, pack_path: &Path) -> Result<Vec<PathBuf>,
     write_asset_pack_with_roots(source, &[], pack_path)
 }
 
-/// Write every file below `source` and below each of `module_roots` into one
-/// asset pack at `pack_path`, and return the packed files for a build script
-/// to report to cargo.
-///
-/// The pack format belongs to `pill_engine::asset_store`, and the two change
-/// together. A pack starts with `PILLPACK`, a `u32` version and a `u32` entry
-/// count. Each file then gets one index entry: a `u32` path length, the
-/// `/`-separated path below its root, a `u64` offset measured from the start of
-/// the pack, and a `u64` length. Every number is little-endian. The file bytes
-/// follow the index, sorted by path. A `source` or root that does not exist
-/// contributes no files.
-///
-/// A module's resources are named relative to its own root, so they pack under
-/// that same name. A shipped build reads them where a development build finds
-/// them beside the module, and no directory has to be declared. Names resolve
-/// the way `pill_engine::asset_store::read` resolves them: the project's files
-/// first, then each root in order. The index is flat, so each name appears
-/// once. A file whose name the project already claimed is skipped.
-/// `res/editor/` is the editor's own content and stays out of the project's
-/// part, while a module root is read-only content and keeps everything it
-/// ships.
-///
-/// # Errors
-///
-/// Returns [`CookError::Io`] when a file cannot be read or the pack cannot be
-/// written, and [`CookError::Rule`] for a path that is not UTF-8.
+/// Packs the project's files and each module's, and returns them for a build script to watch.
+/// A module file whose name the project has is packed under that name after `engine:`.
 pub fn write_asset_pack_with_roots(
     source: &Path,
     module_roots: &[PathBuf],
@@ -535,15 +511,18 @@ pub fn write_asset_pack_with_roots(
         }
         files.push((key, file));
     }
-    // Step 2: Add each module root's files. A project file with a module
-    // resource's name belongs to the project, because the store looks there
-    // first, so a key the project already claimed is not offered to a root.
-    let mut claimed_keys: BTreeSet<String> = files.iter().map(|(key, _)| key.clone()).collect();
+    // Step 2: Add each module root's files. A name the project has is the project's, so the
+    // module's file goes under another one, where only a reader of engine files looks.
+    let project_keys: BTreeSet<String> = files.iter().map(|(key, _)| key.clone()).collect();
+    let mut claimed_keys = project_keys.clone();
     for root in module_roots {
         for file in walk_files(root)? {
-            let Some(key) = pack_key(root, &file)? else {
+            let Some(mut key) = pack_key(root, &file)? else {
                 continue;
             };
+            if project_keys.contains(&key) {
+                key = format!("{ENGINE_ENTRY_PREFIX}{key}");
+            }
             if claimed_keys.insert(key.clone()) {
                 files.push((key, file));
             }
@@ -874,11 +853,8 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// A project file with a module resource's name belongs to the project.
-    /// The store tries the project's directory before a module root, and the
-    /// flat index cannot hold both.
     #[test]
-    fn a_project_file_shadows_a_module_resource_of_the_same_name() {
+    fn a_project_file_keeps_its_name_and_the_modules_one_gets_a_prefix() {
         let directory = scratch("shadowed_module_resource");
         let source = directory.join("res");
         fs::create_dir_all(source.join("materials")).expect("scratch directory");
@@ -891,9 +867,12 @@ mod tests {
         let packed = write_asset_pack_with_roots(&source, &[resources], &output).expect("pack");
         let pack = fs::read(&output).expect("written");
 
-        assert_eq!(packed, [source.join("materials").join("x.material")]);
-        assert!(pack.windows(7).any(|window| window == b"project"));
-        assert!(!pack.windows(6).any(|window| window == b"module"));
+        assert_eq!(packed.len(), 2);
+        let prefixed = b"engine:materials/x.material";
+        assert!(pack
+            .windows(prefixed.len())
+            .any(|window| window == prefixed));
+        assert!(pack.ends_with(b"moduleproject"));
         let _ = fs::remove_dir_all(&directory);
     }
 

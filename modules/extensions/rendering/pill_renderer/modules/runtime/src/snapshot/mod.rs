@@ -1,22 +1,5 @@
-//! Off-screen snapshots for the editor: asset previews and scene picks, drawn
-//! into a small square target and read back.
-//!
 //! # Responsibilities
-//!
-//! - Owns the colour and instance-id targets ([`SnapshotRenderer`]).
-//! - Draws a texture file as a fitted quad
-//!   ([`SnapshotRenderer::record_texture`]).
-//! - Reads a target back without waiting on the GPU
-//!   ([`SnapshotRenderer::take_finished_answers`]).
-//! - Answers every request exactly once ([`SnapshotRenderer::refuse`]).
-//!
-//! # Design
-//!
-//! This is not a second renderer: it owns the canvas and the readback. A scene
-//! snapshot is drawn in `renderer.rs` as one geometry pass through the
-//! materials' own pipelines, without the project's rendering chain, so a preview shows
-//! the material and not the game's post-processed look. It overwrites the
-//! frame's instance buffer, so each snapshot is submitted on its own encoder.
+//! - Draws the editor's previews and picks off screen, and answers every request exactly once.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -31,6 +14,10 @@ use crate::gpu::texture::{create_texture_with_view, upload_rgba8_texture};
 use crate::gpu::uniform_buffer::create_uniform_buffer;
 use crate::resources::Vertex;
 use crate::wgsl::camera_shader_source;
+
+mod drawing;
+
+pub(crate) use drawing::record_snapshots;
 
 // =============================================================================
 // Constants
@@ -47,10 +34,7 @@ const TEXTURE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 /// Format of the instance-id target: one id per pixel.
 const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
-/// The mesh vertex layout the id pipeline reads.
-///
-/// It declares only the position. The rendering chain's own mesh pipeline reads more,
-/// but an id needs no normal and no texture coordinate.
+/// An id needs no normal and no texture coordinate, so it reads the position only.
 const MESH_POSITION_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: std::mem::size_of::<crate::assets::MeshVertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,

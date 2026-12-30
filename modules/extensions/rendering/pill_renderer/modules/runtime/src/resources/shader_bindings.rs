@@ -225,7 +225,7 @@ pub(crate) fn shader_bind_groups<'views>(
                             slot_owner_label,
                             slot_name,
                             slot.kind,
-                            committed_texture,
+                            committed_texture.view_dimension,
                         )?;
                         Some((&committed_texture.texture_view, &committed_texture.sampler))
                     }
