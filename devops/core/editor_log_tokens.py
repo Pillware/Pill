@@ -102,6 +102,8 @@ OUTLINE_CLEARED_TOKEN = "outline cleared"
 SCENE_PICK_HANDLE_TOKEN = "scene pick handle"
 GIZMO_ANCHOR_TOKEN = "gizmo anchor"
 GIZMO_DRAG_LABEL_TOKEN = "gizmo drag label"
+CAMERA_SMOOTHING_TOKEN = "camera smoothing"
+CAMERA_SPEEDS_TOKEN = "camera speeds"
 GIZMO_SCALE_TOKEN = "gizmo scale"
 GIZMO_TOOL_TOKEN = "gizmo tool"
 GIZMO_DRAG_PRESS_TOKEN = "gizmo drag press"
@@ -660,7 +662,7 @@ WIDGETS_GALLERY_CELL_PATTERN = (
 # One scene view's camera as `dump cameras` reports it.
 CAMERA_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(CAMERA_TOKEN),
-    r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)',
+    r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)\s+settled=(true|false)',
 )
 # The passes an owner appended after a surface's rendering chain, by the surface the
 # renderer drew them on: an editor's own view, or the game's surface. The list

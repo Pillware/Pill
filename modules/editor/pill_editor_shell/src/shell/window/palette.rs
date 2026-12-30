@@ -105,6 +105,7 @@ pub fn draw_palette_window(
                 ui,
                 egui::TextEdit::singleline(&mut palette_state.query)
                     .hint_text("Search commands")
+                    .margin(style::build_text_field_margin())
                     .desired_width(f32::INFINITY),
             );
             let recorded_query_field_response = widgets::record_response(

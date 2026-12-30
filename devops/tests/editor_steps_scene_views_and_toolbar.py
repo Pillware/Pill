@@ -37,6 +37,7 @@ from core.editor_log_tokens import (
 from core.projects import THEMED_PROJECT_FONT
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
+    SETTLE_DUMP_LIMIT,
     print_ok,
     StepState,
     assert_theme,
@@ -563,16 +564,24 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     print_ok("a click activates the viewport it lands in")
 
     def viewport_cameras() -> dict:
-        """The newest viewport dump's per-view camera rows."""
+        """The per-view camera rows of the first viewport dump with every camera settled."""
+        for _ in range(SETTLE_DUMP_LIMIT):
+            rows = dump_viewport_camera_rows()
+            if rows and all(row[-1] == "true" for row in rows):
+                return {int(row[0]): row[1:-1] for row in rows}
+            wait_for_frame_advance(session, "a frame of the cameras easing")
+        raise AssertionError("the viewport cameras never settled: {}".format(rows))
+
+    def dump_viewport_camera_rows() -> list:
+        """One viewport dump's camera rows, each ending with its settled flag."""
         begin = session.length()
         session.send("dump viewport")
         session.wait(re.escape(VIEWPORT_DUMP_TOKEN), 30, "the viewport dumped", begin)
-        rows = re.findall(
+        return re.findall(
             log_layout.message_then_fields_pattern(re.escape(VIEWPORT_CAMERA_TOKEN), r'\s+view=(\d+)\s+eye="([-\d.,]+)"\s+pivot="([-\d.,]+)"')
-            + r"\s+distance=([-\d.eE+]+)\s+yaw=([-\d.eE+]+)\s+pitch=([-\d.eE+]+)",
+            + r"\s+distance=([-\d.eE+]+)\s+yaw=([-\d.eE+]+)\s+pitch=([-\d.eE+]+)\s+settled=(true|false)",
             session.read_since(begin),
         )
-        return {int(row[0]): row[1:] for row in rows}
 
     before_navigation = viewport_cameras()
     begin = session.length()

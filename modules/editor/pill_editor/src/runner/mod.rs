@@ -42,8 +42,9 @@ use pill_editor_core::boundary::{
 };
 use pill_editor_core::cadence::{FrameDemand, FrameWake, RedrawCadence};
 use pill_editor_core::camera::{
-    self, CameraButton, CameraNavigation, FlyAxes, KeyboardModifiers, OrbitCamera,
+    self, CameraButton, CameraNavigation, CameraSpeeds, FlyAxes, KeyboardModifiers, OrbitCamera,
 };
+use pill_editor_core::camera_smoothing::{CameraSmoothing, SmoothedCamera};
 use pill_editor_core::clipboard::{self, ClipboardAction, ClipboardRequest, EditorClipboard};
 use pill_editor_core::commands::{
     ensure_command_resources, ensure_resource, ensure_resource_with, read_gizmo_settings,
@@ -1210,9 +1211,11 @@ impl EditorWindow {
         }
         let (_, height) = self.scene_pixel_size(view).unwrap_or((1.0, 1.0));
         let vertical_fov_radians = self.viewport_settings.fov.clamp(1.0, 179.0).to_radians();
-        let camera = &mut self.cameras[view];
+        let gesture_speed = self.camera_speeds.find_gesture_speed(navigation);
+        let (scaled_delta_x, scaled_delta_y) = (delta_x * gesture_speed, delta_y * gesture_speed);
+        let camera = self.cameras[view].goal_around_pivot();
         match navigation {
-            CameraNavigation::Orbit => camera.orbit(delta_x, delta_y),
+            CameraNavigation::Orbit => camera.orbit(scaled_delta_x, scaled_delta_y),
             CameraNavigation::Pan => {
                 let world_per_pixel = if camera.orthographic {
                     // An orthographic view has no perspective divide: a pixel is
@@ -1221,11 +1224,10 @@ impl EditorWindow {
                 } else {
                     2.0 * camera.distance * (vertical_fov_radians * 0.5).tan() / height.max(1.0)
                 };
-                camera.pan(delta_x, delta_y, world_per_pixel);
+                camera.pan(scaled_delta_x, scaled_delta_y, world_per_pixel);
             }
-            CameraNavigation::Dolly => camera.dolly(delta_y),
+            CameraNavigation::Dolly => camera.dolly(scaled_delta_y),
         }
-        self.camera_dirty[view] = true;
     }
 
     /// End the navigation in flight, logging the gesture that finished.
@@ -1243,13 +1245,14 @@ impl EditorWindow {
 
     /// Zoom one view's camera by a wheel's line count.
     fn zoom_camera(&mut self, view: usize, wheel_lines: f32) {
-        self.cameras[view].zoom(wheel_lines);
-        self.camera_dirty[view] = true;
+        self.cameras[view]
+            .goal_around_pivot()
+            .zoom(wheel_lines * self.camera_speeds.zoom_speed);
         debug!(
             target: telemetry_target::EDITOR,
             view,
             lines = wheel_lines,
-            distance = self.cameras[view].distance,
+            distance = self.cameras[view].goal().distance,
             "camera zoom"
         );
     }
@@ -1313,8 +1316,10 @@ impl EditorWindow {
         let delta_x = point.0 - flight.last_point.0;
         let delta_y = point.1 - flight.last_point.1;
         flight.last_point = point;
-        self.cameras[view].change_view_in_flight(delta_x, delta_y);
-        self.camera_dirty[view] = true;
+        let rotation_speed = self.camera_speeds.rotation_speed;
+        self.cameras[view]
+            .goal_from_eye()
+            .change_view_in_flight(delta_x * rotation_speed, delta_y * rotation_speed);
         true
     }
 
@@ -1452,8 +1457,17 @@ impl EditorWindow {
         }
         let boosted_fly_speed = camera::apply_shift_boost(fly_speed, self.modifiers.shift_held);
         let delta_seconds = self.frame_delta_seconds;
-        self.cameras[view].move_in_flight(axes, delta_seconds, boosted_fly_speed);
-        self.camera_dirty[view] = true;
+        self.cameras[view]
+            .goal_from_eye()
+            .move_in_flight(axes, delta_seconds, boosted_fly_speed);
+    }
+
+    /// Eases every view's camera toward the pose its gestures asked for, and
+    /// marks the ones that moved for publishing.
+    fn advance_camera_smoothing(&mut self) {
+        for (camera, camera_dirty) in self.cameras.iter_mut().zip(&mut self.camera_dirty) {
+            *camera_dirty |= camera.advance(self.frame_delta_seconds, &self.camera_smoothing);
+        }
     }
 
     /// Update the hovered handle from the pointer's ray, tested against the
@@ -1542,7 +1556,7 @@ impl EditorWindow {
                 continue;
             };
             let camera_binding =
-                build_camera_binding(&self.cameras[view], self.viewport_settings.fov);
+                build_camera_binding(self.cameras[view].displayed(), self.viewport_settings.fov);
             self.host
                 .set_surface_camera(surface_id, Some(camera_binding));
             self.camera_dirty[view] = false;
@@ -2982,7 +2996,7 @@ impl EditorWindow {
         snapshot.scene_view_cameras = self
             .cameras
             .iter()
-            .map(navigation::SceneCameraView::from_camera)
+            .map(|camera| navigation::SceneCameraView::from_camera(camera.displayed()))
             .collect();
         snapshot.preferences = PreferencesView::from_effective_and_stored_documents(
             &self.preferences_document,
@@ -3108,24 +3122,25 @@ impl EditorWindow {
                     self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y)
                 }
                 SceneCameraRequest::Zoom { lines } => {
-                    self.cameras[view].zoom(lines);
-                    self.camera_dirty[view] = true;
+                    self.cameras[view]
+                        .goal_around_pivot()
+                        .zoom(lines * self.camera_speeds.zoom_speed);
                     debug!(
                         target: telemetry_target::EDITOR,
                         view,
-                        orthographic = self.cameras[view].orthographic,
+                        orthographic = self.cameras[view].displayed().orthographic,
                         "navigation zoom"
                     );
                 }
                 SceneCameraRequest::ToggleProjection => {
                     let camera = &mut self.cameras[view];
-                    camera.orthographic = !camera.orthographic;
+                    camera.toggle_projection();
                     self.camera_dirty[view] = true;
                     debug!(
                         target: telemetry_target::EDITOR,
                         view,
-                        orthographic = camera.orthographic,
-                        height = camera.orthographic_height,
+                        orthographic = camera.displayed().orthographic,
+                        height = camera.goal().orthographic_height,
                         "navigation projection"
                     );
                 }
@@ -3137,8 +3152,8 @@ impl EditorWindow {
     /// view.
     fn snap_camera_to_axis(&mut self, view: usize, axis: navigation::NavigationAxis) {
         let (yaw, pitch) = navigation::compute_axis_view_angles(axis);
-        let current_camera = self.cameras[view];
-        let mut target_camera = current_camera;
+        let current_camera = *self.cameras[view].displayed();
+        let mut target_camera = *self.cameras[view].goal();
         // The top and bottom views look down the pole, so the yaw the view had
         // is the one it keeps.
         if !navigation::axis_keeps_yaw(axis) {
@@ -3174,14 +3189,14 @@ impl EditorWindow {
             let elapsed_seconds = now.duration_since(*started_at).as_secs_f32();
             snap.progress = (elapsed_seconds / navigation::SMOOTH_VIEW_SECONDS).clamp(0.0, 1.0);
             let (camera, landed) = snap.sample();
-            self.cameras[view] = camera;
+            self.cameras[view].set_camera(camera);
             self.camera_dirty[view] = true;
             if landed {
                 self.camera_snaps[view] = None;
                 debug!(
                     target: telemetry_target::EDITOR,
                     view,
-                    orthographic = self.cameras[view].orthographic,
+                    orthographic = self.cameras[view].displayed().orthographic,
                     "navigation snap finished"
                 );
             }
@@ -3524,6 +3539,33 @@ impl EditorWindow {
             debug!(
                 target: telemetry_target::EDITOR,
                 fly_speed, "camera fly speed"
+            );
+        }
+        // The gesture speeds apply from the next pointer move or wheel line.
+        let camera_speeds = preferences::read_camera_speeds(&self.preferences_document);
+        if camera_speeds != self.camera_speeds {
+            self.camera_speeds = camera_speeds;
+            debug!(
+                target: telemetry_target::EDITOR,
+                pan_speed = %camera_speeds.pan_speed,
+                rotation_speed = %camera_speeds.rotation_speed,
+                zoom_speed = %camera_speeds.zoom_speed,
+                "camera speeds"
+            );
+        }
+        // The smoothing times apply from the next frame, also to a camera that
+        // is still easing.
+        let camera_smoothing = preferences::read_camera_smoothing(&self.preferences_document);
+        if camera_smoothing != self.camera_smoothing {
+            self.camera_smoothing = camera_smoothing;
+            let to_milliseconds = |seconds: f32| (seconds * 1000.0).round() as u32;
+            debug!(
+                target: telemetry_target::EDITOR,
+                pan_milliseconds = to_milliseconds(camera_smoothing.pan_seconds),
+                flight_milliseconds = to_milliseconds(camera_smoothing.flight_seconds),
+                rotation_milliseconds = to_milliseconds(camera_smoothing.rotation_seconds),
+                zoom_milliseconds = to_milliseconds(camera_smoothing.zoom_seconds),
+                "camera smoothing"
             );
         }
         // Asset previews are the preference's to switch:

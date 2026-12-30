@@ -574,7 +574,8 @@ impl EditorWindow {
             count = self.cameras.len(),
             "[test] cameras"
         );
-        for (view, camera) in self.cameras.iter().enumerate() {
+        for (view, smoothed_camera) in self.cameras.iter().enumerate() {
+            let camera = smoothed_camera.displayed();
             info!(
                 target: telemetry_target::EDITOR,
                 view,
@@ -586,6 +587,7 @@ impl EditorWindow {
                 pivot_x = camera.pivot[0],
                 pivot_y = camera.pivot[1],
                 pivot_z = camera.pivot[2],
+                settled = smoothed_camera.is_settled(),
                 "[test] camera"
             );
         }
@@ -1120,7 +1122,8 @@ impl EditorWindow {
             views = published_viewport.view_count,
             "[test] viewport state"
         );
-        for (view, camera) in self.cameras.iter().enumerate().take(self.views.len()) {
+        for (view, smoothed_camera) in self.cameras.iter().enumerate().take(self.views.len()) {
+            let camera = smoothed_camera.displayed();
             let eye = camera.eye();
             let pivot = camera.pivot;
             info!(
@@ -1131,6 +1134,7 @@ impl EditorWindow {
                 distance = camera.distance,
                 yaw = camera.yaw,
                 pitch = camera.pitch,
+                settled = smoothed_camera.is_settled(),
                 "[test] viewport camera"
             );
         }

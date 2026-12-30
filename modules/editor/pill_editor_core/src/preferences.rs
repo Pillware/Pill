@@ -16,9 +16,9 @@
 //! - [`read_keymap_preset`]: the navigation preset the file selects, or Blender
 //!   when the file says nothing usable.
 //! - [`NumberPreference`]: the one parse-clamp rule for numeric preferences,
-//!   and the four readers that apply it: [`read_gizmo_scale`],
-//!   [`read_gizmo_hit_radius`], [`read_gizmo_icon_size`] and
-//!   [`read_fly_speed`].
+//!   and the readers that apply it: [`read_gizmo_scale`],
+//!   [`read_gizmo_hit_radius`], [`read_gizmo_icon_size`], [`read_fly_speed`],
+//!   [`read_camera_speeds`] and [`read_camera_smoothing`].
 //! - [`StartupPreferences`], [`read_startup_preferences`]: the three switches
 //!   the editor reads once, before its first window: continuous redraw, the
 //!   UI overlay and detached view windows.
@@ -51,6 +51,8 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 // Current crate
+use crate::camera::CameraSpeeds;
+use crate::camera_smoothing::CameraSmoothing;
 use crate::commands::{GizmoProjectPreferences, KeymapPreset, PREFERENCES_FILE};
 use crate::value_field::{NumberShape, ValueKind};
 
@@ -152,8 +154,9 @@ pub const VIEWPORT_FOV_DEFAULT: f32 = 60.0;
 pub const VIEWPORT_FOV_RANGE: (f32, f32) = (10.0, 120.0);
 
 /// The background colour the scene viewport clears to when the file says
-/// nothing: the engine's default background.
-pub const VIEWPORT_BACKGROUND_DEFAULT: [f32; 4] = pill_renderer_api::DEFAULT_BACKGROUND;
+/// nothing, in linear channels: the grey `#636363ff`. A game's own background is
+/// separate, so it does not follow this value.
+pub const VIEWPORT_BACKGROUND_DEFAULT: [f32; 4] = [0.124_771_82, 0.124_771_82, 0.124_771_82, 1.0];
 
 /// The grid colour the scene grid draws with when the file says nothing: the
 /// renderer contract's default grid line colour.
@@ -173,13 +176,87 @@ pub const VIEWPORT_GRID_LINE_WIDTH_RANGE: (f32, f32) =
 /// under.
 pub const FLY_SPEED_KEY: &str = "editor.fly_speed";
 
-/// The fly-speed multiplier used when the file says nothing: one orbit distance
-/// per second along the camera's own axes.
-pub const FLY_SPEED_DEFAULT: f32 = 1.0;
+/// The fly-speed multiplier used when the file says nothing: three orbit
+/// distances per second along the camera's own axes.
+pub const FLY_SPEED_DEFAULT: f32 = 3.0;
 
 /// The range a file's fly-speed multiplier is clamped into: slow enough to
 /// place something precisely up close, fast enough to cross a large scene.
 pub const FLY_SPEED_RANGE: (f32, f32) = (0.1, 10.0);
+
+/// The preference key the speed multiplier of a pan lives under.
+pub const PAN_SPEED_KEY: &str = "editor.pan_speed";
+
+/// The preference key the speed multiplier of an orbit or a free-fly look lives under.
+pub const ROTATION_SPEED_KEY: &str = "editor.rotate_speed";
+
+/// The preference key the speed multiplier of a zoom or a dolly lives under.
+pub const ZOOM_SPEED_KEY: &str = "editor.zoom_speed";
+
+/// The speed multiplier of a pan when the file says nothing.
+pub const PAN_SPEED_DEFAULT: f32 = 0.9;
+
+/// The speed multiplier of an orbit or a free-fly look when the file says nothing.
+pub const ROTATION_SPEED_DEFAULT: f32 = 0.7;
+
+/// The speed multiplier of a zoom or a dolly when the file says nothing.
+pub const ZOOM_SPEED_DEFAULT: f32 = 0.6;
+
+/// The range a file's pan, turn and zoom multipliers are clamped into. It stays
+/// above zero, so no value makes a gesture do nothing.
+pub const GESTURE_SPEED_RANGE: (f32, f32) = (0.1, 5.0);
+
+/// A gesture's speed multiplier, edited with a slider.
+const GESTURE_SPEED: NumberShape = NumberShape::FRACTIONAL
+    .with_slider(GESTURE_SPEED_RANGE.0 as f64, GESTURE_SPEED_RANGE.1 as f64)
+    .with_max_decimals(2);
+
+/// The preference key that switches the scene viewports' camera smoothing.
+/// `false` makes every camera motion immediate, whatever its own time says.
+pub const CAMERA_SMOOTHING_KEY: &str = "editor.camera_smoothing";
+
+/// The preference key the smoothing time of a pan lives under, in
+/// milliseconds.
+pub const PAN_SMOOTHING_KEY: &str = "editor.pan_smoothing_milliseconds";
+
+/// The preference key the smoothing time of a free-fly movement lives under, in
+/// milliseconds.
+pub const FLIGHT_SMOOTHING_KEY: &str = "editor.fly_smoothing_milliseconds";
+
+/// The preference key the smoothing time of an orbit or a free-fly look lives under, in
+/// milliseconds.
+pub const ROTATION_SMOOTHING_KEY: &str = "editor.rotate_smoothing_milliseconds";
+
+/// The preference key the smoothing time of a zoom or a dolly lives under, in
+/// milliseconds.
+pub const ZOOM_SMOOTHING_KEY: &str = "editor.zoom_smoothing_milliseconds";
+
+/// The smoothing time of a pan when the file says nothing, in
+/// milliseconds: [`crate::camera_smoothing::DEFAULT_PAN_SMOOTHING_SECONDS`].
+pub const PAN_SMOOTHING_MILLISECONDS_DEFAULT: f32 = 24.0;
+
+/// The smoothing time of a free-fly movement when the file says nothing, in
+/// milliseconds: [`crate::camera_smoothing::DEFAULT_FLIGHT_SMOOTHING_SECONDS`].
+pub const FLIGHT_SMOOTHING_MILLISECONDS_DEFAULT: f32 = 64.0;
+
+/// The smoothing time of an orbit or a free-fly look when the file says nothing, in
+/// milliseconds: [`crate::camera_smoothing::DEFAULT_ROTATION_SMOOTHING_SECONDS`].
+pub const ROTATION_SMOOTHING_MILLISECONDS_DEFAULT: f32 = 20.0;
+
+/// The smoothing time of a zoom or a dolly when the file says nothing, in
+/// milliseconds: [`crate::camera_smoothing::DEFAULT_ZOOM_SMOOTHING_SECONDS`].
+pub const ZOOM_SMOOTHING_MILLISECONDS_DEFAULT: f32 = 32.0;
+
+/// The range a file's smoothing times are clamped into, in milliseconds. Zero
+/// makes that motion immediate, and at the upper end a motion takes about a
+/// second to come to rest.
+pub const CAMERA_SMOOTHING_MILLISECONDS_RANGE: (f32, f32) = (0.0, 300.0);
+
+/// A smoothing time, edited with a slider in whole milliseconds.
+const SMOOTHING_MILLISECONDS: NumberShape = NumberShape::WHOLE.with_slider(
+    CAMERA_SMOOTHING_MILLISECONDS_RANGE.0 as f64,
+    CAMERA_SMOOTHING_MILLISECONDS_RANGE.1 as f64,
+);
 
 /// A number that cannot go below zero, edited with fractional steps.
 const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
@@ -188,7 +265,7 @@ const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds
 const POSITIVE_WHOLE: NumberShape = NumberShape::WHOLE.with_bounds(Some(1.0), None);
 
 /// The editable rows, in the order the tab draws them.
-pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
+pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
     PreferenceField {
         key: KEYMAP_PRESET_KEY,
         label: "keymap preset",
@@ -246,12 +323,68 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
         needs_restart: false,
         // The fallback repeats `FLY_SPEED_DEFAULT`, so a file without the key
         // shows the multiplier the flight starts with.
-        fallback: "1",
+        fallback: "3",
         kind: ValueKind::Number(
             NumberShape::FRACTIONAL
                 .with_slider(FLY_SPEED_RANGE.0 as f64, FLY_SPEED_RANGE.1 as f64)
                 .with_max_decimals(2),
         ),
+    },
+    PreferenceField {
+        key: PAN_SPEED_KEY,
+        label: "pan speed",
+        needs_restart: false,
+        fallback: "0.9",
+        kind: ValueKind::Number(GESTURE_SPEED),
+    },
+    PreferenceField {
+        key: ROTATION_SPEED_KEY,
+        label: "rotate speed",
+        needs_restart: false,
+        fallback: "0.7",
+        kind: ValueKind::Number(GESTURE_SPEED),
+    },
+    PreferenceField {
+        key: ZOOM_SPEED_KEY,
+        label: "zoom speed",
+        needs_restart: false,
+        fallback: "0.6",
+        kind: ValueKind::Number(GESTURE_SPEED),
+    },
+    PreferenceField {
+        key: CAMERA_SMOOTHING_KEY,
+        label: "camera smoothing",
+        needs_restart: false,
+        fallback: "true",
+        kind: ValueKind::Bool,
+    },
+    PreferenceField {
+        key: PAN_SMOOTHING_KEY,
+        label: "pan smoothing ms",
+        needs_restart: false,
+        fallback: "24",
+        kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
+    },
+    PreferenceField {
+        key: FLIGHT_SMOOTHING_KEY,
+        label: "fly smoothing ms",
+        needs_restart: false,
+        fallback: "64",
+        kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
+    },
+    PreferenceField {
+        key: ROTATION_SMOOTHING_KEY,
+        label: "rotate smoothing ms",
+        needs_restart: false,
+        fallback: "20",
+        kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
+    },
+    PreferenceField {
+        key: ZOOM_SMOOTHING_KEY,
+        label: "zoom smoothing ms",
+        needs_restart: false,
+        fallback: "32",
+        kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
     },
     PreferenceField {
         key: "code_editor_command",
@@ -387,6 +520,55 @@ pub const FLY_SPEED_PREFERENCE: NumberPreference = NumberPreference {
     key: FLY_SPEED_KEY,
     default: FLY_SPEED_DEFAULT,
     range: FLY_SPEED_RANGE,
+};
+
+/// The speed preference of a pan.
+pub const PAN_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+    key: PAN_SPEED_KEY,
+    default: PAN_SPEED_DEFAULT,
+    range: GESTURE_SPEED_RANGE,
+};
+
+/// The speed preference of an orbit or a free-fly look.
+pub const ROTATION_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+    key: ROTATION_SPEED_KEY,
+    default: ROTATION_SPEED_DEFAULT,
+    range: GESTURE_SPEED_RANGE,
+};
+
+/// The speed preference of a zoom or a dolly.
+pub const ZOOM_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+    key: ZOOM_SPEED_KEY,
+    default: ZOOM_SPEED_DEFAULT,
+    range: GESTURE_SPEED_RANGE,
+};
+
+/// The smoothing time preference of a pan.
+pub const PAN_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+    key: PAN_SMOOTHING_KEY,
+    default: PAN_SMOOTHING_MILLISECONDS_DEFAULT,
+    range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
+};
+
+/// The smoothing time preference of a free-fly movement.
+pub const FLIGHT_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+    key: FLIGHT_SMOOTHING_KEY,
+    default: FLIGHT_SMOOTHING_MILLISECONDS_DEFAULT,
+    range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
+};
+
+/// The smoothing time preference of an orbit or a free-fly look.
+pub const ROTATION_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+    key: ROTATION_SMOOTHING_KEY,
+    default: ROTATION_SMOOTHING_MILLISECONDS_DEFAULT,
+    range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
+};
+
+/// The smoothing time preference of a zoom or a dolly.
+pub const ZOOM_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+    key: ZOOM_SMOOTHING_KEY,
+    default: ZOOM_SMOOTHING_MILLISECONDS_DEFAULT,
+    range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
 };
 
 /// One editable preference: the document key, the row's label, the text a
@@ -608,6 +790,37 @@ pub fn read_gizmo_icon_size(document: &Map<String, Value>) -> f32 {
 /// [`FLY_SPEED_RANGE`] is clamped.
 pub fn read_fly_speed(document: &Map<String, Value>) -> f32 {
     FLY_SPEED_PREFERENCE.read(document)
+}
+
+/// Returns the speed multipliers of a pan, a turn and a zoom the file asks for.
+///
+/// A missing, blank or unparsable value keeps the default, and a value outside
+/// [`GESTURE_SPEED_RANGE`] is clamped.
+pub fn read_camera_speeds(document: &Map<String, Value>) -> CameraSpeeds {
+    CameraSpeeds {
+        pan_speed: PAN_SPEED_PREFERENCE.read(document),
+        rotation_speed: ROTATION_SPEED_PREFERENCE.read(document),
+        zoom_speed: ZOOM_SPEED_PREFERENCE.read(document),
+    }
+}
+
+/// Returns how long each kind of camera motion eases for.
+///
+/// A file that switches [`CAMERA_SMOOTHING_KEY`] off gives
+/// [`CameraSmoothing::OFF`]. Otherwise each time comes from its own key: a
+/// missing or unusable value keeps the default, and a value outside
+/// [`CAMERA_SMOOTHING_MILLISECONDS_RANGE`] is clamped.
+pub fn read_camera_smoothing(document: &Map<String, Value>) -> CameraSmoothing {
+    if !read_boolean(document, CAMERA_SMOOTHING_KEY).unwrap_or(true) {
+        return CameraSmoothing::OFF;
+    }
+    let read_seconds = |preference: NumberPreference| preference.read(document) / 1000.0;
+    CameraSmoothing {
+        pan_seconds: read_seconds(PAN_SMOOTHING_PREFERENCE),
+        flight_seconds: read_seconds(FLIGHT_SMOOTHING_PREFERENCE),
+        rotation_seconds: read_seconds(ROTATION_SMOOTHING_PREFERENCE),
+        zoom_seconds: read_seconds(ZOOM_SMOOTHING_PREFERENCE),
+    }
 }
 
 /// Formats a fly-speed multiplier as the text the preferences file stores:
@@ -997,15 +1210,28 @@ mod tests {
     }
 
     #[test]
+    fn the_viewport_colour_defaults_store_as_their_hex_codes() {
+        for (default_channels, expected_text) in [
+            (VIEWPORT_BACKGROUND_DEFAULT, "#636363ff"),
+            (VIEWPORT_GRID_COLOUR_DEFAULT, "#c9c9c98d"),
+        ] {
+            assert_eq!(format_preference_color(&default_channels), expected_text);
+            let parsed_channels = parse_preference_color(expected_text).unwrap();
+            for (default_channel, parsed_channel) in default_channels.iter().zip(parsed_channels) {
+                assert!(
+                    (default_channel - parsed_channel).abs() < 1e-6,
+                    "{expected_text}: {default_channels:?} is not {parsed_channels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_viewport_defaults_match_the_renderer_contract() {
         assert_eq!(
             VIEWPORT_FOV_DEFAULT,
             pill_renderer_api::CameraComponent::default().vertical_fov,
             "the fallback field of view is the camera component's own default"
-        );
-        assert_eq!(
-            VIEWPORT_BACKGROUND_DEFAULT,
-            pill_renderer_api::DEFAULT_BACKGROUND
         );
         assert_eq!(
             VIEWPORT_GRID_COLOUR_DEFAULT,
@@ -1126,7 +1352,7 @@ mod tests {
         assert_eq!(read_fly_speed(&document), FLY_SPEED_DEFAULT);
         assert_eq!(
             PreferencesView::from_document(&document, None).find_row_text(FLY_SPEED_KEY),
-            "1"
+            "3"
         );
         set_key(&mut document, FLY_SPEED_KEY, serde_json::json!(2.5)).unwrap();
         assert_eq!(read_fly_speed(&document), 2.5);
@@ -1143,12 +1369,65 @@ mod tests {
     }
 
     #[test]
+    fn the_camera_speeds_read_each_key_and_clamp() {
+        let mut document = Map::new();
+        assert_eq!(read_camera_speeds(&document), CameraSpeeds::default());
+        for (key, speed) in [
+            (PAN_SPEED_KEY, 2.0),
+            (ROTATION_SPEED_KEY, 0.5),
+            (ZOOM_SPEED_KEY, 90.0),
+        ] {
+            set_key(&mut document, key, serde_json::json!(speed)).unwrap();
+        }
+        assert_eq!(
+            read_camera_speeds(&document),
+            CameraSpeeds {
+                pan_speed: 2.0,
+                rotation_speed: 0.5,
+                zoom_speed: GESTURE_SPEED_RANGE.1,
+            }
+        );
+    }
+
+    #[test]
+    fn the_camera_smoothing_reads_each_time_and_the_switch() {
+        let mut document = Map::new();
+        assert_eq!(read_camera_smoothing(&document), CameraSmoothing::default());
+        for (key, milliseconds) in [
+            (PAN_SMOOTHING_KEY, 0),
+            (FLIGHT_SMOOTHING_KEY, 100),
+            (ROTATION_SMOOTHING_KEY, 200),
+            (ZOOM_SMOOTHING_KEY, 900),
+        ] {
+            set_key(&mut document, key, serde_json::json!(milliseconds)).unwrap();
+        }
+        assert_eq!(
+            read_camera_smoothing(&document),
+            CameraSmoothing {
+                pan_seconds: 0.0,
+                flight_seconds: 0.1,
+                rotation_seconds: 0.2,
+                zoom_seconds: 0.3,
+            }
+        );
+        set_key(&mut document, CAMERA_SMOOTHING_KEY, Value::Bool(false)).unwrap();
+        assert_eq!(read_camera_smoothing(&document), CameraSmoothing::OFF);
+    }
+
+    #[test]
     fn every_number_preference_reads_the_default_clamps_and_rejects_non_finite_text() {
         for preference in [
             GIZMO_HIT_RADIUS_PREFERENCE,
             GIZMO_SCALE_PREFERENCE,
             GIZMO_ICON_SIZE_PREFERENCE,
             FLY_SPEED_PREFERENCE,
+            PAN_SPEED_PREFERENCE,
+            ROTATION_SPEED_PREFERENCE,
+            ZOOM_SPEED_PREFERENCE,
+            PAN_SMOOTHING_PREFERENCE,
+            FLIGHT_SMOOTHING_PREFERENCE,
+            ROTATION_SMOOTHING_PREFERENCE,
+            ZOOM_SMOOTHING_PREFERENCE,
         ] {
             let mut document = Map::new();
             assert_eq!(
@@ -1206,6 +1485,16 @@ mod tests {
             (GIZMO_SCALE_KEY, GIZMO_SCALE_DEFAULT),
             (GIZMO_ICON_SIZE_KEY, GIZMO_ICON_SIZE_DEFAULT),
             (FLY_SPEED_KEY, FLY_SPEED_DEFAULT),
+            (PAN_SPEED_KEY, PAN_SPEED_DEFAULT),
+            (ROTATION_SPEED_KEY, ROTATION_SPEED_DEFAULT),
+            (ZOOM_SPEED_KEY, ZOOM_SPEED_DEFAULT),
+            (PAN_SMOOTHING_KEY, PAN_SMOOTHING_MILLISECONDS_DEFAULT),
+            (FLIGHT_SMOOTHING_KEY, FLIGHT_SMOOTHING_MILLISECONDS_DEFAULT),
+            (
+                ROTATION_SMOOTHING_KEY,
+                ROTATION_SMOOTHING_MILLISECONDS_DEFAULT,
+            ),
+            (ZOOM_SMOOTHING_KEY, ZOOM_SMOOTHING_MILLISECONDS_DEFAULT),
             ("snapping_steps.translation", gizmo_settings.translate_step),
             (
                 "snapping_steps.rotation_degrees",

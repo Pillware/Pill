@@ -73,7 +73,7 @@ pub(super) struct EditorWindow {
     /// The editor's cameras, one per scene viewport. Navigation moves only the
     /// active viewport's camera, and a scene ray always projects through the
     /// camera of the view it was cast in.
-    pub(super) cameras: Vec<OrbitCamera>,
+    pub(super) cameras: Vec<SmoothedCamera>,
     /// The smooth view in progress per scene view, with the moment it started.
     /// A navigation axis click eases the camera into that axis's orthographic
     /// view over [`pill_editor_core::navigation::SMOOTH_VIEW_SECONDS`] instead
@@ -82,7 +82,7 @@ pub(super) struct EditorWindow {
     /// The scene cameras as Play found them. A session may move a view,
     /// because the Game tab has its own camera but a person can still orbit a
     /// scene one. Stop puts these back, so the edit view returns where it was.
-    pub(super) play_cameras: Option<Vec<OrbitCamera>>,
+    pub(super) play_cameras: Option<Vec<SmoothedCamera>>,
     /// The run mode the last frame saw, so entering and leaving a session is
     /// noticed exactly once.
     pub(super) last_run_mode: Option<pill_engine_core::RunMode>,
@@ -106,6 +106,10 @@ pub(super) struct EditorWindow {
     /// The fly-speed multiplier the preferences file names, cached for the next
     /// flight.
     pub(super) fly_speed: f32,
+    /// The multipliers on the mouse gestures, from the preferences.
+    pub(super) camera_speeds: CameraSpeeds,
+    /// How long each kind of camera motion eases for, from the preferences.
+    pub(super) camera_smoothing: CameraSmoothing,
     /// Which free-fly movement keys are held.
     pub(super) flight_keys: FlightKeys,
     /// The previous frame's duration in seconds, for time-based flight motion.
@@ -914,7 +918,7 @@ impl EditorWindow {
         // first one at the dock's rectangle, or at the default layout's centre
         // while no shell reports the dock, and the others show when the dock
         // shows their tabs.
-        let cameras = vec![OrbitCamera::default(); DEFAULT_SCENE_VIEW_COUNT];
+        let cameras = vec![SmoothedCamera::default(); DEFAULT_SCENE_VIEW_COUNT];
         let camera_snaps = vec![None; DEFAULT_SCENE_VIEW_COUNT];
         let mut views: Vec<Option<SceneView>> =
             (0..DEFAULT_SCENE_VIEW_COUNT).map(|_| None).collect();
@@ -922,7 +926,7 @@ impl EditorWindow {
             let Some(mut scene) = SceneView::open(event_loop, &window, view) else {
                 continue;
             };
-            scene.attach(&mut host, &cameras[view], viewport_settings.fov);
+            scene.attach(&mut host, cameras[view].displayed(), viewport_settings.fov);
             views[view] = Some(scene);
         }
         // The editor starts in edit mode. The project's game systems and its
@@ -968,6 +972,8 @@ impl EditorWindow {
             camera_drag: None,
             camera_flight: None,
             fly_speed: preferences::FLY_SPEED_DEFAULT,
+            camera_speeds: CameraSpeeds::default(),
+            camera_smoothing: CameraSmoothing::default(),
             flight_keys: FlightKeys::default(),
             frame_delta_seconds: 0.0,
             modifiers: KeyboardModifiers::default(),

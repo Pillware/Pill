@@ -12,8 +12,11 @@
 //! - Free-fly motion: [`OrbitCamera::move_in_flight`] moves the camera along its own axes
 //!   scaled by the orbit distance, [`OrbitCamera::change_view_in_flight`] turns it in place,
 //!   and [`apply_shift_boost`] and [`compute_tuned_fly_speed`] shape the speed multiplier.
+//! - [`CameraSpeeds`]: the multipliers the preferences put on a pan, a turn and
+//!   a zoom.
 //! - [`find_navigation_binding`]: which gesture a mouse button and the keyboard
-//!   modifiers mean under a keymap preset. The default preset is Blender's.
+//!   modifiers mean under a keymap preset. The default preset pans on the
+//!   middle button.
 //! - The projection a view draws with: [`OrbitCamera::orthographic`] with the
 //!   world height it covers, which dolly and zoom scale instead of the distance.
 //!
@@ -52,6 +55,11 @@ pub const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_2 - 0.02;
 
 /// How far one pixel of an orbit drag turns the view, in radians.
 pub const ORBIT_RADIANS_PER_PIXEL: f32 = 0.008;
+
+/// How far one pixel of a free-fly look turns the view, in radians. It is
+/// lower than [`ORBIT_RADIANS_PER_PIXEL`] because the camera turns in place, so
+/// the whole scene moves across the screen with every pixel.
+pub const FLY_LOOK_RADIANS_PER_PIXEL: f32 = 0.004;
 
 /// How fast a dolly drag changes the distance. Every pixel scales the distance
 /// by the same ratio, so a dolly feels the same at any distance.
@@ -262,9 +270,9 @@ impl OrbitCamera {
     /// dragging down tilts it down, under the same pitch clamp as [`Self::orbit`].
     pub fn change_view_in_flight(&mut self, delta_x_pixels: f32, delta_y_pixels: f32) {
         let eye = self.eye();
-        self.yaw -= delta_x_pixels * ORBIT_RADIANS_PER_PIXEL;
+        self.yaw -= delta_x_pixels * FLY_LOOK_RADIANS_PER_PIXEL;
         self.pitch =
-            (self.pitch + delta_y_pixels * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
+            (self.pitch + delta_y_pixels * FLY_LOOK_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
         let forward = self.forward();
         for axis_index in 0..3 {
             self.pivot[axis_index] = eye[axis_index] + forward[axis_index] * self.distance;
@@ -320,6 +328,41 @@ pub enum CameraNavigation {
     Dolly,
 }
 
+/// How fast the mouse gestures move a camera, as multipliers on their pointer
+/// travel or wheel lines.
+///
+/// At a pan speed of one, the world follows the pointer exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraSpeeds {
+    /// The multiplier on a pan.
+    pub pan_speed: f32,
+    /// The multiplier on a turn: an orbit or a free-fly look.
+    pub rotation_speed: f32,
+    /// The multiplier on a dolly and on the wheel's zoom.
+    pub zoom_speed: f32,
+}
+
+impl CameraSpeeds {
+    /// Finds the multiplier `navigation` moves by.
+    pub fn find_gesture_speed(&self, navigation: CameraNavigation) -> f32 {
+        match navigation {
+            CameraNavigation::Orbit => self.rotation_speed,
+            CameraNavigation::Pan => self.pan_speed,
+            CameraNavigation::Dolly => self.zoom_speed,
+        }
+    }
+}
+
+impl Default for CameraSpeeds {
+    fn default() -> Self {
+        Self {
+            pan_speed: crate::preferences::PAN_SPEED_DEFAULT,
+            rotation_speed: crate::preferences::ROTATION_SPEED_DEFAULT,
+            zoom_speed: crate::preferences::ZOOM_SPEED_DEFAULT,
+        }
+    }
+}
+
 /// The held movement keys of a camera flight, on the camera's own axes.
 ///
 /// Each value is positive for forward, right and up and negative for the
@@ -341,8 +384,9 @@ pub struct FlyAxes {
 /// The gesture a press means under `preset`, or `None` when no camera gesture
 /// claims the press.
 ///
-/// Blender and Godot orbit with a plain middle-button drag, pan with
-/// Shift+middle and dolly with Ctrl+middle. Unity and Unreal orbit with Alt
+/// The default preset, Blender, pans with a plain middle-button drag and orbits
+/// with Shift+middle. Godot orbits with the plain drag and pans with
+/// Shift+middle. Both dolly with Ctrl+middle. Unity and Unreal orbit with Alt
 /// and the left button, pan with Alt and the middle button, and dolly with Alt
 /// and the right button.
 pub fn find_navigation_binding(
@@ -357,7 +401,18 @@ pub fn find_navigation_binding(
             (CameraButton::Right, true) => Some(CameraNavigation::Dolly),
             _ => None,
         },
-        _ => find_middle_button_navigation(button, modifiers),
+        KeymapPreset::Blender => find_middle_button_navigation(
+            button,
+            modifiers,
+            CameraNavigation::Pan,
+            CameraNavigation::Orbit,
+        ),
+        KeymapPreset::Godot => find_middle_button_navigation(
+            button,
+            modifiers,
+            CameraNavigation::Orbit,
+            CameraNavigation::Pan,
+        ),
     }
 }
 
@@ -381,18 +436,20 @@ pub fn compute_tuned_fly_speed(fly_speed: f32, wheel_lines: f32) -> f32 {
     )
 }
 
-/// The middle-button navigation Blender and Godot share: a plain drag orbits,
-/// Shift+drag pans and Ctrl+drag dollies.
+/// The middle-button navigation Blender and Godot share: a plain drag answers
+/// `plain_navigation`, Shift+drag `shift_navigation`, and Ctrl+drag dollies.
 fn find_middle_button_navigation(
     button: CameraButton,
     modifiers: KeyboardModifiers,
+    plain_navigation: CameraNavigation,
+    shift_navigation: CameraNavigation,
 ) -> Option<CameraNavigation> {
     if button != CameraButton::Middle || modifiers.alt_held {
         return None;
     }
     match (modifiers.shift_held, modifiers.control_held) {
-        (false, false) => Some(CameraNavigation::Orbit),
-        (true, false) => Some(CameraNavigation::Pan),
+        (false, false) => Some(plain_navigation),
+        (true, false) => Some(shift_navigation),
         (false, true) => Some(CameraNavigation::Dolly),
         // Both held: no chord, so a stray press does nothing.
         (true, true) => None,
@@ -505,11 +562,27 @@ mod tests {
     }
 
     #[test]
-    fn blender_navigation_is_the_default_table() {
+    fn each_gesture_uses_its_own_speed() {
+        let camera_speeds = CameraSpeeds {
+            pan_speed: 2.0,
+            rotation_speed: 3.0,
+            zoom_speed: 4.0,
+        };
+        for (navigation, expected_speed) in [
+            (CameraNavigation::Pan, 2.0),
+            (CameraNavigation::Orbit, 3.0),
+            (CameraNavigation::Dolly, 4.0),
+        ] {
+            assert_eq!(camera_speeds.find_gesture_speed(navigation), expected_speed);
+        }
+    }
+
+    #[test]
+    fn the_default_preset_pans_on_the_middle_button() {
         let no_modifiers = KeyboardModifiers::default();
         assert_eq!(
-            find_navigation_binding(KeymapPreset::Blender, CameraButton::Middle, no_modifiers),
-            Some(CameraNavigation::Orbit)
+            find_navigation_binding(KeymapPreset::default(), CameraButton::Middle, no_modifiers),
+            Some(CameraNavigation::Pan)
         );
         assert_eq!(
             find_navigation_binding(
@@ -520,7 +593,7 @@ mod tests {
                     ..KeyboardModifiers::default()
                 }
             ),
-            Some(CameraNavigation::Pan)
+            Some(CameraNavigation::Orbit)
         );
         assert_eq!(
             find_navigation_binding(
@@ -552,7 +625,7 @@ mod tests {
             find_navigation_binding(KeymapPreset::Blender, CameraButton::Left, no_modifiers),
             None
         );
-        // Godot uses the same middle-button table as Blender.
+        // Godot orbits on the plain drag, as its own editor does.
         assert_eq!(
             find_navigation_binding(KeymapPreset::Godot, CameraButton::Middle, no_modifiers),
             Some(CameraNavigation::Orbit)

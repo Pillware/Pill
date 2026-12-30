@@ -461,6 +461,7 @@ pub struct IconButton<'a> {
     corner_radius_override: Option<CornerRadius>,
     icon_size_override: Option<f32>,
     rest_color_override: Option<Color32>,
+    icon_offset: Vec2,
     preview_state: Option<PreviewState>,
 }
 
@@ -483,6 +484,7 @@ impl<'a> IconButton<'a> {
             corner_radius_override: None,
             icon_size_override: None,
             rest_color_override: None,
+            icon_offset: Vec2::ZERO,
             preview_state: None,
         }
     }
@@ -579,6 +581,13 @@ impl<'a> IconButton<'a> {
     /// have a size of their own, such as the viewport toolbar's.
     pub fn icon_size(mut self, icon_size: f32) -> Self {
         self.icon_size_override = Some(icon_size);
+        self
+    }
+
+    /// Paints the icon `icon_offset` points away from its centred place, for an
+    /// icon whose shape looks off centre there.
+    pub fn with_icon_offset(mut self, icon_offset: Vec2) -> Self {
+        self.icon_offset = icon_offset;
         self
     }
 
@@ -771,7 +780,12 @@ impl Widget for IconButton<'_> {
                 ),
                 Vec2::splat(icon_size),
             );
-            paint_duotone(&painter, icon_rect, self.icon, look.content_color);
+            paint_duotone(
+                &painter,
+                icon_rect.translate(self.icon_offset),
+                self.icon,
+                look.content_color,
+            );
             let text_left = icon_rect.right() + icon_label_gap;
             if !self.label.is_empty() {
                 painter.galley(

@@ -273,7 +273,9 @@ pub fn draw_play_band(
 /// The group is centred on the window's horizontal middle and the bar's
 /// vertical middle, so it lines up with the menu row and the window buttons
 /// whatever height the theme gives its buttons. The first button's label
-/// follows the run mode, so one control both starts a session and ends it.
+/// follows the run mode, so one control both starts a session and ends it. The
+/// second button is a toggle: it keeps its icon and is highlighted while paused.
+/// The buttons have a background only while a session runs, paused or not.
 /// Every press queues the same command as the View menu's row and the scripted
 /// channel queue. None of them is recorded, because a session is not an undo
 /// step. The group's rectangle joins the frame's overlay regions, so a click on
@@ -290,10 +292,12 @@ pub fn draw_play_toolbar(
         pill_engine::RunMode::Editing => icons::Icon::Play,
         pill_engine::RunMode::Playing => icons::Icon::Stop,
     };
-    let pause_icon = if paused {
-        icons::Icon::Play
-    } else {
-        icons::Icon::Pause
+    let build_play_control = |icon: icons::Icon| {
+        let icon_button = icons::IconButton::new(icon, "");
+        match run_mode {
+            pill_engine::RunMode::Editing => icon_button,
+            pill_engine::RunMode::Playing => icon_button.filled_at_rest(),
+        }
     };
     let mut group_rect = None;
     let window_content_rect = ui.ctx().content_rect();
@@ -314,7 +318,7 @@ pub fn draw_play_toolbar(
                 let step_shortcut = find_command_shortcut(commands, "editor.step");
                 if draw_play_button(
                     ui,
-                    play_icon,
+                    build_play_control(play_icon),
                     menubar::select_play_title(run_mode),
                     play_shortcut,
                 ) {
@@ -323,14 +327,19 @@ pub fn draw_play_toolbar(
                 }
                 if draw_play_button(
                     ui,
-                    pause_icon,
+                    build_play_control(icons::Icon::Pause).active(paused),
                     systems::build_pause_button_label(paused),
                     pause_shortcut,
                 ) {
                     let pause_toggle_command = systems::build_pause_toggle_command(paused);
                     run_play_control("pause", pause_toggle_command, viewer);
                 }
-                if draw_play_button(ui, icons::Icon::SkipForward, "Step", step_shortcut) {
+                if draw_play_button(
+                    ui,
+                    build_play_control(icons::Icon::SkipForward),
+                    "Step",
+                    step_shortcut,
+                ) {
                     run_play_control("step", EditorCommand::StepOnce, viewer);
                 }
                 // After the play controls, the commands modules placed here,
@@ -391,14 +400,13 @@ pub fn draw_play_toolbar(
 
 /// Draws one toolbar button and reports whether it was pressed.
 ///
-/// The button shows only `icon`, centred, at one fixed size every play control
-/// shares, so the group stays put when a state swaps the icon. `label` is the
-/// action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`): the tooltip
-/// carries it with `shortcut`, when one is bound, and the editor UI debugger
-/// records it.
+/// `icon_button` is drawn at one fixed size every play control shares, so the
+/// group stays put when a state swaps an icon. `button_label` is the action's
+/// word (`Play`, `Stop`, `Pause`, `Resume`, `Step`): the tooltip carries it with
+/// `shortcut_text`, when one is bound, and the editor UI debugger records it.
 pub fn draw_play_button(
     ui: &mut egui::Ui,
-    icon: icons::Icon,
+    icon_button: icons::IconButton<'_>,
     button_label: &str,
     shortcut_text: Option<&str>,
 ) -> bool {
@@ -408,7 +416,7 @@ pub fn draw_play_button(
     let response = widgets::record_response(
         ElementRole::Button,
         Some(button_label),
-        ui.add(icons::IconButton::new(icon, "").fixed_size(egui::Vec2::new(
+        ui.add(icon_button.fixed_size(egui::Vec2::new(
             button_side + style::editor_tokens().menu_bar.play_button_extra_width,
             button_side,
         ))),
@@ -1105,6 +1113,67 @@ mod tests {
     }
 
     #[test]
+    fn the_play_controls_are_filled_only_while_a_session_runs() {
+        let engine = Engine::new();
+        let base_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        // An egui area fades in over the animation time. Two test passes end
+        // before the fade does, which would leave the fills see-through.
+        egui_context.all_styles_mut(|egui_style| egui_style.animation_time = 0.0);
+        let resting_fill = egui_context
+            .global_style()
+            .visuals
+            .widgets
+            .inactive
+            .weak_bg_fill;
+        for (run_mode, paused, expected_highlight_count, expected_resting_count) in [
+            (pill_engine::RunMode::Editing, false, 0, 0),
+            (pill_engine::RunMode::Playing, false, 0, 3),
+            (pill_engine::RunMode::Playing, true, 1, 2),
+        ] {
+            let mut editor_snapshot = base_snapshot.clone();
+            editor_snapshot.run_mode = run_mode;
+            editor_snapshot.paused = paused;
+            let mut pending_editor_commands = PendingEditorCommands::default();
+            let mut menubar_session = MenubarSession::default();
+            let mut painted_shapes = Vec::new();
+            // The anchored area settles on its second pass, the way it does in a
+            // live editor; the first pass only measures its content.
+            for _ in 0..2 {
+                painted_shapes = run_bar_pass(
+                    &egui_context,
+                    &editor_snapshot,
+                    &mut pending_editor_commands,
+                    &mut menubar_session,
+                    &mut EditorUiDebugger::default(),
+                    draw_play_toolbar,
+                );
+            }
+            let mut highlight_count = 0;
+            let mut resting_count = 0;
+            visit_painted_shapes(&painted_shapes, |shape| {
+                if let egui::Shape::Rect(rect_shape) = shape {
+                    if rect_shape.fill == style::selection() {
+                        highlight_count += 1;
+                    }
+                    if rect_shape.fill == resting_fill {
+                        resting_count += 1;
+                    }
+                }
+            });
+            assert_eq!(
+                highlight_count, expected_highlight_count,
+                "{run_mode:?} paused={paused}: the highlighted play controls"
+            );
+            assert_eq!(
+                resting_count, expected_resting_count,
+                "{run_mode:?} paused={paused}: the play controls with the resting background"
+            );
+        }
+    }
+
+    #[test]
     fn the_play_controls_draw_the_states_icon() {
         let engine = Engine::new();
         let base_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
@@ -1137,7 +1206,7 @@ mod tests {
                 true,
                 [
                     icons::Icon::Stop,
-                    icons::Icon::Play,
+                    icons::Icon::Pause,
                     icons::Icon::SkipForward,
                 ],
             ),

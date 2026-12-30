@@ -113,6 +113,8 @@ pub mod browser;
 pub mod cadence;
 /// The scene viewports' orbit cameras and their navigation gestures.
 pub mod camera;
+/// Smoothing for the scene viewports' cameras.
+pub mod camera_smoothing;
 /// The check box: an on/off value drawn as a box with a tick.
 pub mod check_box;
 /// The clipboard documents that the copy and paste commands share.

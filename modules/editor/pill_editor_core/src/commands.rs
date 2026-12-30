@@ -409,7 +409,8 @@ const LETTER_KEY_NAMES: [KeyName; 26] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeymapPreset {
-    /// The default preset: Blender-like.
+    /// The default preset: Blender-like shortcuts, with the scene camera's
+    /// pan on the plain middle button.
     #[default]
     Blender,
     /// Unity-like shortcuts.

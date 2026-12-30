@@ -258,11 +258,13 @@ pub fn read_continuous_phase(response: &Response) -> Option<FieldEditPhase> {
 /// egui centres a drag value in a larger slot instead of stretching it, and
 /// its smallest width is the style's interact width. This raises that width
 /// to the room left for this one widget. The drag value is drawn with the
-/// value field's look.
+/// value field's look, its number at the left whatever way `ui` aligns its
+/// widgets.
 pub fn add_stretched_drag_value(ui: &mut Ui, drag_value: egui::DragValue<'_>) -> Response {
     crate::style::draw_in_field_style(ui, |ui| {
         ui.spacing_mut().interact_size.x = ui.available_width();
-        ui.add(drag_value)
+        // An empty part that takes the spare width keeps the number at the left.
+        ui.add(drag_value.suffix(egui::Atom::grow()))
     })
 }
 
@@ -433,8 +435,13 @@ pub fn draw_text_field(
         None => egui::TextEdit::singleline(&mut shown_text),
     };
     let field_width = ui.available_width();
-    let response =
-        crate::style::draw_field_text_edit(ui, text_edit.id(field_id).desired_width(field_width));
+    let response = crate::style::draw_field_text_edit(
+        ui,
+        text_edit
+            .id(field_id)
+            .margin(crate::style::build_text_field_margin())
+            .desired_width(field_width),
+    );
     record_element(
         ElementRole::TextField,
         Some(text.as_str()),
@@ -1580,6 +1587,34 @@ mod tests {
             debugger.elements[0].label.as_deref(),
             Some("true"),
             "the On preview did not tick the box"
+        );
+    }
+
+    /// The number stands at the field's left padding, also in a layout that
+    /// centres its widgets.
+    #[test]
+    fn a_stretched_drag_value_shows_its_number_at_the_left() {
+        let egui_context = Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let mut number = 1.5f64;
+        let mut field_rect = Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                field_rect = add_stretched_drag_value(ui, egui::DragValue::new(&mut number)).rect;
+            });
+        });
+        frame_output.textures_delta.clear();
+        let text_left = frame_output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.pos.x),
+                _ => None,
+            })
+            .expect("the field drew its number");
+        assert!(
+            text_left - field_rect.left() < 12.0,
+            "the number starts at {text_left} in {field_rect:?}"
         );
     }
 }

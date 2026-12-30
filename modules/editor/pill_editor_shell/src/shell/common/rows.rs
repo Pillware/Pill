@@ -50,8 +50,8 @@
 //! `editor.metrics.label_column_fraction` of the width the row has left,
 //! between the same minimum and `editor.metrics.label_column_max_width`.
 //!
-//! A row leaves at least `editor.metrics.row_label_gap` points between the label and its
-//! control, whatever item spacing the panel uses. Rows place standard widgets
+//! A row leaves at least `editor.metrics.row_label_gap` points between the label column
+//! and its control, whatever item spacing the panel uses. Rows place standard widgets
 //! at their usual heights.
 //!
 //! A control's content starts at the left edge of the column whatever widget
@@ -119,13 +119,13 @@ pub fn clamp_label_column_width(requested_label_column_width: f32, panel_width: 
 
 /// The width a label column needs to fit a label `label_text_width` points
 /// wide in a panel `panel_width` points wide: the label with its cell's left
-/// padding and the gap before its control, held inside
+/// and right padding, held inside
 /// [`clamp_label_column_width`]'s bounds. A panel too narrow for both keeps the
 /// minimum and cuts the label with an ellipsis.
 pub fn compute_label_column_width(label_text_width: f32, panel_width: f32) -> f32 {
     let row_metrics = style::editor_metrics();
     clamp_label_column_width(
-        label_text_width + row_metrics.row_label_padding_left + row_metrics.row_label_gap,
+        label_text_width + row_metrics.row_label_padding_left + row_metrics.row_label_padding_right,
         panel_width,
     )
 }
@@ -569,12 +569,12 @@ mod tests {
     }
 
     /// The column a panel's widest `label` needs to fit: its text with the
-    /// cell's left padding and the gap before the control.
+    /// cell's left and right padding.
     fn measure_fitted_width(egui_context: &egui::Context, label: &str) -> f32 {
         let row_metrics = style::editor_metrics();
         measure_label_text_width(egui_context, label)
             + row_metrics.row_label_padding_left
-            + row_metrics.row_label_gap
+            + row_metrics.row_label_padding_right
     }
 
     /// Runs one pass of a panel `panel_key` `panel_width` points wide that

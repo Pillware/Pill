@@ -742,6 +742,19 @@ pub fn build_field_focus_stroke() -> egui::Stroke {
     build_border_stroke(field.border_width, field.border_focused)
 }
 
+/// The space around the text of a text field: `editor.field.text_margin`, with
+/// `editor.field.text_inset_left` more on the left.
+pub fn build_text_field_margin() -> egui::Margin {
+    let field = editor_tokens().field;
+    let [side_margin, vertical_margin] = field.text_margin;
+    egui::Margin {
+        left: (side_margin + field.text_inset_left) as i8,
+        right: side_margin as i8,
+        top: vertical_margin as i8,
+        bottom: vertical_margin as i8,
+    }
+}
+
 /// Adds `text_edit` with the value field's look and at least the field's
 /// height, its text centred in it, and paints the focused border while text is
 /// typed into it.
@@ -2048,7 +2061,7 @@ mod tests {
             Rgba::with_alpha(0, 0, 0, 102)
         );
         assert_eq!(editor_tokens.toasts.corner_radius, 6);
-        assert_eq!(editor_tokens.scene.overlay_corner_radius, 12);
+        assert_eq!(editor_tokens.scene.overlay_corner_radius, 14);
         assert_eq!(
             editor_tokens.menu_row.fill_hover,
             theme.palette.panel_raised
@@ -2104,21 +2117,22 @@ mod tests {
         assert_eq!(format!("{cube_theme:#?}"), format!("{expected_theme:#?}"));
     }
 
-    /// The code default's icon sizes are the design board's, the tab's icon
-    /// included: 15 points over an 11.5 point title.
+    /// The code default's icon sizes are the design board's, with the viewport
+    /// toolbar's icon 2 points larger and the tab's icon
+    /// included: 16 points over a 12.5 point title.
     #[test]
     fn the_default_icon_sizes_have_the_board_values() {
         let theme = default_theme();
         let icon_metrics = &theme.editor.icons;
         assert_eq!(icon_metrics.header, 15.0);
         assert_eq!(icon_metrics.caret, 12.0);
-        assert_eq!(icon_metrics.toolbar, 15.0);
+        assert_eq!(icon_metrics.toolbar, 17.0);
         assert_eq!(icon_metrics.combo_chevron, 10.0);
         assert_eq!(icon_metrics.tag, 8.0);
         let panel_title = &theme.editor.panel_title;
         let tab_title_size = theme.text_styles["button"].size - panel_title.text_size_decrease;
-        assert_eq!(tab_title_size, 11.5);
-        assert_eq!(tab_title_size + panel_title.icon_size_increase, 15.0);
+        assert_eq!(tab_title_size, 12.5);
+        assert_eq!(tab_title_size + panel_title.icon_size_increase, 16.0);
     }
 
     /// The code default's heights and gaps are the design board's.
@@ -2138,8 +2152,8 @@ mod tests {
         assert_eq!(editor_tokens.menu_row.gap, 2.0);
         assert_eq!(editor_tokens.icon_button.size, 22.0);
         assert_eq!(editor_tokens.icon_button.row_size, 20.0);
-        assert_eq!(editor_tokens.toolbar.item_height, 24.0);
-        assert_eq!(editor_tokens.toolbar.margin, 4.0);
+        assert_eq!(editor_tokens.toolbar.item_height, 27.0);
+        assert_eq!(editor_tokens.toolbar.margin, 8.0);
         assert_eq!(editor_tokens.assets.tree_first_indent, 8.0);
         assert_eq!(editor_tokens.assets.tree_indent, 16.0);
         assert_eq!(editor_tokens.panel_title.icon_gap, 6.0);

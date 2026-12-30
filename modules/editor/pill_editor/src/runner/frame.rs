@@ -111,10 +111,11 @@ impl EditorWindow {
         for event in self.pending_events.drain(..) {
             self.host.host_mut().engine_mut().push_input_event(event);
         }
-        // Step 2a: any camera a navigation or a flight moved is published
-        // again, so the renderer draws the frame with the view the user just
-        // steered.
+        // Step 2a: each camera eases toward the pose a navigation or a flight
+        // asked for, and every camera that moved is published again, so the
+        // renderer draws the frame with it.
         self.advance_camera_flight();
+        self.advance_camera_smoothing();
         self.publish_cameras();
         // Step 2b: a scripted drag in flight takes its next stage - the
         // press, the move and the release, one per frame.
@@ -459,12 +460,13 @@ impl EditorWindow {
 
     /// Whether something is moving, so the next frame is already owed.
     ///
-    /// A paused project stops animating, but a camera navigation and a
-    /// scripted drag still move something.
+    /// A paused project stops animating, but a camera navigation, a camera
+    /// still easing to its goal and a scripted drag still move something.
     pub(super) fn animating(&self) -> bool {
         let systems_running = !self.host.host().engine().systems_paused();
         systems_running
             || self.camera_drag.is_some()
+            || self.cameras.iter().any(|camera| !camera.is_settled())
             || self
                 .camera_flight
                 .as_ref()

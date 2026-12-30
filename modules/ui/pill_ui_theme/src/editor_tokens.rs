@@ -267,10 +267,12 @@ token_group! {
         dash_length: f32 = 3.0,
         /// The space between two dashes of a dashed outline.
         dash_gap: f32 = 3.0,
-        /// The least space between a row's label and its control.
-        row_label_gap: f32 = 8.0,
+        /// The space between a row's label column and its control.
+        row_label_gap: f32 = 24.0,
         /// The space before a row's label text, inside its label cell.
         row_label_padding_left: f32 = 6.0,
+        /// The space after a panel's widest label, inside its label cell.
+        row_label_padding_right: f32 = 8.0,
         /// The fixed label column of a list that does not scale with its
         /// panel, such as the editor UI debugger's entries.
         row_label_width: f32 = 80.0,
@@ -317,7 +319,7 @@ token_group! {
         /// A section header's fold caret.
         caret: f32 = 12.0,
         /// A viewport toolbar cell's icon.
-        toolbar: f32 = 15.0,
+        toolbar: f32 = 17.0,
         /// The chevron of a combo button or a picker cell.
         combo_chevron: f32 = 10.0,
         /// The chevron at the end of a choice field.
@@ -384,6 +386,12 @@ token_group! {
         corner_radius: u8 = 4,
         /// The least height of the field's box.
         height: f32 = 25.0,
+        /// The space at each side of a text field's text, and above and below
+        /// it.
+        text_margin: [f32; 2] = [4.0, 2.0],
+        /// The extra space before the text of a text field, on top of its
+        /// margin.
+        text_inset_left: f32 = 2.0,
     }
 }
 
@@ -795,8 +803,9 @@ token_group! {
     PanelTitleMetrics, PanelTitleMetricsOverrides, "editor.panel_title" {
         /// How much larger than the title's letters its icon is.
         icon_size_increase: f32 = 3.5,
-        /// How much smaller than the theme's `button` text the title is.
-        text_size_decrease: f32 = 1.0,
+        /// How much smaller than the theme's `button` text the title is; 0
+        /// draws the title at the button size.
+        text_size_decrease: f32 = 0.0,
         /// The space before the icon and after the label, on top of the 8 pt
         /// the dock leaves on each side of a title.
         side_padding: f32 = 4.0,
@@ -937,18 +946,23 @@ token_group! {
     /// The viewport toolbar over a scene view.
     ToolbarMetrics, ToolbarMetricsOverrides, "editor.toolbar" {
         /// The space between the toolbar and the viewport's edges.
-        margin: f32 = 4.0,
+        margin: f32 = 8.0,
         /// The space between two pills of joined cells.
         pill_gap: f32 = 4.0,
-        /// A cell's height, which is also its pill's.
-        item_height: f32 = 24.0,
+        /// A cell's height, which is also its pill's. It is odd like
+        /// `editor.icons.toolbar`, so an icon has whole pixels on both sides.
+        item_height: f32 = 27.0,
         /// The width of a button cell between two others, and of a pill's only
         /// cell.
-        button_width: f32 = 24.0,
+        button_width: f32 = 27.0,
         /// The width of a button cell at a pill's rounded end.
-        end_button_width: f32 = 28.0,
+        end_button_width: f32 = 30.0,
         /// The width of a chevron cell, which always ends its pill.
         arrow_width: f32 = 22.0,
+        /// How far the scale tool's icon sits left of its cell's centre.
+        scale_icon_shift_left: f32 = 2.0,
+        /// How far the angle snapping icon sits above its cell's centre.
+        angle_icon_shift_up: f32 = 1.0,
         /// The width of the line between two cells of a pill and around it.
         line_width: f32 = 1.0,
         /// The width of a step picker's popup.
@@ -973,6 +987,8 @@ token_group! {
         min_separation: f32 = 6.0,
         /// The diameter of one round button below the circle.
         row_size: f32 = 24.0,
+        /// The size of a round button's icon.
+        row_icon_size: f32 = 15.0,
         /// The space between two round buttons, and above the row they form.
         row_gap: f32 = 4.0,
         /// The space below the circle that its axis balls reach into, before
@@ -1017,9 +1033,10 @@ token_group! {
         capture_hint_margin: f32 = 10.0,
         /// The space inside the capture hint.
         capture_hint_padding: f32 = 8.0,
-        /// The corner radius of the viewport overlays: the toolbar's pills,
+        /// The corner radius of the viewport overlays: the toolbar's pills, whose
+        /// ends are round at half of `editor.toolbar.item_height` or more,
         /// the selection counter and the capture hint.
-        overlay_corner_radius: u8 = 12,
+        overlay_corner_radius: u8 = 14,
     }
 }
 
@@ -1126,7 +1143,7 @@ token_group! {
         /// The space between the axis tab and the number.
         axis_tab_gap: f32 = 6.0,
         /// The narrowest one slot of a vector row gets beside its label.
-        vector_slot_min_width: f32 = 52.0,
+        vector_slot_min_width: f32 = 46.0,
         /// How far a vector row that wraps onto its own line is indented.
         vector_own_line_indent: f32 = 12.0,
         /// The space between two slots of a vector row.

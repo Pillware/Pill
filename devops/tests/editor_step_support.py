@@ -710,6 +710,11 @@ def shell_frame(session: EditorSession) -> int:
     return int(match.group(1))
 
 
+# How many camera dumps a gesture's easing may take to settle. The easing ends
+# within a second, so a camera still moving after this many is stuck.
+SETTLE_DUMP_LIMIT = 200
+
+
 def wait_for_frame_advance(session: EditorSession, label: str) -> int:
     """Waits until the shell's frame counter advances past its current value."""
     return wait_for_frames_past(session, shell_frame(session), 60, label)

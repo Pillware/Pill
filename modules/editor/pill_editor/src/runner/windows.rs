@@ -312,14 +312,15 @@ impl EditorWindow {
         let wanted_view_count = dock_view_count.min(pill_editor_core::boundary::SCENE_VIEWS_MAX);
         while self.views.len() < wanted_view_count {
             let view_index = self.views.len();
-            self.cameras.push(OrbitCamera::default());
+            self.cameras.push(SmoothedCamera::default());
+            self.camera_snaps.push(None);
             self.camera_dirty.push(true);
             self.scene_cursor.push(None);
             let opened_scene = SceneView::open(event_loop, &self.window, view_index);
             if let Some(mut scene) = opened_scene {
                 scene.attach(
                     &mut self.host,
-                    &self.cameras[view_index],
+                    self.cameras[view_index].displayed(),
                     self.viewport_settings.fov,
                 );
                 debug!(
@@ -403,7 +404,7 @@ impl EditorWindow {
             match SurfaceWindow::open_top_level(event_loop, &title) {
                 Ok(window) => {
                     let host = &mut self.host;
-                    let camera = self.cameras[view_index];
+                    let camera = *self.cameras[view_index].displayed();
                     if let Some(Some(scene)) = self.views.get_mut(view_index) {
                         scene.rebind_window(
                             host,
@@ -448,7 +449,7 @@ impl EditorWindow {
         match SurfaceWindow::open(event_loop, &self.window, &title, "scene") {
             Ok(window) => {
                 let host = &mut self.host;
-                let camera = self.cameras[view_index];
+                let camera = *self.cameras[view_index].displayed();
                 if let Some(Some(scene)) = self.views.get_mut(view_index) {
                     scene.rebind_window(host, window, false, &camera, self.viewport_settings.fov);
                 }

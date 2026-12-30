@@ -217,7 +217,7 @@ impl EditorWindow {
         tools::pick_element_handle(
             &self.element_handles,
             &centres,
-            self.cameras[view_index].eye(),
+            self.cameras[view_index].displayed().eye(),
             x,
             y,
         )

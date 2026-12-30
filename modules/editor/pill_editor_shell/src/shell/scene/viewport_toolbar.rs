@@ -613,12 +613,18 @@ pub fn draw_viewport_toolbar(
             _ => None,
         };
         if let Some((arrow_cell_name, snap_icon, is_snap_on, step_popup)) = snapping_combo {
+            let snap_icon_offset = if cell.name == "snap_angle" {
+                egui::vec2(0.0, -toolbar_metrics.angle_icon_shift_up)
+            } else {
+                egui::Vec2::ZERO
+            };
             let arrow_rect = find_cell_rect(&left_pills, arrow_cell_name).unwrap_or(cell_rect);
             let is_popup_open = viewer.viewport_toolbar.get_popup(view) == Some(step_popup);
             let mut combo = ComboButton::new(
                 icons::IconButton::new(snap_icon, "")
                     .active(is_snap_on)
                     .rest_color(style::text())
+                    .with_icon_offset(snap_icon_offset)
                     .icon_size(style::icon_metrics().toolbar),
             )
             .outer_corner_radius(egui::CornerRadius::same(
@@ -676,6 +682,7 @@ pub fn draw_viewport_toolbar(
             "scale" => {
                 icons::IconButton::new(gizmo_controls::GizmoControl::Scale.icon(&toolbox_state), "")
                     .active(!component_tool_active && gizmo.mode == GizmoMode::Scale)
+                    .with_icon_offset(egui::vec2(-toolbar_metrics.scale_icon_shift_left, 0.0))
             }
             "space" => {
                 icons::IconButton::new(gizmo_controls::GizmoControl::Space.icon(&toolbox_state), "")
@@ -1265,7 +1272,10 @@ mod tests {
             space_pill.cells[0].corner_radius,
             egui::CornerRadius::same(end_radius)
         );
-        assert_eq!(f32::from(end_radius) * 2.0, space_pill.rect.height());
+        assert_eq!(
+            f32::from(end_radius),
+            (space_pill.rect.height() * 0.5).ceil()
+        );
     }
 
     /// The component tools and the modules' commands each add a pill of their

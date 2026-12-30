@@ -355,7 +355,7 @@ impl EditorWindow {
     /// the `editor.gizmo_scale` preference, clamped so the handles neither
     /// become too small to grab nor cover the scene.
     pub(super) fn handle_length(&self, view: usize, gizmo_origin: [f32; 3]) -> f32 {
-        (gizmo::distance(self.cameras[view].eye(), gizmo_origin)
+        (gizmo::distance(self.cameras[view].displayed().eye(), gizmo_origin)
             * GIZMO_CAMERA_DISTANCE_FRACTION
             * self.gizmo_scale)
             .clamp(0.05, 50.0)
@@ -367,7 +367,7 @@ impl EditorWindow {
     /// the view has no window.
     pub(super) fn measure_world_per_pixel(&self, view: usize, point: [f32; 3]) -> Option<f32> {
         let (width, height) = self.scene_pixel_size(view)?;
-        let camera = &self.cameras[view];
+        let camera = self.cameras[view].displayed();
         if camera.orthographic {
             return Some(camera.orthographic_height / height.max(1.0));
         }
@@ -459,7 +459,7 @@ impl EditorWindow {
     pub(super) fn scene_ray(&self, view: usize, x: f32, y: f32) -> Option<([f32; 3], [f32; 3])> {
         let (width, height) = self.scene_pixel_size(view)?;
         let (tangent, aspect) = projection_terms(width, height, self.viewport_settings.fov);
-        let camera = &self.cameras[view];
+        let camera = self.cameras[view].displayed();
         let forward = camera.forward();
         let right = camera.right();
         let up = gizmo::cross(right, forward);
@@ -499,7 +499,7 @@ impl EditorWindow {
     pub(super) fn screen_projection(&self, view: usize) -> Option<ScreenProjection> {
         let (width, height) = self.scene_pixel_size(view)?;
         let (tangent, aspect) = projection_terms(width, height, self.viewport_settings.fov);
-        let camera = &self.cameras[view];
+        let camera = self.cameras[view].displayed();
         let forward = camera.forward();
         let right = camera.right();
         Some(ScreenProjection {
@@ -633,6 +633,8 @@ impl EditorWindow {
             }
         };
         let reference_handle_length = self.handle_length(view, gizmo_origin);
+        // A camera still easing would move the handles under a still pointer.
+        self.cameras[view].stop();
         self.gizmo_drag = Some(GizmoDrag {
             view_index: view,
             handle_id: handle,
@@ -683,7 +685,7 @@ impl EditorWindow {
         ray_origin: [f32; 3],
         ray_direction: [f32; 3],
     ) -> Option<f32> {
-        let camera = self.cameras.get(view)?;
+        let camera = self.cameras.get(view)?.displayed();
         gizmo::measure_view_plane_offset(
             gizmo_origin,
             camera.right(),

@@ -11,6 +11,8 @@ import yaml
 from core.projects import THEMED_PROJECT_FONT
 from core import log_layout
 from core.editor_log_tokens import (
+    CAMERA_SMOOTHING_TOKEN,
+    CAMERA_SPEEDS_TOKEN,
     EDITOR_THEME_APPLIED_TOKEN,
     EDITOR_THEME_LEGACY_TOKEN,
     EDITOR_THEME_REFUSED_TOKEN,
@@ -109,10 +111,10 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     assert re.search(r'project="scene"', dump), dump[-600:]
     print_ok("the seeded preferences reached the tab's view")
 
-    # The defaults: a 29-point gizmo icon and a 1.0 fly-speed multiplier.
+    # The defaults: a 29-point gizmo icon and a 3.0 fly-speed multiplier.
     assert re.search(r'gizmo_icon_size="29"', dump), dump[-600:]
-    assert re.search(r'fly_speed="1"', dump), dump[-600:]
-    print_ok("the default gizmo icon size is 29 and the default fly speed is 1")
+    assert re.search(r'fly_speed="3"', dump), dump[-600:]
+    print_ok("the default gizmo icon size is 29 and the default fly speed is 3")
 
     # A live preview reaches the running editor at once without writing the
     # file, and when the preview stops arriving the reader goes back to the
@@ -319,6 +321,67 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         "the gizmo scale restored",
         restore_begin,
     )
+
+    # The gesture speeds: each key changes its own multiplier only.
+    default_speeds = {"pan": "0.9", "rotation": "0.7", "zoom": "0.6"}
+    for speed_key, changed_speed in (
+        ("editor.pan_speed", "pan"),
+        ("editor.rotate_speed", "rotation"),
+        ("editor.zoom_speed", "zoom"),
+    ):
+        for speed_text in ("2", default_speeds[changed_speed]):
+            expected_speeds = {**default_speeds, changed_speed: speed_text}
+            expected_speed_fields = "".join(
+                r'\s+{}_speed="?{}"?(?=\s)'.format(motion, re.escape(expected_speed))
+                for motion, expected_speed in expected_speeds.items()
+            )
+            begin = session.length()
+            session.send(f"edit preference {speed_key} {speed_text}")
+            session.wait(
+                log_layout.message_then_fields_pattern(
+                    re.escape(CAMERA_SPEEDS_TOKEN), expected_speed_fields
+                ),
+                30,
+                f"{speed_key} {speed_text} reached the cameras",
+                begin,
+            )
+    print_ok("the pan, rotate and zoom speeds apply live")
+
+    # The camera smoothing: a motion's own time reaches the editor alone, and
+    # the switch turns every motion off whatever its time says.
+    for key, stored_text, expected_fields in (
+        (
+            "editor.pan_smoothing_milliseconds",
+            "200",
+            r"\s+pan_milliseconds=200\s+flight_milliseconds=64\s+rotation_milliseconds=20\s+zoom_milliseconds=32\s",
+        ),
+        (
+            "editor.camera_smoothing",
+            "false",
+            r"\s+pan_milliseconds=0\s+flight_milliseconds=0\s+rotation_milliseconds=0\s+zoom_milliseconds=0\s",
+        ),
+        (
+            "editor.camera_smoothing",
+            "true",
+            r"\s+pan_milliseconds=200\s+flight_milliseconds=64\s",
+        ),
+        (
+            "editor.pan_smoothing_milliseconds",
+            "24",
+            r"\s+pan_milliseconds=24\s+flight_milliseconds=64\s",
+        ),
+    ):
+        begin = session.length()
+        session.send(f"edit preference {key} {stored_text}")
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(CAMERA_SMOOTHING_TOKEN), expected_fields
+            ),
+            30,
+            f"{key} {stored_text} reached the cameras",
+            begin,
+        )
+    print_ok("the camera smoothing times and the switch apply live")
 
     # The history limits are the file's other live half: a tiny cap
     # trims at once, and the restored cap stops the trimming - the

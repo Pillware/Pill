@@ -55,19 +55,18 @@ pub const COARSEST_GRID_LEVEL: f32 = 10000.0;
 const DEFAULT_CELL_SIZE: f32 = FINEST_GRID_LEVEL;
 
 /// The line colour the grid draws with when a frontend sets none, in linear
-/// red, green, blue and alpha: the grey the grid shader's minor lines had
-/// before the editor chose one, at an alpha of 127 out of 255, so the lines
-/// draw at about half their opacity.
-pub const DEFAULT_GRID_COLOUR: [f32; 4] = [0.42, 0.43, 0.46, 127.0 / 255.0];
+/// red, green, blue and alpha: the light grey `#c9c9c98d`, so the lines draw
+/// at a little over half their opacity.
+pub const DEFAULT_GRID_COLOUR: [f32; 4] = [0.584_078_4, 0.584_078_4, 0.584_078_4, 141.0 / 255.0];
 
 /// The line width the grid draws with when a frontend sets none, in pixels:
 /// one pixel, the width the lines had before the width was a setting.
 pub const DEFAULT_GRID_LINE_WIDTH: f32 = 1.0;
 
-/// The range a grid line width is clamped into, in pixels. Below half a pixel
-/// a line fades out between pixels; past eight the lines of the finest level
-/// would fill most of a cell.
-pub const GRID_LINE_WIDTH_RANGE: (f32, f32) = (0.5, 8.0);
+/// The range a grid line width is clamped into, in pixels. Below a quarter
+/// of a pixel a line fades out between pixels; past eight the lines of the
+/// finest level would fill most of a cell.
+pub const GRID_LINE_WIDTH_RANGE: (f32, f32) = (0.25, 8.0);
 
 // =============================================================================
 // SceneGrid

@@ -152,7 +152,7 @@ pub fn draw_navigation_overlay(
     // way. The projection button takes a
     // click; the zoom and pan buttons are drag handles, so they take a drag and
     // no click.
-    let icon_side = style::icon_metrics().toolbar;
+    let icon_side = navigation_metrics.row_icon_size;
     for (row, rect) in &layout.rows {
         let sense = match row {
             navigation::NavigationRow::ToggleProjection => egui::Sense::click(),

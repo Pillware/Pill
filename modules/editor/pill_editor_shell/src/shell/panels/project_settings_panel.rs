@@ -357,7 +357,9 @@ pub fn draw_target_name_field(
             egui::TextEdit::singleline(target_name)
                 .hint_text(placeholder)
                 .margin(egui::Margin {
-                    left: button_metrics.left_padding as i8,
+                    left: (button_metrics.left_padding
+                        + style::editor_tokens().field.text_inset_left)
+                        as i8,
                     right: (buttons_width + button_metrics.part_gap) as i8,
                     ..egui::Margin::ZERO
                 })

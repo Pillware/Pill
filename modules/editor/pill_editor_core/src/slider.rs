@@ -1,6 +1,6 @@
 //! The value slider: a rounded track whose filled left part follows the value,
 //! with a three-dot grip at the fill's right edge and the value text at the
-//! right end.
+//! left end.
 //!
 //! # Responsibilities
 //!
@@ -45,7 +45,7 @@ struct SliderDragStart {
 }
 
 /// A slider that fills its rounded track up to the value and shows the value
-/// as text at the track's right end.
+/// as text at the track's left end.
 ///
 /// Dragging anywhere on the track adds the distance the pointer moved since
 /// the drag began, as a share of the track, to the value the slider had then.
@@ -59,7 +59,7 @@ pub struct ValueSlider<'a> {
     value_range: RangeInclusive<f64>,
     /// The most digits the picked value keeps after the decimal point.
     max_decimals: usize,
-    /// Whether the value text is drawn at the right end of the track.
+    /// Whether the value text is drawn at the left end of the track.
     should_show_value: bool,
     /// The width the track takes, or `None` for the width left in the row.
     track_width: Option<f32>,
@@ -97,7 +97,7 @@ impl<'a> ValueSlider<'a> {
         self
     }
 
-    /// Sets whether the value text is drawn at the track's right end.
+    /// Sets whether the value text is drawn at the track's left end.
     pub fn with_value_text_shown(mut self, should_show_value: bool) -> Self {
         self.should_show_value = should_show_value;
         self
@@ -251,17 +251,24 @@ impl Widget for ValueSlider<'_> {
             ui.style().interact(&response).bg_stroke,
             StrokeKind::Inside,
         );
-        paint_grip(ui, track_rect, fill_right_x, grip_colour);
+        // The value text stands at the left, where a low value puts the grip
+        // too. The grip is left out there, so its dots never touch the digits.
+        let mut value_text_right_x = f32::NEG_INFINITY;
         if self.should_show_value {
             let shown_text = format_decimals(*self.current_value, self.max_decimals);
             let galley = ui
                 .painter()
                 .layout_no_wrap(shown_text, text_font, text_colour);
             let text_position = Pos2::new(
-                track_rect.right() - text_padding - galley.size().x,
+                track_rect.left() + text_padding,
                 track_rect.center().y - galley.size().y * 0.5,
             );
+            value_text_right_x = text_position.x + galley.size().x;
             ui.painter().galley(text_position, galley, text_colour);
+        }
+        let grip_left_x = fill_right_x - slider_look.grip_edge_inset - slider_look.grip_dot_radius;
+        if grip_left_x > value_text_right_x + slider_look.grip_edge_inset {
+            paint_grip(ui, track_rect, fill_right_x, grip_colour);
         }
         response
     }
@@ -715,5 +722,36 @@ mod tests {
             .contains(&crate::style::to_egui_color(slider_look.grip_hover)));
         assert!(find_circle_fills_in(painted_sliders[2].1)
             .contains(&crate::style::to_egui_color(slider_look.grip_active)));
+    }
+
+    /// The value text starts at the track's left padding, and the grip's three
+    /// dots are drawn only where they do not cross it.
+    #[test]
+    fn the_value_text_is_at_the_left_and_the_grip_never_crosses_it() {
+        let egui_context = Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        for (slider_value, expected_dot_count) in [(0.0, 0), (1.0, 3)] {
+            let mut current_value = slider_value;
+            let mut track_rect = Rect::NOTHING;
+            let mut text_padding = 0.0;
+            let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+                text_padding = ui.spacing().button_padding.x;
+                track_rect = ui
+                    .add(ValueSlider::new(&mut current_value, 0.0..=1.0).with_width(SLIDER_WIDTH))
+                    .rect;
+            });
+            frame_output.textures_delta.clear();
+            let mut text_left_positions = Vec::new();
+            let mut dot_count = 0;
+            for clipped in &frame_output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Text(text) => text_left_positions.push(text.pos.x),
+                    egui::Shape::Circle(_) => dot_count += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(text_left_positions, [track_rect.left() + text_padding]);
+            assert_eq!(dot_count, expected_dot_count, "at {slider_value}");
+        }
     }
 }

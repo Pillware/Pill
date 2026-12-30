@@ -495,6 +495,7 @@ pub fn draw_reference_dropdown<T: Clone>(
                 ui,
                 egui::TextEdit::singleline(&mut reference_picker.search_text)
                     .hint_text(dropdown.search_hint)
+                    .margin(crate::style::build_text_field_margin())
                     .desired_width(search_width),
             );
             record_element(

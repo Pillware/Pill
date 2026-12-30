@@ -43,6 +43,7 @@ from core.editor_log_tokens import (
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
+    SETTLE_DUMP_LIMIT,
     logged_scene_rect,
     print_ok,
     wait_for_frame_advance,
@@ -52,6 +53,9 @@ from editor_step_support import (
 # The tolerance the camera angles are compared with: a snap lands on the axis
 # exactly, and only the printed float is rounded.
 ANGLE_TOLERANCE = 1e-3
+
+# The editor's default `editor.fly_speed`, the speed a flight starts with.
+FLY_SPEED_DEFAULT = 3
 
 # How far a drag moves the pointer, in points.
 DRAG_POINTS = 40.0
@@ -133,10 +137,15 @@ def drag_from(session, start: tuple, dx: float, dy: float, pattern: str, label: 
 
 
 def camera(session, view: int) -> dict:
-    """One scene view's camera, as `dump cameras` reports it."""
-    dump = session.request("dump cameras", re.escape(CAMERAS_TOKEN), 30, "the camera dump")
-    for match in re.finditer(CAMERA_PATTERN, dump):
-        if int(match.group(1)) == view:
+    """One scene view's camera, as `dump cameras` reports it once it stopped easing."""
+    for _ in range(SETTLE_DUMP_LIMIT):
+        dump = session.request("dump cameras", re.escape(CAMERAS_TOKEN), 30, "the camera dump")
+        matches = [
+            match for match in re.finditer(CAMERA_PATTERN, dump) if int(match.group(1)) == view
+        ]
+        assert matches, "the camera dump carried no view {}: {}".format(view, dump[-500:])
+        match = matches[-1]
+        if match.group(10) == "true":
             return {
                 "yaw": float(match.group(2)),
                 "pitch": float(match.group(3)),
@@ -145,7 +154,8 @@ def camera(session, view: int) -> dict:
                 "height": float(match.group(6)),
                 "pivot": (float(match.group(7)), float(match.group(8)), float(match.group(9))),
             }
-    raise AssertionError("the camera dump carried no view {}: {}".format(view, dump[-500:]))
+        wait_for_frame_advance(session, "a frame of view {}'s camera easing".format(view))
+    raise AssertionError("view {}'s camera never settled: {}".format(view, dump[-500:]))
 
 
 def figure_centre(session) -> tuple:
@@ -359,8 +369,10 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     print_ok("held forward moved the flying camera {:.3f} units in its own space".format(flown))
 
     preferences_path = session.sandbox / "RustHybridEcs" / "preferences.yaml"
+    # The default speed after two wheel lines, as the file stores it.
+    expected_fly_speed = round(FLY_SPEED_DEFAULT * 1.15 ** 2, 2)
     before_tuning = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
-    assert (before_tuning.get("editor") or {}).get("fly_speed") != 1.32, (
+    assert (before_tuning.get("editor") or {}).get("fly_speed") != expected_fly_speed, (
         "a flight wrote editor.fly_speed before the release: {}".format(before_tuning)
     )
     begin = session.length()
@@ -388,7 +400,6 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         begin,
     )
     session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the fly speed preference written", begin)
-    expected_fly_speed = round(1.15 ** 2, 2)
 
     def read_written_fly_speed(_text):
         try:
@@ -408,7 +419,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     print_ok("the wheel tuned the flight speed and release saved editor.fly_speed")
 
     begin = session.length()
-    session.send("edit preference editor.fly_speed 1")
+    session.send(f"edit preference editor.fly_speed {FLY_SPEED_DEFAULT}")
     session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the fly speed restored", begin)
 
 
