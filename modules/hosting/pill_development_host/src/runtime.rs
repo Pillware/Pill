@@ -3293,6 +3293,19 @@ fn reload_project_editor_if_changed(host: &mut DevHost) {
     }
 }
 
+/// Mounts the project's asset directory again after the project's registration
+/// ran.
+///
+/// Registration may mount a directory of its own. The host's directory wins at
+/// startup, because it is mounted last, and it has to win after a reload too.
+/// Otherwise every later read, and every file the editor saves, would go to
+/// another directory than the one the session started with.
+fn remount_project_assets(host: &DevHost) {
+    if let Some(asset_directory) = &host.asset_directory {
+        pill_engine::asset_store::mount_directory(asset_directory.clone());
+    }
+}
+
 /// Reports a managed project's swap: it finishes the reload timing, records
 /// it, and runs the shared bookkeeping below.
 ///
@@ -3300,6 +3313,7 @@ fn reload_project_editor_if_changed(host: &mut DevHost) {
 /// loader's debounce and polls, and the frame-boundary poll that catches a
 /// swap whose wait outlived Step 5.
 fn note_managed_swap(host: &mut DevHost) {
+    remount_project_assets(host);
     // The swap ends the reload, so its timing is finished here, at the one
     // place both managed swap sites reach. A swap with no armed timing - an
     // assembly this host did not build - records zeros, which is what the
@@ -3411,6 +3425,9 @@ fn commit_native_project(
         &peer_component_names,
         prepared,
     );
+    // A refused generation ran its registration before it was rolled back, so
+    // this does not depend on the outcome.
+    remount_project_assets(host);
     // A failed or refused reload keeps the image, its patches and its rollback prologues, so
     // records are dropped only on a real swap.
     if replaced {
