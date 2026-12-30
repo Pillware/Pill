@@ -1060,9 +1060,12 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
             viewer.pending_editor_commands,
             viewer.sections,
         ),
-        EditorPanel::EditorUiDebugger => {
-            draw_editor_ui_debugger_panel(ui, viewer.ui_debugger, viewer.shell_requests)
-        }
+        EditorPanel::EditorUiDebugger => draw_editor_ui_debugger_panel(
+            ui,
+            viewer.ui_debugger,
+            viewer.shell_requests,
+            viewer.sections,
+        ),
         EditorPanel::WidgetsGallery => draw_widgets_gallery_panel(ui, viewer.widgets_gallery),
         EditorPanel::Console => draw_console_panel(
             ui,

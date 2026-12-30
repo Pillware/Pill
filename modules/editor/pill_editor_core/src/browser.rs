@@ -63,10 +63,10 @@ pub const ROOTS: [AssetRoot; 2] = [
 ];
 
 /// The tile size the grid starts at, in points.
-pub const DEFAULT_TILE_SIZE_POINTS: f32 = 72.0;
+pub const DEFAULT_TILE_SIZE_POINTS: f32 = 80.0;
 
 /// The tile sizes the grid's slider spans, in points.
-pub const TILE_SIZE_RANGE_POINTS: RangeInclusive<f32> = 40.0..=120.0;
+pub const TILE_SIZE_RANGE_POINTS: RangeInclusive<f32> = 56.0..=128.0;
 
 // =============================================================================
 // Types

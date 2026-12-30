@@ -373,7 +373,6 @@ pub fn draw_preview_widget(
                         is_muted: false,
                         is_set: true,
                         is_clearable: false,
-                        row_height: style::editor_tokens().field.height,
                         focus_key: None,
                     },
                     focus_icon: icons::Icon::FileMagnifyingGlass,

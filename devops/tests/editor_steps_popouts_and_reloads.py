@@ -257,10 +257,8 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     # The Systems tab's body names `icons` and `systems` by bare name, both
     # of which only `shell::prelude::*` publishes: a patch crate replaying
     # this file's opening compiles only because that glob is there. The
-    # probe goes inside the header closure, where a statement is legal.
-    systems_anchor = (
-        "        let enabled_system_count = snapshot.systems.iter().filter(|row| row.enabled).count();"
-    )
+    # probe goes before the summary line, where a statement is legal.
+    systems_anchor = "    draw_systems_summary(ui, &snapshot.systems);"
     assert (
         systems_anchor in state.original_systems_source
     ), "the Systems tab body moved; update the step"
@@ -268,8 +266,8 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         systems_anchor,
         newline.join(
             (
-                "        // A patch probe: one statement, inside the tab body only.",
-                "        let _hot_systems_probe = 0u8;",
+                "    // A patch probe: one statement, inside the tab body only.",
+                "    let _hot_systems_probe = 0u8;",
                 systems_anchor,
             )
         ),

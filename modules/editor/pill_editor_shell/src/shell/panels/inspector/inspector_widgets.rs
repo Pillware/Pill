@@ -415,33 +415,6 @@ pub fn draw_enum_edit(
     })
 }
 
-/// Draws one read-only (name, value) row: the shared label column, then the
-/// value in a read-only field ([`value_field::draw_read_only_field`]).
-///
-/// The label is also its own tooltip, because the fixed label column truncates
-/// a long name.
-pub fn draw_read_only_row(ui: &mut egui::Ui, label: &str, value_text: &str) {
-    draw_row(ui, label, Some(label), &mut |ui| {
-        value_field::draw_read_only_field(ui, value_text);
-    });
-}
-
-/// Draws one (name, text) row that reports something instead of showing a
-/// value: the shared label column, then the text in the muted text colour.
-///
-/// The label is also its own tooltip, because the fixed label column truncates
-/// a long name. A text too long for the row is truncated with its own
-/// tooltip, so it never pushes the row wider.
-pub fn draw_text_row(ui: &mut egui::Ui, label: &str, value_text: &str) {
-    draw_row(ui, label, Some(label), &mut |ui| {
-        let muted_value_text = egui::RichText::new(value_text).color(style::text_muted());
-        tooltip::on_hover_text(
-            ui.add(egui::Label::new(muted_value_text).truncate()),
-            value_text,
-        );
-    });
-}
-
 /// Draws the drop border on the field `response` drew: the active border when
 /// `does_asset_fit` accepts the dragged asset's listing key, and the danger
 /// border while a dragged entity is over it.

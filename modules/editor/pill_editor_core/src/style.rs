@@ -2081,6 +2081,29 @@ mod tests {
         );
     }
 
+    /// The Rust cube example's theme file lists every shared theme item, so an
+    /// item left at an old default hides a restyled editor in that project.
+    /// Only its name and accents may differ from the built-in theme.
+    #[test]
+    fn the_cube_examples_theme_differs_only_in_its_accent() {
+        let theme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../examples/cube/cube_rust/res/editor/editor.theme");
+        let theme_text = std::fs::read_to_string(&theme_path).expect("the cube theme is readable");
+        let theme_document: serde_norway::Value =
+            serde_norway::from_str(&theme_text).expect("the cube theme is a YAML document");
+        let theme_overrides: pill_ui_theme::ThemeOverrides =
+            serde_norway::from_value(theme_document["asset"].clone())
+                .expect("the cube theme holds theme items");
+        let cube_theme = default_theme()
+            .merged_with(&theme_overrides)
+            .expect("the cube theme's values are valid");
+        let mut expected_theme = default_theme();
+        expected_theme.name = cube_theme.name.clone();
+        expected_theme.palette.accent = cube_theme.palette.accent;
+        expected_theme.palette.accent_hot = cube_theme.palette.accent_hot;
+        assert_eq!(format!("{cube_theme:#?}"), format!("{expected_theme:#?}"));
+    }
+
     /// The code default's icon sizes are the design board's, the tab's icon
     /// included: 15 points over an 11.5 point title.
     #[test]
@@ -2090,7 +2113,7 @@ mod tests {
         assert_eq!(icon_metrics.header, 15.0);
         assert_eq!(icon_metrics.caret, 12.0);
         assert_eq!(icon_metrics.toolbar, 15.0);
-        assert_eq!(icon_metrics.combo_chevron, 9.0);
+        assert_eq!(icon_metrics.combo_chevron, 10.0);
         assert_eq!(icon_metrics.tag, 8.0);
         let panel_title = &theme.editor.panel_title;
         let tab_title_size = theme.text_styles["button"].size - panel_title.text_size_decrease;

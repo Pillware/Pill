@@ -86,10 +86,10 @@ pub use pill_editor_core::systems;
 pub use pill_editor_core::tag;
 pub use pill_editor_core::tooltip;
 pub use pill_editor_core::ui_debugger::{
-    begin_container, begin_pass, end_container, end_pass, format_colour, format_margin,
-    format_rect, format_size, is_recording, record_element, record_widget, set_pass_view,
-    show_frame, ContainerHandle, EditorUiDebugger, ElementRole, HelperOrigin, RecordedContainer,
-    RecordedElement, SourceLocation, UiStyleSnapshot,
+    begin_container, begin_pass, end_container, end_pass, format_color_code, format_margin,
+    format_position, format_rect, format_size, is_recording, record_element, record_widget,
+    set_pass_view, show_frame, ContainerHandle, EditorUiDebugger, ElementRole, HelperOrigin,
+    RecordedContainer, RecordedElement, SourceLocation, UiStyleSnapshot,
 };
 pub use pill_editor_core::value_field;
 pub use pill_editor_core::widgets_gallery;

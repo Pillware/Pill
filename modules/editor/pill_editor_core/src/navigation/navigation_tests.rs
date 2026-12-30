@@ -284,35 +284,43 @@ fn each_row_draws_its_icon() {
 }
 
 #[test]
-fn the_rows_form_one_centred_column_below_the_circle() {
+fn the_buttons_form_one_centred_row_below_the_circle() {
     let navigation_metrics = crate::style::editor_tokens().navigation;
     let layout = NavigationLayout::for_viewport(viewport(), &build_forward_looking_camera(), 0.0);
     assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
-    let mut expected_top =
+    let expected_top =
         layout.circle_rect.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
     for (row, rect) in &layout.rows {
         assert!(
             (rect.min.y - expected_top).abs() < 0.001,
-            "{} is not one row gap below what is above it: {rect:?}",
-            row.name()
-        );
-        assert!(
-            (rect.center().x - layout.centre.x).abs() < 0.001,
-            "{} is not centred under the circle: {rect:?}",
+            "{} is not on the row under the circle: {rect:?}",
             row.name()
         );
         assert_eq!(rect.size(), Vec2::splat(navigation_metrics.row_size));
-        expected_top = rect.max.y + navigation_metrics.row_gap;
+        for ball in layout.balls.iter().filter(|ball| ball.visible) {
+            assert!(
+                !rect.intersects(layout.compute_ball_rect(ball.axis)),
+                "the {} ball reaches into the {} button",
+                ball.axis.name(),
+                row.name()
+            );
+        }
     }
-    for ball in layout.balls.iter().filter(|ball| ball.visible) {
+    for neighbours in layout.rows.windows(2) {
+        let gap = neighbours[1].1.left() - neighbours[0].1.right();
         assert!(
-            !layout.rows[0]
-                .1
-                .intersects(layout.compute_ball_rect(ball.axis)),
-            "the {} ball reaches into the first button",
-            ball.axis.name()
+            (gap - navigation_metrics.row_gap).abs() < 0.001,
+            "{} is not one gap after {}: {gap}",
+            neighbours[1].0.name(),
+            neighbours[0].0.name()
         );
     }
+    let row_centre =
+        (layout.rows[0].1.left() + layout.rows[NAVIGATION_ROW_COUNT - 1].1.right()) * 0.5;
+    assert!(
+        (row_centre - layout.centre.x).abs() < 0.001,
+        "the row is not centred under the circle: {row_centre}"
+    );
 }
 
 #[test]

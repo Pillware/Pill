@@ -10,8 +10,10 @@
 //!   shows the project's name, its remembered and active gizmo settings and
 //!   the buttons that change the gizmo. The Gizmos section has one switch
 //!   per registered component gizmo.
-//! - `gizmo_mode_label` and `gizmo_space_label`: the lowercase names the gizmo
-//!   rows show for a mode and for a space.
+//! - `draw_gizmo_button_row`: the toggles that change the gizmo's tool, its
+//!   space and snapping.
+//! - `gizmo_mode_label` and `gizmo_space_label`: the names the gizmo rows show
+//!   for a mode and for a space.
 //!
 //! # Design
 //!
@@ -32,6 +34,10 @@ pub const PREFERENCES_PROJECT_SECTION: &str = "preferences.project";
 
 /// The section key of the Preferences tab's component gizmo switches.
 pub const PREFERENCES_GIZMOS_SECTION: &str = "preferences.gizmos";
+
+/// The value a remembered setting's row shows when the preferences file never
+/// saved it.
+pub const UNSET_LABEL: &str = "Unset";
 
 /// Draws the Preferences tab as three collapsible sections: the editor-wide
 /// rows, then the project's name, its remembered and active gizmo settings and
@@ -61,12 +67,13 @@ pub fn draw_preferences_panel(
             "Editor",
             Some(icons::Icon::Gear),
             &mut |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Preferences file: a change is saved at once; reset puts the default back.",
-                    )
-                    .weak(),
+                let section_gap = style::editor_tokens().section.bottom_gap;
+                ui.add_space(section_gap);
+                rows::draw_caption(
+                    ui,
+                    "Preferences file: a change is saved at once; reset puts the default back.",
                 );
+                ui.add_space(section_gap * 0.5);
                 for field in preferences::PREFERENCE_FIELDS {
                     let mut row_edit = None;
                     let label_tooltip = if field.needs_restart {
@@ -81,7 +88,11 @@ pub fn draw_preferences_panel(
                             &field.kind,
                             preferences_view.find_row_text(field.key),
                             preferences_view.is_stored(field.key),
-                            "Remove the value from the preferences file, so the default applies.",
+                            if preferences_view.is_stored(field.key) {
+                                "Remove the value from the preferences file, so the default applies."
+                            } else {
+                                "The file holds no value; the default applies."
+                            },
                             field.needs_restart.then(|| tag::Tag::new("Restart")),
                         );
                     });
@@ -130,106 +141,64 @@ pub fn draw_preferences_panel(
             "Project",
             Some(icons::Icon::FolderOpen),
             &mut |ui| {
-                draw_value_row(
+                ui.add_space(style::editor_tokens().section.bottom_gap);
+                rows::draw_read_only_row(
                     ui,
                     "project",
                     preferences_view
                         .project_name
                         .as_deref()
-                        .unwrap_or("(unknown)"),
+                        .unwrap_or("Unknown"),
                 );
+                let remembered_gizmo = &preferences_view.project_gizmo_preferences;
                 if preferences_view.project_remembered {
-                    draw_value_row(
-                        ui,
-                        "remembered mode",
-                        preferences_view
-                            .project_gizmo_preferences
-                            .mode
-                            .map_or("(unset)", gizmo_mode_label),
-                    );
-                    draw_value_row(
-                        ui,
-                        "remembered space",
-                        preferences_view
-                            .project_gizmo_preferences
-                            .space
-                            .map_or("(unset)", gizmo_space_label),
-                    );
-                    draw_value_row(
-                        ui,
-                        "remembered grid snap",
-                        &format_snap_flag(preferences_view.project_gizmo_preferences.snap_grid),
-                    );
-                    draw_value_row(
-                        ui,
-                        "remembered angle snap",
-                        &format_snap_flag(preferences_view.project_gizmo_preferences.snap_angle),
-                    );
+                    for (label, value_text) in [
+                        (
+                            "remembered mode",
+                            remembered_gizmo.mode.map_or(UNSET_LABEL, gizmo_mode_label),
+                        ),
+                        (
+                            "remembered space",
+                            remembered_gizmo
+                                .space
+                                .map_or(UNSET_LABEL, gizmo_space_label),
+                        ),
+                        (
+                            "remembered grid snap",
+                            remembered_gizmo
+                                .snap_grid
+                                .map_or(UNSET_LABEL, switch_state_label),
+                        ),
+                        (
+                            "remembered angle snap",
+                            remembered_gizmo
+                                .snap_angle
+                                .map_or(UNSET_LABEL, switch_state_label),
+                        ),
+                    ] {
+                        rows::draw_read_only_row(ui, label, value_text);
+                    }
                 } else {
-                    draw_row(ui, "remembered", None, &mut |ui| {
-                        ui.weak("none yet - a tool choice is remembered per project.");
-                    });
+                    rows::draw_read_only_row(
+                        ui,
+                        "remembered",
+                        "Nothing yet: a tool choice is remembered per project",
+                    );
                 }
-                draw_value_row(
-                    ui,
-                    "active mode",
-                    gizmo_mode_label(editor_snapshot.gizmo.mode),
-                );
-                draw_value_row(
-                    ui,
-                    "active space",
-                    gizmo_space_label(editor_snapshot.gizmo.space),
-                );
-                draw_value_row(
-                    ui,
-                    "active grid snap",
-                    &editor_snapshot.gizmo.snap_grid.to_string(),
-                );
-                draw_value_row(
-                    ui,
-                    "active angle snap",
-                    &editor_snapshot.gizmo.snap_angle.to_string(),
-                );
+                let active_gizmo = &editor_snapshot.gizmo;
+                for (label, value_text) in [
+                    ("active mode", gizmo_mode_label(active_gizmo.mode)),
+                    ("active space", gizmo_space_label(active_gizmo.space)),
+                    ("active grid snap", switch_state_label(active_gizmo.snap_grid)),
+                    (
+                        "active angle snap",
+                        switch_state_label(active_gizmo.snap_angle),
+                    ),
+                ] {
+                    rows::draw_read_only_row(ui, label, value_text);
+                }
                 draw_row(ui, "gizmo", None, &mut |ui| {
-                    let controls_state = gizmo_controls::GizmoControlsState {
-                        gizmo_settings: editor_snapshot.gizmo,
-                        is_grid_visible: editor_snapshot.viewport.is_grid_visible(),
-                        grid_colour: editor_snapshot.viewport.grid_colour,
-                        tool_frame_name: editor_snapshot.gizmo_frame.as_deref(),
-                        component_tools: &editor_snapshot.component_tools,
-                    };
-                    for tool_row in gizmo_controls::TOOL_ROWS {
-                        let tool_button = icons::IconButton::new(
-                            tool_row.icon(&controls_state),
-                            tool_row.label(&controls_state),
-                        )
-                        .active(tool_row.is_active(&controls_state));
-                        if icons::add_icon_button(ui, tool_button).clicked() {
-                            pending_editor_commands
-                                .push(vec![tool_row.build_command(&controls_state)]);
-                        }
-                    }
-                    // The row is narrow, so the spaces show their short names here
-                    // instead of the long labels the viewport menu uses.
-                    for space_row in gizmo_controls::SPACE_ROWS {
-                        let space_button =
-                            icons::IconButton::new(space_row.icon, space_row.short_label)
-                                .active(editor_snapshot.gizmo.space == space_row.space);
-                        if icons::add_icon_button(ui, space_button).clicked() {
-                            pending_editor_commands
-                                .push(vec![gizmo_controls::build_space_command(space_row.space)]);
-                        }
-                    }
-                    let snap_button = icons::IconButton::new(
-                        gizmo_controls::GizmoControl::Snap.icon(&controls_state),
-                        gizmo_controls::GizmoControl::Snap.label(&controls_state),
-                    )
-                    .active(gizmo_controls::GizmoControl::Snap.is_active(&controls_state));
-                    if icons::add_icon_button(ui, snap_button).clicked() {
-                        pending_editor_commands.push(vec![
-                            gizmo_controls::GizmoControl::Snap.build_command(&controls_state)
-                        ]);
-                    }
+                    draw_gizmo_button_row(ui, editor_snapshot, pending_editor_commands);
                 });
             },
         );
@@ -243,19 +212,14 @@ pub fn draw_preferences_panel(
             "Gizmos",
             Some(icons::Icon::ArrowsOutCardinal),
             &mut |ui| {
-                draw_value_row(
+                ui.add_space(style::editor_tokens().section.bottom_gap);
+                rows::draw_read_only_row(
                     ui,
                     "gizmos",
-                    if editor_snapshot.gizmos_enabled {
-                        "on"
-                    } else {
-                        "off"
-                    },
+                    switch_state_label(editor_snapshot.gizmos_enabled),
                 );
                 if editor_snapshot.gizmo_types.is_empty() {
-                    draw_row(ui, "types", None, &mut |ui| {
-                        ui.weak("none - no loaded module declares a component gizmo.");
-                    });
+                    rows::draw_caption(ui, "No loaded module declares a component gizmo.");
                     return;
                 }
                 for gizmo_type in &editor_snapshot.gizmo_types {
@@ -282,31 +246,90 @@ pub fn draw_preferences_panel(
     });
 }
 
-/// Returns the lowercase name of one gizmo mode, as the Preferences tab's rows
-/// show it.
+/// Draws the toggles of the gizmo row: the three tools, the two spaces and
+/// snapping, each group a wider gap apart. The tools and snapping are icons
+/// with their name in the tooltip; the spaces keep their names. A click queues
+/// the command the viewport toolbar's own button queues.
+pub fn draw_gizmo_button_row(
+    ui: &mut egui::Ui,
+    editor_snapshot: &EditorSnapshot,
+    pending_editor_commands: &mut PendingEditorCommands,
+) {
+    let editor_tokens = style::editor_tokens();
+    let button_height = editor_tokens.field.height;
+    let button_gap = editor_tokens.toolbar.pill_gap;
+    let draw_icon_toggle = |ui: &mut egui::Ui, icon, label: &str, is_on: bool| {
+        let toggle_button = icons::IconButton::new(icon, "")
+            .filled_at_rest()
+            .icon_size(editor_tokens.icons.header)
+            .fixed_size(egui::Vec2::splat(button_height))
+            .active(is_on);
+        tooltip::on_hover_text(icons::add_icon_button(ui, toggle_button), label).clicked()
+    };
+    let controls_state = gizmo_controls::GizmoControlsState {
+        gizmo_settings: editor_snapshot.gizmo,
+        is_grid_visible: editor_snapshot.viewport.is_grid_visible(),
+        grid_colour: editor_snapshot.viewport.grid_colour,
+        tool_frame_name: editor_snapshot.gizmo_frame.as_deref(),
+        component_tools: &editor_snapshot.component_tools,
+    };
+    ui.spacing_mut().item_spacing.x = button_gap;
+    for tool_row in gizmo_controls::TOOL_ROWS {
+        if draw_icon_toggle(
+            ui,
+            tool_row.icon(&controls_state),
+            tool_row.label(&controls_state),
+            tool_row.is_active(&controls_state),
+        ) {
+            pending_editor_commands.push(vec![tool_row.build_command(&controls_state)]);
+        }
+    }
+    ui.add_space(button_gap);
+    for space_row in gizmo_controls::SPACE_ROWS {
+        let space_button = icons::IconButton::new(space_row.icon, space_row.short_label)
+            .icon_size(editor_tokens.icons.field)
+            .fixed_height(button_height)
+            .active(editor_snapshot.gizmo.space == space_row.space);
+        if icons::add_icon_button(ui, space_button).clicked() {
+            pending_editor_commands
+                .push(vec![gizmo_controls::build_space_command(space_row.space)]);
+        }
+    }
+    ui.add_space(button_gap);
+    let snap_control = gizmo_controls::GizmoControl::Snap;
+    if draw_icon_toggle(
+        ui,
+        snap_control.icon(&controls_state),
+        snap_control.label(&controls_state),
+        snap_control.is_active(&controls_state),
+    ) {
+        pending_editor_commands.push(vec![snap_control.build_command(&controls_state)]);
+    }
+}
+
+/// Returns the name of one gizmo mode, as the Preferences tab's rows show it.
 pub fn gizmo_mode_label(mode: GizmoMode) -> &'static str {
     match mode {
-        GizmoMode::Translate => "translate",
-        GizmoMode::Rotate => "rotate",
-        GizmoMode::Scale => "scale",
+        GizmoMode::Translate => "Translate",
+        GizmoMode::Rotate => "Rotate",
+        GizmoMode::Scale => "Scale",
     }
 }
 
-/// Returns the lowercase name of one gizmo space, as the Preferences tab's
-/// rows show it.
+/// Returns the name of one gizmo space, as the Preferences tab's rows show it.
 pub fn gizmo_space_label(space: GizmoSpace) -> &'static str {
     match space {
-        GizmoSpace::World => "world",
-        GizmoSpace::Local => "local",
+        GizmoSpace::World => "World",
+        GizmoSpace::Local => "Local",
     }
 }
 
-/// Returns the text a remembered snapping flag shows: its value, or `(unset)`
-/// when the preferences file never saved it.
-pub fn format_snap_flag(snap_state: Option<bool>) -> String {
-    match snap_state {
-        Some(snap_value) => snap_value.to_string(),
-        None => "(unset)".to_string(),
+/// Returns the word a read-only row shows for a setting that is on or off.
+pub fn switch_state_label(is_on: bool) -> &'static str {
+    if is_on {
+        "On"
+    } else {
+        "Off"
     }
 }
 

@@ -592,10 +592,10 @@ impl UiStyleSnapshot {
         }
     }
 
-    /// The values as the tab prints them: one `(label, text)` pair per value,
-    /// in a fixed order.
+    /// The sizes as the tab prints them: one `(label, text)` pair per value, in
+    /// a fixed order.
     #[must_use]
-    pub fn summary(&self) -> Vec<(&'static str, String)> {
+    pub fn list_sizes(&self) -> Vec<(&'static str, String)> {
         vec![
             (
                 "item_spacing",
@@ -608,11 +608,19 @@ impl UiStyleSnapshot {
             ("body_size", format!("{:.1}", self.body_size)),
             ("heading_size", format!("{:.1}", self.heading_size)),
             ("monospace_size", format!("{:.1}", self.monospace_size)),
-            ("text_color", format_colour(self.text_color)),
-            ("weak_text_color", format_colour(self.weak_text_color)),
-            ("panel_fill", format_colour(self.panel_fill)),
-            ("window_fill", format_colour(self.window_fill)),
-            ("selection_fill", format_colour(self.selection_fill)),
+        ]
+    }
+
+    /// The colours the tab lists after the sizes: one `(label, colour)` pair
+    /// per value, in a fixed order.
+    #[must_use]
+    pub fn list_colors(&self) -> [(&'static str, Color32); 5] {
+        [
+            ("text_color", self.text_color),
+            ("weak_text_color", self.weak_text_color),
+            ("panel_fill", self.panel_fill),
+            ("window_fill", self.window_fill),
+            ("selection_fill", self.selection_fill),
         ]
     }
 }
@@ -644,16 +652,22 @@ pub fn format_margin(margin: Margin) -> String {
     )
 }
 
-/// `red, green, blue, alpha` as the tab prints a colour.
+/// `#RRGGBB` as the tab prints a colour, with the alpha channel after it when
+/// the colour is translucent.
 #[must_use]
-pub fn format_colour(colour: Color32) -> String {
-    format!(
-        "{}, {}, {}, {}",
-        colour.r(),
-        colour.g(),
-        colour.b(),
-        colour.a()
-    )
+pub fn format_color_code(color: Color32) -> String {
+    let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
+    if alpha == u8::MAX {
+        format!("#{red:02X}{green:02X}{blue:02X}")
+    } else {
+        format!("#{red:02X}{green:02X}{blue:02X}{alpha:02X}")
+    }
+}
+
+/// `x, y` as the tab prints a position.
+#[must_use]
+pub fn format_position(position: egui::Pos2) -> String {
+    format!("{:.0}, {:.0}", position.x, position.y)
 }
 
 /// The editor UI debugger's state: on or off, picking, the pinned element and

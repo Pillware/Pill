@@ -43,7 +43,6 @@ pub mod editor_ui_debugger_panel;
 pub use editor_ui_debugger_panel::build_debugger_entries;
 pub use editor_ui_debugger_panel::draw_editor_ui_debugger_panel;
 pub use editor_ui_debugger_panel::draw_source_row;
-pub use editor_ui_debugger_panel::format_entry_text;
 pub use editor_ui_debugger_panel::log_ui_debugger_state;
 pub use editor_ui_debugger_panel::queue_open_location;
 pub use editor_ui_debugger_panel::DebuggerEntry;

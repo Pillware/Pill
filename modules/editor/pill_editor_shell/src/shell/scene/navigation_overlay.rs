@@ -144,10 +144,12 @@ pub fn draw_navigation_overlay(
             }
         }
     }
-    // Step 6: The three round buttons in one column under the figure, in the
+    // Step 6: The three round buttons in one row under the figure, in the
     // viewport toolbar's look: the overlay fill and border, the overlay's hover
     // fill under the pointer, its open fill while held and the icon in the
-    // strong text colour while hovered or held. The projection button takes a
+    // strong text colour while hovered or held. A button that is neither is
+    // drawn at the theme's rest opacity, so the row stays out of the scene's
+    // way. The projection button takes a
     // click; the zoom and pan buttons are drag handles, so they take a drag and
     // no click.
     let icon_side = style::icon_metrics().toolbar;
@@ -174,19 +176,22 @@ pub fn draw_navigation_overlay(
         } else {
             (style::overlay(), style::text())
         };
-        let editor_tokens = style::editor_tokens();
-        ui.painter().rect(
+        let mut button_painter = ui.painter().clone();
+        if !is_held && !button.hovered() {
+            button_painter.multiply_opacity(navigation_metrics.row_rest_opacity);
+        }
+        button_painter.rect(
             *rect,
             rect.height() * 0.5,
             fill,
             egui::Stroke::new(
-                editor_tokens.floating_panel.border_width,
+                style::editor_tokens().floating_panel.border_width,
                 style::overlay_border(),
             ),
             egui::StrokeKind::Inside,
         );
         icons::paint_duotone(
-            ui.painter(),
+            &button_painter,
             egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(icon_side)),
             row.select_icon(camera.orthographic),
             icon_colour,
@@ -602,7 +607,7 @@ mod tests {
     }
 
     /// Each button in the row under the figure is filled with the overlay's
-    /// fill at rest, its hover fill while the pointer is over it and its open
+    /// fill at the theme's rest opacity at rest, its hover fill while the pointer is over it and its open
     /// fill while the button is held.
     #[test]
     fn the_navigation_buttons_are_translucent_until_hovered_or_held() {
@@ -670,8 +675,8 @@ mod tests {
         assert_eq!(idle_fills.len(), 1, "one button fill draws at rest");
         assert_eq!(
             idle_fills[0],
-            style::overlay(),
-            "the button at rest takes the overlay's fill"
+            style::overlay().gamma_multiply(style::editor_tokens().navigation.row_rest_opacity),
+            "the button at rest takes the overlay's fill at the rest opacity"
         );
         let hover_fills = &fills_per_pass[2];
         assert_eq!(hover_fills.len(), 1, "one button fill draws on hover");

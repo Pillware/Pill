@@ -11,11 +11,13 @@
 //!   counts the section's rows.
 //! - [`draw_section`]: a header and its body, folded by a click on the header,
 //!   with the fold state kept in a [`SectionSession`].
-//! - [`draw_nested_section_header`]: the same header for a row nested inside a
-//!   section - no band, tags after the title, and the caller's
-//!   buttons in the reserved actions space.
+//! - [`draw_summarized_section_header`]: the same header with a small muted
+//!   text at its right end that sums the section up, such as `8/8 enabled`.
+//! - [`draw_nested_section_header`]: the header of a row nested inside a
+//!   section - a caret, the row's name, its tags and the caller's buttons in
+//!   the reserved actions space, with a fill under the pointer only.
 //! - [`draw_section_heading`]: a small muted heading naming a group of rows
-//!   inside a section, such as a run phase.
+//!   inside a section, such as a run phase, with a line after it.
 //! - [`expand_to_panel_width`] and [`build_panel_painter`]: how a band or a row
 //!   reaches the panel's edges past the tab's padding.
 //! - [`apply_section_click`] and [`apply_row_click`]: a click on either header
@@ -152,7 +154,7 @@ pub fn draw_section_header(
             tags: &[],
             is_collapsed,
             actions_width,
-            has_band: true,
+            summary: None,
             preview_state: None,
         },
     )
@@ -177,7 +179,7 @@ pub fn draw_section_header_in_state(
             tags: &[],
             is_collapsed: false,
             actions_width: 0.0,
-            has_band: true,
+            summary: None,
             preview_state: Some(preview_state),
         },
     )
@@ -204,15 +206,43 @@ pub fn draw_counted_section_header(
             tags: &[Tag::new(&row_count.to_string())],
             is_collapsed,
             actions_width: 0.0,
-            has_band: true,
+            summary: None,
+            preview_state: None,
+        },
+    )
+}
+
+/// Draws a section's header as [`draw_section_header`] does, with `summary`
+/// small and muted at its right end and no space for buttons.
+#[track_caller]
+pub fn draw_summarized_section_header(
+    ui: &mut Ui,
+    section_key: &str,
+    title: &str,
+    note: Option<&str>,
+    icon: Option<Icon>,
+    summary: &str,
+    is_collapsed: bool,
+) -> SectionHeader {
+    draw_header_bar(
+        ui,
+        SectionHeaderBar {
+            section_key,
+            title,
+            note,
+            icon,
+            tags: &[],
+            is_collapsed,
+            actions_width: 0.0,
+            summary: Some(summary),
             preview_state: None,
         },
     )
 }
 
 /// Draws the header of a row nested inside a section: the foldout caret,
-/// `title`, `note` (weak, after the title) and `tags` (after the note), with no
-/// band behind it.
+/// `title` and `tags` after it. The row has no band; it takes a rounded fill
+/// under the pointer. `is_dimmed` mutes the title of a row that is off.
 ///
 /// `actions_width` points are reserved at the right end exactly as
 /// [`draw_section_header`] reserves them, so a row can carry the switch that
@@ -223,29 +253,114 @@ pub fn draw_nested_section_header(
     ui: &mut Ui,
     row_key: &str,
     title: &str,
-    note: Option<&str>,
+    is_dimmed: bool,
     tags: &[Tag<'_>],
     is_collapsed: bool,
     actions_width: f32,
 ) -> SectionHeader {
-    draw_header_bar(
+    let tokens = crate::style::editor_tokens();
+    let section_metrics = tokens.section;
+    let row_size = egui::vec2(ui.available_width(), tokens.metrics.list_row_height);
+    let hover_shape_index = ui.painter().add(Shape::Noop);
+    let mut actions_rect = None;
+    let row_frame = show_frame(
         ui,
-        SectionHeaderBar {
-            section_key: row_key,
-            title,
-            note,
-            icon: None,
-            tags,
-            is_collapsed,
-            actions_width,
-            has_band: false,
-            preview_state: None,
+        ElementRole::Section,
+        row_key,
+        egui::Frame::new(),
+        |ui| {
+            // The row is claimed as one rectangle and its parts are laid out in
+            // a child of it, so no part can make the row taller or wider.
+            let (row_rect, _) = ui.allocate_exact_size(row_size, egui::Sense::hover());
+            let mut contents_rect = row_rect;
+            contents_rect.min.x += section_metrics.row_left_padding;
+            contents_rect.max.x -= section_metrics.row_right_padding;
+            if actions_width > 0.0 {
+                let reserved_rect = contents_rect
+                    .with_min_x((contents_rect.right() - actions_width).max(contents_rect.left()));
+                contents_rect.max.x =
+                    (reserved_rect.left() - section_metrics.row_part_gap).max(contents_rect.left());
+                actions_rect = Some(reserved_rect);
+            }
+            let mut contents_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(contents_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            contents_ui.spacing_mut().item_spacing.x = section_metrics.row_part_gap;
+            let (caret_cell, _) = contents_ui.allocate_exact_size(
+                egui::Vec2::splat(section_metrics.row_caret_cell),
+                egui::Sense::hover(),
+            );
+            paint_duotone(
+                contents_ui.painter(),
+                Rect::from_center_size(caret_cell.center(), egui::Vec2::splat(tokens.icons.caret)),
+                select_caret_icon(is_collapsed),
+                crate::style::text_muted(),
+            );
+            // The tags follow the title, so a long title is cut to leave them
+            // their room.
+            let tags_width: f32 = tags
+                .iter()
+                .map(|tag| tag.measure_size(&contents_ui).x + section_metrics.row_part_gap)
+                .sum();
+            let title_color = if is_dimmed {
+                crate::style::text_muted()
+            } else {
+                crate::style::text()
+            };
+            contents_ui.scope(|ui| {
+                ui.set_max_width((ui.available_width() - tags_width).max(0.0));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(crate::labels::format_display_label(title))
+                            .color(title_color),
+                    )
+                    .selectable(false)
+                    .truncate(),
+                );
+            });
+            for tag in tags {
+                add_tag(&mut contents_ui, *tag);
+            }
         },
-    )
+    );
+    let response = ui
+        .interact(
+            row_frame.response.rect,
+            ui.id().with(("pill_editor_core.section", row_key)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // The pointer over the row's own switch is still over the row.
+    if ui.rect_contains_pointer(row_frame.response.rect) {
+        ui.painter().set(
+            hover_shape_index,
+            Shape::rect_filled(
+                row_frame.response.rect,
+                egui::CornerRadius::same(section_metrics.row_corner_radius),
+                crate::style::panel_raised(),
+            ),
+        );
+    }
+    SectionHeader {
+        response,
+        actions_rect,
+    }
 }
 
-/// What one header bar draws: its key, its text, its icons and whether it has
-/// a band.
+/// Returns the caret of a foldable header: right while it is folded, down
+/// while it is open.
+fn select_caret_icon(is_collapsed: bool) -> Icon {
+    if is_collapsed {
+        Icon::CaretRight
+    } else {
+        Icon::CaretDown
+    }
+}
+
+/// What one header bar draws: its key, its text, its icons and what stands at
+/// its right end.
 struct SectionHeaderBar<'a> {
     section_key: &'a str,
     title: &'a str,
@@ -254,12 +369,12 @@ struct SectionHeaderBar<'a> {
     tags: &'a [Tag<'a>],
     is_collapsed: bool,
     actions_width: f32,
-    has_band: bool,
+    summary: Option<&'a str>,
     preview_state: Option<crate::preview::PreviewState>,
 }
 
-/// Draws one header bar. Every header function above goes through it, from
-/// [`draw_section_header`] to [`draw_nested_section_header`].
+/// Draws one section's header bar. Every section header function above goes
+/// through it.
 #[track_caller]
 fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHeader {
     let tokens = crate::style::editor_tokens();
@@ -267,19 +382,22 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
     let caret_size = tokens.icons.caret;
     let icon_size = tokens.icons.header;
     let mut actions_rect = None;
-    let caret_icon = if header_bar.is_collapsed {
-        Icon::CaretRight
-    } else {
-        Icon::CaretDown
-    };
+    let summary_galley = header_bar.summary.map(|summary| {
+        ui.painter().layout_no_wrap(
+            summary.to_owned(),
+            egui::TextStyle::Small.resolve(ui.style()),
+            crate::style::text_muted(),
+        )
+    });
+    let summary_width = summary_galley.as_ref().map_or(0.0, |galley| {
+        galley.size().x + section_metrics.summary_right_padding
+    });
     // The band lies behind the contents, but its colours depend on the pointer,
     // which is known only once the header is laid out. Its place in the paint
     // order is taken here and filled at the end.
     let panel_painter = build_panel_painter(ui);
-    let band_shape_index = header_bar.has_band.then(|| {
-        ui.add_space(section_metrics.separator_width);
-        panel_painter.add(Shape::Noop)
-    });
+    ui.add_space(section_metrics.separator_width);
+    let band_shape_index = panel_painter.add(Shape::Noop);
     let header_frame = show_frame(
         ui,
         ElementRole::Section,
@@ -293,9 +411,8 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_height(section_metrics.header_height);
-                    if header_bar.has_band {
-                        ui.add_space(section_metrics.side_padding);
-                    }
+                    ui.spacing_mut().item_spacing.x = section_metrics.part_gap;
+                    ui.add_space(section_metrics.side_padding);
                     let (caret_rect, _) = ui.allocate_exact_size(
                         egui::vec2(caret_size, caret_size),
                         egui::Sense::hover(),
@@ -303,7 +420,7 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
                     paint_duotone(
                         ui.painter(),
                         caret_rect,
-                        caret_icon,
+                        select_caret_icon(header_bar.is_collapsed),
                         crate::style::text_muted(),
                     );
                     if let Some(icon) = header_bar.icon {
@@ -326,6 +443,7 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
                     let reserved_width = header_bar.actions_width
                         + section_metrics.side_padding
                         + tags_width
+                        + summary_width
                         + item_spacing_x * 2.0;
                     let text_width = (ui.available_width() - reserved_width).max(0.0);
                     ui.allocate_ui_with_layout(
@@ -378,20 +496,27 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
     if let Some(preview_state) = header_bar.preview_state {
         crate::preview::apply_preview_state(&mut response, preview_state);
     }
-    if let Some(band_shape_index) = band_shape_index {
-        let mut band_rect = expand_to_panel_width(ui, header_frame.response.rect);
-        band_rect.min.y -= section_metrics.separator_width;
-        let (fill_color, line_color) = select_band_colors(response.hovered());
-        let line_y = band_rect.top() + section_metrics.separator_width / 2.0;
-        let band_shape = Shape::Vec(vec![
-            Shape::rect_filled(band_rect, 0.0, fill_color),
-            Shape::hline(
-                band_rect.x_range(),
-                line_y,
-                Stroke::new(section_metrics.separator_width, line_color),
-            ),
-        ]);
-        panel_painter.set(band_shape_index, band_shape);
+    let mut band_rect = expand_to_panel_width(ui, header_frame.response.rect);
+    band_rect.min.y -= section_metrics.separator_width;
+    let (fill_color, line_color) = select_band_colors(response.hovered());
+    let line_y = band_rect.top() + section_metrics.separator_width / 2.0;
+    let band_shape = Shape::Vec(vec![
+        Shape::rect_filled(band_rect, 0.0, fill_color),
+        Shape::hline(
+            band_rect.x_range(),
+            line_y,
+            Stroke::new(section_metrics.separator_width, line_color),
+        ),
+    ]);
+    panel_painter.set(band_shape_index, band_shape);
+    if let Some(summary_galley) = summary_galley {
+        let header_rect = header_frame.response.rect;
+        let summary_position = egui::pos2(
+            header_rect.right() - summary_width,
+            header_rect.center().y - summary_galley.size().y * 0.5,
+        );
+        ui.painter()
+            .galley(summary_position, summary_galley, crate::style::text_muted());
     }
     SectionHeader {
         response,
@@ -449,27 +574,56 @@ fn log_section_toggle(section_key: &str, is_collapsed: bool) {
 }
 
 /// Draws a small muted heading that names a group of rows inside a section,
-/// such as the run phases of the Systems tab. A heading does not fold.
+/// such as the run phases of the Systems tab, with a line that fills the rest
+/// of the row. A heading does not fold.
 ///
 /// The heading is drawn in capitals and spaced by
 /// `editor.section.heading_letter_spacing`; the UI debugger records it as
 /// given.
 #[track_caller]
 pub fn draw_section_heading(ui: &mut Ui, heading: &str) {
+    let section_metrics = crate::style::editor_tokens().section;
     let heading_text_style = crate::style::resolve_named_text_style(
         ui.style(),
         crate::style::SECTION_HEADING_TEXT_STYLE,
     );
-    let response = ui.label(
-        egui::RichText::new(heading.to_uppercase())
-            .text_style(heading_text_style)
-            .extra_letter_spacing(crate::style::editor_tokens().section.heading_letter_spacing)
-            .color(crate::style::text_muted()),
+    let heading_font = heading_text_style.resolve(ui.style());
+    let heading_format = egui::TextFormat {
+        extra_letter_spacing: section_metrics.heading_letter_spacing,
+        ..egui::TextFormat::simple(heading_font, crate::style::text_muted())
+    };
+    let heading_galley = ui
+        .painter()
+        .layout_job(egui::text::LayoutJob::single_section(
+            heading.to_uppercase(),
+            heading_format,
+        ));
+    let (heading_rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), section_metrics.heading_height),
+        egui::Sense::hover(),
     );
+    let text_left = heading_rect.left() + section_metrics.heading_side_padding;
+    let line_left = text_left + heading_galley.size().x + section_metrics.heading_line_gap;
+    let line_right = heading_rect.right() - section_metrics.heading_side_padding;
+    ui.painter().galley(
+        egui::pos2(
+            text_left,
+            heading_rect.center().y - heading_galley.size().y * 0.5,
+        ),
+        heading_galley,
+        crate::style::text_muted(),
+    );
+    if line_left < line_right {
+        ui.painter().hline(
+            line_left..=line_right,
+            heading_rect.center().y,
+            Stroke::new(section_metrics.separator_width, crate::style::line()),
+        );
+    }
     record_element(
         ElementRole::SectionHeading,
         Some(heading),
-        response.rect,
+        heading_rect,
         std::panic::Location::caller(),
         HelperOrigin::new("draw_section_heading", file!(), line!()),
     );

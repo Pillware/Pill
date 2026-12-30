@@ -57,6 +57,7 @@ from editor_step_support import (
     send_toolbar_cell_click,
     wait_applied,
     wait_for_entity_count,
+    wait_for_frame_advance,
 )
 
 # The two extension examples these steps drive, by the path a host resolves.
@@ -340,9 +341,10 @@ def run_spline_tool_steps(binary) -> None:
         )
         print_ok("Delete removes the selected point and one undo restores it")
 
-        # Step 7: an entity that carries no spline is offered no row. The tool
-        # keeps running while its row is gone - that is what strict visibility
-        # means - and the built-in tool rows stay there to leave it.
+        # Step 7: the tool keeps running while an entity that carries no spline
+        # is selected, and the toolbar keeps its toggle so the user can leave
+        # the tool. The toolbar logs its rectangle only when it changes, so a
+        # logged rectangle means the toggle went away.
         count_before = entity_count(session)
         begin = session.length()
         applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
@@ -357,19 +359,12 @@ def run_spline_tool_steps(binary) -> None:
         )
         begin = session.length()
         select_entity(session, plain_entity, "the entity with no spline selected")
-        session.wait(
-            message_pattern(VIEWPORT_TOOLBAR_RECT_TOKEN, r"\s+view=0"),
-            30,
-            "the panel re-laid out for the entity with no spline",
-            begin,
-        )
+        wait_for_frame_advance(session, "the toolbar drew for the entity with no spline")
         block = session.read_since(begin)
-        assert 'item="spline"' not in block, (
-            "the spline row is drawn for an entity that carries none: {}".format(
-                block[-500:]
-            )
+        assert VIEWPORT_TOOLBAR_RECT_TOKEN not in block, (
+            "the toolbar changed while the tool was running: {}".format(block[-500:])
         )
-        print_ok("an entity with no spline offers no tool toggle")
+        print_ok("the running tool keeps its toggle for an entity with no spline")
 
         # Step 8: back to no tool, so the session ends the way it started.
         begin = session.length()

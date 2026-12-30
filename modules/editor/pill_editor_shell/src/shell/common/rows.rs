@@ -14,7 +14,9 @@
 //! - `editor.metrics.row_label_width`: the fixed label column of a list that
 //!   does not scale with its panel, the editor UI debugger's entries.
 //! - [`draw_row`] and [`draw_row_in`]: one label and the control beside it,
-//!   the default way a field is drawn.
+//!   the default way a field is drawn; [`draw_read_only_row`] is the same row
+//!   for a value nobody can edit.
+//! - [`draw_caption`]: a line of small muted text above the rows it explains.
 //! - [`draw_label_cell`]: the label alone, for a row whose control is several
 //!   nested rows the tab builds itself; [`draw_attributed_label_cell`] draws
 //!   the same cell at an explicit column width.
@@ -497,6 +499,41 @@ pub fn draw_attributed_value_row(
         caller,
         drawn_by,
     );
+}
+
+/// Draws one row that only reports a value: the label, then `value_text` in
+/// the read-only field ([`value_field::draw_read_only_field`]).
+#[track_caller]
+pub fn draw_read_only_row(ui: &mut egui::Ui, label: &str, value_text: &str) {
+    draw_attributed_row_in(
+        ui,
+        label_column_width(ui),
+        label,
+        Some(label),
+        &mut |ui| {
+            value_field::draw_read_only_field(ui, value_text);
+        },
+        std::panic::Location::caller(),
+        HelperOrigin::new("draw_read_only_row", file!(), line!()),
+    );
+}
+
+/// Draws a line of small muted text that explains the rows after it. It starts
+/// where the rows' labels do and wraps at the panel's edge.
+pub fn draw_caption(ui: &mut egui::Ui, caption: &str) {
+    let label_padding = style::editor_metrics().row_label_padding_left;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(label_padding);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(caption)
+                    .small()
+                    .color(style::text_muted()),
+            )
+            .wrap(),
+        );
+    });
 }
 
 // =============================================================================

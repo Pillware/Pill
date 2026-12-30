@@ -182,11 +182,25 @@ pub enum Icon {
     /// Two rays meeting at a marked angle: the viewport toolbar's angle
     /// snapping.
     Angle,
+    /// A mouse pointer: picking an element of the editor's UI.
+    Cursor,
+    /// Stacked sheets: an element and the containers around it.
+    Stack,
+    /// A motor: the engine's own systems.
+    Engine,
+    /// A box with corner handles: one element's rectangle.
+    BoundingBox,
+    /// A processor chip: the host, and an embedded device's own values.
+    Cpu,
+    /// Rings with a marked middle: a build target.
+    Target,
+    /// A window with a title bar: the editor's own settings.
+    AppWindow,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 53] = [
+    pub const ALL: [Icon; 60] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -240,6 +254,13 @@ impl Icon {
         Icon::ArrowsOutLineHorizontal,
         Icon::Broom,
         Icon::Angle,
+        Icon::Cursor,
+        Icon::Stack,
+        Icon::Engine,
+        Icon::BoundingBox,
+        Icon::Cpu,
+        Icon::Target,
+        Icon::AppWindow,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -299,6 +320,13 @@ impl Icon {
             Icon::ArrowsOutLineHorizontal => 0xe534,
             Icon::Broom => 0xec54,
             Icon::Angle => 0xe7bc,
+            Icon::Cursor => 0xe1dc,
+            Icon::Stack => 0xe466,
+            Icon::Engine => 0xea80,
+            Icon::BoundingBox => 0xe6ce,
+            Icon::Cpu => 0xe610,
+            Icon::Target => 0xe47c,
+            Icon::AppWindow => 0xe5da,
         }
     }
 
@@ -358,6 +386,13 @@ impl Icon {
             Icon::ArrowsOutLineHorizontal => "arrows-out-line-horizontal",
             Icon::Broom => "broom",
             Icon::Angle => "angle",
+            Icon::Cursor => "cursor",
+            Icon::Stack => "stack",
+            Icon::Engine => "engine",
+            Icon::BoundingBox => "bounding-box",
+            Icon::Cpu => "cpu",
+            Icon::Target => "target",
+            Icon::AppWindow => "app-window",
         }
     }
 
@@ -410,12 +445,12 @@ pub struct IconButton<'a> {
     hover_fill_override: Option<Color32>,
     active_fill_override: Option<Color32>,
     fixed_size: Option<Vec2>,
+    fixed_height: Option<f32>,
     small_framed: bool,
     count: Option<usize>,
     corner_radius_override: Option<CornerRadius>,
     icon_size_override: Option<f32>,
     rest_color_override: Option<Color32>,
-    horizontal_content_shift: f32,
     preview_state: Option<PreviewState>,
 }
 
@@ -432,12 +467,12 @@ impl<'a> IconButton<'a> {
             hover_fill_override: None,
             active_fill_override: None,
             fixed_size: None,
+            fixed_height: None,
             small_framed: false,
             count: None,
             corner_radius_override: None,
             icon_size_override: None,
             rest_color_override: None,
-            horizontal_content_shift: 0.0,
             preview_state: None,
         }
     }
@@ -513,6 +548,14 @@ impl<'a> IconButton<'a> {
         self
     }
 
+    /// Makes the button `fixed_height` points tall and as wide as its icon and
+    /// label need, so it lines up with the fields beside it.
+    /// [`Self::fixed_size`] wins over it.
+    pub fn fixed_height(mut self, fixed_height: f32) -> Self {
+        self.fixed_height = Some(fixed_height);
+        self
+    }
+
     /// Rounds the button's corners by `corner_radius` instead of the theme's
     /// button corners, so two buttons drawn edge to edge can square the side
     /// they share (`crate::combo_button`).
@@ -534,14 +577,6 @@ impl<'a> IconButton<'a> {
     /// whose icons stand over a picture.
     pub fn rest_color(mut self, rest_color: Color32) -> Self {
         self.rest_color_override = Some(rest_color);
-        self
-    }
-
-    /// Moves the icon and label `horizontal_content_shift` points right of the
-    /// button's centre, or left when negative, so an icon beside a rounded end
-    /// looks centred.
-    pub fn horizontal_content_shift(mut self, horizontal_content_shift: f32) -> Self {
-        self.horizontal_content_shift = horizontal_content_shift;
         self
     }
 
@@ -690,11 +725,12 @@ impl Widget for IconButton<'_> {
             editor_tokens.icon_button.size
         };
         let button_size = self.fixed_size.unwrap_or_else(|| {
-            if is_icon_only {
+            let needed_size = if is_icon_only {
                 content_size.max(Vec2::splat(minimum_side))
             } else {
                 content_size + button_padding * 2.0
-            }
+            };
+            Vec2::new(needed_size.x, self.fixed_height.unwrap_or(needed_size.y))
         });
         // Step 3: Allocate the rectangle and draw the button when it is visible.
         let (rect, mut response) = ui.allocate_exact_size(button_size, Sense::click());
@@ -720,8 +756,7 @@ impl Widget for IconButton<'_> {
             );
             let icon_rect = Rect::from_center_size(
                 egui::pos2(
-                    rect.center().x + self.horizontal_content_shift - content_size.x * 0.5
-                        + icon_size * 0.5,
+                    rect.center().x - content_size.x * 0.5 + icon_size * 0.5,
                     rect.center().y,
                 ),
                 Vec2::splat(icon_size),
@@ -932,6 +967,9 @@ pub fn scale_alpha(color: Color32, opacity_factor: f32) -> Color32 {
 /// Paints `icon`'s duotone form centred in `rect`, tinted `color`. The fill
 /// shape is drawn at the theme's `editor.icons.duotone_fill_alpha` with the
 /// line art over it.
+///
+/// The icon is centred by the pixels it draws, not by its glyph box: several
+/// icons, such as the magnet and the angle, sit off the middle of their box.
 pub fn paint_duotone(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let icon_size = rect.width().min(rect.height());
     if icon_size <= 0.0 {
@@ -939,11 +977,16 @@ pub fn paint_duotone(painter: &Painter, rect: Rect, icon: Icon, color: Color32) 
     }
     let font = FontId::new(icon_size, FontFamily::Name(DUOTONE_FAMILY.into()));
     let (fill_glyph, line_glyph) = icon.duotone_glyphs();
-    // Lay out the line art first and use its box for both layers. The two
-    // glyphs share a baseline, so one origin keeps the fill directly under
+    // Lay out the line art first and use its drawn bounds for both layers. The
+    // two glyphs share a baseline, so one origin keeps the fill directly under
     // the line, whatever shape each glyph has.
     let line_galley = painter.layout_no_wrap(line_glyph.to_string(), font.clone(), color);
-    let origin = rect.center() - line_galley.size() * 0.5;
+    let glyph_centre = if line_galley.mesh_bounds.is_positive() {
+        line_galley.mesh_bounds.center()
+    } else {
+        line_galley.rect.center()
+    };
+    let origin = rect.center() - glyph_centre.to_vec2();
     let duotone_fill_alpha = crate::style::icon_metrics().duotone_fill_alpha;
     let fill_color = scale_alpha(color, duotone_fill_alpha);
     let fill_galley = painter.layout_no_wrap(fill_glyph.to_string(), font, fill_color);
@@ -970,6 +1013,41 @@ fn brighten(color: Color32, channel_increase: u8) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every duotone icon's line art is centred in its rectangle, whatever
+    /// side of its glyph box the shape leans to.
+    #[test]
+    fn a_duotone_icon_is_centred_by_its_drawn_shape() {
+        let egui_context = egui::Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let icon_rect = Rect::from_center_size(egui::pos2(40.0, 40.0), Vec2::splat(15.0));
+        for icon in Icon::ALL {
+            let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+                paint_duotone(ui.painter(), icon_rect, icon, crate::style::text());
+            });
+            frame_output.textures_delta.clear();
+            let line_bounds = frame_output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|clipped_shape| match &clipped_shape.shape {
+                    egui::Shape::Text(text_shape) => Some(
+                        text_shape
+                            .galley
+                            .mesh_bounds
+                            .translate(text_shape.pos.to_vec2()),
+                    ),
+                    _ => None,
+                })
+                .expect("the icon draws its line art");
+            let offset = line_bounds.center() - icon_rect.center();
+            assert!(
+                offset.length() < 0.01,
+                "{} is drawn {offset:?} off the centre",
+                icon.name()
+            );
+        }
+    }
 
     /// The active state paints the theme's selected fill, so a selected tool
     /// button reads differently from an idle one.
@@ -1092,6 +1170,13 @@ mod tests {
             ),
             (Icon::Broom, "broom", 0xec54),
             (Icon::Angle, "angle", 0xe7bc),
+            (Icon::Cursor, "cursor", 0xe1dc),
+            (Icon::Stack, "stack", 0xe466),
+            (Icon::Engine, "engine", 0xea80),
+            (Icon::BoundingBox, "bounding-box", 0xe6ce),
+            (Icon::Cpu, "cpu", 0xe610),
+            (Icon::Target, "target", 0xe47c),
+            (Icon::AppWindow, "app-window", 0xe5da),
         ] {
             assert_eq!(icon.name(), name);
             assert_eq!(icon.codepoint(), codepoint);

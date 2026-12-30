@@ -229,7 +229,7 @@ pub fn draw_asset_settings_rows(
             );
         }
         other => {
-            draw_read_only_row(ui, "settings", &other.to_string());
+            rows::draw_read_only_row(ui, "settings", &other.to_string());
         }
     }
 }
@@ -414,17 +414,21 @@ pub fn draw_reference_list_entry_row(
                 drag_handle_response.dnd_set_drag_payload(drag.clone());
                 tooltip::on_hover_text(drag_handle_response, "Drag to reorder the list");
                 add_label_gap(ui);
-                let button = ui.add_sized(
-                    egui::vec2(picker_width, row_metrics.row_height),
-                    egui::Button::new(icons::build_icon_label_text(
-                        assets_tiles::asset_type_icon(
-                            settings_walk.icons_declared,
-                            &reference_field.target_type_name,
-                        ),
-                        &text,
-                    ))
-                    .truncate(),
-                );
+                let field_height = style::editor_tokens().field.height;
+                // The entry holds a value, so its button is drawn as a field.
+                let button = style::draw_in_field_style(ui, |ui| {
+                    ui.add_sized(
+                        egui::vec2(picker_width, field_height),
+                        egui::Button::new(icons::build_icon_label_text(
+                            assets_tiles::asset_type_icon(
+                                settings_walk.icons_declared,
+                                &reference_field.target_type_name,
+                            ),
+                            &text,
+                        ))
+                        .truncate(),
+                    )
+                });
                 let drag_button_response = button.interact(egui::Sense::click_and_drag());
                 drag_button_response.dnd_set_drag_payload(drag);
                 paint_asset_drop_border(ui, &drag_button_response, &|dragged| {
@@ -453,9 +457,14 @@ pub fn draw_reference_list_entry_row(
                 }
                 button_rect = Some(drag_button_response.rect);
                 if tooltip::on_hover_text(
-                    ui.add_sized(
-                        egui::vec2(inspector_metrics.list_remove_width, row_metrics.row_height),
-                        egui::Button::new("x").small(),
+                    icons::add_icon_button(
+                        ui,
+                        icons::IconButton::new(icons::Icon::X, "")
+                            .icon_size(style::icon_metrics().field)
+                            .fixed_size(egui::vec2(
+                                inspector_metrics.list_remove_width,
+                                field_height,
+                            )),
                     ),
                     "Remove this entry",
                 )
@@ -534,7 +543,7 @@ pub fn draw_list_append_row(
             draw_label_cell(ui, "", None);
             add_label_gap(ui);
             let button = ui.add_sized(
-                egui::vec2(picker_width, row_metrics.row_height),
+                egui::vec2(picker_width, style::editor_tokens().field.height),
                 egui::Button::new(icons::build_icon_label_text(icons::Icon::Plus, "Add")),
             );
             paint_asset_drop_border(ui, &button, &|dragged| {
@@ -828,7 +837,7 @@ pub fn draw_asset_settings_row(
     // A leaf becomes the shared row, labelled with the last part of its key.
     let label = settings_row_label(&settings_key);
     if settings_walk.read_only {
-        draw_read_only_row(ui, &label, &current_value.to_string());
+        rows::draw_read_only_row(ui, &label, &current_value.to_string());
         return;
     }
     // Step 1: Draw the leaf with the shared field its value asks for. A
@@ -877,7 +886,7 @@ pub fn draw_asset_settings_row(
             }
         }),
         other => {
-            draw_read_only_row(ui, &label, &other.to_string());
+            rows::draw_read_only_row(ui, &label, &other.to_string());
         }
     }
     // Step 2: Commit a value that moved. A drag's release reports the value it
@@ -1061,7 +1070,6 @@ pub fn draw_reference_row(
     reference_field: &AssetReferenceField,
     settings_walk: &mut SettingsWalk<'_>,
 ) {
-    let row_metrics = style::editor_metrics();
     let settings_key = reference_field.key.as_str();
     let label = settings_row_label(settings_key);
     let text = reference_text(reference_field);
@@ -1090,7 +1098,6 @@ pub fn draw_reference_row(
                     is_muted: false,
                     is_set: reference_field.guid.is_some(),
                     is_clearable: true,
-                    row_height: row_metrics.row_height,
                     focus_key: reference_path(reference_field, assets)
                         .and_then(|path| inspector::find_listing_key_for_path(assets, path)),
                 },

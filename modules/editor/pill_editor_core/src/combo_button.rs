@@ -46,7 +46,6 @@ pub struct ComboButton<'a> {
     arrow_active_fill: Option<Color32>,
     fixed_size: Option<Vec2>,
     outer_corner_radius: Option<CornerRadius>,
-    end_shift: f32,
     preview_state: Option<PreviewState>,
 }
 
@@ -77,7 +76,6 @@ impl<'a> ComboButton<'a> {
             arrow_active_fill: None,
             fixed_size: None,
             outer_corner_radius: None,
-            end_shift: 0.0,
             preview_state: None,
         }
     }
@@ -131,12 +129,6 @@ impl<'a> ComboButton<'a> {
         self
     }
 
-    /// Moves each half's icon `end_shift` points away from its rounded end.
-    pub fn end_shift(mut self, end_shift: f32) -> Self {
-        self.end_shift = end_shift;
-        self
-    }
-
     /// Draws both halves edge to edge from the cursor and answers each half's
     /// response.
     pub fn show(self, ui: &mut Ui) -> ComboButtonResponse {
@@ -157,10 +149,7 @@ impl<'a> ComboButton<'a> {
             ne: theme_corners.ne,
             se: theme_corners.se,
         };
-        let mut main_button = self
-            .main_button
-            .corner_radius(main_corners)
-            .horizontal_content_shift(self.end_shift);
+        let mut main_button = self.main_button.corner_radius(main_corners);
         if let Some(fixed_size) = self.fixed_size {
             main_button = main_button.fixed_size(Vec2::new(
                 (fixed_size.x - self.arrow_width).max(0.0),
@@ -178,7 +167,6 @@ impl<'a> ComboButton<'a> {
                         .icon_size(crate::style::icon_metrics().combo_chevron)
                         .active(self.is_arrow_active)
                         .corner_radius(arrow_corners)
-                        .horizontal_content_shift(-self.end_shift)
                         .fixed_size(Vec2::new(self.arrow_width, main_response.rect.height()));
                     if let Some(preview_state) = self.preview_state {
                         arrow_button = arrow_button.with_preview_state(preview_state);

@@ -5,7 +5,7 @@
 //!
 //! - The figure's geometry ([`NavigationLayout`]): the circle in a viewport's
 //!   corner, where each of the six world axes lands for a given camera, and the
-//!   rows under it.
+//!   row of buttons under it.
 //! - Which part a point names ([`NavigationHit`]), so the shell draws what the
 //!   model says and the suite clicks rectangles the model produced.
 //! - The vocabulary a click queues ([`SceneCameraRequest`]), which the executable
@@ -222,7 +222,7 @@ pub enum NavigationRow {
 }
 
 impl NavigationRow {
-    /// The rows, in the order the figure stacks them, top to bottom.
+    /// The rows, in the order the figure lines them up, left to right.
     pub const ALL: [NavigationRow; NAVIGATION_ROW_COUNT] = [
         NavigationRow::ToggleProjection,
         NavigationRow::Zoom,
@@ -404,7 +404,7 @@ pub struct NavigationLayout {
     /// The balls, farthest first, so drawing them in order leaves the nearest on
     /// top.
     pub balls: Vec<NavigationBall>,
-    /// The rows under the figure, in the order they run top to bottom.
+    /// The buttons under the figure, in the order they run left to right.
     pub rows: Vec<(NavigationRow, Rect)>,
     /// The square around the circle. The balls on its rim reach past it, so
     /// [`Self::overlay_rects`] lists every part that hides a pointer from the
@@ -433,17 +433,16 @@ impl NavigationLayout {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         hide_covered_balls(&mut balls);
-        // The rows run down one column centred under the circle.
-        let column_top =
+        // The buttons run along one row centred under the circle.
+        let button_top =
             circle_rect.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
-        let row_step = navigation_metrics.row_size + navigation_metrics.row_gap;
+        let button_step = navigation_metrics.row_size + navigation_metrics.row_gap;
+        let buttons_width = button_step * NAVIGATION_ROW_COUNT as f32 - navigation_metrics.row_gap;
+        let buttons_left = centre.x - buttons_width * 0.5;
         let mut rows = Vec::with_capacity(NAVIGATION_ROW_COUNT);
         for (index, row) in NavigationRow::ALL.into_iter().enumerate() {
             let rect = Rect::from_min_size(
-                Pos2::new(
-                    centre.x - navigation_metrics.row_size * 0.5,
-                    column_top + index as f32 * row_step,
-                ),
+                Pos2::new(buttons_left + index as f32 * button_step, button_top),
                 Vec2::splat(navigation_metrics.row_size),
             );
             rows.push((row, rect));

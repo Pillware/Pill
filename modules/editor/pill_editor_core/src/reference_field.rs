@@ -3,9 +3,9 @@
 //!
 //! # Responsibilities
 //!
-//! - [`draw_reference_field`]: one reference row - the reference's icon and
-//!   name, the buttons beside it and, while it is open, its dropdown - and the
-//!   [`ReferenceAction`] it asked for.
+//! - [`draw_reference_field`]: one reference field - a framed box holding the
+//!   reference's icon and name and the buttons at its right end, and, while it
+//!   is open, its dropdown - and the [`ReferenceAction`] it asked for.
 //! - [`draw_reference_dropdown`]: the dropdown alone, for a row that draws its
 //!   own buttons (the import settings' list entries and append row).
 //! - [`ReferenceField`], [`ReferenceValue`] and [`ReferenceCandidate`]: what a
@@ -57,7 +57,7 @@ const CLEAR_TOOLTIP: &str = "Clear the reference";
 const CLEAR_LABEL: &str = "clear";
 
 /// The hover text of a focus button.
-const FOCUS_TOOLTIP: &str = "Show this asset in the panel that lists it";
+const FOCUS_TOOLTIP: &str = "Show it in the panel that lists it";
 
 /// The label the editor UI debugger records a focus button with.
 const FOCUS_LABEL: &str = "focus";
@@ -79,8 +79,6 @@ pub struct ReferenceValue<'a> {
     /// Whether the reference can be cleared at all: false draws no clear
     /// button, because the reference leaves through its row's own control.
     pub is_clearable: bool,
-    /// The height of the row and its buttons, in points.
-    pub row_height: f32,
     /// The key the field's focus button reveals: the key of the asset the
     /// listing holds, or the label of the live entity. `None` draws the button
     /// disabled. An unset reference draws no focus button at all, whatever this
@@ -130,7 +128,7 @@ pub struct ReferencePickerState {
     pub search_text: String,
 }
 
-/// Draws a caller's own button between a reference field's name button and the
+/// Draws a caller's own button between a reference field's name and the
 /// buttons the field owns: the entity row's scene-pick button.
 pub type ReferenceSideButton<'a> = &'a mut dyn FnMut(&mut Ui);
 
@@ -189,8 +187,8 @@ pub struct ReferenceDropdown<'a, T> {
 pub struct ReferenceFieldOutcome<T> {
     /// What the field or its open dropdown asked for this frame.
     pub action: Option<ReferenceAction<T>>,
-    /// The name button's response: its rectangle is the field's, which a
-    /// caller logs or aims a drop at.
+    /// The whole field's response, its buttons included: its rectangle is the
+    /// one a caller logs or aims a drop at.
     pub field_response: Response,
 }
 
@@ -198,8 +196,12 @@ pub struct ReferenceFieldOutcome<T> {
 // Free Functions
 // =============================================================================
 
-/// Draws one reference field: the name button, the buttons beside it and,
-/// while its dropdown is open, the dropdown under it.
+/// Draws one reference field: one framed box as wide as the column, holding
+/// the reference's icon, its name and the buttons at its right end, and, while
+/// its dropdown is open, the dropdown under it.
+///
+/// A press anywhere on the box outside its buttons opens or closes the
+/// dropdown.
 ///
 /// At most one action is reported per frame. When the field's own controls
 /// report more than one, the clear button wins over the focus button, and both
@@ -258,52 +260,102 @@ fn draw_reference_field_with_preview<T: Clone>(
     } = reference_field;
     let caller = std::panic::Location::caller();
     let drawn_by = HelperOrigin::new("draw_reference_field", file!(), line!());
-    let item_spacing_x = ui.spacing().item_spacing.x;
-    // The focus button is drawn only while the reference holds a value: an
-    // unset reference has nothing to show in another panel.
+    let field_tokens = crate::style::editor_tokens().field;
+    let icon_size = style::icon_metrics().field;
+    // Step 1: claim the field's box. Its buttons are added over it later, so a
+    // press on one of them never reaches the box itself.
+    let (field_rect, box_response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), field_tokens.height),
+        Sense::click(),
+    );
+    // Step 2: paint the box in the look of its state. egui reports no hover
+    // while an item is dragged or while a button inside the box is hovered, so
+    // the box asks for the pointer by itself and keeps its hover fill then.
+    let is_open = reference_picker.open_field_key.as_deref() == Some(field_key);
+    let is_drag_over = drop_handler.is_some() && egui::DragAndDrop::has_any_payload(ui.ctx());
+    let is_pointer_over = ui.rect_contains_pointer(field_rect)
+        && (is_drag_over || !ui.input(|input| input.pointer.any_down()));
+    let field_visuals = style::draw_in_field_style(ui, |ui| {
+        let widgets = &ui.visuals().widgets;
+        if is_open {
+            widgets.open
+        } else if box_response.is_pointer_button_down_on() {
+            widgets.active
+        } else if is_pointer_over {
+            widgets.hovered
+        } else {
+            widgets.inactive
+        }
+    });
+    ui.painter().rect(
+        field_rect,
+        field_visuals.corner_radius,
+        field_visuals.weak_bg_fill,
+        field_visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    record_element(
+        ElementRole::Button,
+        Some(displayed_value.text),
+        field_rect,
+        caller,
+        drawn_by,
+    );
+    // Step 3: the icon and the name, in the room the buttons leave. The focus
+    // button is drawn only while the reference holds a value: an unset
+    // reference has nothing to show in another panel.
     let has_focus_button = displayed_value.is_set;
     let side_button_count = usize::from(displayed_value.is_clearable)
         + usize::from(side_button.is_some())
         + usize::from(has_focus_button);
-    let field_width = (ui.available_width()
-        - side_button_count as f32 * (reference_metrics.side_button_width + item_spacing_x))
-        .max(reference_metrics.min_field_width);
+    let side_button_size = Vec2::new(
+        reference_metrics.side_button_width,
+        reference_metrics.side_button_height,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            field_rect.left() + reference_metrics.left_padding + icon_size * 0.5,
+            field_rect.center().y,
+        ),
+        Vec2::splat(icon_size),
+    );
+    let buttons_width =
+        side_button_count as f32 * (side_button_size.x + reference_metrics.part_gap);
+    let name_right = field_rect.right() - reference_metrics.right_padding - buttons_width;
+    let name_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            icon_rect.right() + reference_metrics.part_gap,
+            field_rect.top(),
+        ),
+        egui::pos2(
+            name_right.max(icon_rect.right() + reference_metrics.part_gap),
+            field_rect.bottom(),
+        ),
+    );
+    icons::paint_duotone(
+        &ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(field_rect)),
+        icon_rect,
+        displayed_value.icon,
+        style::text_muted(),
+    );
     let name_color = if displayed_value.is_muted {
         style::text_muted()
     } else {
-        style::text()
+        field_visuals.fg_stroke.color
     };
-    // egui reports no hover while an item is dragged, so the field finds out by
-    // itself whether one is over it and keeps its hover fill.
-    let expected_rect = egui::Rect::from_min_size(
-        ui.cursor().min,
-        Vec2::new(field_width, displayed_value.row_height),
+    let mut name_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(name_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let is_drag_over = drop_handler.is_some()
-        && egui::DragAndDrop::has_any_payload(ui.ctx())
-        && ui.rect_contains_pointer(expected_rect);
-    // The reference is a value, so its button is drawn as a field.
-    let field_response = style::draw_in_field_style(ui, |ui| {
-        if is_drag_over {
-            let widgets = &mut ui.visuals_mut().widgets;
-            widgets.inactive.weak_bg_fill = widgets.hovered.weak_bg_fill;
-        }
-        ui.add_sized(
-            Vec2::new(field_width, displayed_value.row_height),
-            egui::Button::new(
-                icons::build_icon_label_text(displayed_value.icon, displayed_value.text)
-                    .color(name_color),
-            )
-            .truncate(),
-        )
-    });
-    record_element(
-        ElementRole::Button,
-        Some(displayed_value.text),
-        field_response.rect,
-        caller,
-        drawn_by,
+    name_ui.add(
+        egui::Label::new(egui::RichText::new(displayed_value.text).color(name_color))
+            .truncate()
+            .selectable(false)
+            .show_tooltip_when_elided(false),
     );
+    let field_response = tooltip::on_hover_text(box_response, displayed_value.text);
     if let Some(preview_state) = preview_state.filter(|state| {
         matches!(
             state,
@@ -316,26 +368,42 @@ fn draw_reference_field_with_preview<T: Clone>(
         Some(handle_drop) => handle_drop(ui, &field_response).map(ReferenceAction::Pick),
         None => None,
     };
-    if field_response.clicked() {
+    // A disabled button takes no press, so the box receives it instead; that
+    // press must not open the dropdown.
+    let is_press_on_buttons = field_response
+        .interact_pointer_pos()
+        .is_some_and(|press_position| press_position.x > name_right);
+    if field_response.clicked() && !is_press_on_buttons {
         reference_picker.open_field_key = match reference_picker.open_field_key.as_deref() {
             Some(open) if open == field_key => None,
             _ => Some(field_key.to_string()),
         };
         reference_picker.search_text.clear();
     }
+    // Step 4: the buttons, each its own gap after what is before it.
+    let buttons_rect = egui::Rect::from_min_max(
+        egui::pos2(name_right + reference_metrics.part_gap, field_rect.top()),
+        egui::pos2(
+            field_rect.right() - reference_metrics.right_padding,
+            field_rect.bottom(),
+        ),
+    );
+    let mut buttons_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(buttons_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    buttons_ui.spacing_mut().item_spacing.x = reference_metrics.part_gap;
     if let Some(draw_side) = side_button {
-        draw_side(ui);
+        draw_side(&mut buttons_ui);
     }
     if has_focus_button {
         let focus_response = tooltip::on_hover_text(
-            ui.add_enabled(
+            buttons_ui.add_enabled(
                 displayed_value.focus_key.is_some(),
                 icons::IconButton::new(focus_icon, "")
-                    .small_framed()
-                    .fixed_size(Vec2::new(
-                        reference_metrics.side_button_width,
-                        displayed_value.row_height,
-                    )),
+                    .icon_size(icon_size)
+                    .fixed_size(side_button_size),
             ),
             FOCUS_TOOLTIP,
         );
@@ -354,14 +422,11 @@ fn draw_reference_field_with_preview<T: Clone>(
     }
     if displayed_value.is_clearable {
         let clear_response = tooltip::on_hover_text(
-            ui.add_enabled(
+            buttons_ui.add_enabled(
                 displayed_value.is_set,
                 icons::IconButton::new(Icon::X, "")
-                    .small_framed()
-                    .fixed_size(Vec2::new(
-                        reference_metrics.side_button_width,
-                        displayed_value.row_height,
-                    )),
+                    .icon_size(icon_size)
+                    .fixed_size(side_button_size),
             ),
             CLEAR_TOOLTIP,
         );
@@ -386,13 +451,8 @@ fn draw_reference_field_with_preview<T: Clone>(
             focus_icon,
             candidates,
         };
-        action = draw_reference_dropdown(
-            ui,
-            dropdown,
-            field_response.rect,
-            reference_picker,
-            overlay_regions,
-        );
+        action =
+            draw_reference_dropdown(ui, dropdown, field_rect, reference_picker, overlay_regions);
     }
     ReferenceFieldOutcome {
         action,
@@ -828,7 +888,6 @@ mod tests {
                                         is_muted: false,
                                         is_set,
                                         is_clearable,
-                                        row_height: 26.0,
                                         focus_key: focus_key.map(str::to_string),
                                     },
                                     focus_icon: Icon::FileMagnifyingGlass,
@@ -1035,11 +1094,13 @@ mod tests {
         assert_eq!(
             field_focus_button_rects.len(),
             1,
-            "the field draws its focus button at the row's end"
+            "the field draws one focus button"
         );
         assert!(
-            field_focus_button_rects[0].min.x >= untouched_pass.field_rect.right(),
-            "the focus button sits after the name button: {field_focus_button_rects:?}"
+            untouched_pass
+                .field_rect
+                .contains_rect(field_focus_button_rects[0]),
+            "the focus button sits inside the field: {field_focus_button_rects:?}"
         );
         let field_focus_press_pass = draw_field_pass(
             &egui_context,
@@ -1323,8 +1384,13 @@ mod tests {
                 "a row is as wide as the list: {row_rect:?} against {search_rect:?}"
             );
         }
-        let project_name_rects =
-            collect_painted_text_rects(&open_pass.shapes, "materials/cube.material");
+        // The field paints the reference's name too, so only the names below it
+        // are the rows'.
+        let project_name_rects: Vec<Rect> =
+            collect_painted_text_rects(&open_pass.shapes, "materials/cube.material")
+                .into_iter()
+                .filter(|name_rect| name_rect.top() >= open_pass.field_rect.bottom())
+                .collect();
         let engine_name_rects =
             collect_painted_text_rects(&open_pass.shapes, "pill.preview.material");
         assert_eq!(
@@ -1391,8 +1457,13 @@ mod tests {
         let open_pass = draw_open_dropdown(&egui_context, &candidates);
         let heading_rects = collect_painted_text_rects(&open_pass.shapes, ENGINE_GROUP);
         assert_eq!(heading_rects.len(), 1, "the group heading is painted once");
-        let project_name_rects =
-            collect_painted_text_rects(&open_pass.shapes, "materials/cube.material");
+        // The field paints the reference's name too, so only the names below it
+        // are the rows'.
+        let project_name_rects: Vec<Rect> =
+            collect_painted_text_rects(&open_pass.shapes, "materials/cube.material")
+                .into_iter()
+                .filter(|name_rect| name_rect.top() >= open_pass.field_rect.bottom())
+                .collect();
         let engine_name_rects =
             collect_painted_text_rects(&open_pass.shapes, "pill.preview.material");
         assert!(
@@ -1537,8 +1608,13 @@ mod tests {
             focusable_row_rect.contains(row_focus_button_rects[0].center()),
             "the row's focus button is the row that has one"
         );
-        let project_name_rects =
-            collect_painted_text_rects(&open_pass.shapes, "materials/cube.material");
+        // The field paints the reference's name too, so only the names below it
+        // are the rows'.
+        let project_name_rects: Vec<Rect> =
+            collect_painted_text_rects(&open_pass.shapes, "materials/cube.material")
+                .into_iter()
+                .filter(|name_rect| name_rect.top() >= open_pass.field_rect.bottom())
+                .collect();
         let engine_name_rects =
             collect_painted_text_rects(&open_pass.shapes, "pill.preview.material");
         assert_eq!(
@@ -1598,7 +1674,6 @@ mod tests {
                                 is_muted: false,
                                 is_set: true,
                                 is_clearable: false,
-                                row_height: 26.0,
                                 focus_key: None,
                             },
                             focus_icon: Icon::FileMagnifyingGlass,

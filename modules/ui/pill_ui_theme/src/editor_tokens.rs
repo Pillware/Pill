@@ -306,8 +306,6 @@ token_group! {
         empty_area_height: f32 = 32.0,
         /// The space above a panel's message when it has nothing to show.
         empty_message_top: f32 = 12.0,
-        /// The width of a short single-line text field, such as a name.
-        short_text_field_width: f32 = 90.0,
     }
 }
 
@@ -321,7 +319,11 @@ token_group! {
         /// A viewport toolbar cell's icon.
         toolbar: f32 = 15.0,
         /// The chevron of a combo button or a picker cell.
-        combo_chevron: f32 = 9.0,
+        combo_chevron: f32 = 10.0,
+        /// The chevron at the end of a choice field.
+        choice_chevron: f32 = 12.0,
+        /// An icon inside a field, or of an icon button beside one.
+        field: f32 = 14.0,
         /// The severity icon of a row in the Problems tab.
         problem: f32 = 14.0,
         /// The icon inside a tag pill.
@@ -333,7 +335,7 @@ token_group! {
         /// How many steps an icon button brightens under the pointer.
         hover_brighten: u8 = 14,
         /// The provenance glyph before a project setting.
-        setting: f32 = 14.0,
+        setting: f32 = 13.0,
         /// The read and write marks in the Systems tab.
         system_access: f32 = 12.0,
         /// A toast's type icon.
@@ -512,9 +514,73 @@ token_group! {
         separator_width: f32 = 1.0,
         /// The height of a header row; its contents are centred in it.
         header_height: f32 = 28.0,
+        /// The space between a header's caret, icon, title and tags.
+        part_gap: f32 = 7.0,
+        /// The space after the summary at a header's right end.
+        summary_right_padding: f32 = 10.0,
+        /// The height of a group heading inside a section.
+        heading_height: f32 = 22.0,
+        /// The space before a group heading and after its line.
+        heading_side_padding: f32 = 6.0,
+        /// The space between a group heading and the line after it.
+        heading_line_gap: f32 = 8.0,
+        /// The side of the square a nested row centres its caret in.
+        row_caret_cell: f32 = 20.0,
+        /// The space before a nested row's caret cell.
+        row_left_padding: f32 = 2.0,
+        /// The space after a nested row's last part.
+        row_right_padding: f32 = 6.0,
+        /// The space between a nested row's caret cell, title and tags.
+        row_part_gap: f32 = 6.0,
+        /// The corner radius of a nested row's hover fill.
+        row_corner_radius: u8 = 4,
         /// The extra space between the letters of a group heading inside a
         /// section, such as a Systems run phase: 0.05 of its 11 pt text.
         heading_letter_spacing: f32 = 0.55,
+    }
+}
+
+token_group! {
+    /// The Project Settings tab.
+    ProjectSettingsMetrics, ProjectSettingsMetricsOverrides, "editor.project_settings" {
+        /// The space above and below the line that explains the source icons.
+        legend_padding: f32 = 6.0,
+        /// The space between two sources of that line.
+        legend_column_gap: f32 = 12.0,
+        /// The space between two lines of sources.
+        legend_row_gap: f32 = 4.0,
+        /// The space between a source's icon and its name.
+        legend_icon_gap: f32 = 4.0,
+        /// The width of the column that holds a setting's source icon.
+        source_column_width: f32 = 16.0,
+    }
+}
+
+token_group! {
+    /// The Systems tab: its summary line, its sections' bodies and the lines
+    /// under an open system.
+    SystemsMetrics, SystemsMetricsOverrides, "editor.systems" {
+        /// The height of the line that counts the enabled systems.
+        summary_height: f32 = 18.0,
+        /// The space around that line.
+        summary_padding: f32 = 6.0,
+        /// The radius of the dot before the count.
+        status_dot_radius: f32 = 3.0,
+        /// The space at a section body's sides and above its first row.
+        body_padding: f32 = 4.0,
+        /// How far the line beside an open system's details is indented.
+        detail_guide_indent: f32 = 11.0,
+        /// The space between that line and the details.
+        detail_text_indent: f32 = 16.0,
+        /// The height of one line of the details.
+        detail_row_height: f32 = 20.0,
+        /// The space between two lines of the details, and half the space
+        /// around them.
+        detail_row_gap: f32 = 2.0,
+        /// How far a component or resource name is indented under its heading.
+        detail_name_indent: f32 = 10.0,
+        /// The space between a name and the read or write mark before it.
+        detail_icon_gap: f32 = 6.0,
     }
 }
 
@@ -623,10 +689,16 @@ token_group! {
 token_group! {
     /// The asset and entity reference field.
     ReferenceFieldMetrics, ReferenceFieldMetricsOverrides, "editor.reference_field" {
-        /// The width of each button beside the field.
-        side_button_width: f32 = 24.0,
-        /// The narrowest the field's text part gets.
-        min_field_width: f32 = 16.0,
+        /// The width of each button inside the field's right end.
+        side_button_width: f32 = 22.0,
+        /// The height of each of those buttons.
+        side_button_height: f32 = 21.0,
+        /// The space before the field's icon.
+        left_padding: f32 = 7.0,
+        /// The space after the field's last button.
+        right_padding: f32 = 1.0,
+        /// The space between the icon, the name and each button.
+        part_gap: f32 = 6.0,
         /// The height of the picker's list.
         picker_height: f32 = 180.0,
         /// The narrowest the picker popup gets.
@@ -889,11 +961,14 @@ token_group! {
         min_separation: f32 = 6.0,
         /// The diameter of one round button below the circle.
         row_size: f32 = 24.0,
-        /// The space between two round buttons.
+        /// The space between two round buttons, and above the row they form.
         row_gap: f32 = 4.0,
         /// The space below the circle that its axis balls reach into, before
-        /// the first button's own gap.
+        /// the gap above the button row.
         row_drop: f32 = 8.0,
+        /// The opacity of a round button the pointer is neither over nor
+        /// holding.
+        row_rest_opacity: f32 = 0.3,
         /// The opacity of a negative axis ball.
         negative_ball_alpha: f32 = 0.45,
         /// The width of the circle's outline.
@@ -953,22 +1028,70 @@ token_group! {
         tree_first_indent: f32 = 8.0,
         /// How far each tree level below the first is indented.
         tree_indent: f32 = 16.0,
-        /// The width of a tree row's caret cell.
+        /// The width of the slot a tree row's caret or file icon is centred in.
         tree_caret_width: f32 = 14.0,
-        /// The size of a tree row's caret.
-        tree_caret_size: f32 = 10.0,
-        /// The space between two tiles.
-        tile_gap: f32 = 8.0,
-        /// The height of a tile's two-line name.
-        tile_label_height: f32 = 26.0,
+        /// The space between that slot and the row's name.
+        tree_part_gap: f32 = 5.0,
+        /// The height of a tree row.
+        tree_row_height: f32 = 24.0,
+        /// The space after a tree row's name.
+        tree_row_right_padding: f32 = 8.0,
+        /// The space above the tree's first row and below its last.
+        tree_padding: f32 = 6.0,
+        /// The height of a root's heading.
+        tree_heading_height: f32 = 26.0,
+        /// How far a root's heading is indented.
+        tree_heading_indent: f32 = 10.0,
+        /// The space above every root's heading but the first.
+        tree_heading_gap: f32 = 10.0,
+        /// The line down from a folder's caret past what the folder holds.
+        tree_guide: Rgba = Rgba::rgb(38, 38, 43),
+        /// That line of the folder that holds the current item.
+        tree_guide_current: Rgba = Rgba::rgb(74, 74, 84),
+        /// The width of those lines and of the lines between the tab's panes.
+        line_width: f32 = 1.0,
+        /// The height of the path bar above the tiles.
+        path_bar_height: f32 = 30.0,
+        /// The space before the path bar's first folder.
+        path_bar_left_padding: f32 = 10.0,
+        /// The space at the right end of the path bar and at both ends of the
+        /// bar under the tiles.
+        bar_padding: f32 = 12.0,
+        /// The space between the path bar's folders and the chevrons between
+        /// them.
+        path_part_gap: f32 = 4.0,
+        /// The space around a folder's name inside its hover fill.
+        path_name_padding: f32 = 2.0,
+        /// The corner radius of that fill.
+        path_name_corner_radius: u8 = 3,
+        /// The size of the chevron between two folders.
+        path_chevron_size: f32 = 10.0,
+        /// The height of the bar under the tiles.
+        zoom_bar_height: f32 = 28.0,
+        /// The space between that bar's parts.
+        zoom_part_gap: f32 = 8.0,
+        /// The size of the icon before the tile size slider.
+        zoom_icon_size: f32 = 12.0,
+        /// The tile size slider's width.
+        zoom_slider_width: f32 = 120.0,
+        /// The tile size slider's height.
+        zoom_slider_height: f32 = 18.0,
+        /// The space at the tiles' left and right.
+        grid_side_padding: i8 = 10,
+        /// The space above and below the tiles.
+        grid_top_padding: i8 = 8,
+        /// The space above a tile's icon and below its name.
+        tile_vertical_padding: f32 = 6.0,
+        /// The space beside a tile's name.
+        tile_side_padding: f32 = 4.0,
         /// The space between a tile's icon and its name.
-        tile_label_gap: f32 = 2.0,
-        /// How far a tile's icon sits inside its square.
-        tile_icon_inset: f32 = 6.0,
+        tile_label_gap: f32 = 4.0,
+        /// The height of one line of a tile's name.
+        tile_label_line_height: f32 = 14.0,
+        /// The share of a tile's width its icon takes.
+        tile_icon_ratio: f32 = 0.6,
         /// A tile's corner radius.
         tile_corner_radius: f32 = 4.0,
-        /// The smallest a tile's icon gets, however narrow the tile.
-        tile_icon_min_size: f32 = 8.0,
         /// The height of the strip that names the folder a dropped file goes
         /// into.
         drop_strip_height: f32 = 28.0,
@@ -1001,7 +1124,7 @@ token_group! {
         /// How far a nested settings row is indented.
         settings_row_indent: f32 = 12.0,
         /// The width of a list element's remove button.
-        list_remove_width: f32 = 18.0,
+        list_remove_width: f32 = 22.0,
         /// The space above a `[Header]` decorator's title.
         header_gap_above: f32 = 6.0,
         /// The space below a `[Header]` decorator's title.
@@ -1071,6 +1194,35 @@ token_group! {
     UiDebuggerMetrics, UiDebuggerMetricsOverrides, "editor.ui_debugger" {
         /// The space between the tab's blocks.
         block_gap: f32 = 8.0,
+        /// The space between the tab's edge and its texts and buttons.
+        side_padding: f32 = 6.0,
+        /// The space between the tab's buttons and the hint under them.
+        hint_gap: f32 = 7.0,
+        /// The height of the row that names the pinned element.
+        title_height: f32 = 30.0,
+        /// The space above a section's first row.
+        body_padding: f32 = 4.0,
+        /// The space before an entry's first column.
+        entry_left_padding: f32 = 12.0,
+        /// The space after an entry's last column.
+        entry_right_padding: f32 = 16.0,
+        /// The width of an entry's role column.
+        role_column_width: f32 = 96.0,
+        /// The width of an entry's helper column.
+        helper_column_width: f32 = 104.0,
+        /// The width of an entry's source column.
+        source_column_width: f32 = 148.0,
+        /// The space between two columns of an entry.
+        column_gap: f32 = 8.0,
+        /// The label column of the selected entry's details and of the style
+        /// in effect.
+        detail_label_width: f32 = 142.0,
+        /// The side of the swatch before a colour.
+        swatch_size: f32 = 14.0,
+        /// The swatch's corner radius.
+        swatch_corner_radius: f32 = 3.0,
+        /// The space between the swatch and the colour's code.
+        swatch_gap: f32 = 7.0,
         /// Where the pick overlay's hint starts, from the window's top-left
         /// corner.
         hint_offset: [f32; 2] = [12.0, 36.0],
@@ -1139,6 +1291,10 @@ editor_sections! {
     section: SectionMetrics / SectionMetricsOverrides,
     /// The Problems tab's rows.
     problems: ProblemsMetrics / ProblemsMetricsOverrides,
+    /// The Project Settings tab.
+    project_settings: ProjectSettingsMetrics / ProjectSettingsMetricsOverrides,
+    /// The Systems tab.
+    systems: SystemsMetrics / SystemsMetricsOverrides,
     /// Tags.
     tag: TagMetrics / TagMetricsOverrides,
     /// Switches.

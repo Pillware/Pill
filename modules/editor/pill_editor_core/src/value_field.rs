@@ -517,6 +517,7 @@ pub fn draw_choice_field(
         egui::ComboBox::from_id_salt(field_id)
             .selected_text(selected_text)
             .width(ui.available_width())
+            .icon(paint_choice_chevron)
             .show_ui(ui, |ui| {
                 crate::style::draw_in_menu_row_style(ui, |ui| {
                     for (option_index, option_label) in option_labels.iter().enumerate() {
@@ -537,6 +538,27 @@ pub fn draw_choice_field(
         HelperOrigin::new("draw_choice_field", file!(), line!()),
     );
     picked_index
+}
+
+/// Paints the chevron at the end of a dropdown's box, for
+/// [`egui::ComboBox::icon`]: every dropdown shows the same chevron whether its
+/// list is open or not.
+pub fn paint_choice_chevron(
+    ui: &Ui,
+    icon_rect: egui::Rect,
+    _widget_visuals: &egui::style::WidgetVisuals,
+    _is_open: bool,
+) {
+    let chevron_rect = egui::Rect::from_center_size(
+        icon_rect.center(),
+        egui::Vec2::splat(crate::style::icon_metrics().choice_chevron),
+    );
+    crate::icons::paint_duotone(
+        ui.painter(),
+        chevron_rect,
+        Icon::CaretDown,
+        crate::style::text_muted(),
+    );
 }
 
 /// Draws a choice field in the fixed preview `preview_state`, for the widgets
@@ -1014,8 +1036,8 @@ pub fn draw_stored_value(
 /// value read only at the start, and is left out of a column too narrow for it
 /// and the control.
 ///
-/// The button is the shared [`IconButton`] with the reset arc icon, sized as a
-/// small "reset" button is, so every row keeps the same control width and
+/// The button is the shared [`IconButton`] with the reset arc icon, a square of
+/// `editor.icon_button.size`, so every row keeps the same control width and
 /// right edge.
 #[track_caller]
 pub fn draw_stored_value_row(
@@ -1028,13 +1050,14 @@ pub fn draw_stored_value_row(
     tag: Option<Tag<'_>>,
 ) -> Option<StoredValueEdit> {
     let caller = Location::caller();
-    let row_height = ui.spacing().interact_size.y;
+    let editor_tokens = crate::style::editor_tokens();
+    let row_height = editor_tokens.field.height;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let reset_response = ui.add_enabled(
             is_resettable,
             IconButton::new(Icon::ArrowArcLeft, "")
-                .small_framed()
-                .fixed_size(measure_reset_button_size(ui)),
+                .icon_size(editor_tokens.icons.field)
+                .fixed_size(egui::Vec2::splat(editor_tokens.icon_button.size)),
         );
         record_element(
             ElementRole::IconButton,
@@ -1094,25 +1117,6 @@ pub fn draw_stored_value_row_in_state(
             tag,
         )
     })
-}
-
-/// The size a small button labelled "reset" takes: the word in the button text
-/// style, padded left and right by the theme's button padding. The reset icon
-/// button keeps that size, so every row's control keeps its width and right
-/// edge.
-fn measure_reset_button_size(ui: &Ui) -> egui::Vec2 {
-    let font_id = ui
-        .style()
-        .text_styles
-        .get(&egui::TextStyle::Button)
-        .cloned()
-        .unwrap_or_else(|| {
-            egui::FontId::proportional(crate::style::editor_metrics().fallback_text_size)
-        });
-    let word_galley =
-        ui.painter()
-            .layout_no_wrap("reset".to_owned(), font_id, ui.visuals().text_color());
-    word_galley.size() + egui::Vec2::new(ui.spacing().button_padding.x * 2.0, 0.0)
 }
 
 // =============================================================================
@@ -1323,16 +1327,14 @@ mod tests {
         }
     }
 
-    /// The reset button is the shared icon button showing the reset arc, at
-    /// the size the small "reset" button took, and the UI debugger records it
-    /// as `reset`.
+    /// The reset button is a square of the icon button's size, centred on the
+    /// field beside it, and the UI debugger records it as `reset`.
     #[test]
-    fn the_reset_button_is_a_reset_arc_the_size_of_the_small_button() {
+    fn the_reset_button_is_a_square_centred_on_its_field() {
         let egui_context = Context::default();
         crate::style::apply_current_theme(&egui_context);
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
-        let mut small_button_rect = Rect::NOTHING;
         begin_pass(&debugger);
         draw_column_pass(&egui_context, &mut |ui| {
             let edit = draw_stored_value_row(
@@ -1345,7 +1347,6 @@ mod tests {
                 None,
             );
             assert_eq!(edit, None, "an untouched row reported an edit");
-            small_button_rect = ui.add(egui::Button::new("reset").small()).rect;
         });
         end_pass(&mut debugger);
         let reset_element = debugger
@@ -1354,11 +1355,17 @@ mod tests {
             .find(|recorded_element| recorded_element.label.as_deref() == Some("reset"))
             .expect("the reset button is recorded under its label");
         assert_eq!(reset_element.role, ElementRole::IconButton);
-        let size = reset_element.rect.size();
-        let expected_size = small_button_rect.size();
+        let field_element = debugger
+            .elements
+            .iter()
+            .find(|recorded_element| recorded_element.role == ElementRole::TextField)
+            .expect("the field is recorded");
+        let button_side = crate::style::editor_tokens().icon_button.size;
+        assert_eq!(reset_element.rect.size(), Vec2::splat(button_side));
+        let height_difference = reset_element.rect.center().y - field_element.rect.center().y;
         assert!(
-            (size - expected_size).length() < 0.05,
-            "the reset button is {size:?}, the small reset button {expected_size:?}"
+            height_difference.abs() <= 0.5,
+            "the reset button sits {height_difference} off its field's middle"
         );
     }
 

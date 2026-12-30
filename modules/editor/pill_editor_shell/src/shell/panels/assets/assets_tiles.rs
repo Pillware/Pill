@@ -17,8 +17,7 @@
 //! - [`accept_asset_drop`]: queues the move a dropped tile asks for, unless
 //!   the target folder names a read-only tree.
 //! - [`AssetTileWrites`]: the handles a tile writes through.
-//! - The tile metrics: the cell padding, the name band, the icon inset, the
-//!   highlight's corner radius, the name's row count and the preview's badge.
+//! - [`measure_tile_size`]: the cell a tile of one width takes.
 //!
 //! # Design
 //!
@@ -153,30 +152,6 @@ pub fn is_fitting_asset_over(
             })
 }
 
-/// Draws one folder row of the tree through `add_row` and, while an asset that
-/// fits is dragged over it, gives it the selection tint and the active border.
-///
-/// The tint lies behind the row, so its place in the paint order is reserved
-/// before the row is drawn.
-pub fn draw_folder_drop_row(
-    ui: &mut egui::Ui,
-    destination_folder_path: &str,
-    read_only: bool,
-    add_row: &mut dyn FnMut(&mut egui::Ui) -> egui::Response,
-) -> egui::Response {
-    let tint_shape_index = ui.painter().add(egui::Shape::Noop);
-    let response = add_row(ui);
-    if is_fitting_asset_over(&response, destination_folder_path, read_only) {
-        let corner_radius = ui.visuals().widgets.hovered.corner_radius;
-        ui.painter().set(
-            tint_shape_index,
-            egui::epaint::RectShape::filled(response.rect, corner_radius, style::selection()),
-        );
-        paint_folder_drop_border(ui, response.rect, corner_radius);
-    }
-    response
-}
-
 /// Paints the solid border of a folder row or tile a fitting asset is over.
 pub fn paint_folder_drop_border(
     ui: &egui::Ui,
@@ -224,6 +199,21 @@ pub fn accept_dropped_asset(
     }
 }
 
+/// Returns the cell a tile `tile_width` points wide takes: its icon, the lines
+/// of its name and the padding around them.
+pub fn measure_tile_size(tile_width: f32) -> egui::Vec2 {
+    let assets_metrics = style::editor_tokens().assets;
+    let name_height =
+        assets_metrics.tile_label_line_height * ASSETS_TILE_LABEL_MAX_ROW_COUNT as f32;
+    egui::vec2(
+        tile_width,
+        tile_width * assets_metrics.tile_icon_ratio
+            + assets_metrics.tile_label_gap
+            + name_height
+            + assets_metrics.tile_vertical_padding * 2.0,
+    )
+}
+
 /// Draws one grid tile: its preview or type icon, its wrapped name, the
 /// highlight behind a selected or hovered tile, and the clicks, menu and drags
 /// it answers. A double click opens a folder, or a scene in the editor.
@@ -257,7 +247,7 @@ pub fn draw_asset_tile(
         let tile_fill = if selected || is_drop_target {
             visuals.selection.bg_fill
         } else {
-            visuals.widgets.hovered.weak_bg_fill
+            style::panel_raised()
         };
         ui.painter()
             .rect_filled(tile_rect, assets_metrics.tile_corner_radius, tile_fill);
@@ -267,18 +257,16 @@ pub fn draw_asset_tile(
     }
     // Step 2: draw the preview image, or the type icon alone, then the name
     // under it.
-    let icon_side_points =
-        (cell_size.x - assets_metrics.tile_gap - assets_metrics.tile_icon_inset * 2.0)
-            .max(assets_metrics.tile_icon_min_size);
+    let icon_side_points = cell_size.x * assets_metrics.tile_icon_ratio;
     let icon_rect = egui::Rect::from_min_size(
         egui::pos2(
             tile_rect.center().x - icon_side_points * 0.5,
-            tile_rect.min.y + assets_metrics.tile_icon_inset,
+            tile_rect.min.y + assets_metrics.tile_vertical_padding,
         ),
         egui::vec2(icon_side_points, icon_side_points),
     );
     let icon_tint = if selected {
-        visuals.selection.stroke.color
+        style::text_strong()
     } else {
         visuals.text_color()
     };
@@ -325,16 +313,15 @@ pub fn draw_asset_tile(
     let tile_name_layout_job = tile_name_layout_job(
         browser::split_file_name(&asset_key),
         &name_font,
-        visuals.text_color(),
-        cell_size.x - assets_metrics.tile_gap,
+        icon_tint,
+        cell_size.x - assets_metrics.tile_side_padding * 2.0,
     );
     let label_galley = ui.painter().layout_job(tile_name_layout_job);
     let label_origin = egui::pos2(
-        tile_rect.center().x - label_galley.size().x * 0.5,
+        tile_rect.center().x,
         icon_rect.max.y + assets_metrics.tile_label_gap,
     );
-    ui.painter()
-        .galley(label_origin, label_galley, visuals.text_color());
+    ui.painter().galley(label_origin, label_galley, icon_tint);
     // A reveal flashes the tile a focus request named: it is scrolled into
     // view once and outlined in the selection colour, faded as the flash runs
     // out. The selection stays where it was.
@@ -489,6 +476,7 @@ pub fn asset_type_icon(
 /// The name wraps to [`ASSETS_TILE_LABEL_MAX_ROW_COUNT`] rows at
 /// `wrap_width_points` points, and breaks inside a word when it must (a long
 /// file name has no spaces). An ellipsis marks the text the last row cuts off.
+/// Each row is centred on the point the name is painted at.
 pub fn tile_name_layout_job(
     tile_name: &str,
     name_font: &egui::FontId,
@@ -501,6 +489,11 @@ pub fn tile_name_layout_job(
         name_color,
         wrap_width_points,
     );
+    job.halign = egui::Align::Center;
+    for text_section in &mut job.sections {
+        text_section.format.line_height =
+            Some(style::editor_tokens().assets.tile_label_line_height);
+    }
     job.wrap.max_rows = ASSETS_TILE_LABEL_MAX_ROW_COUNT;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');

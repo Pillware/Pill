@@ -3,13 +3,13 @@
 //!
 //! # Responsibilities
 //!
-//! - [`draw_assets_panel`]: the tab's body, its count row and the panes
-//!   inside it.
-//! - [`draw_assets_tree`] and [`draw_folder_tree_rows`]: the folder rows,
-//!   their carets and the drag targets.
+//! - [`draw_assets_panel`]: the tab's body and the panes inside it.
+//! - [`draw_assets_tree`], [`draw_tree_heading`], [`draw_folder_tree_rows`] and
+//!   [`draw_tree_row`]: the two roots' headings, the folders and files below
+//!   them, their carets and the drag targets.
 //! - [`draw_assets_path_bar`], [`draw_assets_zoom_bar`] and
-//!   [`draw_assets_grid`]: the path strip, the item count with the tile size
-//!   slider, and the tiles.
+//!   [`draw_assets_grid`]: the path strip with the count of entries, the item
+//!   count with the tile size slider, and the tiles.
 //!
 //! # Design
 //!
@@ -27,8 +27,8 @@ use pill_editor_shell::shell::*;
 // =============================================================================
 
 /// Draws the Assets tab: Unity's project panel. A folder tree sits on the
-/// left, and on the right the open folder's path over a grid of tiles. A
-/// count row across the top says how many entries the listing holds.
+/// left, and on the right the open folder's path over a grid of tiles. The
+/// panes reach the tab's edges, with one line between them.
 ///
 /// A tile dragged onto a folder row or a folder tile moves the file into that
 /// folder. A folder's menu, and the empty space around the tiles, offer the
@@ -49,15 +49,22 @@ pub fn draw_assets_panel(
     // tree; when nothing above it survived, the tab opens the asset root.
     browser.fall_back_to_existing_folder(&snapshot.assets);
     // Step 2: claim the tab's whole body before anything is drawn in it. The
-    // panes are laid out inside this rectangle. Whatever they leave bare - the
-    // count row, the strip beside the zoom bar, the space below the last tile
-    // - belongs to no widget of its own. A right-click there opens the open
+    // panes are laid out inside this rectangle, which reaches past the tab's
+    // padding to its edges. Whatever they leave bare - the path bar, the strip
+    // beside the zoom bar, the space below the last tile - belongs to no widget
+    // of its own. A right-click there opens the open
     // folder's container menu, the same one the grid's spare space offers. A
     // tile dropped there moves into the open folder.
     //
     // The tree, the tiles and every control register after this claim, so
     // their own menus and clicks win wherever they cover it.
-    let tab_body_rect = ui.available_rect_before_wrap();
+    let tab_padding = f32::from(style::editor_tokens().dock.tab_body_padding);
+    let padded_rect = ui.available_rect_before_wrap();
+    ui.advance_cursor_after_rect(padded_rect);
+    let tab_body_rect = padded_rect.expand(tab_padding);
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(tab_body_rect));
+    body_ui.set_clip_rect(ui.clip_rect().expand(tab_padding));
+    let ui = &mut body_ui;
     let tab_body_response = ui.interact(
         tab_body_rect,
         ui.id().with("pill_editor_shell.assets_panel"),
@@ -84,42 +91,66 @@ pub fn draw_assets_panel(
             );
         },
     );
-    // Step 3: draw the count row, then the panes. The row carries no
-    // management buttons: a folder's menu creates an asset in it or opens it in
-    // the file manager, and a file's menu renames and deletes it. All that is
-    // left there is the count of entries the listing walk found.
-    style::draw_tool_row(ui, |ui| {
-        ui.label(egui::RichText::new(format!("{} entries", snapshot.assets.len())).weak());
-    });
-    ui.separator();
-    egui::Panel::left("pill_editor_shell.assets_tree")
+    // Step 3: draw the panes, with one line where two of them meet. The
+    // container menu and a file's menu hold every action, so the bars carry no
+    // buttons.
+    let pane_line = egui::Stroke::new(assets_metrics.line_width, style::control());
+    let tree_pane = egui::Panel::left("pill_editor_shell.assets_tree")
         .resizable(true)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE)
         .default_size(assets_metrics.tree_width)
         .size_range(assets_metrics.tree_width_min..=assets_metrics.tree_width_max)
         .show(ui, |ui| {
-            draw_assets_tree(
-                ui,
-                snapshot,
-                browser,
-                writes.selection,
-                writes.dialog,
-                writes.pending,
-                writes.overlay_regions,
-            );
+            draw_assets_tree(ui, snapshot, browser, writes);
         });
-    egui::Panel::top("pill_editor_shell.assets_path").show(ui, |ui| {
-        draw_assets_path_bar(ui, browser);
-    });
-    egui::Panel::bottom("pill_editor_shell.assets_zoom").show(ui, |ui| {
-        draw_assets_zoom_bar(ui, &snapshot.assets, browser);
-    });
-    egui::CentralPanel::default().show(ui, |ui| {
-        draw_assets_grid(ui, snapshot, browser, writes, reveal);
-        if browser.is_file_hovering && !assets::is_read_only_key(&snapshot.assets, &browser.folder)
-        {
-            paint_drop_strip(ui, &browser.folder);
-        }
-    });
+    let path_pane = egui::Panel::top("pill_editor_shell.assets_path")
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE)
+        .exact_size(assets_metrics.path_bar_height)
+        .show(ui, |ui| {
+            draw_assets_path_bar(ui, browser, snapshot.assets.len());
+        });
+    let zoom_pane = egui::Panel::bottom("pill_editor_shell.assets_zoom")
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE)
+        .exact_size(assets_metrics.zoom_bar_height)
+        .show(ui, |ui| {
+            draw_assets_zoom_bar(ui, &snapshot.assets, browser);
+        });
+    let grid_frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(
+        assets_metrics.grid_side_padding,
+        assets_metrics.grid_top_padding,
+    ));
+    egui::CentralPanel::default()
+        .frame(grid_frame)
+        .show(ui, |ui| {
+            draw_assets_grid(ui, snapshot, browser, writes, reveal);
+            if browser.is_file_hovering
+                && !assets::is_read_only_key(&snapshot.assets, &browser.folder)
+            {
+                paint_drop_strip(ui, &browser.folder);
+            }
+        });
+    let half_line_width = assets_metrics.line_width * 0.5;
+    let tree_rect = tree_pane.response.rect;
+    let path_rect = path_pane.response.rect;
+    let zoom_rect = zoom_pane.response.rect;
+    ui.painter().vline(
+        tree_rect.right() - half_line_width,
+        tree_rect.y_range(),
+        pane_line,
+    );
+    ui.painter().hline(
+        path_rect.x_range(),
+        path_rect.bottom() - half_line_width,
+        pane_line,
+    );
+    ui.painter().hline(
+        zoom_rect.x_range(),
+        zoom_rect.top() + half_line_width,
+        pane_line,
+    );
 }
 
 /// Paints the strip along the grid's bottom edge that names the folder a file
@@ -171,71 +202,65 @@ pub fn format_drop_strip_text(folder_path: &str) -> String {
     format!("Drop into {folder_name}")
 }
 
-/// Draws the Assets tab's folder tree: the panel's two roots (the project's
-/// assets and the extensions' read-only resources), then every folder below
-/// them at its own indent. The open folder's row is highlighted.
+/// Draws the Assets tab's tree: the panel's two roots (the project's assets
+/// and the extensions' read-only resources) as headings, then every folder and
+/// file below them at its own indent. The current item's row is highlighted.
 ///
-/// A click on a row opens that folder in the grid and selects it, and the
-/// create dialog's target folder follows that selection. The caret opens and
-/// closes the row's children. A dropped tile moves its file into the row's
-/// folder; the extensions side takes no drops at all.
+/// A click on a folder opens it in the grid and selects it, and the create
+/// dialog's target folder follows that selection. A click on a file opens its
+/// folder and selects the file. The caret opens and closes a folder's rows. A
+/// dropped tile moves its file into the row's folder; the extensions side takes
+/// no drops at all.
 ///
-/// A row's menu is the container menu: make an asset in that folder, or open it
-/// in the file manager. The spare space below the rows offers the same menu for
-/// the open folder.
+/// A folder's menu is the container menu: make an asset in that folder, or open
+/// it in the file manager. A file's menu is its tile's. The spare space below
+/// the rows offers the container menu for the open folder.
 pub fn draw_assets_tree(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
     browser: &mut ProjectBrowser,
-    selection: &mut EditorSelection,
-    dialog: &mut Option<AssetDialog>,
-    pending_editor_commands: &mut PendingEditorCommands,
-    overlay_regions: &mut Vec<ShellRect>,
+    writes: &mut AssetTileWrites<'_>,
 ) {
+    let assets_metrics = style::editor_tokens().assets;
+    let current_path = find_current_tree_path(browser, writes.selection);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            style::draw_in_list_row_style(ui, |ui| {
-                for root in browser::ROOTS {
-                    // Both roots sit at the panel's own level: every extension's
-                    // resources are listed beside the project's tree, not inside
-                    // it.
-                    let root_row = widgets::record_response(
-                        ElementRole::ListRow,
-                        Some(root.label),
-                        draw_folder_drop_row(ui, root.key, root.read_only, &mut |ui| {
-                            ui.selectable_label(
-                                browser.folder == root.key,
-                                icons::build_icon_label_text(icons::Icon::Folder, root.label),
-                            )
-                        }),
-                    );
-                    if root_row.clicked() {
-                        browser.open_folder(root.key);
-                    }
-                    accept_asset_drop(&root_row, root.key, root.read_only, pending_editor_commands);
-                    tooltip::on_hover_text(
-                        root_row,
-                        if root.read_only {
-                            "The extensions' resources: listed and inspected, never written"
-                        } else {
-                            "The project's asset root"
-                        },
-                    );
-                    draw_folder_tree_rows(
-                        ui,
-                        &snapshot.assets,
-                        browser,
-                        selection,
-                        dialog,
-                        pending_editor_commands,
-                        overlay_regions,
-                        snapshot,
-                        root.key,
-                        1,
-                    );
+            // The rows are drawn edge to edge, so a guide line runs unbroken
+            // from one to the next.
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.add_space(assets_metrics.tree_padding);
+            for (root_index, root) in browser::ROOTS.iter().enumerate() {
+                if root_index > 0 {
+                    ui.add_space(assets_metrics.tree_heading_gap);
                 }
-            });
+                // Both roots sit at the panel's own level: every extension's
+                // resources are listed beside the project's tree, not inside
+                // it.
+                let heading_response = draw_tree_heading(ui, root, browser.folder == root.key);
+                if heading_response.clicked() {
+                    browser.open_folder(root.key);
+                }
+                accept_asset_drop(&heading_response, root.key, root.read_only, writes.pending);
+                tooltip::on_hover_text(
+                    heading_response,
+                    if root.read_only {
+                        "The extensions' resources: listed and inspected, never written"
+                    } else {
+                        "The project's asset root"
+                    },
+                );
+                draw_folder_tree_rows(
+                    ui,
+                    snapshot,
+                    browser,
+                    writes,
+                    root.key,
+                    &current_path,
+                    &mut Vec::new(),
+                );
+            }
+            ui.add_space(assets_metrics.tree_padding);
             // The spare space under the rows opens the same container menu,
             // for the folder the grid has open.
             let spare_space_rect = ui.available_rect_before_wrap();
@@ -248,14 +273,14 @@ pub fn draw_assets_tree(
             open_context_menu(
                 "assets tree",
                 &spare_space_response,
-                overlay_regions,
+                writes.overlay_regions,
                 &mut |ui| {
                     draw_asset_container_menu(
                         ui,
                         snapshot,
-                        selection,
-                        dialog,
-                        pending_editor_commands,
+                        writes.selection,
+                        writes.dialog,
+                        writes.pending,
                         &open_folder,
                     );
                 },
@@ -263,140 +288,431 @@ pub fn draw_assets_tree(
         });
 }
 
-/// Draws one level of the folder tree: a row for each folder directly under
-/// `parent_folder_path`, followed by the children of every row the tree shows
-/// expanded.
-#[allow(clippy::too_many_arguments)]
+/// Returns the path of the row the tree highlights: the selected asset while
+/// its folder is the open one and shows its rows, and the open folder
+/// otherwise.
+pub fn find_current_tree_path(browser: &ProjectBrowser, selection: &EditorSelection) -> String {
+    let is_open_folder_expanded = browser::ROOTS.iter().any(|root| root.key == browser.folder)
+        || browser.is_folder_expanded(&browser.folder);
+    selection
+        .asset_path()
+        .filter(|asset_path| {
+            is_open_folder_expanded && browser::split_parent_folder(asset_path) == browser.folder
+        })
+        .unwrap_or(&browser.folder)
+        .to_owned()
+}
+
+/// Draws one root of the tree as a small heading in capitals. A root is always
+/// open, so it has no caret. `is_open` lights the root the grid lists.
+pub fn draw_tree_heading(
+    ui: &mut egui::Ui,
+    root: &browser::AssetRoot,
+    is_open: bool,
+) -> egui::Response {
+    let assets_metrics = style::editor_tokens().assets;
+    let (heading_rect, allocated_heading) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), assets_metrics.tree_heading_height),
+        egui::Sense::click(),
+    );
+    let heading_response =
+        widgets::record_response(ElementRole::ListRow, Some(root.label), allocated_heading);
+    paint_tree_drop_target(ui, &heading_response, root.key, root.read_only);
+    let heading_font =
+        style::resolve_named_text_style(ui.style(), style::SECTION_HEADING_TEXT_STYLE)
+            .resolve(ui.style());
+    let heading_color = if is_open || heading_response.hovered() {
+        style::text_strong()
+    } else {
+        style::text_muted()
+    };
+    let heading_format = egui::TextFormat {
+        extra_letter_spacing: style::editor_tokens().section.heading_letter_spacing,
+        ..egui::TextFormat::simple(heading_font, heading_color)
+    };
+    let heading_galley = ui
+        .painter()
+        .layout_job(egui::text::LayoutJob::single_section(
+            root.label.to_uppercase(),
+            heading_format,
+        ));
+    ui.painter().galley(
+        egui::pos2(
+            heading_rect.left() + assets_metrics.tree_heading_indent,
+            heading_rect.center().y - heading_galley.size().y * 0.5,
+        ),
+        heading_galley,
+        heading_color,
+    );
+    heading_response
+}
+
+/// Gives a tree row the selection tint and the active border while an asset
+/// that fits into its folder is dragged over it.
+pub fn paint_tree_drop_target(
+    ui: &egui::Ui,
+    row_response: &egui::Response,
+    folder_path: &str,
+    read_only: bool,
+) {
+    if is_fitting_asset_over(row_response, folder_path, read_only) {
+        ui.painter()
+            .rect_filled(row_response.rect, 0.0, style::selection());
+        paint_folder_drop_border(ui, row_response.rect, egui::CornerRadius::ZERO);
+    }
+}
+
+/// Draws one level of the tree: a row for each folder and file directly under
+/// `parent_folder_path`, folders first, each followed by the rows of its own
+/// when the tree shows it expanded.
+///
+/// `ancestor_paths` holds the folders between the root and this level, outermost
+/// first; each one's guide line is drawn beside these rows. `current_path` is
+/// the highlighted row's.
 pub fn draw_folder_tree_rows(
     ui: &mut egui::Ui,
-    assets: &[AssetListing],
-    browser: &mut ProjectBrowser,
-    selection: &mut EditorSelection,
-    dialog: &mut Option<AssetDialog>,
-    pending_editor_commands: &mut PendingEditorCommands,
-    overlay_regions: &mut Vec<ShellRect>,
     snapshot: &EditorSnapshot,
+    browser: &mut ProjectBrowser,
+    writes: &mut AssetTileWrites<'_>,
     parent_folder_path: &str,
-    folder_depth: usize,
+    current_path: &str,
+    ancestor_paths: &mut Vec<String>,
 ) {
-    let assets_metrics = style::editor_tokens().assets;
-    for folder in browser::list_child_folders(assets, parent_folder_path) {
-        let key = folder.key();
-        let path = key.as_str();
-        let read_only = folder.read_only;
-        let expanded = browser.is_folder_expanded(path);
-        let has_children = !browser::list_child_folders(assets, path).is_empty();
-        let mut caret_clicked = false;
-        let mut row_clicked = false;
-        ui.horizontal(|ui| {
-            // A first-level folder sits `tree_first_indent` in; each level
-            // below it adds `tree_indent`.
-            ui.add_space(
-                assets_metrics.tree_first_indent
-                    + assets_metrics.tree_indent * folder_depth.saturating_sub(1) as f32,
+    for listing in browser::list_children(&snapshot.assets, parent_folder_path) {
+        let row_path = listing.key().to_string();
+        let is_folder = browser::is_folder(listing);
+        let is_expanded = is_folder && browser.is_folder_expanded(&row_path);
+        let mark = if !is_folder {
+            TreeRowMark::FileIcon(asset_icon(listing, &snapshot.icons))
+        } else if browser::list_children(&snapshot.assets, &row_path).is_empty() {
+            TreeRowMark::Empty
+        } else {
+            TreeRowMark::Caret { is_expanded }
+        };
+        let row_outcome = draw_tree_row(
+            ui,
+            &TreeRow {
+                path: &row_path,
+                is_read_only: listing.read_only,
+                is_folder,
+                mark,
+                ancestor_paths,
+                current_path,
+            },
+        );
+        let row_response = row_outcome.response;
+        // A folder's menu makes an asset inside it, or opens it in the file
+        // manager. A module's file opens no menu, because nothing may be
+        // written to it.
+        if row_response.secondary_clicked() && !is_folder {
+            select_asset(writes.selection, &row_path);
+        }
+        if is_folder || !listing.read_only {
+            open_context_menu(
+                "assets tree",
+                &row_response,
+                writes.overlay_regions,
+                &mut |ui| {
+                    if is_folder {
+                        draw_asset_container_menu(
+                            ui,
+                            snapshot,
+                            writes.selection,
+                            writes.dialog,
+                            writes.pending,
+                            &row_path,
+                        );
+                    } else {
+                        draw_asset_menu_items(
+                            ui,
+                            snapshot,
+                            writes.selection,
+                            writes.dialog,
+                            writes.pending,
+                            writes.placements,
+                        );
+                    }
+                },
             );
-            if has_children {
-                let icon = if expanded {
-                    icons::Icon::CaretDown
-                } else {
-                    icons::Icon::CaretRight
-                };
-                let caret = egui::RichText::new(icon.glyph().to_string())
-                    .family(egui::FontFamily::Name(icons::REGULAR_FAMILY.into()))
-                    .size(assets_metrics.tree_caret_size);
-                if widgets::record_response(
-                    ElementRole::Button,
-                    None,
-                    ui.add(egui::Button::new(caret).frame(false)),
-                )
-                .clicked()
-                {
-                    caret_clicked = true;
-                }
-            } else {
-                ui.add_space(assets_metrics.tree_caret_width);
-            }
-            let folder_label = browser::split_file_name(path);
-            let label_response = widgets::record_response(
-                ElementRole::ListRow,
-                Some(folder_label),
-                draw_folder_drop_row(ui, path, read_only, &mut |ui| {
-                    ui.selectable_label(
-                        browser.folder == path,
-                        icons::build_icon_label_text(icons::Icon::Folder, folder_label),
-                    )
-                }),
-            );
-            if label_response.clicked() {
-                row_clicked = true;
-            }
-            // The row is a container: its menu makes an asset inside that
-            // folder, or opens the folder in the file manager.
-            open_context_menu("assets tree", &label_response, overlay_regions, &mut |ui| {
-                draw_asset_container_menu(
-                    ui,
-                    snapshot,
-                    selection,
-                    dialog,
-                    pending_editor_commands,
-                    path,
-                );
-            });
+        }
+        if is_folder {
             // A module's resource tree takes no drops, because nothing may be
             // written into it.
-            accept_asset_drop(&label_response, path, read_only, pending_editor_commands);
-            let row_rect = label_response.rect;
-            tooltip::on_hover_text(label_response, path);
-            remember_tree_row_rect(browser, path, row_rect);
-        });
-        if caret_clicked {
-            browser.toggle_folder_expansion(path);
+            accept_asset_drop(&row_response, &row_path, listing.read_only, writes.pending);
+            remember_tree_row_rect(browser, &row_path, row_response.rect);
         }
-        if row_clicked {
-            browser.open_folder(path);
-            select_asset(selection, path);
+        if row_outcome.is_caret_clicked {
+            browser.toggle_folder_expansion(&row_path);
+        } else if row_response.clicked() {
+            let opened_folder = if is_folder {
+                row_path.as_str()
+            } else {
+                parent_folder_path
+            };
+            browser.open_folder(opened_folder);
+            select_asset(writes.selection, &row_path);
         }
-        if expanded {
+        tooltip::on_hover_text(row_response, &row_path);
+        if is_expanded {
+            ancestor_paths.push(row_path.clone());
             draw_folder_tree_rows(
                 ui,
-                assets,
-                browser,
-                selection,
-                dialog,
-                pending_editor_commands,
-                overlay_regions,
                 snapshot,
-                path,
-                folder_depth + 1,
+                browser,
+                writes,
+                &row_path,
+                current_path,
+                ancestor_paths,
             );
+            ancestor_paths.pop();
         }
     }
 }
 
-/// Draws the path strip above the grid: the asset root, then one segment per
-/// part of the open folder. Every segment but the last is a link, so one
-/// click moves back up to that ancestor.
-pub fn draw_assets_path_bar(ui: &mut egui::Ui, browser: &mut ProjectBrowser) {
-    ui.horizontal(|ui| {
-        let segments = browser::build_breadcrumb(&browser.folder);
-        let last_segment_index = segments.len().saturating_sub(1);
-        for (index, (path, label)) in segments.iter().enumerate() {
-            if index > 0 {
-                ui.label(egui::RichText::new(">").weak());
-            }
-            if index == last_segment_index {
-                ui.label(egui::RichText::new(label).strong());
-            } else if widgets::record_response(
-                ElementRole::Button,
-                Some(label.as_str()),
-                ui.link(label),
-            )
-            .clicked()
-            {
-                browser.open_folder(path);
-            }
-        }
+/// What stands before a tree row's name.
+#[derive(Clone, Copy, Debug)]
+pub enum TreeRowMark {
+    /// The caret of a folder that holds something.
+    Caret {
+        /// Whether the folder's rows are shown.
+        is_expanded: bool,
+    },
+    /// The type icon of a file.
+    FileIcon(icons::Icon),
+    /// Nothing: a folder that holds nothing.
+    Empty,
+}
+
+/// One row of the tree, as [`draw_tree_row`] draws it.
+pub struct TreeRow<'a> {
+    /// The path of the folder or file.
+    pub path: &'a str,
+    /// Whether the row belongs to a tree nothing may be written into.
+    pub is_read_only: bool,
+    /// Whether the row is a folder, which takes a dropped asset.
+    pub is_folder: bool,
+    /// What stands before the name.
+    pub mark: TreeRowMark,
+    /// The folders between the root and the row, outermost first.
+    pub ancestor_paths: &'a [String],
+    /// The path of the highlighted row.
+    pub current_path: &'a str,
+}
+
+/// What one tree row reports for a frame.
+pub struct TreeRowOutcome {
+    /// The whole row's response.
+    pub response: egui::Response,
+    /// Whether the click landed on the row's caret.
+    pub is_caret_clicked: bool,
+}
+
+/// Draws one folder or file row across the tree: a guide line per folder it is
+/// in, its caret or type icon and its name. The current row takes the selection
+/// colours, and the line of the folder that holds it is drawn brighter.
+pub fn draw_tree_row(ui: &mut egui::Ui, tree_row: &TreeRow<'_>) -> TreeRowOutcome {
+    let assets_metrics = style::editor_tokens().assets;
+    let row_name = browser::split_file_name(tree_row.path);
+    let is_current = tree_row.path == tree_row.current_path;
+    // Step 1: Claim the row, then its caret over it, so a press on the caret
+    // folds the row instead of opening the folder.
+    let (row_rect, allocated_row) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), assets_metrics.tree_row_height),
+        egui::Sense::click(),
+    );
+    let row_response =
+        widgets::record_response(ElementRole::ListRow, Some(row_name), allocated_row);
+    let compute_slot_left = |level: usize| {
+        row_rect.left()
+            + assets_metrics.tree_first_indent
+            + assets_metrics.tree_indent * level as f32
+    };
+    let slot_left = compute_slot_left(tree_row.ancestor_paths.len());
+    let slot_rect = egui::Rect::from_min_size(
+        egui::pos2(slot_left, row_rect.top()),
+        egui::vec2(assets_metrics.tree_caret_width, row_rect.height()),
+    );
+    let caret_response = matches!(tree_row.mark, TreeRowMark::Caret { .. }).then(|| {
+        widgets::record_response(
+            ElementRole::Button,
+            None,
+            ui.interact(
+                slot_rect,
+                ui.id().with(("assets_tree_caret", tree_row.path)),
+                egui::Sense::click(),
+            ),
+        )
     });
+    // Step 2: The row's fill, then the guide lines over it.
+    if is_current {
+        style::paint_selected_row(ui, row_rect);
+    } else if ui.rect_contains_pointer(row_rect) {
+        ui.painter()
+            .rect_filled(row_rect, 0.0, style::panel_raised());
+    }
+    if tree_row.is_folder {
+        paint_tree_drop_target(ui, &row_response, tree_row.path, tree_row.is_read_only);
+    }
+    let current_folder = browser::split_parent_folder(tree_row.current_path);
+    for (level, ancestor_path) in tree_row.ancestor_paths.iter().enumerate() {
+        let guide_color = if ancestor_path == current_folder {
+            assets_metrics.tree_guide_current
+        } else {
+            assets_metrics.tree_guide
+        };
+        ui.painter().vline(
+            compute_slot_left(level) + assets_metrics.tree_caret_width * 0.5,
+            row_rect.y_range(),
+            egui::Stroke::new(assets_metrics.line_width, style::to_egui_color(guide_color)),
+        );
+    }
+    // Step 3: The caret or the type icon, then the name.
+    let mark_color = if is_current || caret_response.as_ref().is_some_and(egui::Response::hovered) {
+        style::text_strong()
+    } else {
+        style::text_muted()
+    };
+    let icon_metrics = style::icon_metrics();
+    let shown_mark = match tree_row.mark {
+        TreeRowMark::Caret { is_expanded: true } => {
+            Some((icons::Icon::CaretDown, icon_metrics.caret))
+        }
+        TreeRowMark::Caret { is_expanded: false } => {
+            Some((icons::Icon::CaretRight, icon_metrics.caret))
+        }
+        TreeRowMark::FileIcon(icon) => Some((icon, icon_metrics.field)),
+        TreeRowMark::Empty => None,
+    };
+    if let Some((icon, icon_size)) = shown_mark {
+        icons::paint_duotone(
+            ui.painter(),
+            egui::Rect::from_center_size(slot_rect.center(), egui::Vec2::splat(icon_size)),
+            icon,
+            mark_color,
+        );
+    }
+    let name_left = slot_rect.right() + assets_metrics.tree_part_gap;
+    let name_right = (row_rect.right() - assets_metrics.tree_row_right_padding).max(name_left);
+    let name_color = if is_current {
+        style::text_strong()
+    } else {
+        style::text()
+    };
+    let mut name_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_x_y_ranges(
+                name_left..=name_right,
+                row_rect.y_range(),
+            ))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    name_ui.add(
+        egui::Label::new(egui::RichText::new(row_name).color(name_color))
+            .selectable(false)
+            .truncate()
+            .show_tooltip_when_elided(false),
+    );
+    TreeRowOutcome {
+        response: row_response,
+        is_caret_clicked: caret_response.is_some_and(|caret| caret.clicked()),
+    }
+}
+
+/// Draws the path strip above the grid: the asset root, then one segment per
+/// part of the open folder, and `entry_count`, how many entries the whole
+/// listing holds, at the right end. Every segment but the last is a link, so
+/// one click moves back up to that ancestor.
+pub fn draw_assets_path_bar(ui: &mut egui::Ui, browser: &mut ProjectBrowser, entry_count: usize) {
+    let assets_metrics = style::editor_tokens().assets;
+    let bar_size = egui::vec2(ui.available_width(), assets_metrics.path_bar_height);
+    let (bar_rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+    let count_galley = ui.painter().layout_no_wrap(
+        format!("{entry_count} entries"),
+        egui::TextStyle::Small.resolve(ui.style()),
+        style::text_muted(),
+    );
+    let count_left = bar_rect.right() - assets_metrics.bar_padding - count_galley.size().x;
+    let count_top = bar_rect.center().y - count_galley.size().y * 0.5;
+    ui.painter().galley(
+        egui::pos2(count_left, count_top),
+        count_galley,
+        style::text_muted(),
+    );
+    // The segments are cut before the count, so a deep path never covers it.
+    let segments_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            bar_rect.left() + assets_metrics.path_bar_left_padding,
+            bar_rect.top(),
+        ),
+        egui::pos2(count_left - assets_metrics.path_part_gap, bar_rect.bottom()),
+    );
+    let mut segments_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(segments_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    segments_ui.set_clip_rect(ui.clip_rect().intersect(segments_rect));
+    segments_ui.spacing_mut().item_spacing.x = assets_metrics.path_part_gap;
+    let segments = browser::build_breadcrumb(&browser.folder);
+    let last_segment_index = segments.len().saturating_sub(1);
+    for (index, (path, label)) in segments.iter().enumerate() {
+        if index > 0 {
+            let (chevron_rect, _) = segments_ui.allocate_exact_size(
+                egui::Vec2::splat(assets_metrics.path_chevron_size),
+                egui::Sense::hover(),
+            );
+            icons::paint_duotone(
+                segments_ui.painter(),
+                chevron_rect,
+                icons::Icon::CaretRight,
+                style::line_strong(),
+            );
+        }
+        if draw_path_segment(&mut segments_ui, label, index == last_segment_index).clicked() {
+            browser.open_folder(path);
+        }
+    }
+}
+
+/// Draws one folder of the path bar. The open folder's name is strong and takes
+/// no press; an ancestor's is muted and lights up under the pointer.
+pub fn draw_path_segment(ui: &mut egui::Ui, label: &str, is_open_folder: bool) -> egui::Response {
+    let assets_metrics = style::editor_tokens().assets;
+    let name_galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        style::text_muted(),
+    );
+    let segment_size = name_galley.size() + egui::vec2(assets_metrics.path_name_padding * 2.0, 0.0);
+    let sense = if is_open_folder {
+        egui::Sense::hover()
+    } else {
+        egui::Sense::click()
+    };
+    let (segment_rect, segment_response) = ui.allocate_exact_size(segment_size, sense);
+    let is_lit = !is_open_folder && segment_response.hovered();
+    if is_lit {
+        ui.painter().rect_filled(
+            segment_rect,
+            egui::CornerRadius::same(assets_metrics.path_name_corner_radius),
+            style::control(),
+        );
+    }
+    let name_color = if is_open_folder || is_lit {
+        style::text_strong()
+    } else {
+        style::text_muted()
+    };
+    ui.painter().galley_with_override_text_color(
+        segment_rect.min + egui::vec2(assets_metrics.path_name_padding, 0.0),
+        name_galley,
+        name_color,
+    );
+    if is_open_folder {
+        segment_response
+    } else {
+        widgets::record_response(ElementRole::Button, Some(label), segment_response)
+    }
 }
 
 /// Draws the strip under the grid: how many items the open folder lists
@@ -406,28 +722,64 @@ pub fn draw_assets_zoom_bar(
     assets: &[AssetListing],
     browser: &mut ProjectBrowser,
 ) {
-    ui.horizontal(|ui| {
-        let item_count = browser::list_children(assets, &browser.folder).len();
-        ui.label(egui::RichText::new(format!("{item_count} items")).weak());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut tile_size = f64::from(browser.tile_size_points);
-            let tile_size_slider = widgets::record_response(
-                ElementRole::Slider,
-                Some("tile size"),
-                ui.add(
-                    slider::ValueSlider::new(
-                        &mut tile_size,
-                        f64::from(*browser::TILE_SIZE_RANGE_POINTS.start())
-                            ..=f64::from(*browser::TILE_SIZE_RANGE_POINTS.end()),
-                    )
-                    .with_max_decimals(0)
-                    .with_value_text_shown(false)
-                    .with_width(ui.spacing().slider_width),
-                ),
-            );
-            browser.tile_size_points = tile_size as f32;
-            tooltip::on_hover_text(tile_size_slider, "Tile size");
-        });
+    let assets_metrics = style::editor_tokens().assets;
+    let bar_size = egui::vec2(ui.available_width(), assets_metrics.zoom_bar_height);
+    let (bar_rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+    let mut bar_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bar_rect.shrink2(egui::vec2(assets_metrics.bar_padding, 0.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    bar_ui.spacing_mut().item_spacing.x = assets_metrics.zoom_part_gap;
+    // Step 1: The slider, at the right end, and the icon that says what it
+    // sizes.
+    let mut tile_size = f64::from(browser.tile_size_points);
+    let tile_size_slider = bar_ui
+        .scope(|ui| {
+            ui.spacing_mut().interact_size.y = assets_metrics.zoom_slider_height;
+            ui.add(
+                slider::ValueSlider::new(
+                    &mut tile_size,
+                    f64::from(*browser::TILE_SIZE_RANGE_POINTS.start())
+                        ..=f64::from(*browser::TILE_SIZE_RANGE_POINTS.end()),
+                )
+                .with_max_decimals(0)
+                .with_value_text_shown(false)
+                .with_width(assets_metrics.zoom_slider_width),
+            )
+        })
+        .inner;
+    browser.tile_size_points = tile_size as f32;
+    tooltip::on_hover_text(
+        widgets::record_response(ElementRole::Slider, Some("tile size"), tile_size_slider),
+        "Tile size",
+    );
+    let (icon_rect, _) = bar_ui.allocate_exact_size(
+        egui::Vec2::splat(assets_metrics.zoom_icon_size),
+        egui::Sense::hover(),
+    );
+    icons::paint_duotone(
+        bar_ui.painter(),
+        icon_rect,
+        icons::Icon::GridFour,
+        style::text_muted(),
+    );
+    // Step 2: The count, in the room that is left.
+    let item_count = browser::list_children(assets, &browser.folder).len();
+    let count_text = if item_count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{item_count} items")
+    };
+    bar_ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(count_text)
+                    .small()
+                    .color(style::text_muted()),
+            )
+            .truncate(),
+        );
     });
 }
 
@@ -442,11 +794,7 @@ pub fn draw_assets_grid(
     writes: &mut AssetTileWrites<'_>,
     reveal: &mut RevealSession,
 ) {
-    let assets_metrics = style::editor_tokens().assets;
-    let cell_size = egui::vec2(
-        browser.tile_size_points + assets_metrics.tile_gap,
-        browser.tile_size_points + assets_metrics.tile_label_height,
-    );
+    let cell_size = measure_tile_size(browser.tile_size_points);
     let open_folder = browser.folder.clone();
     let mut flash = reveal.poll_flash(pill_core::platform::Instant::now());
     if flash.is_some() {
@@ -458,7 +806,7 @@ pub fn draw_assets_grid(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // The gap lives inside each cell, so the tiles sit edge to edge.
+            // Each cell holds its own padding, so the tiles sit edge to edge.
             // egui's item spacing would add a gutter between tiles and push a
             // full row's last column past the pane's width.
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -515,7 +863,11 @@ pub fn draw_assets_grid(
             // Step 2: draw the tiles, or the line that says the folder is
             // empty.
             if child_rows.is_empty() {
-                ui.label(egui::RichText::new("This folder is empty").weak());
+                ui.label(
+                    egui::RichText::new("This folder is empty")
+                        .small()
+                        .color(style::text_muted()),
+                );
             }
             for row in child_rows.chunks(column_count) {
                 ui.horizontal(|ui| {
@@ -596,6 +948,24 @@ mod tests {
         );
     }
 
+    /// The tree highlights the selected file while its folder shows its rows,
+    /// and the open folder when the file's row is hidden.
+    #[test]
+    fn the_tree_highlights_the_selected_file_or_its_folder() {
+        let mut browser = ProjectBrowser::default();
+        assert!(browser.open_folder("models"));
+        let mut selection = EditorSelection::default();
+        select_asset(&mut selection, "models/cube.obj");
+        assert_eq!(find_current_tree_path(&browser, &selection), "models");
+        browser.toggle_folder_expansion("models");
+        assert_eq!(
+            find_current_tree_path(&browser, &selection),
+            "models/cube.obj"
+        );
+        assert!(browser.open_folder(""));
+        assert_eq!(find_current_tree_path(&browser, &selection), "");
+    }
+
     #[test]
     fn the_assets_panel_wraps_a_long_tile_caption_and_queues_nothing() {
         let engine = Engine::new();
@@ -614,17 +984,6 @@ mod tests {
         let mut caption_width = 0.0f32;
         run_pass(&egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                draw_assets_tree(
-                    ui,
-                    &snapshot,
-                    &mut browser,
-                    &mut selection,
-                    &mut dialog,
-                    &mut pending_editor_commands,
-                    &mut overlay_regions,
-                );
-                draw_assets_path_bar(ui, &mut browser);
-                draw_assets_zoom_bar(ui, &snapshot.assets, &mut browser);
                 {
                     let mut previews = pill_editor_core::session::PreviewStates::default();
                     let mut writes = AssetTileWrites {
@@ -641,6 +1000,9 @@ mod tests {
                             invocations: &mut Vec::new(),
                         },
                     };
+                    draw_assets_tree(ui, &snapshot, &mut browser, &mut writes);
+                    draw_assets_path_bar(ui, &mut browser, snapshot.assets.len());
+                    draw_assets_zoom_bar(ui, &snapshot.assets, &mut browser);
                     draw_assets_grid(
                         ui,
                         &snapshot,

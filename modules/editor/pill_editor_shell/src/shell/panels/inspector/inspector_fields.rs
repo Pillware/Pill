@@ -567,7 +567,6 @@ pub fn draw_inspector_asset_row(
     session: &mut InspectorSession,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
-    let row_metrics = style::editor_metrics();
     let type_name = row_input.component.type_name.as_str();
     let reference_label = row_input
         .component
@@ -641,7 +640,6 @@ pub fn draw_inspector_asset_row(
                     is_muted: !matches!(reference_label, AssetReferenceLabel::Named(_)),
                     is_set: !matches!(reference_label, AssetReferenceLabel::Unset),
                     is_clearable: true,
-                    row_height: row_metrics.row_height,
                     focus_key,
                 },
                 focus_icon: icons::Icon::FileMagnifyingGlass,
@@ -719,7 +717,6 @@ pub fn draw_inspector_entity_row(
     session: &mut InspectorSession,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
-    let row_metrics = style::editor_metrics();
     let type_name = row_input.component.type_name.as_str();
     let reference_label = row_input
         .component
@@ -795,7 +792,6 @@ pub fn draw_inspector_entity_row(
                     is_muted: !matches!(reference_label, EntityReferenceLabel::Live(_)),
                     is_set: !matches!(reference_label, EntityReferenceLabel::Unset),
                     is_clearable: true,
-                    row_height: row_metrics.row_height,
                     focus_key: match &reference_label {
                         EntityReferenceLabel::Live(name) => Some(name.clone()),
                         _ => None,
@@ -806,13 +802,16 @@ pub fn draw_inspector_entity_row(
                 has_none_row: true,
                 candidates: &candidates,
                 side_button: Some(&mut |ui| {
+                    let reference_metrics = style::editor_tokens().reference_field;
                     if tooltip::on_hover_text(
-                        ui.add_sized(
-                            egui::vec2(
-                                style::editor_tokens().reference_field.side_button_width,
-                                row_metrics.row_height,
-                            ),
-                            egui::Button::new("+").small(),
+                        icons::add_icon_button(
+                            ui,
+                            icons::IconButton::new(icons::Icon::Cursor, "")
+                                .icon_size(style::icon_metrics().field)
+                                .fixed_size(egui::vec2(
+                                    reference_metrics.side_button_width,
+                                    reference_metrics.side_button_height,
+                                )),
                         ),
                         "Pick the reference by clicking it in the scene",
                     )

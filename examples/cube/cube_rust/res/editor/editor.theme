@@ -3,9 +3,10 @@ asset_type: pill_ui_theme::ThemeOverrides
 guid: 0000000000000000000000000000c001
 asset:
   # The cube project's editor layer, merged over the editor's built-in theme.
-  # Every item a theme document accepts is listed, set to the value the editor
-  # uses today, so the file is a map of what can be changed. Only `name`,
-  # `accent` and `accent_hot` differ from the built-in theme. Saving this file
+  # Every item of the shared theme is listed, set to the value the editor uses
+  # today, so the file is a map of what can be changed. Only `name`, `accent`
+  # and `accent_hot` differ from the built-in theme, and a unit test of the
+  # editor keeps it so. The `editor` section's own items are left out. Saving this file
   # re-applies it in a running editor. Colours are `#rrggbb` or `#rrggbbaa`.
   name: cube
   dark_mode: true
@@ -14,9 +15,9 @@ asset:
     frame: '#121214'           # the window behind the dock
     panel: '#1a1a1d'           # panel and window fill
     caption_accent: '#4f8bff'  # the caption strip's line while a session runs
-    panel_raised: '#202024'
-    control: '#242429'
-    well: '#0f0f11'            # recessed fills: slider and toggle tracks
+    panel_raised: '#232327'
+    control: '#2a2a30'
+    well: '#111113'            # recessed fills: slider and toggle tracks
     line: '#2e2e34'            # separators and outlines
     text: '#c9c9d0'
     text_strong: '#f0f0f4'
@@ -28,8 +29,8 @@ asset:
     danger: '#e5484d'
     selection: '#3a1c20'       # a selected row's fill
     selection_bar: '#c8353f'   # the bar at a selected row's left edge
-    overlay: '#1a1a1eec'       # floating panels over the viewports
-    overlay_border: '#34343a'
+    overlay: '#1a1a1d80'       # floating panels over the viewports
+    overlay_border: '#0000002e'
     log_trace: '#be82d6'       # the console's trace lines
     log_target: '#56b6c2'      # a console line's target
     log_dim: '#787882'         # a console line's timestamp and field names
@@ -62,8 +63,8 @@ asset:
     item_spacing: [6.0, 3.0]
     button_padding: [8.0, 4.0]
     interact_size: [24.0, 20.0]  # the smallest size of a control; its height is a field's height
-    window_margin: 8.0
-    menu_margin: 6.0
+    window_margin: 10.0
+    menu_margin: 4.0
     indent: 16.0
     slider_width: 120.0
     slider_rail_height: 4.0
@@ -80,9 +81,9 @@ asset:
     scroll_floating: true
 
   shape:
-    corner_radius: 3
+    corner_radius: 4
     window_corner_radius: 5
-    menu_corner_radius: 5
+    menu_corner_radius: 6
     window_stroke:
       width: 1.0
       color: '#2e2e34'
@@ -92,22 +93,21 @@ asset:
       spread: 0
       color: '#000000a0'
     popup_shadow:
-      offset: [0, 6]
-      blur: 16
+      offset: [0, 8]
+      blur: 24
       spread: 0
-      color: '#000000a0'
+      color: '#00000073'
     selection_stroke:
       width: 1.0
       color: '#f0f0f4'
     tab_underline_width: 2.0
     selected_row_bar_width: 3.0
 
-  # The five widget states. weak_bg_fill is the fill of buttons, drag values
-  # and text fields; bg_fill is the fill of widgets that always have one.
-  # bg_stroke is the border (width and colour), fg_stroke the text and glyph
-  # colour. Every field, button, slider, toggle and checkbox draws the
-  # border of the state it is in; inactive's is the border at rest, unset
-  # here (width 0). A focused text field draws shape.selection_stroke.
+  # The five widget states, which are a button's. weak_bg_fill is a button's
+  # fill and bg_fill the scroll bar handle's; bg_stroke is the border (width
+  # and colour), unset here (width 0) because the fill shows the state;
+  # fg_stroke is the text and glyph colour. Fields, check boxes and menu rows
+  # have a look of their own, in the theme's `editor` section.
   widgets:
     noninteractive:            # labels, separators and window frames
       bg_fill: '#1a1a1d'
@@ -118,51 +118,51 @@ asset:
       fg_stroke:
         width: 1.0
         color: '#c9c9d0'
-      corner_radius: 3
+      corner_radius: 4
       expansion: 0.0
     inactive:                  # an interactive widget at rest
-      bg_fill: '#26262b'
-      weak_bg_fill: '#26262b'
+      bg_fill: '#34343a'
+      weak_bg_fill: '#2a2a30'
       bg_stroke:
         width: 0.0
         color: '#00000000'
       fg_stroke:
         width: 1.0
         color: '#c9c9d0'
-      corner_radius: 3
+      corner_radius: 4
       expansion: 0.0
     hovered:                   # the pointer over a widget
-      bg_fill: '#2e2e34'
-      weak_bg_fill: '#2e2e34'
+      bg_fill: '#4a4a54'
+      weak_bg_fill: '#34343a'
       bg_stroke:
-        width: 1.0
-        color: '#46464e'
+        width: 0.0
+        color: '#00000000'
       fg_stroke:
         width: 1.0
         color: '#f0f0f4'
-      corner_radius: 3
+      corner_radius: 4
       expansion: 0.0
     active:                    # a pressed, dragged or focused widget
-      bg_fill: '#36363d'
-      weak_bg_fill: '#36363d'
+      bg_fill: '#6a6a74'
+      weak_bg_fill: '#34343a'
       bg_stroke:
-        width: 1.0
-        color: '#5a5a63'
+        width: 0.0
+        color: '#00000000'
       fg_stroke:
         width: 1.0
         color: '#f0f0f4'
-      corner_radius: 3
+      corner_radius: 4
       expansion: 0.0
     open:                      # a widget whose menu is open
-      bg_fill: '#2e2e34'
-      weak_bg_fill: '#2e2e34'
+      bg_fill: '#34343a'
+      weak_bg_fill: '#34343a'
       bg_stroke:
-        width: 1.0
-        color: '#46464e'
+        width: 0.0
+        color: '#00000000'
       fg_stroke:
         width: 1.0
         color: '#f0f0f4'
-      corner_radius: 3
+      corner_radius: 4
       expansion: 0.0
 
   # Font files under res/editor/, loaded through the asset store. Unset here,

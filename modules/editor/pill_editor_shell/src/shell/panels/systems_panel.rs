@@ -10,11 +10,12 @@
 //!   [`section`] header, with one row per system under the heading of the
 //!   phase it runs in.
 //! - Draw [`draw_system_row`]: one system's nested collapsible row - the name,
-//!   the owning module, the tags of a play-only or ambiguously named system
-//!   and the switch in the header's actions space.
-//! - Draw [`draw_system_access`]: the components and resources an expanded row
-//!   lists, each with a dim eye for a read or a dim pencil for a write, and
-//!   whether the system uses commands.
+//!   the tags of a play-only or ambiguously named system and the switch in the
+//!   header's actions space.
+//! - Draw [`draw_system_details`]: what an expanded row lists - the module that
+//!   owns the system, then the components, the resources and the commands it
+//!   uses, one name a line, each with a dim eye for a read or a dim pencil for
+//!   a write.
 //!
 //! # Design
 //!
@@ -36,10 +37,10 @@ use pill_editor_shell::shell::*;
 pub const SYSTEMS_SECTION_EMPTY_LABEL: &str = "No systems";
 
 /// The line an expanded row shows when the system touches nothing at all.
-pub const SYSTEMS_NO_ACCESS_LABEL: &str = "No access reported";
+pub const SYSTEMS_NO_ACCESS_LABEL: &str = "Uses no components, resources or commands";
 
 /// The line an expanded row shows when the system uses commands.
-pub const SYSTEMS_COMMANDS_LABEL: &str = "Uses commands";
+pub const SYSTEMS_COMMANDS_LABEL: &str = "Spawns and removes entities";
 
 /// Draws the Systems tab: the count of enabled systems, then the Project and
 /// Engine sections in run order. A click on a section header folds the section
@@ -53,61 +54,118 @@ pub fn systems_panel(
     pending: &mut PendingEditorCommands,
     sections: &mut section::SectionSession,
 ) {
-    ui.horizontal(|ui| {
-        // Pause and Step live in the menu bar's play toolbar, above every
-        // tab, so the tab only reports what the system list holds.
-        let enabled_system_count = snapshot.systems.iter().filter(|row| row.enabled).count();
-        ui.label(
-            egui::RichText::new(format!(
-                "{}/{} enabled",
-                enabled_system_count,
-                snapshot.systems.len()
-            ))
-            .weak(),
-        );
-    });
+    // Pause and Step live in the menu bar's play toolbar, above every tab, so
+    // the tab only reports what the system list holds.
+    draw_systems_summary(ui, &snapshot.systems);
+    let systems_metrics = style::editor_tokens().systems;
     egui::ScrollArea::vertical().show(ui, |ui| {
+        // The rows are drawn edge to edge; each one's height holds its space.
+        ui.spacing_mut().item_spacing.y = 0.0;
         for system_section in systems::SystemSection::ALL {
             let systems_by_phase =
                 systems::collect_systems_by_phase(&snapshot.systems, system_section);
-            let note = build_section_note(&snapshot.systems, system_section);
+            let section_summary = build_section_summary(&snapshot.systems, system_section);
+            let section_icon = match system_section {
+                systems::SystemSection::Project => icons::Icon::FolderOpen,
+                systems::SystemSection::Engine => icons::Icon::Engine,
+            };
             let is_collapsed = sections.is_section_collapsed(system_section.key());
             // The header is drawn here rather than through `draw_section`,
             // because the body's rows fold through the same session, and the
             // closure `draw_section` takes could not borrow it as well.
-            let header = section::draw_section_header(
+            let header = section::draw_summarized_section_header(
                 ui,
                 system_section.key(),
                 system_section.title(),
-                Some(note.as_str()),
                 None,
+                Some(section_icon),
+                &section_summary,
                 is_collapsed,
-                0.0,
             );
             section::apply_section_click(&header, sections, system_section.key());
-            if is_collapsed {
-                continue;
-            }
-            if systems_by_phase.is_empty() {
-                ui.label(egui::RichText::new(SYSTEMS_SECTION_EMPTY_LABEL).weak());
-            } else {
-                ui.indent(system_section.key(), |ui| {
-                    for (phase, indices) in &systems_by_phase {
-                        section::draw_section_heading(ui, systems::build_phase_heading(*phase));
-                        for &index in indices {
-                            draw_system_row(ui, &snapshot.systems[index], pending, sections);
-                        }
-                    }
-                });
+            if !is_collapsed {
+                if systems_by_phase.is_empty() {
+                    ui.add_space(systems_metrics.body_padding);
+                    rows::draw_caption(ui, SYSTEMS_SECTION_EMPTY_LABEL);
+                } else {
+                    draw_section_systems(
+                        ui,
+                        &snapshot.systems,
+                        &systems_by_phase,
+                        pending,
+                        sections,
+                    );
+                }
             }
             ui.add_space(style::editor_tokens().section.bottom_gap);
         }
     });
 }
 
-/// Builds the note a section's header carries. It says how many of the
-/// section's systems are enabled, as `{enabled}/{total} enabled`.
-pub fn build_section_note(
+/// Draws the line above the sections: a dot and how many of all systems are
+/// enabled.
+pub fn draw_systems_summary(ui: &mut egui::Ui, systems: &[SystemSummary]) {
+    let systems_metrics = style::editor_tokens().systems;
+    let enabled_system_count = systems.iter().filter(|system| system.enabled).count();
+    ui.add_space(systems_metrics.body_padding);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), systems_metrics.summary_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(systems_metrics.summary_height);
+            ui.spacing_mut().item_spacing.x = systems_metrics.summary_padding;
+            ui.add_space(systems_metrics.summary_padding);
+            let (dot_rect, _) = ui.allocate_exact_size(
+                egui::Vec2::splat(systems_metrics.status_dot_radius * 2.0),
+                egui::Sense::hover(),
+            );
+            ui.painter().circle_filled(
+                dot_rect.center(),
+                systems_metrics.status_dot_radius,
+                style::success(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "{enabled_system_count} of {} systems enabled",
+                    systems.len()
+                ))
+                .small()
+                .color(style::text_muted()),
+            );
+        },
+    );
+    ui.add_space(systems_metrics.summary_padding);
+}
+
+/// Draws one open section's body: each phase's heading and, under it, one row
+/// per system. `systems_by_phase` holds indices into `systems`.
+pub fn draw_section_systems(
+    ui: &mut egui::Ui,
+    systems: &[SystemSummary],
+    systems_by_phase: &[(pill_engine::RunPhase, Vec<usize>)],
+    pending: &mut PendingEditorCommands,
+    sections: &mut section::SectionSession,
+) {
+    let body_padding = style::editor_tokens().systems.body_padding;
+    ui.add_space(body_padding);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(body_padding);
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - body_padding).max(0.0));
+            for (phase, system_indices) in systems_by_phase {
+                section::draw_section_heading(ui, systems::build_phase_heading(*phase));
+                for &system_index in system_indices {
+                    draw_system_row(ui, &systems[system_index], pending, sections);
+                }
+            }
+        });
+    });
+}
+
+/// Builds the text at the right end of a section's header. It says how many of
+/// the section's systems are enabled, as `{enabled}/{total} enabled`.
+pub fn build_section_summary(
     systems: &[SystemSummary],
     system_section: systems::SystemSection,
 ) -> String {
@@ -123,11 +181,11 @@ pub fn build_section_note(
 }
 
 /// Draws one system's row as a nested collapsible header. The header shows
-/// the caret, the system's name, the owning module as the note, the tags
+/// the caret, the system's name, muted while the system is off, the tags
 /// ([`systems::collect_system_tags`]) and the switch. The switch sits in the
 /// space the header reserved at its right end.
 ///
-/// An expanded row lists what the system touches (see [`draw_system_access`]).
+/// An expanded row lists what the system touches (see [`draw_system_details`]).
 /// A click on the header folds or opens the row.
 pub fn draw_system_row(
     ui: &mut egui::Ui,
@@ -143,7 +201,7 @@ pub fn draw_system_row(
         ui,
         &row_key,
         &system.name,
-        Some(system.owner_label.as_str()),
+        !system.enabled,
         &system_tags,
         is_collapsed,
         actions_width,
@@ -153,7 +211,7 @@ pub fn draw_system_row(
     }
     section::apply_row_click(&header, sections, &row_key);
     if !is_collapsed {
-        draw_system_access(ui, system);
+        draw_system_details(ui, system);
     }
 }
 
@@ -180,81 +238,119 @@ pub fn draw_system_switch(
     }
 }
 
-/// Draws the access lists under an expanded system row, one indent step in:
-/// the components and the resources, then the commands line when the system
-/// uses commands. Each name sits beside a dim eye for a read or a dim pencil
-/// for a write. A system that touches nothing says so.
-pub fn draw_system_access(ui: &mut egui::Ui, system: &SystemSummary) {
+/// Draws the details under an expanded system row, beside a line that marks
+/// what belongs to it: the owning module, then the components, the resources
+/// and the commands the system uses. A system that uses nothing says so.
+pub fn draw_system_details(ui: &mut egui::Ui, system: &SystemSummary) {
+    let systems_metrics = style::editor_tokens().systems;
     let has_components = !system.component_reads.is_empty() || !system.component_writes.is_empty();
     let has_resources = !system.resource_reads.is_empty() || !system.resource_writes.is_empty();
-    ui.indent(
-        format!("{}.access", systems::build_system_row_key(system.index)),
-        |ui| {
+    let details = ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, systems_metrics.detail_row_gap);
+        ui.add_space(systems_metrics.detail_guide_indent + systems_metrics.detail_text_indent);
+        ui.vertical(|ui| {
+            ui.add_space(systems_metrics.detail_row_gap);
+            draw_detail_line(ui, &mut |ui| {
+                ui.spacing_mut().item_spacing.x = style::editor_metrics().icon_count_gap;
+                draw_detail_text(ui, "Owner:", style::text_muted());
+                draw_detail_text(ui, &system.owner_label, style::text());
+            });
             if !has_components && !has_resources && !system.uses_commands {
-                ui.label(egui::RichText::new(SYSTEMS_NO_ACCESS_LABEL).weak());
-                return;
+                draw_detail_line(ui, &mut |ui| {
+                    draw_detail_text(ui, SYSTEMS_NO_ACCESS_LABEL, style::text_muted());
+                });
             }
             if has_components {
-                draw_access_line(
+                draw_access_group(
                     ui,
-                    "Components",
+                    "Components:",
                     &system.component_reads,
                     &system.component_writes,
                     inspector::format_component_label,
                 );
             }
             if has_resources {
-                draw_access_line(
+                draw_access_group(
                     ui,
-                    "Resources",
+                    "Resources:",
                     &system.resource_reads,
                     &system.resource_writes,
                     inspector::shorten_type_name,
                 );
             }
             if system.uses_commands {
-                ui.label(egui::RichText::new(SYSTEMS_COMMANDS_LABEL).weak());
+                draw_detail_line(ui, &mut |ui| {
+                    draw_detail_text(ui, "Commands:", style::text_muted());
+                });
+                draw_access_name(ui, icons::Icon::PencilSimple, SYSTEMS_COMMANDS_LABEL);
             }
+            ui.add_space(systems_metrics.detail_row_gap);
+        });
+    });
+    let details_rect = details.response.rect;
+    ui.painter().vline(
+        details_rect.left() + systems_metrics.detail_guide_indent,
+        details_rect.y_range(),
+        egui::Stroke::new(
+            style::editor_tokens().section.separator_width,
+            style::line(),
+        ),
+    );
+    ui.add_space(systems_metrics.body_padding);
+}
+
+/// Draws `add_contents` left to right in one line of a system's details.
+pub fn draw_detail_line(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)) {
+    let line_height = style::editor_tokens().systems.detail_row_height;
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), line_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(line_height);
+            add_contents(ui);
         },
     );
 }
 
-/// Draws one access line: a muted heading, then each read name with a dim eye
-/// and each written name with a dim pencil. `shorten_type_name` turns a stored
-/// type name into the label the row shows.
-pub fn draw_access_line(
+/// Draws one small text of a system's details, cut at the panel's edge.
+pub fn draw_detail_text(ui: &mut egui::Ui, detail_text: &str, text_color: egui::Color32) {
+    ui.add(egui::Label::new(egui::RichText::new(detail_text).small().color(text_color)).truncate());
+}
+
+/// Draws one group of the details: its muted heading, then each read name with
+/// a dim eye and each written name with a dim pencil, one a line.
+/// `shorten_type_name` turns a stored type name into the label the line shows.
+pub fn draw_access_group(
     ui: &mut egui::Ui,
-    access_line_heading: &str,
+    group_heading: &str,
     read_names: &[String],
     write_names: &[String],
     shorten_type_name: fn(&str) -> &str,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(access_line_heading).weak());
-        for read_name in read_names {
-            draw_access_name(ui, icons::Icon::Eye, read_name, shorten_type_name);
-        }
-        for write_name in write_names {
-            draw_access_name(ui, icons::Icon::PencilSimple, write_name, shorten_type_name);
-        }
+    draw_detail_line(ui, &mut |ui| {
+        draw_detail_text(ui, group_heading, style::text_muted());
     });
+    for read_name in read_names {
+        draw_access_name(ui, icons::Icon::Eye, shorten_type_name(read_name));
+    }
+    for write_name in write_names {
+        draw_access_name(ui, icons::Icon::PencilSimple, shorten_type_name(write_name));
+    }
 }
 
-/// Draws one access name: a dim icon (the eye for a read, the pencil for a
-/// write) and the shortened name after it.
-pub fn draw_access_name(
-    ui: &mut egui::Ui,
-    icon: icons::Icon,
-    type_name: &str,
-    shorten_type_name: fn(&str) -> &str,
-) {
-    let icon_metrics = style::icon_metrics();
-    let (icon_rect, _) = ui.allocate_exact_size(
-        egui::vec2(icon_metrics.system_access, icon_metrics.system_access),
-        egui::Sense::hover(),
-    );
-    icons::paint_duotone(ui.painter(), icon_rect, icon, style::text_muted());
-    ui.label(shorten_type_name(type_name));
+/// Draws one line of a group: a dim icon (the eye for a read, the pencil for a
+/// write) and the name after it.
+pub fn draw_access_name(ui: &mut egui::Ui, icon: icons::Icon, access_name: &str) {
+    let systems_metrics = style::editor_tokens().systems;
+    let icon_size = style::icon_metrics().system_access;
+    draw_detail_line(ui, &mut |ui| {
+        ui.add_space(systems_metrics.detail_name_indent);
+        let (icon_rect, _) =
+            ui.allocate_exact_size(egui::Vec2::splat(icon_size), egui::Sense::hover());
+        icons::paint_duotone(ui.painter(), icon_rect, icon, style::text_muted());
+        ui.add_space(systems_metrics.detail_icon_gap);
+        draw_detail_text(ui, access_name, style::text());
+    });
 }
 
 // =============================================================================
@@ -608,8 +704,8 @@ mod tests {
         );
         assert_eq!(
             count_painted_icon(&opened_painted_texts, icons::Icon::PencilSimple),
-            1,
-            "the resource write carries one pencil"
+            2,
+            "the resource write and the commands carry a pencil each"
         );
         let eye_glyph = char::from_u32(icons::Icon::Eye.codepoint() + 1)
             .expect("the eye codepoint is a char")
@@ -656,7 +752,7 @@ mod tests {
             .any(|(text, _)| text == SYSTEMS_COMMANDS_LABEL));
     }
 
-    /// A section with no system shows its empty line and a `0/0 enabled` note.
+    /// A section with no system shows its empty line and a `0/0 enabled` summary.
     #[test]
     fn a_section_without_systems_says_so() {
         let mut engine = Engine::new();

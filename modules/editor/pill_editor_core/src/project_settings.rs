@@ -97,17 +97,17 @@ impl SettingProvenance {
     }
 
     /// The glyph the row draws beside its value: a cog for the declaration, a
-    /// file for the project's own value or a build target's, a folder for the
-    /// local override or an embedded device config, and angle brackets for an
-    /// environment variable.
+    /// file for the project's own value, a folder for the local override, angle
+    /// brackets for an environment variable, a chip for an embedded device
+    /// config and rings for a build target.
     pub fn glyph(&self) -> crate::icons::Icon {
         match self {
             SettingProvenance::Default => crate::icons::Icon::Gear,
             SettingProvenance::Project => crate::icons::Icon::File,
             SettingProvenance::Local => crate::icons::Icon::Folder,
             SettingProvenance::Environment => crate::icons::Icon::Code,
-            SettingProvenance::EmbeddedDevice(_) => crate::icons::Icon::Folder,
-            SettingProvenance::Target(_) => crate::icons::Icon::File,
+            SettingProvenance::EmbeddedDevice(_) => crate::icons::Icon::Cpu,
+            SettingProvenance::Target(_) => crate::icons::Icon::Target,
         }
     }
 

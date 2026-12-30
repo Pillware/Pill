@@ -72,9 +72,6 @@ pub struct ToolbarCell<'a> {
     /// The cell's corner rounding: round at the pill's ends, square where
     /// cells meet.
     pub corner_radius: egui::CornerRadius,
-    /// How far the icon is moved right of the cell's centre, or left when
-    /// negative, to move it away from the pill's rounded end.
-    pub icon_shift: f32,
 }
 
 /// One pill of the toolbar: its rectangle and its cells, left to right.
@@ -104,8 +101,6 @@ pub fn build_toolbar_pill<'a>(pill_origin: egui::Pos2, cell_names: &[&'a str]) -
     let editor_tokens = style::editor_tokens();
     let toolbar_metrics = editor_tokens.toolbar;
     let end_radius = editor_tokens.scene.overlay_corner_radius;
-    let end_cell_icon_shift =
-        (toolbar_metrics.end_button_width - toolbar_metrics.button_width) * 0.5;
     let mut cells = Vec::with_capacity(cell_names.len());
     let mut cell_left = pill_origin.x;
     for (cell_index, cell_name) in cell_names.iter().enumerate() {
@@ -125,11 +120,6 @@ pub fn build_toolbar_pill<'a>(pill_origin: egui::Pos2, cell_names: &[&'a str]) -
                 sw: left_radius,
                 ne: right_radius,
                 se: right_radius,
-            },
-            icon_shift: match (is_first, is_last) {
-                (true, false) => end_cell_icon_shift,
-                (false, true) => -end_cell_icon_shift,
-                _ => 0.0,
             },
         });
         cell_left += cell_width;
@@ -275,7 +265,6 @@ pub fn draw_toolbar_button(
                     .hover_fill(style::overlay_hover())
                     .rest_color(style::text())
                     .corner_radius(cell.corner_radius)
-                    .horizontal_content_shift(cell.icon_shift)
                     .fixed_size(cell.rect.size()),
             );
             tooltip::on_hover_text(response, cell_tooltip)
@@ -635,7 +624,6 @@ pub fn draw_viewport_toolbar(
             .outer_corner_radius(egui::CornerRadius::same(
                 style::editor_tokens().scene.overlay_corner_radius,
             ))
-            .end_shift(cell.icon_shift)
             .arrow_width(arrow_rect.width())
             .arrow_active(is_snap_on || is_popup_open);
             // The chevron shares its toggle's tint while the toggle is on, and
