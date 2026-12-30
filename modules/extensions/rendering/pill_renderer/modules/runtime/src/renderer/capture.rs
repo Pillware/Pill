@@ -5,13 +5,13 @@
 use std::fmt::Display;
 
 // External crates
-use pill_renderer_api::gpu::{BufferId, TextureId};
+use pill_renderer_api::gpu::{BufferId, DepthUse, TextureId};
 use pill_renderer_api::pass::View;
 use pill_renderer_api::pipeline::HeldResource;
-use pill_renderer_api::GBUFFER_DEPTH;
+use pill_renderer_api::{CullMode, GBUFFER_DEPTH};
 
 // Current crate
-use super::gpu_interface::{Part, PassDetail, RecordedPass};
+use super::gpu_interface::{DrawState, Part, PassDetail, RecordedPass};
 use super::*;
 use crate::gpu::pass_objects::{SURFACE_COLOR, SURFACE_DEPTH};
 use crate::light_pipeline::TracedRoles;
@@ -190,7 +190,7 @@ impl Renderer {
         }
         let passes = graph.ran().enumerate().filter_map(|(order, node)| {
             let detail = node.recorded.detail.as_ref()?;
-            Some(self.pass_json(&graph, node, detail, order))
+            Some(self.pass_json(surface, &graph, node, detail, order))
         });
         let bytes_per_pixel = byte_count.div_ceil(pixels);
         let is_within_budget = bytes_per_pixel <= BUDGET_BYTES_PER_PIXEL;
@@ -211,6 +211,7 @@ impl Renderer {
 
     fn pass_json(
         &self,
+        surface: SurfaceId,
         graph: &FrameGraph<'_>,
         node: &Node<'_>,
         detail: &PassDetail,
@@ -265,6 +266,13 @@ impl Renderer {
         let gpu_time = own_times
             .map(|(_, time)| *time)
             .reduce(|sum, time| sum + time);
+        let pipeline = detail.state.map(|state| {
+            let formats = detail.attachments.iter().filter_map(|attached| {
+                let held = HeldResource::Texture(attached.texture);
+                self.allocation(surface, held).format
+            });
+            pipeline_json(state, formats.collect())
+        });
         object([
             ("node", text(&node.name)),
             ("kind", text(recorded.part.kind())),
@@ -273,6 +281,7 @@ impl Renderer {
                 "shader",
                 object([("asset_path", text(shader_name)), ("stages", array(stages))]),
             ),
+            ("pipeline", optional(pipeline)),
             ("attachments", array(attachments)),
             ("bindings", array(bindings)),
             (
@@ -472,6 +481,41 @@ impl Allocation {
     }
 }
 
+/// The fixed-function state a pass drew with. Depth applies only with a depth attachment.
+fn pipeline_json(state: DrawState, formats: Vec<wgpu::TextureFormat>) -> String {
+    let (depth, colors): (Vec<_>, Vec<_>) = formats
+        .into_iter()
+        .partition(|format| format.is_depth_stencil_format());
+    let depth_format = depth.first().copied();
+    let tests_depth = depth_format.is_some() && state.depth != DepthUse::Ignore;
+    let cull = match state.cull {
+        CullMode::Back => "back",
+        CullMode::Front => "front",
+        CullMode::None => "none",
+    };
+    let format_text = |format: wgpu::TextureFormat| text(&format_name(format));
+    object([
+        ("blend", state.blend.to_string()),
+        (
+            "depth_write",
+            (tests_depth && state.depth == DepthUse::TestAndWrite).to_string(),
+        ),
+        (
+            "depth_compare",
+            text(if tests_depth { "less_equal" } else { "always" }),
+        ),
+        ("cull_mode", text(cull)),
+        ("topology", text("triangle_list")),
+        ("color_formats", array(colors.into_iter().map(format_text))),
+        ("depth_format", optional(depth_format.map(format_text))),
+        ("sample_count", "1".to_owned()),
+    ])
+}
+
+fn format_name(format: wgpu::TextureFormat) -> String {
+    format!("{format:?}").to_lowercase()
+}
+
 fn resource_json(
     graph: &FrameGraph<'_>,
     name: &str,
@@ -497,10 +541,9 @@ fn resource_json(
         HeldResource::Texture(_) => "texture",
         HeldResource::Buffer { .. } => "buffer",
     };
-    let format = allocation.format.map(|format| format!("{format:?}"));
-    let format = format
-        .unwrap_or_else(|| "storage".to_owned())
-        .to_lowercase();
+    let format = allocation
+        .format
+        .map_or_else(|| "storage".to_owned(), format_name);
     object([
         ("name", text(name)),
         ("kind", text(kind)),

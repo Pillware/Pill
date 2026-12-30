@@ -9,7 +9,7 @@ use std::time::Duration;
 // External crates
 use pill_engine::ImportedAsset;
 use pill_renderer_api::gpu::*;
-use pill_renderer_api::{AssetKey, ResolvedPass};
+use pill_renderer_api::{AssetKey, CullMode, ResolvedPass};
 
 // Current crate
 use super::*;
@@ -54,6 +54,7 @@ pub(crate) struct PassDetail {
     started: Instant,
     pub(crate) record_time: Duration,
     pub(crate) shaders: Vec<UsedShader>,
+    pub(crate) state: Option<DrawState>,
     pub(crate) attachments: Vec<Attached>,
     pub(crate) dispatches: u32,
 }
@@ -64,6 +65,21 @@ pub(crate) struct UsedShader {
     pub(crate) name: String,
     pub(crate) stages: Vec<(&'static str, String)>,
 }
+
+/// The fixed-function state of the first render pipeline a pass bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrawState {
+    pub(crate) blend: bool,
+    pub(crate) depth: DepthUse,
+    pub(crate) cull: CullMode,
+}
+
+/// The state of a material's own pipeline, as `RendererShader` builds it.
+const MATERIAL_STATE: DrawState = DrawState {
+    blend: false,
+    depth: DepthUse::TestAndWrite,
+    cull: CullMode::Back,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Attached {
@@ -87,7 +103,7 @@ impl RecordedPass {
         detail.attachments.extend(attached);
     }
 
-    fn note_shader(
+    fn note_bound_pipeline(
         &mut self,
         storage: &RendererResourceStorage,
         objects: &PassObjects,
@@ -96,21 +112,33 @@ impl RecordedPass {
         let Some(detail) = &mut self.detail else {
             return;
         };
-        let shader = if let Some(shader) = shader_of(pipeline) {
+        let (state, shader) = if let Some(shader) = shader_of(pipeline) {
             let shader = storage.shaders.get(shader);
-            shader.map(|shader| UsedShader {
+            let shader = shader.map(|shader| UsedShader {
                 name: shader.name.clone(),
                 stages: ["vertex", "fragment"]
                     .map(|stage| (stage, shader.name.clone()))
                     .to_vec(),
-            })
+            });
+            (Some(MATERIAL_STATE), shader)
         } else {
-            let stages = PassObjects::pipeline_handle(pipeline)
+            let handle = PassObjects::pipeline_handle(pipeline);
+            let descriptor = handle.and_then(|handle| objects.pipelines.render_descriptor(handle));
+            let state = descriptor.map(|descriptor| DrawState {
+                blend: descriptor.blend,
+                depth: descriptor.depth,
+                cull: descriptor.cull,
+            });
+            let stages = handle
                 .map(|handle| objects.pipelines.shader_files(storage, handle))
                 .unwrap_or_default();
             let name = stages.last().map(|(_, file)| file.clone());
-            name.map(|name| UsedShader { name, stages })
+            (state, name.map(|name| UsedShader { name, stages }))
         };
+        // A pass's own pipeline describes it better than the material pipelines it also drew with.
+        if detail.state.is_none_or(|noted| noted == MATERIAL_STATE) {
+            detail.state = state.or(detail.state);
+        }
         detail
             .shaders
             .extend(shader.filter(|shader| !detail.shaders.contains(shader)));
@@ -165,6 +193,7 @@ impl Recording {
                 started,
                 record_time: Duration::ZERO,
                 shaders: Vec::new(),
+                state: None,
                 attachments: Vec::new(),
                 dispatches: 0,
             }),
@@ -860,7 +889,7 @@ impl RenderPass for WgpuRenderPass<'_> {
             self.pass.set_pipeline(compiled);
         }
         self.recorded
-            .note_shader(self.storage, self.objects, pipeline);
+            .note_bound_pipeline(self.storage, self.objects, pipeline);
     }
 
     fn set_bind_group(&mut self, group: u32, bind_group: BindGroupId) {
@@ -950,7 +979,7 @@ impl ComputePass for WgpuComputePass<'_> {
             self.pass.set_pipeline(compiled);
         }
         self.recorded
-            .note_shader(self.storage, self.objects, pipeline);
+            .note_bound_pipeline(self.storage, self.objects, pipeline);
     }
 
     fn set_bind_group(&mut self, group: u32, bind_group: BindGroupId) {

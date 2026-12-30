@@ -451,6 +451,17 @@ impl PassPipelines {
         }
     }
 
+    /// What a render pipeline was made from, for tools that show a frame.
+    pub(crate) fn render_descriptor(
+        &self,
+        handle: PassPipelineHandle,
+    ) -> Option<&RenderPipelineDescriptor> {
+        match &self.entries.get(handle)?.descriptor {
+            Descriptor::Render(descriptor) => Some(descriptor),
+            Descriptor::Compute(_) => None,
+        }
+    }
+
     /// The shader files and the stage each one is, for tools that show a frame.
     pub(crate) fn shader_files(
         &self,
