@@ -1,0 +1,13 @@
+format_version: 1
+asset_type: pill_engine::scene::Scene
+guid: 6a5b4c3d2e1f405162738495a6b7c8d9
+asset:
+  entities:
+  - id: 000000000000000000000000000000a1
+    components:
+      pill_engine_core::scene::tests::Actor:
+        note: 0f1e2d3c4b5a69788796a5b4c3d2e1f0
+        speed: 2.5
+        target: 000000000000000000000000000000b2
+  - id: 000000000000000000000000000000b2
+    components: {}

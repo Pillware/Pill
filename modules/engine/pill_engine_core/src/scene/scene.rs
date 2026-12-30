@@ -42,12 +42,19 @@
 //! component and its fields must exist before a reference is written into
 //! them. An entity reference may also name an entity that comes later in the
 //! file, so the last pass waits until every entity exists.
+//!
+//! A file states the version of its body ([`SCENE_VERSION`]), apart from the
+//! header version every asset file shares. The version is checked before
+//! anything else in the body is read, so a file from a newer engine is refused
+//! as a whole. A document in memory has no version: it always has the current
+//! shape.
 
 // Standard library
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 // External crates
+use pill_core::telemetry::telemetry_target;
 use serde::{Deserialize, Serialize};
 use trait_type_map::impl_trait_accessible;
 
@@ -105,12 +112,73 @@ where
     Ok(components)
 }
 
+/// The version of the scene body this engine writes, and the newest it reads.
+///
+/// Version 1 is every file that states no version. Version 2 states it. Raise
+/// the number when an older engine would misread what a save writes.
+pub const SCENE_VERSION: u32 = 2;
+
+/// The version of a scene body that states none.
+const UNVERSIONED_SCENE_VERSION: u32 = 1;
+
 /// The body of a `.scene` file.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SceneDocument {
     /// Every entity the scene holds.
     pub entities: Vec<SceneEntity>,
+}
+
+impl Serialize for SceneDocument {
+    /// Writes the entities under the current [`SCENE_VERSION`].
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// The body as a file holds it.
+        #[derive(Serialize)]
+        struct StoredBody<'a> {
+            scene_version: u32,
+            entities: &'a [SceneEntity],
+        }
+        StoredBody {
+            scene_version: SCENE_VERSION,
+            entities: &self.entities,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SceneDocument {
+    /// Reads a body of any version up to [`SCENE_VERSION`], and refuses a
+    /// newer one with a message that names both versions.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        /// The body with its entities still unread. A newer version may store
+        /// them in a shape this engine cannot read, and the version has to be
+        /// checked before that fails.
+        #[derive(Deserialize)]
+        struct StoredBody {
+            #[serde(default = "unversioned_scene_version")]
+            scene_version: u32,
+            #[serde(default)]
+            entities: serde_json::Value,
+        }
+        /// The version a body without a `scene_version` key has.
+        fn unversioned_scene_version() -> u32 {
+            UNVERSIONED_SCENE_VERSION
+        }
+
+        let stored_body = StoredBody::deserialize(deserializer)?;
+        if !(UNVERSIONED_SCENE_VERSION..=SCENE_VERSION).contains(&stored_body.scene_version) {
+            return Err(D::Error::custom(format!(
+                "scene version {} is not supported; this engine reads up to {SCENE_VERSION}",
+                stored_body.scene_version
+            )));
+        }
+        let entities = match stored_body.entities {
+            serde_json::Value::Null => Vec::new(),
+            stored_entities => serde_json::from_value(stored_entities).map_err(D::Error::custom)?,
+        };
+        Ok(Self { entities })
+    }
 }
 
 /// A scene asset. It holds the document it was loaded from, and components
@@ -388,6 +456,25 @@ pub struct SceneLoad {
     pub skipped_entities: Vec<String>,
     /// Fields that could not be written, by `<entity>: <component>.<field>`.
     pub skipped_fields: Vec<String>,
+    /// References that name one part of an asset file, by
+    /// `<entity>: <component>.<field> names <part>`. No loader can pick a part,
+    /// so the field got the whole asset.
+    pub unsupported_sub_assets: Vec<String>,
+}
+
+impl SceneLoad {
+    /// Logs one warning per kind of loss the load of `path` reported in detail.
+    pub fn log_losses(&self, path: &str) {
+        if !self.unsupported_sub_assets.is_empty() {
+            pill_core::warn!(
+                target: telemetry_target::ENGINE,
+                path,
+                count = self.unsupported_sub_assets.len(),
+                references = self.unsupported_sub_assets.join(", ").as_str(),
+                "scene references name a part of an asset, which is not supported; the whole asset is used"
+            );
+        }
+    }
 }
 
 /// Creates a scene document's entities and components in a world.
@@ -529,6 +616,11 @@ fn load_scene_in_current_origin(
                 let field_value = match decode_field(tag, encoded_value) {
                     Ok(DecodedField::Plain(field_value)) => field_value,
                     Ok(DecodedField::Asset(saved_asset_reference)) => {
+                        if let Some(sub_asset) = &saved_asset_reference.sub_asset {
+                            report.unsupported_sub_assets.push(format!(
+                                "{entity}: {component_name}.{field_name} names {sub_asset}"
+                            ));
+                        }
                         let assets = engine
                             .world_mut()
                             .get_resource_mut::<AssetManager>()
@@ -1175,6 +1267,103 @@ mod tests {
             "and the asset it names is the one that was loaded"
         );
         assert_eq!(world.entity_id(actor_component.target), Some(target_id));
+    }
+
+    /// A `.scene` file from before the body had a version: it states none, its
+    /// component name carries a module path and its asset reference is a bare
+    /// guid.
+    const VERSION_1_SCENE: &str = include_str!("fixtures/scene_version_1.scene");
+
+    /// Loads the scene file `text` into `scratch` through the entry point every
+    /// loader shares.
+    fn load_scene_text(scratch: &mut Scratch, text: &str) -> Result<SceneLoad, String> {
+        scratch.write("scenes/a.scene", text);
+        crate::asset_loading::load_scene_asset(&mut scratch.engine, "scenes/a.scene")
+    }
+
+    /// A file written before the body had a version still loads completely.
+    #[test]
+    fn a_scene_file_without_a_version_loads_as_version_1() {
+        let mut scratch = Scratch::new("version-1");
+        scratch.note("notes/a.note", NOTE_GUID);
+        let scene_load = load_scene_text(&mut scratch, VERSION_1_SCENE).expect("the scene loads");
+        assert_eq!(
+            scene_load,
+            SceneLoad {
+                entities: 2,
+                components: 1,
+                ..SceneLoad::default()
+            }
+        );
+
+        let world = scratch.engine.world();
+        let hero_id = EntityId::parse("000000000000000000000000000000a1").unwrap();
+        let hero = world.entity_by_id(hero_id).expect("the hero exists");
+        let actor_component = world.get_component::<Actor>(hero).expect("its component");
+        assert_eq!(actor_component.speed, 2.5);
+        assert_eq!(
+            world.entity_id(actor_component.target),
+            EntityId::parse("000000000000000000000000000000b2")
+        );
+        let assets = world.get_resource::<AssetManager>().unwrap();
+        assert_eq!(
+            assets.guid_of(actor_component.note),
+            AssetGuid::parse(NOTE_GUID)
+        );
+    }
+
+    /// A save states the body's version, and reads back.
+    #[test]
+    fn a_saved_scene_states_its_version() {
+        let guid = AssetGuid::parse(NOTE_GUID).unwrap();
+        let scene_file_bytes =
+            crate::asset_standalone::render_standalone::<Scene>(guid, &SceneDocument::default())
+                .expect("the scene renders");
+        let scene_text = String::from_utf8(scene_file_bytes).unwrap();
+        assert!(
+            scene_text.contains(&format!("scene_version: {SCENE_VERSION}")),
+            "{scene_text}"
+        );
+        let mut scratch = Scratch::new("version-current");
+        load_scene_text(&mut scratch, &scene_text).expect("the scene loads");
+    }
+
+    /// A newer body is refused as a whole, even when its entities have a shape
+    /// this engine cannot read.
+    #[test]
+    fn a_newer_scene_is_refused_naming_both_versions() {
+        let mut scratch = Scratch::new("version-newer");
+        let newer_version = SCENE_VERSION + 1;
+        let newer_scene = format!(
+            "format_version: 1\nasset_type: pill_engine::Scene\nguid: {NOTE_GUID}\nasset:\n  scene_version: {newer_version}\n  entities: a shape of its own\n"
+        );
+        let refusal = load_scene_text(&mut scratch, &newer_scene).unwrap_err();
+        assert!(
+            refusal.contains(&format!("scene version {newer_version} is not supported"))
+                && refusal.contains(&format!("reads up to {SCENE_VERSION}")),
+            "{refusal}"
+        );
+        assert!(scratch.engine.world().entity_rows().is_empty());
+    }
+
+    /// A reference that names a part of an asset gets the whole asset, and the
+    /// load says so.
+    #[test]
+    fn a_sub_asset_reference_is_reported_as_unsupported() {
+        let mut scratch = Scratch::new("sub-asset");
+        scratch.note("notes/a.note", NOTE_GUID);
+        let scene_text = VERSION_1_SCENE.replace(
+            &format!("note: {NOTE_GUID}"),
+            &format!("note: {{ guid: {NOTE_GUID}, sub_asset: title }}"),
+        );
+        let scene_load = load_scene_text(&mut scratch, &scene_text).expect("the scene loads");
+        assert_eq!(scene_load.unsupported_sub_assets.len(), 1);
+        assert!(
+            scene_load.unsupported_sub_assets[0].ends_with("Actor.note names title"),
+            "{:?}",
+            scene_load.unsupported_sub_assets
+        );
+        assert!(scene_load.skipped_fields.is_empty());
     }
 
     /// Whatever `save_scene` writes, `load_scene` restores.

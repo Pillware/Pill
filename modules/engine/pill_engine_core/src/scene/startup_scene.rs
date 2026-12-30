@@ -128,5 +128,6 @@ fn load_startup_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, Stri
         unresolved_references = scene_load.unresolved_references,
         "startup scene loaded"
     );
+    scene_load.log_losses(path);
     Ok(scene_load)
 }

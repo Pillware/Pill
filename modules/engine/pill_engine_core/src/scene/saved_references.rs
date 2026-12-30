@@ -70,7 +70,8 @@ pub struct SavedAssetReference {
     pub guid: AssetGuid,
     /// The asset's path when the writer knew it, as a non-authoritative hint.
     pub path: Option<String>,
-    /// The sub-asset key inside the file. No loader reads it.
+    /// The part of the file the reference asks for. No loader can pick a part,
+    /// so a scene load reports the key and uses the whole asset.
     pub sub_asset: Option<String>,
 }
 
@@ -89,13 +90,6 @@ impl SavedAssetReference {
     #[must_use]
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
-        self
-    }
-
-    /// Returns the same reference naming the sub-asset `key` inside the file.
-    #[must_use]
-    pub fn with_sub_asset(mut self, key: impl Into<String>) -> Self {
-        self.sub_asset = Some(key.into());
         self
     }
 }
