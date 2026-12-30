@@ -750,36 +750,71 @@ fn a_shared_query_syncs_once_and_an_unused_one_never() {
     assert!(gpu.live.is_empty());
 }
 
-#[test]
-fn a_refused_pipeline_leaves_the_active_one() {
+fn world_with_assets() -> World {
     let mut world = World::new();
-    assert!(active_pipeline(&world).is_none());
-    set_pipeline(&mut world, two_step_pipeline().0).expect("a valid pipeline");
+    world.insert_resource(AssetManager::new());
+    world
+}
 
-    let mut broken = Pipeline::new("broken");
-    let surface = broken.surface();
-    let hdr = broken.target("hdr", TextureFormat::Rgba16Float);
-    broken.pass(Fill::new("tonemap", Some(hdr), surface));
+fn chosen_name(world: &World) -> String {
+    let active = active_pipeline(world).expect("a chosen pipeline");
+    let name = lock_pipeline(&active).name().to_owned();
+    name
+}
+
+#[test]
+fn refused_builder_errs_and_the_chosen_one_stays() {
+    let mut world = world_with_assets();
+    assert!(active_pipeline(&world).is_none());
+    set_pipeline(&mut world, |_| two_step_pipeline().0).expect("a valid pipeline");
+
+    let broken = |_: &AssetManager| {
+        let mut broken = Pipeline::new("broken");
+        let surface = broken.surface();
+        let hdr = broken.target("hdr", TextureFormat::Rgba16Float);
+        broken.pass(Fill::new("tonemap", Some(hdr), surface));
+        broken
+    };
     assert!(set_pipeline(&mut world, broken).is_err());
 
-    let active = active_pipeline(&world).expect("the first one stays");
-    assert_eq!(lock_pipeline(&active).name(), "two steps");
+    assert_eq!(chosen_name(&world), "two steps");
     clear_pipeline(&mut world);
     assert!(active_pipeline(&world).is_none());
 }
 
 #[test]
-fn a_pipeline_set_again_is_registered_again() {
-    let mut world = World::new();
-    set_pipeline(&mut world, two_step_pipeline().0).expect("a valid pipeline");
+fn set_pipeline_after_the_registration_sequence_registers_no_resource() {
+    let mut world = world_with_assets();
+    set_pipeline(&mut world, |_| two_step_pipeline().0).expect("a valid pipeline");
     let reload = world.resource_registration_sequence();
+
+    set_pipeline(&mut world, |_| Pipeline::new("from a system")).expect("a valid pipeline");
+
     assert!(world.resource_ids_registered_since(reload).is_empty());
+    assert_eq!(chosen_name(&world), "from a system");
+}
 
-    set_pipeline(&mut world, Pipeline::new("after the reload")).expect("a valid pipeline");
+static RELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    assert_eq!(world.resource_ids_registered_since(reload).len(), 1);
-    let active = active_pipeline(&world).expect("the new one");
-    assert_eq!(lock_pipeline(&active).name(), "after the reload");
+fn reloading_pipeline(_assets: &AssetManager) -> Pipeline {
+    let reloaded = RELOADED.load(std::sync::atomic::Ordering::SeqCst);
+    Pipeline::new(if reloaded {
+        "after the reload"
+    } else {
+        "before"
+    })
+}
+
+#[test]
+fn publish_pipeline_chosen_builder_builds_again_other_builder_changes_nothing() {
+    let mut world = world_with_assets();
+    set_pipeline(&mut world, reloading_pipeline).expect("a valid pipeline");
+    RELOADED.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    publish_pipeline(&mut world, |_| Pipeline::new("another builder"));
+    assert_eq!(chosen_name(&world), "before");
+    publish_pipeline(&mut world, reloading_pipeline);
+    assert_eq!(chosen_name(&world), "after the reload");
 }
 
 /// Panics in `draw`, or in `init` when `early`.

@@ -200,7 +200,7 @@ fn cpu_pass_every_pixel_reaches_the_surface() {
     let Some(mut stage) = stage() else {
         return;
     };
-    set_pipeline(stage.world(), cpu_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| cpu_pipeline()).expect("a valid pipeline");
 
     let picture = stage.settled_picture(SurfaceId::PRIMARY);
 
@@ -221,7 +221,7 @@ fn compute_and_fullscreen_passes_read_the_passes_before_them() {
     let Some(mut stage) = stage() else {
         return;
     };
-    set_pipeline(stage.world(), inverted_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| inverted_pipeline()).expect("a valid pipeline");
 
     let picture = stage.settled_picture(SurfaceId::PRIMARY);
 
@@ -238,27 +238,59 @@ fn a_pass_samples_the_depth_buffer() {
     let Some(mut stage) = stage() else {
         return;
     };
-    let mut pipeline = Pipeline::new("depth");
-    let scene = pipeline.query(SceneQuery::default());
-    let (surface, depth) = (pipeline.surface(), pipeline.depth());
-    pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs { scene },
-        outputs: OpaqueOutputs {
-            color: surface,
+    let depth_pipeline = |_: &AssetManager| {
+        let mut pipeline = Pipeline::new("depth");
+        let scene = pipeline.query(SceneQuery::default());
+        let (surface, depth) = (pipeline.surface(), pipeline.depth());
+        pipeline.pass(OpaquePass {
+            inputs: OpaqueInputs { scene },
+            outputs: OpaqueOutputs {
+                color: surface,
+                depth,
+            },
+        });
+        pipeline.pass(DepthPass {
             depth,
-        },
-    });
-    pipeline.pass(DepthPass {
-        depth,
-        output: surface,
-    });
-    set_pipeline(stage.world(), pipeline).expect("a valid pipeline");
+            output: surface,
+        });
+        pipeline
+    };
+    set_pipeline(stage.world(), depth_pipeline).expect("a valid pipeline");
 
     let picture = stage.settled_picture(SurfaceId::PRIMARY);
 
     picture.save("sampled_depth");
     assert_eq!(picture.pixel(0, 0)[0], 255, "nothing is drawn in the sky");
     assert!(picture.pixel(80, 50)[0] < 255, "a sphere is nearer");
+}
+
+static RELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[pill_engine::pipeline]
+fn reloading_pipeline(_assets: &AssetManager) -> Pipeline {
+    match RELOADED.load(std::sync::atomic::Ordering::SeqCst) {
+        false => inverted_pipeline(),
+        true => cpu_pipeline(),
+    }
+}
+
+/// The declarations are what a reload registers again.
+#[test]
+fn pipeline_set_once_registration_after_reload_draws_with_the_new_code() {
+    let Some(mut stage) = stage() else {
+        return;
+    };
+    set_pipeline(stage.world(), |_| cpu_pipeline()).expect("a valid pipeline");
+    let cpu = stage.settled_picture(SurfaceId::PRIMARY);
+    set_pipeline(stage.world(), reloading_pipeline).expect("a valid pipeline");
+    let before = stage.settled_picture(SurfaceId::PRIMARY);
+
+    RELOADED.store(true, std::sync::atomic::Ordering::SeqCst);
+    pill_engine::declarations::register_all_resources(stage.world());
+    let after = stage.settled_picture(SurfaceId::PRIMARY);
+
+    assert!(before != cpu);
+    assert!(after == cpu);
 }
 
 #[test]
@@ -268,9 +300,9 @@ fn set_pipeline_mid_run_draws_the_new_one_and_clearing_it_the_old_picture() {
     };
     let engine_picture = stage.settled_picture(SurfaceId::PRIMARY);
 
-    set_pipeline(stage.world(), inverted_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| inverted_pipeline()).expect("a valid pipeline");
     let inverted = stage.settled_picture(SurfaceId::PRIMARY);
-    set_pipeline(stage.world(), cpu_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| cpu_pipeline()).expect("a valid pipeline");
     let cpu = stage.settled_picture(SurfaceId::PRIMARY);
     clear_pipeline(stage.world());
     let engine_again = stage.settled_picture(SurfaceId::PRIMARY);
@@ -284,7 +316,7 @@ fn a_saved_shader_and_a_new_size_rebuild_the_pass() {
     let Some(mut stage) = stage() else {
         return;
     };
-    set_pipeline(stage.world(), inverted_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| inverted_pipeline()).expect("a valid pipeline");
     let before = stage.settled_picture(SurfaceId::PRIMARY);
 
     file_edited(stage.world(), TINT.fragment);
@@ -301,7 +333,7 @@ fn a_renderer_opened_again_rebuilds_the_pipeline() {
     let Some(mut stage) = stage() else {
         return;
     };
-    set_pipeline(stage.world(), inverted_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| inverted_pipeline()).expect("a valid pipeline");
     let before = stage.settled_picture(SurfaceId::PRIMARY);
 
     stage.renderer = crate::renderer::Renderer::without_window(SIZE).expect("a second device");
@@ -376,10 +408,13 @@ fn a_pass_loads_its_own_texture_and_model_and_a_save_reloads_them() {
     let triangle = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvn 0 0 1\nf 1/1/1 2/1/1 3/1/1\n";
     std::fs::write(directory.join("triangle.obj"), triangle).expect("a writable folder");
     declare_module_root("pass_tests", &root, &[]);
-    let mut pipeline = Pipeline::new("poster");
-    let output = pipeline.surface();
-    pipeline.pass(PosterPass { output });
-    set_pipeline(stage.world(), pipeline).expect("a valid pipeline");
+    let poster_pipeline = |_: &AssetManager| {
+        let mut pipeline = Pipeline::new("poster");
+        let output = pipeline.surface();
+        pipeline.pass(PosterPass { output });
+        pipeline
+    };
+    set_pipeline(stage.world(), poster_pipeline).expect("a valid pipeline");
 
     let red = stage.settled_picture(SurfaceId::PRIMARY);
     save_poster(&directory, [0, 0, 255]);

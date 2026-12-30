@@ -314,7 +314,7 @@ fn opaque_and_sky_draw_what_their_files_draw() {
     install_lit_files(&mut stage);
     let files = pictures(&mut stage);
 
-    set_pipeline(stage.world(), lit_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| lit_pipeline()).expect("a valid pipeline");
     let passes = pictures(&mut stage);
 
     assert_same("lit", &files, &passes);
@@ -369,11 +369,11 @@ fn a_file_between_the_games_own_passes_draws_what_the_same_passes_as_files_draw(
     let tint = depth_tint_file(assets);
     let files = pipeline_of(assets, &[opaque, tint, sky]);
     let middle = pipeline_of(assets, &[tint]);
-    let middle = file_passes_of(assets, middle);
     draw_with_files(&mut stage, files);
     let from_files = pictures(&mut stage);
 
-    set_pipeline(stage.world(), lit_pipeline_around(middle)).expect("a valid pipeline");
+    let around = move |assets: &AssetManager| lit_pipeline_around(file_passes_of(assets, middle));
+    set_pipeline(stage.world(), around).expect("a valid pipeline");
     let passes = pictures(&mut stage);
 
     assert_same("between", &from_files, &passes);
@@ -396,15 +396,18 @@ fn a_file_in_the_games_pipeline_draws_the_unclaimed_meshes_on_every_surface() {
     let assets = assets.expect("a store");
     let [opaque, _] = lit_files(assets);
     let opaque = pipeline_of(assets, &[opaque]);
-    let mut pipeline = Pipeline::new("game");
-    FilePasses::add(&mut pipeline, file_passes_of(assets, opaque));
-    let depth = pipeline.depth();
-    let color = pipeline.surface();
-    pipeline.pass(SkyPass {
-        inputs: SkyInputs { depth },
-        outputs: SkyOutputs { color },
-    });
-    set_pipeline(stage.world(), pipeline).expect("a valid pipeline");
+    let game = move |assets: &AssetManager| {
+        let mut pipeline = Pipeline::new("game");
+        FilePasses::add(&mut pipeline, file_passes_of(assets, opaque));
+        let depth = pipeline.depth();
+        let color = pipeline.surface();
+        pipeline.pass(SkyPass {
+            inputs: SkyInputs { depth },
+            outputs: SkyOutputs { color },
+        });
+        pipeline
+    };
+    set_pipeline(stage.world(), game).expect("a valid pipeline");
     let first = pictures(&mut stage);
     let next = pictures(&mut stage);
 
@@ -469,13 +472,13 @@ fn files_decide_nothing_while_the_game_draws_with_its_own_pipeline() {
     let Some(mut stage) = stage() else {
         return;
     };
-    set_pipeline(stage.world(), lit_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| lit_pipeline()).expect("a valid pipeline");
     let alone = pictures(&mut stage);
 
     let assets = stage.world().get_resource_mut::<AssetManager>();
     let without_sky = assets.expect("a store").add(RenderingPipeline::new());
     draw_with_files(&mut stage, without_sky);
-    set_pipeline(stage.world(), lit_pipeline()).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| lit_pipeline()).expect("a valid pipeline");
 
     assert_same("chosen", &pictures(&mut stage), &alone);
 }
@@ -540,7 +543,7 @@ fn the_overlay_and_labels_are_drawn_over_any_pipeline() {
     draw_editor_marks(stage.world());
 
     let marked = pictures(&mut stage);
-    set_pipeline(stage.world(), Pipeline::new("empty")).expect("a valid pipeline");
+    set_pipeline(stage.world(), |_| Pipeline::new("empty")).expect("a valid pipeline");
     let over_nothing = pictures(&mut stage);
 
     save("marks", &marked);

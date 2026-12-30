@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
-use pill_engine::{AssetManager, PlayState, Resource, World};
+use pill_engine::{resource, AssetManager, PlayState, Resource, World};
 
 // Current crate
 use crate::error::{RendererError, Result};
@@ -882,20 +882,15 @@ pub(crate) fn clear_if_unwritten(
 /// A pipeline the World and the renderer both hold. The renderer locks it while it draws.
 pub type SharedPipeline = Arc<Mutex<Pipeline>>;
 
-/// The World's choice of pipeline. Without one the renderer draws its own default.
+/// The World's choice of pipeline: the builder's key and what it built. Without one the renderer
+/// draws its own default.
+#[resource(shared = "pill_renderer_api::ActivePipeline", play_state = "keep")]
 #[derive(Default)]
-pub struct ActivePipeline(Option<SharedPipeline>);
+pub struct ActivePipeline(Option<ChosenPipeline>);
 
-impl Resource for ActivePipeline {
-    /// The renderer's set-up, not game state: Play and Stop leave it alone.
-    fn play_state() -> PlayState {
-        PlayState::Keep
-    }
-
-    /// One identity in the host, the renderer and the game.
-    fn shared_name() -> Option<&'static str> {
-        Some("pill_renderer_api::ActivePipeline")
-    }
+struct ChosenPipeline {
+    key: &'static str,
+    pipeline: SharedPipeline,
 }
 
 impl ActivePipeline {
@@ -905,13 +900,73 @@ impl ActivePipeline {
     }
 }
 
-/// Makes the renderer draw with this pipeline from the next frame on. One that
-/// [`Pipeline::check`] refuses is not set, and the pipeline in use stays.
-pub fn set_pipeline(world: &mut World, pipeline: Pipeline) -> Result<()> {
-    pipeline.check()?;
-    // Inserted anew each time: a reload drops the resources a game did not insert again.
-    world.insert_resource(ActivePipeline(Some(Arc::new(Mutex::new(pipeline)))));
+/// Draws with what `build` returns until the game sets another; `Err` if [`Pipeline::check`]
+/// refuses it. A `#[pipeline]` fn passed itself, not wrapped in a closure, is rebuilt on reload.
+pub fn set_pipeline<F>(world: &mut World, build: F) -> Result<()>
+where
+    F: Fn(&AssetManager) -> Pipeline,
+{
+    let pipeline = build_checked(world, build)?;
+    let chosen = ChosenPipeline {
+        key: std::any::type_name::<F>(),
+        pipeline: Arc::new(Mutex::new(pipeline)),
+    };
+    // Inserted only when missing, so the caller's generation never registers it and its reload
+    // never drops it.
+    if !world.has_resource::<ActivePipeline>() {
+        world.insert_resource(ActivePipeline::default());
+    }
+    world
+        .get_resource_mut::<ActivePipeline>()
+        .expect("inserted above")
+        .0 = Some(chosen);
     Ok(())
+}
+
+/// Called by `#[pipeline]` on every reload: rebuilds the chosen pipeline if `build` is its builder.
+/// A rebuild that [`Pipeline::check`] refuses is logged, and the pipeline in use stays.
+#[doc(hidden)]
+pub fn publish_pipeline<F>(world: &mut World, build: F)
+where
+    F: Fn(&AssetManager) -> Pipeline,
+{
+    let key = std::any::type_name::<F>();
+    let chosen = world
+        .get_resource::<ActivePipeline>()
+        .and_then(|active| active.0.as_ref());
+    if chosen.is_none_or(|chosen| chosen.key != key) {
+        return;
+    }
+    match build_checked(world, build) {
+        Ok(pipeline) => {
+            pill_core::info!(
+                target: telemetry_target::RENDERING,
+                pipeline = pipeline.name(),
+                "the chosen pipeline is built again with the reloaded code"
+            );
+            let active = world
+                .get_resource_mut::<ActivePipeline>()
+                .expect("chosen above");
+            if let Some(chosen) = &mut active.0 {
+                chosen.pipeline = Arc::new(Mutex::new(pipeline));
+            }
+        }
+        Err(error) => pill_core::error!(
+            target: telemetry_target::RENDERING,
+            pipeline = key,
+            "the rebuilt pipeline is refused and the one in use stays: {error}"
+        ),
+    }
+}
+
+fn build_checked(world: &World, build: impl Fn(&AssetManager) -> Pipeline) -> Result<Pipeline> {
+    let assets = world.get_resource::<AssetManager>();
+    let assets = assets.ok_or_else(|| RendererError::Other {
+        detail: "a pipeline is built from the World's assets, and it has none".to_owned(),
+    })?;
+    let pipeline = build(assets);
+    pipeline.check()?;
+    Ok(pipeline)
 }
 
 /// Hands the choice back to the renderer.
@@ -923,7 +978,8 @@ pub fn clear_pipeline(world: &mut World) {
 
 /// The pipeline the World chose.
 pub fn active_pipeline(world: &World) -> Option<SharedPipeline> {
-    world.get_resource::<ActivePipeline>()?.0.clone()
+    let chosen = world.get_resource::<ActivePipeline>()?.0.as_ref()?;
+    Some(chosen.pipeline.clone())
 }
 
 /// The asset files edited since the engine started, oldest first.

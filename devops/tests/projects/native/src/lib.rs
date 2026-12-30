@@ -202,15 +202,6 @@ pub fn register(engine: &mut Engine) -> u32 {
     // keeping the reload's copy would leave the system pointing at a resource
     // the world no longer has.
     engine.world_mut().insert_resource(SplineProbeState::new());
-    // Set on every generation, because a reload takes the last one's passes away.
-    if std::env::var_os(game_pipeline::GAME_PIPELINE_VARIABLE).is_some() {
-        let pipeline = game_pipeline::game_pipeline();
-        if let Err(reason) = pill_renderer_api::pipeline::set_pipeline(engine.world_mut(), pipeline)
-        {
-            error!(target: "project", "the game pipeline is refused: {reason}");
-            return 1;
-        }
-    }
     // A generation that runs against a world the first one filled - every
     // reload - must point the fresh state at the spline that is already there.
     refresh_probe_entity_id(engine);
@@ -264,6 +255,16 @@ pub fn init(engine: &mut Engine) -> u32 {
         .get_resource_mut::<RenderingManager>()
         .expect("the renderer data crate registers its manager")
         .set_pipeline(rendering_chain);
+    // Set once: `#[pipeline]` has every reload build it again with the new code.
+    if std::env::var_os(game_pipeline::GAME_PIPELINE_VARIABLE).is_some() {
+        let world = engine.world_mut();
+        if let Err(reason) =
+            pill_renderer_api::pipeline::set_pipeline(world, game_pipeline::game_pipeline)
+        {
+            error!(target: "project", "the game pipeline is refused: {reason}");
+            return 1;
+        }
+    }
     // The append-pass fixture, for the surfaces an editor's scene views draw:
     // the pass runs after the rendering chain has finished, which is what lets it read the
     // depth the rendering chain wrote. A run that loads no renderer cannot cook its

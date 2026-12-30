@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 // External crates
 use glam::Quat;
+use pill_engine::AssetManager;
 use pill_renderer_api::editor::GBufferDebugView;
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, PixelBuffer};
 use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
@@ -135,36 +136,40 @@ impl Pass for Probe {
 fn denoised_stage() -> Option<(Stage, Seen)> {
     let mut stage = Stage::new()?;
     build_scene(stage.world());
-    let mut pipeline = Pipeline::new("denoise");
-    let gbuffer = PackedGBuffer::add(&mut pipeline);
-    let kinds = [
-        SignalKind::Shadow,
-        SignalKind::Indirect,
-        SignalKind::Reflection,
-    ];
-    let signals = kinds.map(|kind| DenoisedSignal {
-        kind,
-        raw: pipeline.pixel_buffer("raw", 8),
-        history: pipeline.history_buffer("history", HISTORY_BYTES_PER_PIXEL),
-    });
-    let signals = signals.to_vec();
-    let lengths = pipeline.history_buffer("lengths", LENGTHS_BYTES_PER_PIXEL);
-    let device = &stage.renderer.state.device;
-    let temporal = TemporalPass::new(device, gbuffer, signals.clone(), lengths, false);
-    let filter = FilterPass::new(device, gbuffer, signals.clone(), lengths);
-    pipeline.pass(KnownLight {
-        gbuffer,
-        signals: signals.clone(),
-    });
-    pipeline.pass(temporal);
-    pipeline.pass(filter);
+    let device = stage.renderer.state.device.clone();
     let seen = Seen::default();
-    pipeline.pass(Probe {
-        signals,
-        lengths,
-        seen: seen.clone(),
-    });
-    set_pipeline(stage.world(), pipeline).expect("every pass reads what is written");
+    let probed = seen.clone();
+    let denoise = move |_: &AssetManager| {
+        let mut pipeline = Pipeline::new("denoise");
+        let gbuffer = PackedGBuffer::add(&mut pipeline);
+        let kinds = [
+            SignalKind::Shadow,
+            SignalKind::Indirect,
+            SignalKind::Reflection,
+        ];
+        let signals = kinds.map(|kind| DenoisedSignal {
+            kind,
+            raw: pipeline.pixel_buffer("raw", 8),
+            history: pipeline.history_buffer("history", HISTORY_BYTES_PER_PIXEL),
+        });
+        let signals = signals.to_vec();
+        let lengths = pipeline.history_buffer("lengths", LENGTHS_BYTES_PER_PIXEL);
+        let temporal = TemporalPass::new(&device, gbuffer, signals.clone(), lengths, false);
+        let filter = FilterPass::new(&device, gbuffer, signals.clone(), lengths);
+        pipeline.pass(KnownLight {
+            gbuffer,
+            signals: signals.clone(),
+        });
+        pipeline.pass(temporal);
+        pipeline.pass(filter);
+        pipeline.pass(Probe {
+            signals,
+            lengths,
+            seen: probed.clone(),
+        });
+        pipeline
+    };
+    set_pipeline(stage.world(), denoise).expect("every pass reads what is written");
     Some((stage, seen))
 }
 

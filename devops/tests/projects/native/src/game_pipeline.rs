@@ -2,6 +2,7 @@
 //! - Builds this project's own pipeline from the engine's passes and its own.
 
 // External crates
+use pill_engine::{pipeline, AssetManager};
 use pill_renderer_api::gpu::TextureFormat;
 use pill_renderer_api::pipeline::Pipeline;
 use pill_rendering_core::passes::*;
@@ -16,7 +17,8 @@ use crate::raycast_pass::{RaycastInputs, RaycastOutputs, RaycastPass};
 pub const GAME_PIPELINE_VARIABLE: &str = "PILL_NATIVE_GAME_PIPELINE";
 
 /// The engine's meshes, sky and tonemap, then the balls ray cast on the CPU in a corner.
-pub fn game_pipeline() -> Pipeline {
+#[pipeline]
+pub fn game_pipeline(_assets: &AssetManager) -> Pipeline {
     let mut pipeline = Pipeline::new("native");
     let scene = pipeline.query(SceneQuery::default());
     let balls = pipeline.query(NearestBalls::default());
@@ -56,6 +58,7 @@ mod tests {
 
     #[test]
     fn every_pass_reads_only_what_one_before_it_wrote() {
-        game_pipeline().check().expect("a valid pipeline");
+        let assets = AssetManager::new();
+        game_pipeline(&assets).check().expect("a valid pipeline");
     }
 }
