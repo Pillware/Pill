@@ -653,7 +653,7 @@ struct LoadedReferenceReader<'a> {
 
 impl LoadedReferenceReader<'_> {
     /// The entity, component and field, as a report names them.
-    fn field_label(&self) -> String {
+    fn describe_field(&self) -> String {
         format!(
             "{}: {}.{}",
             self.entity, self.component_name, self.field_name
@@ -666,7 +666,7 @@ impl SavedReferenceReader for LoadedReferenceReader<'_> {
         if let Some(sub_asset) = &saved_asset_reference.sub_asset {
             self.report
                 .unsupported_sub_assets
-                .push(format!("{} names {sub_asset}", self.field_label()));
+                .push(format!("{} names {sub_asset}", self.describe_field()));
         }
         let assets = self
             .engine
@@ -696,7 +696,7 @@ impl SavedReferenceReader for LoadedReferenceReader<'_> {
     fn report_partial_loss(&mut self, reason: String) {
         self.report
             .skipped_fields
-            .push(format!("{} {reason}", self.field_label()));
+            .push(format!("{} {reason}", self.describe_field()));
     }
 }
 
@@ -1540,7 +1540,10 @@ mod tests {
             field: "target".to_string(),
             referenced_id: missing_id,
         };
-        assert_eq!(report.unresolved_references, [unresolved_reference.clone()]);
+        assert_eq!(
+            report.unresolved_references,
+            std::slice::from_ref(&unresolved_reference)
+        );
         assert_eq!(
             unresolved_reference.to_string(),
             format!(

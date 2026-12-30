@@ -278,12 +278,9 @@ impl OwnedContainer {
     /// from here on.
     pub(super) fn write_into(self, field_bytes: &mut [u8]) {
         debug_assert_eq!(field_bytes.len(), Self::SIZE);
-        for (word, target) in self
-            .header
-            .iter()
-            .zip(field_bytes.chunks_exact_mut(size_of::<usize>()))
-        {
-            target.copy_from_slice(&word.to_ne_bytes());
+        let (word_targets, _) = field_bytes.as_chunks_mut::<{ size_of::<usize>() }>();
+        for (word, target) in self.header.iter().zip(word_targets) {
+            *target = word.to_ne_bytes();
         }
         std::mem::forget(self);
     }

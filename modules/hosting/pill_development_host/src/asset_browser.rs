@@ -705,7 +705,7 @@ mod tests {
         let find_guid_owner = |path: &str| {
             asset_entries
                 .iter()
-                .find(|entry| entry.path == path)
+                .find(|asset_entry| asset_entry.path == path)
                 .expect("the file is listed")
                 .guid_owner
                 .as_deref()
