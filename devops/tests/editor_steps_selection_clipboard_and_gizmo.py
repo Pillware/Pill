@@ -557,6 +557,20 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         begin,
     )
 
+    # The drags below act on the selected entity, and an earlier area can leave
+    # another entity selected.
+    begin = session.length()
+    session.send(f"select entity {state.gizmo_entity}")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SELECTION_CHANGED_TOKEN),
+            rf"\s+entity={re.escape(state.gizmo_entity)}\s+count=1\b",
+        ),
+        30,
+        "the gizmo's entity selected for the scale drag",
+        begin,
+    )
+
     # The scale tool's centre cube scales every axis by one factor.
     before_scale = dump_field_values(session, state.gizmo_entity, "scale")
     begin = session.length()

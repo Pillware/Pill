@@ -402,8 +402,11 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
 
     # The cells act: each click queues the same `SetGizmoSettings` edit the
     # viewport menu's items queue, and the anchor line carries the state the
-    # edit left - the clicks read entry mode=rotate from step 4d, so every
+    # edit left. The anchor is drawn for a selected entity only, so one is
+    # selected here, and the rotate tool is set first so that every
     # switch below is a real change.
+    session.send(f"select entity {state.gizmo_entity}")
+    session.send("gizmo rotate")
     begin = session.length()
     applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
     send_toolbar_cell_click(session, 0, "translate", "the toolbar switched to translate")
@@ -691,6 +694,8 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
 
     state.begin = begin
     state.font_generation = font_generation
+    # The new-view step above waited for this surface id.
+    state.third_scene_surface = 3
 
 
 def _area_entry(context: "StepContext") -> None:
@@ -702,6 +707,6 @@ AREA = StepArea(
     name="scene_views_and_toolbar",
     order=9,
     run=_area_entry,
-    needs=(),
-    provides=("font_generation",),
+    needs=("gizmo_entity",),
+    provides=("font_generation", "third_scene_surface",),
 )

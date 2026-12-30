@@ -872,6 +872,7 @@ class StepState:
         self.count_before = None
         self.project_settings_path = None
         self.font_generation = None
+        self.third_scene_surface = None
         self.showcase_rows = None
         self.slider = None
         self.highest = None
