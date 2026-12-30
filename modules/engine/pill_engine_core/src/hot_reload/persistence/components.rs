@@ -84,15 +84,6 @@ pub struct ResetComponentType {
     pub entity_count: usize,
 }
 
-/// The rows one component type's migration rewrote.
-#[derive(Debug, Default)]
-pub(super) struct MigratedRows {
-    /// Number of rows whose values were carried over.
-    pub(super) migrated_row_count: usize,
-    /// The entities whose rows were given the default value instead.
-    pub(super) reset_entities: Vec<Entity>,
-}
-
 /// The result of one selective migration pass.
 ///
 /// [`World::migrate_changed_persistable_components`] returns one of these. It

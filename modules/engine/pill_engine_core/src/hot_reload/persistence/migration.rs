@@ -28,6 +28,19 @@ use pill_core::telemetry::telemetry_target;
 use super::*;
 
 // =============================================================================
+// Migrated Rows
+// =============================================================================
+
+/// The rows one component type's migration rewrote.
+#[derive(Debug, Default)]
+pub(super) struct MigratedRows {
+    /// Number of rows whose values were carried over.
+    pub(super) migrated_row_count: usize,
+    /// The entities whose rows were given the default value instead.
+    pub(super) reset_entities: Vec<Entity>,
+}
+
+// =============================================================================
 // World — Selective Migration
 // =============================================================================
 
