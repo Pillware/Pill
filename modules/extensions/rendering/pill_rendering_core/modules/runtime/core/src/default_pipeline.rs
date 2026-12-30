@@ -15,7 +15,7 @@ const LIGHT: TextureFormat = TextureFormat::Rgba16Float;
 /// Meshes and sky into `hdr`, then bloom, tonemap and lens down to the surface.
 pub fn default_pipeline() -> Pipeline {
     let mut pipeline = Pipeline::new("default");
-    let scene = pipeline.query(SceneQuery::default());
+    let scene = pipeline.shared_query::<SceneQuery>();
     let depth = pipeline.depth();
     let surface = pipeline.surface();
     let hdr = pipeline.target("hdr", LIGHT);

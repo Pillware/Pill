@@ -368,9 +368,19 @@ fn surface_frame(surface: SurfaceId, size: (u32, u32)) -> SurfaceFrame {
 }
 
 fn draw(pipeline: &mut Pipeline, gpu: &mut NotingGpu, surface: SurfaceId, size: (u32, u32)) {
+    draw_sharing(pipeline, gpu, &SharedQueries::default(), surface, size);
+}
+
+fn draw_sharing(
+    pipeline: &mut Pipeline,
+    gpu: &mut NotingGpu,
+    shared: &SharedQueries,
+    surface: SurfaceId,
+    size: (u32, u32),
+) {
     let (data, mut frame) = (RenderFrame::default(), surface_frame(surface, size));
     pipeline
-        .draw(gpu, &data, &mut frame)
+        .draw(gpu, &data, shared, &mut frame)
         .and_then(|()| frame.finish(gpu, &data))
         .expect("the surface is drawn");
 }
@@ -514,7 +524,9 @@ fn a_target_that_cannot_be_made_frees_the_ones_before_it() {
 
     let (data, mut frame) = (RenderFrame::default(), surface_frame(PRIMARY, (8, 8)));
     for _ in 0..2 {
-        assert!(pipeline.draw(&mut gpu, &data, &mut frame).is_err());
+        assert!(pipeline
+            .draw(&mut gpu, &data, &SharedQueries::default(), &mut frame)
+            .is_err());
     }
 
     assert!(gpu.live.is_empty());
@@ -613,7 +625,7 @@ fn surface_textures_made_again_at_the_same_size_rebuild_what_held_them() {
 
     let (data, mut frame) = (RenderFrame::default(), surface_frame(PRIMARY, (8, 8)));
     frame.generation += 1;
-    let drawn = pipeline.draw(&mut gpu, &data, &mut frame);
+    let drawn = pipeline.draw(&mut gpu, &data, &SharedQueries::default(), &mut frame);
 
     drawn.expect("the surface is drawn");
     assert_eq!(counts(&inits), [1, 2]);
@@ -747,6 +759,45 @@ fn a_shared_query_syncs_once_and_an_unused_one_never() {
     assert_eq!(gpu.take_log(), ["pixels 2x1 -> 1", "pixels 2x1 -> 1"]);
 
     pipeline.release(&mut gpu);
+    assert!(gpu.live.is_empty());
+}
+
+#[test]
+fn shared_query_two_pipelines_one_frame_syncs_and_uploads_once() {
+    let mut pipelines: Vec<Pipeline> = (0..2)
+        .map(|_| {
+            let mut pipeline = Pipeline::new("sharing");
+            let surface = pipeline.surface();
+            let query = pipeline.shared_query::<Counter>();
+            pipeline.pass(Reader { query, surface });
+            pipeline
+        })
+        .collect();
+    let wanted: Vec<_> = pipelines
+        .iter()
+        .flat_map(Pipeline::shared_queries)
+        .collect();
+    let mut shared = SharedQueries::default();
+    let mut gpu = NotingGpu::new();
+    let assets = AssetManager::new();
+
+    shared.follow(&wanted);
+    shared.sync(&World::new(), &assets);
+    shared.upload(&mut gpu, &RenderFrame::default(), &assets);
+    for pipeline in &mut pipelines {
+        draw_sharing(pipeline, &mut gpu, &shared, PRIMARY, (8, 8));
+    }
+
+    let counter = shared.get::<Counter>().expect("a shared counter");
+    assert_eq!(counter.syncs.load(Ordering::Relaxed), 1);
+    assert_eq!(counter.uploads.load(Ordering::Relaxed), 1);
+    assert_eq!(gpu.take_log(), ["pixels 2x1 -> 1", "pixels 2x1 -> 1"]);
+
+    shared.follow(&[]);
+    shared.upload(&mut gpu, &RenderFrame::default(), &assets);
+    for pipeline in &mut pipelines {
+        pipeline.release(&mut gpu);
+    }
     assert!(gpu.live.is_empty());
 }
 
@@ -887,6 +938,9 @@ fn a_panic_in_a_pass_or_a_query_stops_only_that_one() {
     draw(&mut pipeline, &mut gpu, PRIMARY, (8, 8));
 
     assert_eq!(gpu.take_log(), ["fill: clear surface"]);
-    let failure = pipeline.query_failures[0].as_deref();
+    let QueryEntry::Own(query) = &pipeline.queries[0] else {
+        panic!("an own query");
+    };
+    let failure = query.failure();
     assert_eq!(failure, Some("panicked: in sync"));
 }

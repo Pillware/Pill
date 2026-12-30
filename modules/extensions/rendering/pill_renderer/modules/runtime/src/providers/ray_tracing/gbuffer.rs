@@ -4,6 +4,7 @@
 // External crates
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, PixelBuffer, QueryHandle};
 use pill_renderer_api::pipeline::Pipeline;
+use pill_rendering_core::queries::SceneQuery;
 
 // Current crate
 use crate::error::{ErrorContext, Result};
@@ -13,7 +14,6 @@ use crate::gpu::half_floats::f32_to_f16_bits;
 use crate::gpu::pass_pipelines::{bind_group_layout, compute_pipeline, shader_module};
 use crate::gpu::uniform_buffer::create_uniform_buffer;
 use crate::passes::{renderer, GBufferTargets};
-use crate::queries::TracedSceneQuery;
 use crate::renderer::not_drawing;
 use crate::Renderer;
 
@@ -58,7 +58,7 @@ impl PackedGBuffer {
 }
 
 pub(crate) struct GBufferPackPass {
-    pub(crate) scene: QueryHandle<TracedSceneQuery>,
+    pub(crate) scene: QueryHandle<SceneQuery>,
     pub(crate) drawn: GBufferTargets,
     pub(crate) packed: PackedGBuffer,
 }

@@ -61,7 +61,7 @@ impl FilePasses {
     /// targets by name; names the pipeline lacks are added.
     pub fn add(pipeline: &mut Pipeline, files: Vec<AppendPass>) -> Self {
         let given = given_targets(pipeline, &files);
-        let scene = pipeline.query(SceneQuery::default());
+        let scene = pipeline.shared_query::<SceneQuery>();
         let rest_drawn_in = Arc::default();
         let passes = file_passes(pipeline, &files, scene, &given, &rest_drawn_in);
         Self {
@@ -543,7 +543,7 @@ mod tests {
 
     fn passes_of(files: &[AppendPass]) -> Vec<FilePass> {
         let mut pipeline = Pipeline::new("test");
-        let scene = pipeline.query(SceneQuery::default());
+        let scene = pipeline.shared_query::<SceneQuery>();
         let rest_drawn_in = Arc::default();
         file_passes(
             &mut pipeline,
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn a_file_between_code_passes_reads_and_writes_their_targets() {
         let mut pipeline = Pipeline::new("game");
-        let scene = pipeline.query(SceneQuery::default());
+        let scene = pipeline.shared_query::<SceneQuery>();
         let (depth, surface) = (pipeline.depth(), pipeline.surface());
         let hdr = pipeline.target("hdr", TextureFormat::Rgba16Float);
         pipeline.pass(OpaquePass {

@@ -9,7 +9,7 @@ use pill_engine::World;
 use pill_renderer_api::editor::GBufferDebugView;
 use pill_renderer_api::pass::{SurfaceFrame, View};
 use pill_renderer_api::pipeline::{
-    active_pipeline, edited_files, lock_pipeline, Pipeline, SharedPipeline,
+    active_pipeline, edited_files, lock_pipeline, Pipeline, SharedPipeline, SharedQueries,
 };
 use pill_renderer_api::{AppendPass, GBUFFER_PREFIX};
 use pill_rendering_core::default_pipeline::default_pipeline;
@@ -34,6 +34,9 @@ pub(super) struct FramePipelines {
     picture: Option<PicturePipeline>,
     appended: Option<(Pipeline, FilePasses)>,
     over: Option<Pipeline>,
+    shared: SharedQueries,
+    #[cfg(ray_tracing_enabled)]
+    structures_failure: ChangeLog<Option<String>>,
     replaced: Vec<PicturePipeline>,
     replaced_own: Vec<Pipeline>,
     files_generation: Option<u64>,
@@ -105,6 +108,10 @@ impl FramePipelines {
         for file in unseen {
             compiled.file_edited(file);
         }
+        let mut wanted = Vec::new();
+        self.each_part(|_, pipeline| wanted.extend(pipeline.shared_queries()));
+        self.shared.follow(&wanted);
+        self.shared.sync(world, assets);
         self.each(|pipeline| {
             for file in unseen {
                 pipeline.file_changed(file);
@@ -288,6 +295,43 @@ fn selects_files(frame: &RenderFrame) -> bool {
 }
 
 impl Renderer {
+    /// Builds the acceleration structures from the scene the G-buffer draws, so a ray finds an
+    /// instance under the number the G-buffer wrote.
+    #[cfg(ray_tracing_enabled)]
+    fn build_structures(
+        &mut self,
+        scene: &pill_rendering_core::scene::SceneData,
+        frame: &RenderFrame,
+    ) -> Result<()> {
+        use crate::error::ErrorContext;
+
+        let queue = self
+            .rendering_resources_manager
+            .build_scene_queue(scene, frame, &self.state);
+        let SharedGpuState {
+            ray_tracing,
+            device,
+            queue: gpu_queue,
+            renderer_resource_storage: storage,
+            ..
+        } = &mut self.state;
+        let Some(structures) = ray_tracing else {
+            return Ok(());
+        };
+        let built = structures
+            .build_frame(device, gpu_queue, storage, &queue, scene, frame)
+            .context("the acceleration structures are not built")?;
+        if built.mesh_count > 0 {
+            pill_core::debug!(
+                target: telemetry_target::RENDERING,
+                meshes = built.mesh_count,
+                instances = built.instance_count,
+                "acceleration structures built"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn light_options(&self, frame: &RenderFrame) -> LightOptions {
         LightOptions {
             roles: TracedRoles::wanted(&self.state.provider_host, frame),
@@ -323,9 +367,29 @@ impl Renderer {
         let upload_zone = pill_core::profile_scope!("renderer: upload queries");
         self.update_pass_pipelines();
         self.written_buffer_bytes = 0;
+        pipelines.shared.upload(self, frame, assets);
+        #[cfg(ray_tracing_enabled)]
+        if pipelines.light.is_some() && pipelines.light_options.roles.any() {
+            if let Some(scene) = pipelines
+                .shared
+                .get::<pill_rendering_core::queries::SceneQuery>()
+            {
+                let failure = self.build_structures(scene.scene(), frame).err();
+                let failure = failure.map(|error| error.to_string());
+                if pipelines
+                    .structures_failure
+                    .record_if_changed(failure.clone())
+                {
+                    if let Some(reason) = failure {
+                        pill_core::warn!(target: telemetry_target::RENDERING, "{reason}");
+                    }
+                }
+            }
+        }
         pipelines.each(|pipeline| pipeline.upload(self, frame, assets));
+        let shared = &pipelines.shared;
         let picture = pipelines.picture.as_ref();
-        let drawables = picture.map_or(0, |picture| picture.read(Pipeline::drawables));
+        let drawables = picture.map_or(0, |picture| picture.read(|p| p.drawables(shared)));
         self.metrics.instances = drawables as u32;
         self.metrics.instance_bytes = self.written_buffer_bytes;
         drop(upload_zone);
@@ -498,9 +562,10 @@ impl Renderer {
         surface: &mut SurfaceFrame,
     ) -> Result<()> {
         let id = surface.view.surface;
+        let shared = &pipelines.shared;
         if let Some(light) = &mut pipelines.light {
             if pipelines.light_options.concern(frame, id) {
-                light.pipeline.draw(self, frame, surface)?;
+                light.pipeline.draw(self, frame, shared, surface)?;
             }
         }
         self.bind_traced_light()?;
@@ -512,16 +577,16 @@ impl Renderer {
                     surface.clear_again(SURFACE_DEPTH);
                 }
                 self.start_part(Part::Picture);
-                picture.with(|pipeline| pipeline.draw(self, frame, surface))?;
+                picture.with(|pipeline| pipeline.draw(self, frame, shared, surface))?;
             }
         }
         if let Some((appended, _)) = &mut pipelines.appended {
             self.start_part(Part::Appended);
-            appended.draw(self, frame, surface)?;
+            appended.draw(self, frame, shared, surface)?;
         }
         if let Some(over) = &mut pipelines.over {
             self.start_part(Part::Over);
-            over.draw(self, frame, surface)?;
+            over.draw(self, frame, shared, surface)?;
         }
         if let Some(recording) = &mut self.recording {
             recording.end_pass();

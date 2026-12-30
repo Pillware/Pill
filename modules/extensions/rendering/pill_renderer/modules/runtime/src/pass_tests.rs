@@ -240,7 +240,7 @@ fn a_pass_samples_the_depth_buffer() {
     };
     let depth_pipeline = |_: &AssetManager| {
         let mut pipeline = Pipeline::new("depth");
-        let scene = pipeline.query(SceneQuery::default());
+        let scene = pipeline.shared_query::<SceneQuery>();
         let (surface, depth) = (pipeline.surface(), pipeline.depth());
         pipeline.pass(OpaquePass {
             inputs: OpaqueInputs { scene },

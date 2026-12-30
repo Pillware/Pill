@@ -27,7 +27,6 @@ use crate::gpu::pass_objects::{mesh_of, shader_of, PassObjects};
 use crate::gpu::pass_pipelines::{pipeline_layout, shader_module};
 use crate::gpu::uniform_buffer::create_uniform_buffer;
 use crate::overlay::set_viewport;
-use crate::queries::TracedSceneQuery;
 use crate::renderer::{not_drawing, SharedGpuState};
 use crate::resources::{RendererMesh, RendererResourceStorage, RendererShader, Vertex};
 use crate::{Instance, Renderer};
@@ -69,7 +68,7 @@ impl GBufferTargets {
 /// Draws every opaque mesh: through its own pipeline, or through the shader's when that moves
 /// vertices or discards pixels.
 pub(crate) struct GBufferPass {
-    scene: QueryHandle<TracedSceneQuery>,
+    scene: QueryHandle<SceneQuery>,
     targets: GBufferTargets,
     pipeline: wgpu::RenderPipeline,
 }
@@ -77,7 +76,7 @@ pub(crate) struct GBufferPass {
 impl GBufferPass {
     pub(crate) fn new(
         gpu: &SharedGpuState,
-        scene: QueryHandle<TracedSceneQuery>,
+        scene: QueryHandle<SceneQuery>,
         targets: GBufferTargets,
     ) -> Result<Self> {
         let engine = &gpu.renderer_resource_storage.engine_parameters;
@@ -135,7 +134,7 @@ impl Pass for GBufferPass {
 
     fn draw(&mut self, history: &mut GBufferHistory, frame: &mut FrameContext<'_>) -> Result<()> {
         let view = frame.view();
-        let scene = &frame.query(self.scene)?.drawables;
+        let scene = frame.query(self.scene)?;
         let instances = frame.query_gpu(self.scene)?.id;
         let mut draws = scene.draws(frame.gpu, &view);
         // The depth of a mesh the files leave out or blend would cut a hole into the picture.

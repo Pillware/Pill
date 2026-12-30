@@ -6,13 +6,13 @@ use pill_core::info;
 use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, PixelBuffer, QueryHandle};
 use pill_renderer_api::providers::Role;
+use pill_rendering_core::queries::SceneQuery;
 
 // Current crate
 use super::gbuffer::{unpack_role_pixel, PackedGBuffer};
 use super::signal::{clear_output, read_back, trace, TracedFrames, TracedSignal};
 use crate::error::Result;
 use crate::passes::publish_role;
-use crate::queries::TracedSceneQuery;
 
 /// Radiance and whether the ray hit the scene, as four 16-bit floats.
 pub(crate) const BYTES_PER_PIXEL: u64 = 8;
@@ -24,7 +24,7 @@ const SIGNAL: TracedSignal = TracedSignal {
 };
 
 pub(crate) struct ReflectionPass {
-    pub(crate) scene: QueryHandle<TracedSceneQuery>,
+    pub(crate) scene: QueryHandle<SceneQuery>,
     pub(crate) gbuffer: PackedGBuffer,
     pub(crate) color: PixelBuffer,
 }

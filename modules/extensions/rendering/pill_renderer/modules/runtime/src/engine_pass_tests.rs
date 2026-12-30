@@ -35,7 +35,7 @@ fn lit_pipeline() -> Pipeline {
 /// Opaque, then `middle`, then sky, all straight to the surface.
 fn lit_pipeline_around(middle: Vec<AppendPass>) -> Pipeline {
     let mut pipeline = Pipeline::new("lit");
-    let scene = pipeline.query(SceneQuery::default());
+    let scene = pipeline.shared_query::<SceneQuery>();
     let (color, depth) = (pipeline.surface(), pipeline.depth());
     pipeline.pass(OpaquePass {
         inputs: OpaqueInputs { scene },
@@ -749,6 +749,23 @@ fn a_forced_depth_prepass_changes_no_pixel() {
 
         assert_same(&format!("forced_prepass_{files}"), &plain, &forced);
     }
+}
+
+/// A second copy of the scene would upload all its instances again.
+#[test]
+fn light_pipeline_switched_on_uploads_no_second_scene() {
+    let Some(mut stage) = stage() else {
+        return;
+    };
+    add_own_stage_spheres(stage.world());
+    pictures(&mut stage);
+    stage.draw();
+    let picture_only = stage.renderer.metrics().instance_bytes;
+
+    stage.renderer.state.force_depth_prepass = true;
+    stage.draw();
+
+    assert_eq!(stage.renderer.metrics().instance_bytes, picture_only);
 }
 
 /// The document of the whole contract is checked by `test_render_graph_capture.py`.

@@ -6,12 +6,12 @@ use pill_renderer_api::editor::GBufferDebugView;
 use pill_renderer_api::pass::PixelBuffer;
 use pill_renderer_api::pipeline::{PassHandle, Pipeline};
 use pill_renderer_api::{GBufferChannel, RenderFrame, Role, SurfaceId};
+use pill_rendering_core::queries::SceneQuery;
 
 // Current crate
 use crate::error::Result;
 use crate::passes::{GBufferPass, GBufferTargets, GBufferViewPass, Shown};
 use crate::providers::{ray_tracing, ProviderHost};
-use crate::queries::TracedSceneQuery;
 use crate::renderer::SharedGpuState;
 
 /// The kinds of light a frame traces.
@@ -119,10 +119,7 @@ pub(crate) fn light_pipeline(
     traced_before: TracedRoles,
 ) -> Result<LightPipeline> {
     let mut pipeline = Pipeline::new("light");
-    let scene = pipeline.query(TracedSceneQuery {
-        builds_structures: options.roles.any(),
-        ..Default::default()
-    });
+    let scene = pipeline.shared_query::<SceneQuery>();
     let gbuffer = GBufferTargets::add(&mut pipeline);
     pipeline.pass(GBufferPass::new(gpu, scene, gbuffer)?);
     #[cfg(ray_tracing_enabled)]
@@ -156,7 +153,7 @@ pub(crate) fn light_pipeline(
 fn traced_light(
     pipeline: &mut Pipeline,
     gpu: &SharedGpuState,
-    scene: pill_renderer_api::pass::QueryHandle<TracedSceneQuery>,
+    scene: pill_renderer_api::pass::QueryHandle<SceneQuery>,
     drawn: GBufferTargets,
     roles: TracedRoles,
     follows_switch: bool,

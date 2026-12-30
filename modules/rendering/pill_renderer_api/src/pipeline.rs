@@ -2,7 +2,7 @@
 //! - Runs a [`Pipeline`]: passes in order, the targets between them, and their World queries.
 
 // Standard library
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -35,8 +35,10 @@ pub(crate) trait ErasedQuery: Send {
     /// An `Option` of the query's own GPU type.
     fn gpu(&self) -> &dyn Any;
     fn sync(&mut self, world: &World, assets: &AssetManager);
-    /// Fails also when the `sync` before it did.
-    fn upload(&mut self, ctx: &mut UploadContext<'_>) -> Result<()>;
+    /// Fails also when the `sync` before it did, and warns once per new reason.
+    fn upload(&mut self, ctx: &mut UploadContext<'_>, pipeline: &str);
+    /// Why the last `upload` failed.
+    fn failure(&self) -> Option<&str>;
     fn forget(&mut self) -> Vec<GpuObject>;
     fn drawables(&self) -> usize;
 }
@@ -46,6 +48,7 @@ struct QuerySlot<Q: WorldQuery> {
     gpu: Option<Q::Gpu>,
     objects: Vec<GpuObject>,
     synced: Result<()>,
+    failure: Option<String>,
 }
 
 impl<Q: WorldQuery> ErasedQuery for QuerySlot<Q> {
@@ -64,11 +67,29 @@ impl<Q: WorldQuery> ErasedQuery for QuerySlot<Q> {
         });
     }
 
-    fn upload(&mut self, ctx: &mut UploadContext<'_>) -> Result<()> {
-        std::mem::replace(&mut self.synced, Ok(()))?;
-        let uploaded = contained(|| self.query.upload(&mut self.gpu, ctx));
-        ctx.gpu.take_scope().settle(&mut self.objects);
-        uploaded
+    fn upload(&mut self, ctx: &mut UploadContext<'_>, pipeline: &str) {
+        let uploaded = std::mem::replace(&mut self.synced, Ok(())).and_then(|()| {
+            let uploaded = contained(|| self.query.upload(&mut self.gpu, ctx));
+            ctx.gpu.take_scope().settle(&mut self.objects);
+            uploaded
+        });
+        let failure = uploaded.err().map(|error| error.to_string());
+        let previous = std::mem::replace(&mut self.failure, failure);
+        if let Some(reason) = self
+            .failure
+            .as_ref()
+            .filter(|reason| previous.as_ref() != Some(reason))
+        {
+            warn!(
+                target: telemetry_target::RENDERING,
+                pipeline,
+                "a world query failed: {reason}"
+            );
+        }
+    }
+
+    fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn forget(&mut self) -> Vec<GpuObject> {
@@ -78,6 +99,107 @@ impl<Q: WorldQuery> ErasedQuery for QuerySlot<Q> {
 
     fn drawables(&self) -> usize {
         self.query.drawables()
+    }
+}
+
+impl<Q: WorldQuery> QuerySlot<Q> {
+    fn boxed(query: Q) -> Box<dyn ErasedQuery> {
+        Box::new(Self {
+            query,
+            gpu: None,
+            objects: Vec::new(),
+            synced: Ok(()),
+            failure: None,
+        })
+    }
+}
+
+/// A query of the pipeline's own, or one of the frame's [`SharedQueries`].
+pub(crate) enum QueryEntry {
+    Own(Box<dyn ErasedQuery>),
+    Shared(SharedQuery),
+}
+
+impl QueryEntry {
+    /// `None` for a shared query the frame does not hold.
+    pub(crate) fn slot<'a>(&'a self, shared: &'a SharedQueries) -> Option<&'a dyn ErasedQuery> {
+        match self {
+            Self::Own(slot) => Some(slot.as_ref()),
+            Self::Shared(query) => shared.slot(query.type_id),
+        }
+    }
+}
+
+/// A query type that pipelines read together, and how to make it.
+#[derive(Clone, Copy)]
+pub struct SharedQuery {
+    type_id: TypeId,
+    make: fn() -> Box<dyn ErasedQuery>,
+}
+
+/// The queries a frame's pipelines share, one of each type: synced and uploaded once a frame,
+/// however many pipelines read them.
+#[derive(Default)]
+pub struct SharedQueries {
+    slots: Vec<(TypeId, Box<dyn ErasedQuery>)>,
+    retired: Vec<GpuObject>,
+}
+
+impl SharedQueries {
+    /// Makes the queries in `wanted` that are missing. Those no longer wanted are freed on the next
+    /// [`Self::upload`].
+    pub fn follow(&mut self, wanted: &[SharedQuery]) {
+        let is_wanted = |type_id| {
+            wanted
+                .iter()
+                .any(|query: &SharedQuery| query.type_id == type_id)
+        };
+        let (kept, retired): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slots)
+            .into_iter()
+            .partition(|(type_id, _)| is_wanted(*type_id));
+        self.slots = kept;
+        for (_, mut query) in retired {
+            self.retired.extend(query.forget());
+        }
+        for query in wanted {
+            if self.slot(query.type_id).is_none() {
+                self.slots.push((query.type_id, (query.make)()));
+            }
+        }
+    }
+
+    /// Brings every shared query up to date with the World. Once per frame.
+    pub fn sync(&mut self, world: &World, assets: &AssetManager) {
+        for (_, query) in &mut self.slots {
+            query.sync(world, assets);
+        }
+    }
+
+    /// Brings their GPU data up to date. Once per frame, after [`Self::sync`].
+    pub fn upload(&mut self, gpu: &mut dyn Gpu, data: &RenderFrame, assets: &AssetManager) {
+        release_all(gpu, std::mem::take(&mut self.retired));
+        for (_, query) in &mut self.slots {
+            let mut ctx = UploadContext {
+                gpu: &mut *gpu,
+                data,
+                assets,
+            };
+            query.upload(&mut ctx, "shared");
+        }
+    }
+
+    /// The shared query of type `Q`, when this frame's sync and upload of it succeeded.
+    pub fn get<Q: WorldQuery>(&self) -> Option<&Q> {
+        let query = self.slot(TypeId::of::<Q>())?;
+        query
+            .failure()
+            .is_none()
+            .then(|| query.query().downcast_ref())?
+    }
+
+    fn slot(&self, type_id: TypeId) -> Option<&dyn ErasedQuery> {
+        let (_, query) = self.slots.iter().find(|(held, _)| *held == type_id)?;
+        Some(query.as_ref())
     }
 }
 
@@ -380,8 +502,7 @@ pub struct Pipeline {
     names: ResourceNames,
     shapes: Vec<TargetShape>,
     buffer_shapes: Vec<BufferShape>,
-    queries: Vec<Box<dyn ErasedQuery>>,
-    query_failures: Vec<Option<String>>,
+    queries: Vec<QueryEntry>,
     passes: Vec<PassEntry>,
     surfaces: BTreeMap<SurfaceId, SurfaceTargets>,
     device: Option<u64>,
@@ -399,7 +520,6 @@ impl Pipeline {
             shapes: Vec::new(),
             buffer_shapes: Vec::new(),
             queries: Vec::new(),
-            query_failures: Vec::new(),
             passes: Vec::new(),
             surfaces: BTreeMap::new(),
             device: None,
@@ -501,13 +621,36 @@ impl Pipeline {
 
     /// Adds a way of reading the World. Passes that hold the same handle share its work.
     pub fn query<Q: WorldQuery>(&mut self, query: Q) -> QueryHandle<Q> {
-        self.queries.push(Box::new(QuerySlot {
-            query,
-            gpu: None,
-            objects: Vec::new(),
-            synced: Ok(()),
-        }));
-        self.query_failures.push(None);
+        self.add_query(QueryEntry::Own(QuerySlot::boxed(query)))
+    }
+
+    /// The `Q` that every pipeline of the frame reads, which the renderer syncs and uploads once.
+    pub fn shared_query<Q: WorldQuery + Default>(&mut self) -> QueryHandle<Q> {
+        let type_id = TypeId::of::<Q>();
+        let held = self.queries.iter().position(
+            |entry| matches!(entry, QueryEntry::Shared(query) if query.type_id == type_id),
+        );
+        if let Some(index) = held {
+            return QueryHandle::new(index);
+        }
+        self.add_query(QueryEntry::Shared(SharedQuery {
+            type_id,
+            make: || QuerySlot::boxed(Q::default()),
+        }))
+    }
+
+    /// The shared queries its passes read, for [`SharedQueries::follow`].
+    pub fn shared_queries(&self) -> Vec<SharedQuery> {
+        let used = self.used_queries().into_iter();
+        let shared = used.filter_map(|index| match &self.queries[index] {
+            QueryEntry::Shared(query) => Some(*query),
+            QueryEntry::Own(_) => None,
+        });
+        shared.collect()
+    }
+
+    fn add_query<Q>(&mut self, entry: QueryEntry) -> QueryHandle<Q> {
+        self.queries.push(entry);
         QueryHandle::new(self.queries.len() - 1)
     }
 
@@ -589,7 +732,9 @@ impl Pipeline {
     /// Brings every query a pass uses up to date with the World. Once per frame.
     pub fn sync(&mut self, world: &World, assets: &AssetManager) {
         for index in self.used_queries() {
-            self.queries[index].sync(world, assets);
+            if let QueryEntry::Own(query) = &mut self.queries[index] {
+                query.sync(world, assets);
+            }
         }
     }
 
@@ -597,21 +742,15 @@ impl Pipeline {
     pub fn upload(&mut self, gpu: &mut dyn Gpu, data: &RenderFrame, assets: &AssetManager) {
         self.follow_device(gpu);
         for index in self.used_queries() {
+            let QueryEntry::Own(query) = &mut self.queries[index] else {
+                continue;
+            };
             let mut ctx = UploadContext {
                 gpu: &mut *gpu,
                 data,
                 assets,
             };
-            let failure = self.queries[index].upload(&mut ctx).err();
-            let failure = failure.map(|error| error.to_string());
-            let reported = std::mem::replace(&mut self.query_failures[index], failure.clone());
-            if let Some(reason) = failure.filter(|reason| reported.as_ref() != Some(reason)) {
-                warn!(
-                    target: telemetry_target::RENDERING,
-                    pipeline = self.name.as_str(),
-                    "a world query failed: {reason}"
-                );
-            }
+            query.upload(&mut ctx, &self.name);
         }
     }
 
@@ -621,6 +760,7 @@ impl Pipeline {
         &mut self,
         gpu: &mut dyn Gpu,
         data: &RenderFrame,
+        shared: &SharedQueries,
         surface: &mut SurfaceFrame,
     ) -> Result<()> {
         self.follow_device(gpu);
@@ -653,6 +793,7 @@ impl Pipeline {
                     surface: &mut *surface,
                     targets,
                     queries: &self.queries,
+                    shared,
                 };
                 draw_pass(entry.pass.as_mut(), &mut frame)
             } else {
@@ -714,15 +855,18 @@ impl Pipeline {
         for surface in self.surfaces.keys().copied().collect::<Vec<_>>() {
             self.forget_surface(gpu, surface);
         }
-        for query in &mut self.queries {
-            release_all(gpu, query.forget());
+        for entry in &mut self.queries {
+            if let QueryEntry::Own(query) = entry {
+                release_all(gpu, query.forget());
+            }
         }
     }
 
-    /// How many drawables the queries in use hold.
-    pub fn drawables(&self) -> usize {
+    /// How many drawables the queries in use hold, the shared ones included.
+    pub fn drawables(&self, shared: &SharedQueries) -> usize {
         let used = self.used_queries().into_iter();
-        used.map(|index| self.queries[index].drawables()).sum()
+        let slots = used.filter_map(|index| self.queries[index].slot(shared));
+        slots.map(|query| query.drawables()).sum()
     }
 
     fn used_queries(&self) -> Vec<usize> {
@@ -747,8 +891,10 @@ impl Pipeline {
                 entry.pass.forget(*surface);
             }
         }
-        for query in &mut self.queries {
-            query.forget();
+        for entry in &mut self.queries {
+            if let QueryEntry::Own(query) = entry {
+                query.forget();
+            }
         }
     }
 

@@ -20,7 +20,7 @@ pub const GAME_PIPELINE_VARIABLE: &str = "PILL_NATIVE_GAME_PIPELINE";
 #[pipeline]
 pub fn game_pipeline(_assets: &AssetManager) -> Pipeline {
     let mut pipeline = Pipeline::new("native");
-    let scene = pipeline.query(SceneQuery::default());
+    let scene = pipeline.shared_query::<SceneQuery>();
     let balls = pipeline.query(NearestBalls::default());
     let depth = pipeline.depth();
     let surface = pipeline.surface();

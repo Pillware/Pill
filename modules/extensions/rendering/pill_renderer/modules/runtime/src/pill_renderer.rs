@@ -20,9 +20,6 @@ mod overlay;
 
 mod light_pipeline;
 
-/// The ways of reading the World that need the renderer itself.
-mod queries;
-
 /// The passes that use this renderer itself: pass files, the G-buffer, the overlay and the UI.
 mod passes;
 

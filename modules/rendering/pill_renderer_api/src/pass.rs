@@ -14,7 +14,7 @@ use pill_engine::{AssetManager, World};
 // Current crate
 use crate::error::{RendererError, Result};
 use crate::gpu::*;
-use crate::pipeline::{clear_if_unwritten, ErasedQuery};
+use crate::pipeline::{clear_if_unwritten, ErasedQuery, QueryEntry, SharedQueries};
 use crate::{AssetKey, CameraComponent, RenderFrame, RenderViewport, SurfaceId};
 
 /// One step of a frame: what it reads and writes, what it builds once and how it draws.
@@ -429,7 +429,8 @@ pub struct FrameContext<'a> {
     pub data: &'a RenderFrame,
     pub(crate) surface: &'a mut SurfaceFrame,
     pub(crate) targets: PassTargets<'a>,
-    pub(crate) queries: &'a [Box<dyn ErasedQuery>],
+    pub(crate) queries: &'a [QueryEntry],
+    pub(crate) shared: &'a SharedQueries,
 }
 
 impl<'a> FrameContext<'a> {
@@ -460,21 +461,29 @@ impl<'a> FrameContext<'a> {
 
     /// A query's data, as this frame's `sync` left it.
     pub fn query<Q: WorldQuery>(&self, query: QueryHandle<Q>) -> Result<&'a Q> {
-        self.queries
-            .get(query.index)
-            .filter(|_| self.targets.io.queries.contains(&query.index))
-            .and_then(|slot| slot.query().downcast_ref::<Q>())
-            .ok_or_else(|| self.query_error::<Q>("is not declared in the pass's `io`"))
+        self.slot(query)?
+            .query()
+            .downcast_ref::<Q>()
+            .ok_or_else(|| self.query_error::<Q>("names a query of another type"))
     }
 
     /// A query's data on the GPU.
     pub fn query_gpu<Q: WorldQuery>(&self, query: QueryHandle<Q>) -> Result<&'a Q::Gpu> {
-        self.query(query)?;
-        self.queries[query.index]
-            .gpu()
-            .downcast_ref::<Option<Q::Gpu>>()
-            .and_then(Option::as_ref)
+        let gpu = self.slot(query)?.gpu().downcast_ref::<Option<Q::Gpu>>();
+        let gpu = gpu.ok_or_else(|| self.query_error::<Q>("names a query of another type"))?;
+        gpu.as_ref()
             .ok_or_else(|| self.query_error::<Q>("has nothing on the GPU"))
+    }
+
+    fn slot<Q>(&self, query: QueryHandle<Q>) -> Result<&'a dyn ErasedQuery> {
+        let entry = self
+            .queries
+            .get(query.index)
+            .filter(|_| self.targets.io.queries.contains(&query.index))
+            .ok_or_else(|| self.query_error::<Q>("is not declared in the pass's `io`"))?;
+        entry
+            .slot(self.shared)
+            .ok_or_else(|| self.query_error::<Q>("is shared, and the frame shares none"))
     }
 
     fn query_error<Q>(&self, why: &str) -> RendererError {
