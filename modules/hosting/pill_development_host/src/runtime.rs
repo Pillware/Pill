@@ -918,6 +918,9 @@ impl RenderingHost {
                 _ => RendererStep::Unchanged,
             };
         }
+        // The renderer declares resource directories of its own, and it reloads
+        // here instead of with the extensions.
+        crate::asset_index::follow_module_assets(host.runtime.engine_mut().world_mut());
         // After the commit: a rolled-back reload re-attaches the previous
         // generation, which is not a renderer built for new data.
         let rolled_back = matches!(
@@ -1495,38 +1498,6 @@ fn scan_project_assets(engine: &mut pill_engine::Engine, asset_directory: &Path)
     );
 }
 
-/// Build the world's [`pill_engine::AssetDatabase`] from the project's asset
-/// directory, replacing any earlier one, and log what it indexed.
-///
-/// A guid two files claim is logged once per file. The second file needs a
-/// guid of its own, which a `.meta` copied along with its source does not
-/// have.
-fn index_project_assets(engine: &mut pill_engine::Engine, asset_directory: &Path) {
-    let world = engine.world_mut();
-    let registry = world
-        .get_resource::<pill_engine::ImportRegistry>()
-        .cloned()
-        .unwrap_or_default();
-    let database = pill_engine::AssetDatabase::from_directory(asset_directory, &registry);
-    for conflict in database.conflicts() {
-        warn!(
-            target: telemetry_target::ECS,
-            guid = %conflict.guid,
-            kept = conflict.kept.as_str(),
-            refused = conflict.refused.as_str(),
-            "[assets] two files claim one guid; the second is not indexed"
-        );
-    }
-    info!(
-        target: telemetry_target::ECS,
-        directory = %asset_directory.display(),
-        assets = database.len(),
-        conflicts = database.conflicts().len(),
-        "[assets] database indexed"
-    );
-    world.insert_resource(database);
-}
-
 /// Report a setup failure and hand the error back to the caller.
 ///
 /// The report comes before the caller drops anything, so the message is the
@@ -2059,10 +2030,11 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     }
 
     // Index every asset of the project by guid and by path, loaded or not, so
-    // a reference can find and load one. After the module and project
-    // registrations, which say which extensions are standalone.
-    if let Some(asset_directory) = &host_config.asset_directory {
-        index_project_assets(runtime.engine_mut(), asset_directory);
+    // a reference can find and load one, and every resource the modules ship.
+    // After the module and project registrations, which say which extensions
+    // are standalone.
+    if host_config.asset_directory.is_some() {
+        crate::asset_index::index_project_assets(runtime.engine_mut().world_mut());
     }
 
     // Step 5: Snapshot host memory and print the startup analytics report.
@@ -3743,6 +3715,8 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
     if any_module_reloaded {
         forget_prologue_records(host);
         resync_patch_baselines(host, false, &reloaded_module_indices);
+        // A reloaded module may ship other resources than before.
+        crate::asset_index::follow_module_assets(host.runtime.engine_mut().world_mut());
         // The set of loaded code changed; editor metadata caches must drop.
         host.bump_editor_revision();
     }
@@ -4151,7 +4125,6 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
             | AssetChange::MetadataRemoved { source } => source.clone(),
         })
         .collect();
-    let asset_root = host.asset_directory.clone();
     let world = host.runtime.engine_mut().world_mut();
     let mut read_by_passes: Vec<String> = touched_paths.clone();
     read_by_passes.retain(|source| tell_passes(world, source));
@@ -4290,30 +4263,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
     // The database follows the batch after it is applied, so it sees the
     // `.meta` files the imports above just wrote. Paths go in the order the
     // watcher reported them; a move's new path comes before its old one.
-    if let (Some(asset_root), Some(database)) = (
-        asset_root,
-        world.get_resource_mut::<pill_engine::AssetDatabase>(),
-    ) {
-        let conflict_count_before = database.conflicts().len();
-        for source in &touched_paths {
-            database.refresh(&asset_root, source, &registry);
-        }
-        for conflict in database.conflicts().iter().skip(conflict_count_before) {
-            warn!(
-                target: telemetry_target::HOT_RELOAD,
-                guid = %conflict.guid,
-                kept = conflict.kept.as_str(),
-                refused = conflict.refused.as_str(),
-                "[assets] two files claim one guid; the second is not indexed"
-            );
-        }
-        debug!(
-            target: telemetry_target::HOT_RELOAD,
-            paths = touched_paths.len(),
-            assets = database.len(),
-            "[assets] database refreshed"
-        );
-    }
+    crate::asset_index::refresh_changed_assets(world, &touched_paths);
 
     // Each reimport decodes off the frame and writes its slot when it lands; an older decode of a
     // source edited again is dropped, whichever lands first.

@@ -146,19 +146,18 @@ pub fn import_scene_document(
 ///
 /// The world's [`AssetDatabase`] comes first, when the host built one: a
 /// shipped pack's index, or an index of the project's files. Without it, the
-/// index is built from the mounted asset directory, and it is empty when
-/// nothing is mounted. That preference is what lets a guid-only reference
+/// index is built from the mounted asset directory and the modules' resource
+/// directories, and it is empty when nothing is mounted. That preference is what lets a guid-only reference
 /// resolve in a pack build, where no directory is mounted.
 pub fn scene_database(engine: &Engine) -> AssetDatabase {
     let world = engine.world();
     if let Some(database) = world.get_resource::<AssetDatabase>() {
         return database.clone();
     }
-    let Some(asset_directory) = asset_store::mounted_directory() else {
-        return AssetDatabase::new();
-    };
     match world.get_resource::<ImportRegistry>() {
-        Some(registry) => AssetDatabase::from_directory(&asset_directory, registry),
+        Some(registry) => {
+            AssetDatabase::from_directories(&asset_store::asset_directories(), registry)
+        }
         None => AssetDatabase::new(),
     }
 }

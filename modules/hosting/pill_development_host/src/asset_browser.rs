@@ -186,12 +186,15 @@ fn append_root(
                     asset_entry.loaded = asset_manager
                         .is_some_and(|asset_manager| registry.is_loaded(asset_manager, relative));
                 }
-                // The asset database knows every guid it indexed. When it has no
-                // record, the guid is read from the file that carries it: a
+                // The asset database knows every guid it indexed, by path. A
+                // module's file is left out of that lookup, because a project
+                // file at the same path is the one the record describes.
+                // Without a record, the guid is read from the file that carries it: a
                 // standalone's own header, or a source's `.meta`. That fallback
                 // also covers a host without a database and a file that was
                 // indexed late.
                 asset_entry.guid = database
+                    .filter(|_| !read_only)
                     .and_then(|database| database.by_path(&asset_entry.path))
                     .map(|record| record.guid.to_string())
                     .or_else(|| {
@@ -546,14 +549,8 @@ pub fn create_standalone_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::lock_asset_mounts;
     use pill_engine::{ImportedAsset, StandaloneAsset};
-
-    /// Serializes the tests that mount a scratch `res`. The mount is one value
-    /// for the whole process, and tests run on parallel threads.
-    fn mount_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     /// A standalone test asset: a note holding some text.
     #[derive(Debug)]
@@ -600,7 +597,7 @@ mod tests {
     /// Creates a world with the standalone `Note` and the sourced `Swatch`
     /// registered, over a scratch `res` that holds a `notes` folder.
     fn create_fixture(label: &str) -> (World, PathBuf) {
-        // Callers hold `mount_lock` for the whole test.
+        // Callers hold `lock_asset_mounts` for the whole test.
         let root =
             std::env::temp_dir().join(format!("pill-asset-create-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -616,7 +613,7 @@ mod tests {
     /// Only the live standalone type is offered, not the sourced one.
     #[test]
     fn only_standalone_types_are_offered() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let (world, root) = create_fixture("types");
         let types = standalone_types(&world);
         assert_eq!(
@@ -634,7 +631,7 @@ mod tests {
     /// one is labelled with its module and marked read-only.
     #[test]
     fn a_module_root_is_listed_read_only() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let (world, root) = create_fixture("module-root");
         let module_directory =
             std::env::temp_dir().join(format!("pill-module-res-{}", std::process::id()));
@@ -678,7 +675,7 @@ mod tests {
     /// the panel shows one module row with everything it ships.
     #[test]
     fn a_module_with_two_roots_lists_one_tree() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let (world, root) = create_fixture("module-two-roots");
         let resources =
             std::env::temp_dir().join(format!("pill-module-res-{}", std::process::id()));
@@ -722,7 +719,7 @@ mod tests {
     /// name.
     #[test]
     fn a_root_keeps_its_hidden_extensions_out_of_the_tree() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let (world, root) = create_fixture("module-hidden");
         let sources =
             std::env::temp_dir().join(format!("pill-module-hidden-{}", std::process::id()));
@@ -756,7 +753,7 @@ mod tests {
     /// its own guid, and is loaded before the call returns.
     #[test]
     fn a_created_asset_has_a_header_a_fresh_guid_and_is_loaded() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let (mut world, root) = create_fixture("create");
 
         let folder_asset_path = create_standalone_asset(
@@ -821,7 +818,7 @@ mod tests {
     /// bytes.
     #[test]
     fn creation_refuses_bad_input_and_never_overwrites() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let (mut world, root) = create_fixture("refuse");
         let note_type_name = Note::metadata_type_name();
         create_standalone_asset(&mut world, &root, note_type_name, "notes", "taken").unwrap();
@@ -899,7 +896,7 @@ mod tests {
     /// with a renamed asset.
     #[test]
     fn settings_are_saved_to_the_metadata_file_and_moves_carry_it() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let root =
             std::env::temp_dir().join(format!("pill-asset-browser-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -966,7 +963,7 @@ mod tests {
     /// the next save writes the name the type has now.
     #[test]
     fn a_save_rewrites_a_former_asset_type_name() {
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let root =
             std::env::temp_dir().join(format!("pill-asset-browser-former-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1027,7 +1024,7 @@ mod tests {
     fn the_tree_lists_folders_first_and_hides_metadata() {
         // The listing appends every mounted module root after the project's own
         // tree, so a test that mounts one has to be finished before this runs.
-        let _mounted = mount_lock();
+        let _mounted = lock_asset_mounts();
         let root = std::env::temp_dir().join(format!("pill-asset-browser-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("textures/nested")).unwrap();

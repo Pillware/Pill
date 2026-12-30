@@ -435,7 +435,10 @@ mod tests {
     use crate::asset::{Asset, AssetLoadResult, Handle};
     use crate::asset_database::AssetDatabase;
     use crate::asset_metadata::ImportedAsset;
-    use crate::asset_store::{mount_directory, mounted_directory_test_lock};
+    use crate::asset_store::{
+        clear_module_roots, declare_module_root, module_roots_test_lock, mount_directory,
+        mounted_directory_test_lock,
+    };
     use crate::component_registry::ComponentFieldDescriptor;
     use std::borrow::Cow;
     use std::path::PathBuf;
@@ -696,6 +699,46 @@ mod tests {
         );
         assert_eq!(world.entity_id(refreshed.target), Some(saved_entity));
         assert_eq!(refreshed.target, recreated_target);
+    }
+
+    /// A reference to an asset a module ships resolves by its guid. The saved
+    /// path is wrong on purpose, so falling back to it could not load anything.
+    #[test]
+    fn a_module_asset_resolves_by_its_guid() {
+        const MODULE_GUID: &str = "77777777777777777777777777777777";
+        let scratch = Scratch::new("module-asset");
+        let _module_roots = module_roots_test_lock();
+        clear_module_roots();
+        scratch.write_text_asset("module/notes/shipped.txt", MODULE_GUID);
+        let mut engine = crate::engine::Engine::new();
+        engine.world_mut().register_imported_asset::<Text>();
+        mount_directory(scratch.root_directory.join("project"));
+        declare_module_root(
+            "pill_shipping_module",
+            scratch.root_directory.join("module"),
+            &[],
+        );
+        let database = crate::asset_loading::scene_database(&engine);
+        let registry = scratch.registry();
+        let reference = SavedAssetReference::new(parse_guid(MODULE_GUID)).with_path("gone.txt");
+
+        let assets = engine
+            .world_mut()
+            .get_resource_mut::<AssetManager>()
+            .unwrap();
+        let restored = restore_asset_reference(assets, &database, &registry, &reference);
+        clear_module_roots();
+
+        assert!(
+            matches!(
+                restored,
+                FieldValue::Asset {
+                    asset_type: Some(_),
+                    ..
+                }
+            ),
+            "the guid alone found the asset: {restored:?}"
+        );
     }
 
     /// A guid nothing knows falls back to the path hint, which loads the file
