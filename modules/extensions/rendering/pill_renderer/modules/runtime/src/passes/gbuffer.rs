@@ -434,11 +434,16 @@ impl MeshPass<'_> {
                 draw.material.textures,
             ),
         ];
+        let storage = &self.gpu.renderer_resource_storage;
         for (index, group) in groups {
-            let storage = &self.gpu.renderer_resource_storage;
-            let group = group.and_then(|group| self.objects.bind_group(storage, group));
-            if let Some(group) = group {
-                pass.set_bind_group(index, group, &[]);
+            let Some(group) = group else {
+                continue;
+            };
+            match self.objects.bind_group(storage, group) {
+                Some(found) => pass.set_bind_group(index, found, &[]),
+                None => self
+                    .objects
+                    .report_unresolved("MeshPass::bind_material", group.raw()),
             }
         }
     }

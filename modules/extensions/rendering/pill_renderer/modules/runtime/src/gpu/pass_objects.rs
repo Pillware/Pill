@@ -2,11 +2,14 @@
 //! - Finds what an id stands for: a pass's own object, or the GPU copy of an asset.
 
 // Standard library
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::num::NonZeroU32;
 
 // External crates
 use pill_core::slot_map::{KeyData, SlotKey, SlotMap};
+use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::gpu::{BindGroupId, BufferId, GpuScope, PipelineId, SamplerId, TextureId};
 
 // Current crate
@@ -131,6 +134,7 @@ pub(crate) struct PassObjects {
     textures: SlotMap<PassTextureHandle, PassTexture>,
     samplers: SlotMap<PassSamplerHandle, wgpu::Sampler>,
     bind_groups: SlotMap<PassBindGroupHandle, wgpu::BindGroup>,
+    pub(crate) unresolved: RefCell<HashSet<(&'static str, u64)>>,
 }
 
 impl PassObjects {
@@ -144,6 +148,17 @@ impl PassObjects {
             textures: SlotMap::default(),
             samplers: SlotMap::default(),
             bind_groups: SlotMap::default(),
+            unresolved: RefCell::default(),
+        }
+    }
+
+    /// Logs the first time `call` gets an id with no object, so a stale id shows once.
+    pub(crate) fn report_unresolved(&self, call: &'static str, raw: u64) {
+        if self.unresolved.borrow_mut().insert((call, raw)) {
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                "{call} found no object with id {raw:#x}"
+            );
         }
     }
 

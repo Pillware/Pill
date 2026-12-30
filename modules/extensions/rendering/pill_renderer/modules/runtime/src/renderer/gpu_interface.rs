@@ -455,14 +455,19 @@ impl Gpu for Renderer {
 
     fn write_buffer(&mut self, buffer: BufferId, offset: u64, bytes: &[u8]) {
         let storage = &self.state.renderer_resource_storage;
-        if let Ok(buffer) = self.objects.buffer(storage, buffer) {
-            self.written_buffer_bytes += bytes.len() as u64;
-            self.state.queue.write_buffer(buffer, offset, bytes);
-        }
+        let Ok(found) = self.objects.buffer(storage, buffer) else {
+            self.objects
+                .report_unresolved("Gpu::write_buffer", buffer.raw());
+            return;
+        };
+        self.written_buffer_bytes += bytes.len() as u64;
+        self.state.queue.write_buffer(found, offset, bytes);
     }
 
     fn write_texture(&mut self, texture: TextureId, texels: &[u8]) {
         let Some(PassTexture { texture, .. }) = self.objects.texture(texture) else {
+            self.objects
+                .report_unresolved("Gpu::write_texture", texture.raw());
             return;
         };
         let size = (texture.width(), texture.height());
@@ -515,12 +520,15 @@ impl Gpu for Renderer {
     fn texture_size(&self, texture: TextureId) -> (u32, u32) {
         match (texture, &self.recording) {
             (SURFACE_COLOR | SURFACE_DEPTH, Some(recording)) => recording.size,
-            _ => self
-                .objects
-                .texture(texture)
-                .map_or((1, 1), |pass_texture| {
-                    (pass_texture.texture.width(), pass_texture.texture.height())
-                }),
+            (SURFACE_COLOR | SURFACE_DEPTH, None) => (1, 1),
+            _ => match self.objects.texture(texture) {
+                Some(found) => (found.texture.width(), found.texture.height()),
+                None => {
+                    self.objects
+                        .report_unresolved("Gpu::texture_size", texture.raw());
+                    (1, 1)
+                }
+            },
         }
     }
 
@@ -528,12 +536,15 @@ impl Gpu for Renderer {
         let format = match (texture, &self.recording) {
             (SURFACE_COLOR, Some(recording)) => recording.color_format,
             (SURFACE_DEPTH, _) => self.state.depth_format,
-            _ => self
-                .objects
-                .texture(texture)
-                .map_or(wgpu::TextureFormat::Rgba8UnormSrgb, |pass_texture| {
-                    pass_texture.texture.format()
-                }),
+            (SURFACE_COLOR, None) => wgpu::TextureFormat::Rgba8UnormSrgb,
+            _ => match self.objects.texture(texture) {
+                Some(found) => found.texture.format(),
+                None => {
+                    self.objects
+                        .report_unresolved("Gpu::texture_format", texture.raw());
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                }
+            },
         };
         from_wgpu_format(format).unwrap_or(TextureFormat::Rgba8UnormSrgb)
     }
@@ -857,8 +868,11 @@ impl RenderPass for WgpuRenderPass<'_> {
         if bound.is_some_and(|bound| bound.replace(bind_group) == Some(bind_group)) {
             return;
         }
-        if let Some(bind_group) = self.objects.bind_group(self.storage, bind_group) {
-            self.pass.set_bind_group(group, bind_group, &[]);
+        match self.objects.bind_group(self.storage, bind_group) {
+            Some(found) => self.pass.set_bind_group(group, found, &[]),
+            None => self
+                .objects
+                .report_unresolved("RenderPass::set_bind_group", bind_group.raw()),
         }
     }
 
@@ -867,8 +881,11 @@ impl RenderPass for WgpuRenderPass<'_> {
         if bound.is_some_and(|bound| bound.replace(buffer) == Some(buffer)) {
             return;
         }
-        if let Ok(buffer) = self.objects.buffer(self.storage, buffer) {
-            self.pass.set_vertex_buffer(slot, buffer.slice(..));
+        match self.objects.buffer(self.storage, buffer) {
+            Ok(found) => self.pass.set_vertex_buffer(slot, found.slice(..)),
+            Err(_) => self
+                .objects
+                .report_unresolved("RenderPass::set_vertex_buffer", buffer.raw()),
         }
     }
 
@@ -876,9 +893,13 @@ impl RenderPass for WgpuRenderPass<'_> {
         if self.bound.indices.replace(buffer) == Some(buffer) {
             return;
         }
-        if let Ok(buffer) = self.objects.buffer(self.storage, buffer) {
-            self.pass
-                .set_index_buffer(buffer.slice(..), wgpu::IndexFormat::Uint32);
+        match self.objects.buffer(self.storage, buffer) {
+            Ok(found) => self
+                .pass
+                .set_index_buffer(found.slice(..), wgpu::IndexFormat::Uint32),
+            Err(_) => self
+                .objects
+                .report_unresolved("RenderPass::set_index_buffer", buffer.raw()),
         }
     }
 
@@ -933,8 +954,11 @@ impl ComputePass for WgpuComputePass<'_> {
     }
 
     fn set_bind_group(&mut self, group: u32, bind_group: BindGroupId) {
-        if let Some(bind_group) = self.objects.bind_group(self.storage, bind_group) {
-            self.pass.set_bind_group(group, bind_group, &[]);
+        match self.objects.bind_group(self.storage, bind_group) {
+            Some(found) => self.pass.set_bind_group(group, found, &[]),
+            None => self
+                .objects
+                .report_unresolved("ComputePass::set_bind_group", bind_group.raw()),
         }
     }
 
@@ -945,5 +969,28 @@ impl ComputePass for WgpuComputePass<'_> {
             }
             self.pass.dispatch_workgroups(x, y, z);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn a_released_buffer_written_twice_is_reported_once() {
+        let Ok(mut renderer) = Renderer::without_window((64, 64)) else {
+            return;
+        };
+        let buffer = renderer
+            .create_buffer("released", 16, BufferUsage::Uniform)
+            .expect("a buffer");
+        renderer.release(GpuObject::Buffer(buffer));
+        renderer.write_buffer(buffer, 0, &[0; 16]);
+        renderer.write_buffer(buffer, 0, &[0; 16]);
+        let unresolved = renderer.objects.unresolved.borrow();
+        let expected = HashSet::from([("Gpu::write_buffer", buffer.raw())]);
+        assert_eq!(*unresolved, expected);
     }
 }
