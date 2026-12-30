@@ -10,7 +10,6 @@ import re
 from core import log_layout
 from core.editor_log_tokens import (
     ACTIVE_VIEWPORT_TOKEN,
-    RENDER_GRAPH_TOKEN,
     APPEND_PASSES_PATTERN,
     CAMERA_GESTURE_TOKEN,
     CAMERA_ZOOM_TOKEN,
@@ -18,22 +17,27 @@ from core.editor_log_tokens import (
     EDITOR_FONTS_INSTALLED_TOKEN,
     EDITOR_FONT_REFUSED_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
+    ENTITIES_DUMP_TOKEN,
+    ENTITY_ROW_TOKEN,
     GAME_RECT_PATTERN,
     GIZMO_ANCHOR_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     POINTER_DRAG_TOKEN,
+    RENDER_GRAPH_TOKEN,
     SCENE_RECT_PATTERN,
     SCENE_SURFACE_TOKEN,
     SCENE_VIEW_ADDED_TOKEN,
     SCENE_VIEW_OPENED_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
+    SELECTION_DUMP_TOKEN,
     SPLITTER_PROBE_OFFSETS,
     SPLITTER_PROBE_TIMEOUT,
-    PANEL_ACTIVATED_TOKEN,
-    VIEWPORT_TOOLBAR_ITEM_TOKEN,
-    VIEWPORT_TOOLBAR_RECT_TOKEN,
     VIEWPORT_CAMERA_TOKEN,
     VIEWPORT_DUMP_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_TOKEN,
+    VIEWPORT_TOOLBAR_RECT_TOKEN,
 )
+from core.editor_session import EditorSession
 from core.projects import THEMED_PROJECT_FONT
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -59,6 +63,35 @@ from editor_step_support import (
 # `EditorViews` surfaces, so the scene views draw it and the game's surface does
 # not.
 APPEND_FIXTURE_PASS = "append_depth_probe.render_pass"
+
+
+def select_mesh_entity_when_none_is_selected(session: EditorSession) -> None:
+    """Selects the first entity with a mesh when the selection holds no entity.
+
+    The entity is read from the current list, because a scene load gives every
+    entity a new handle.
+    """
+    selection = session.request(
+        "dump selection", re.escape(SELECTION_DUMP_TOKEN), 30, "the selection before the toolbar"
+    )
+    if not re.search(r"\bcount=0\b", selection):
+        return
+    entity_list = session.request(
+        "dump entities", re.escape(ENTITIES_DUMP_TOKEN), 30, "the entity list before the toolbar"
+    )
+    row_pattern = log_layout.message_then_fields_pattern(
+        re.escape(ENTITY_ROW_TOKEN), r'\s+display="([^"]+)"\s+components="([^"]*)"'
+    )
+    mesh_entity = next(
+        (
+            row.group(1)
+            for row in re.finditer(row_pattern, entity_list)
+            if "MeshRendererComponent" in row.group(2)
+        ),
+        None,
+    )
+    assert mesh_entity is not None, f"no entity carries a mesh renderer: {entity_list[-800:]}"
+    session.send(f"select entity {mesh_entity}")
 
 
 def run_scene_views_and_toolbar_steps(state: StepState) -> None:
@@ -405,7 +438,7 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     # edit left. The anchor is drawn for a selected entity only, so one is
     # selected here, and the rotate tool is set first so that every
     # switch below is a real change.
-    session.send(f"select entity {state.gizmo_entity}")
+    select_mesh_entity_when_none_is_selected(session)
     session.send("gizmo rotate")
     begin = session.length()
     applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
@@ -707,6 +740,6 @@ AREA = StepArea(
     name="scene_views_and_toolbar",
     order=9,
     run=_area_entry,
-    needs=("gizmo_entity",),
+    needs=(),
     provides=("font_generation", "third_scene_surface",),
 )
