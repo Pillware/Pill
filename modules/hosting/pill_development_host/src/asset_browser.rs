@@ -82,6 +82,9 @@ pub struct AssetEntry {
     pub loaded: bool,
     /// The guid held by the file's `.meta`, or by its own header, if any.
     pub guid: Option<String>,
+    /// The path of the asset that holds [`Self::guid`], when the index refused
+    /// this file because another one already has its guid.
+    pub guid_owner: Option<String>,
 }
 
 /// A standalone asset type that a new file can be created for.
@@ -165,6 +168,7 @@ fn append_root(
                 standalone: false,
                 loaded: false,
                 guid: None,
+                guid_owner: None,
             };
             if !is_directory {
                 let extension = relative
@@ -205,6 +209,16 @@ fn append_root(
                         };
                         read_guid(&guid_file_path)
                     });
+                // The guid is compared too, because a project file and a
+                // module's file can share the refused path.
+                asset_entry.guid_owner = database
+                    .into_iter()
+                    .flat_map(pill_engine::AssetDatabase::conflicts)
+                    .find(|conflict| {
+                        conflict.refused == asset_entry.path
+                            && asset_entry.guid == Some(conflict.guid.to_string())
+                    })
+                    .map(|conflict| conflict.kept.clone());
             }
             asset_entries.push(asset_entry);
         },
@@ -668,6 +682,36 @@ mod tests {
 
         pill_engine::asset_store::forget_all_module_roots();
         std::fs::remove_dir_all(&module_directory).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A copy made together with its `.meta` is refused by the index, and its
+    /// entry names the file that holds the guid.
+    #[test]
+    fn a_copy_with_its_metadata_names_the_guids_owner() {
+        let _mounted = lock_asset_mounts();
+        let (mut world, root) = create_fixture("guid-owner");
+        for source in ["notes/a.txt", "notes/copy.txt"] {
+            std::fs::write(root.join(source), "text").unwrap();
+            std::fs::write(
+                root.join(format!("{source}.meta")),
+                r#"{"format_version": 1, "asset_type": "pill_test::Text", "guid": "000000000000000000000000000000f1", "settings": {}}"#,
+            )
+            .unwrap();
+        }
+        crate::asset_index::index_project_assets(&mut world);
+
+        let asset_entries = list_assets(&world, &root);
+        let find_guid_owner = |path: &str| {
+            asset_entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .expect("the file is listed")
+                .guid_owner
+                .as_deref()
+        };
+        assert_eq!(find_guid_owner("notes/a.txt"), None);
+        assert_eq!(find_guid_owner("notes/copy.txt"), Some("notes/a.txt"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -8,6 +8,8 @@
 //! - Keep it current: after files change in the project's `res`
 //!   ([`refresh_changed_assets`]) and after a module reload
 //!   ([`follow_module_assets`]).
+//! - Name the changed files that must not be loaded, because another file holds
+//!   their guid ([`find_refused_copies`]).
 //! - Warn once about each guid that two files claim.
 //!
 //! # Design
@@ -16,6 +18,9 @@
 //! [`asset_directories`](pill_engine::asset_store::asset_directories), the same
 //! list a read by path searches. A shipping build packs the same directories in
 //! the same order, so a guid finds the same file in both.
+
+// Standard library
+use std::collections::BTreeSet;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -74,6 +79,26 @@ pub(crate) fn refresh_changed_assets(world: &mut World, changed_paths: &[String]
         assets = database.len(),
         "[assets] database refreshed"
     );
+}
+
+/// Returns the paths of `changed_paths` whose guid another file already holds.
+/// Empty when the world has no [`AssetDatabase`].
+///
+/// Such a file must not be loaded: the asset store keeps one asset per guid, so
+/// the copy would take the guid and the file that owns it could not load.
+pub(crate) fn find_refused_copies(world: &World, changed_paths: &[String]) -> BTreeSet<String> {
+    let Some(database) = world.get_resource::<AssetDatabase>() else {
+        return BTreeSet::new();
+    };
+    let registry = world
+        .get_resource::<ImportRegistry>()
+        .cloned()
+        .unwrap_or_default();
+    changed_paths
+        .iter()
+        .filter(|changed_path| database.find_guid_owner(changed_path, &registry).is_some())
+        .cloned()
+        .collect()
 }
 
 /// Reads the modules' resource directories again into the world's
@@ -203,6 +228,13 @@ mod tests {
         );
         assert_eq!(directory_database.conflicts(), pack_database.conflicts());
         assert_eq!(directory_database.conflicts().len(), 1);
+        assert_eq!(
+            find_refused_copies(
+                &world,
+                &["notes/own.note".to_owned(), "notes/z_copy.note".to_owned()]
+            ),
+            BTreeSet::from(["notes/z_copy.note".to_owned()])
+        );
         for (guid, expected_path) in [
             (&guids[0], Some("notes/own.note")),
             (&guids[1], Some("notes/replaced.note")),

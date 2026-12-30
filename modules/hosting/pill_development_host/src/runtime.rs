@@ -2021,6 +2021,17 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         }
     }
 
+    // The project's asset directory is mounted before anything reads through it:
+    // relative asset paths resolve below it first, the index below covers it, and
+    // the authoring commands (the editor's asset panel) write into it. It comes
+    // after the project's registration, which may mount a directory of its own;
+    // the host's wins. A host without one - a shipped bundle, a project whose
+    // root is not known - keeps reading through the packs and the development
+    // fallbacks.
+    if let Some(directory) = &host_config.asset_directory {
+        pill_engine::asset_store::mount_directory(directory.clone());
+    }
+
     // Import the project's source assets when its settings ask for it, once
     // every module has registered its imported asset types.
     if host_config.settings.scan_assets_on_start() {
@@ -2081,14 +2092,6 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // belong to (see the load loop): each slot carries its own session, so the
     // fast path walks the slots and the two cannot drift apart.
 
-    // The project's asset directory is mounted before anything reads
-    // through it: relative asset paths resolve below it first, and the
-    // authoring commands (the editor's asset panel) write into it. A host
-    // without one - a shipped bundle, a project whose root is not known -
-    // keeps reading through the packs and the development fallbacks.
-    if let Some(directory) = &host_config.asset_directory {
-        pill_engine::asset_store::mount_directory(directory.clone());
-    }
     // The modules' declared settings take effect now. A module registers its
     // settings surface in its registration code, and its manager exists only
     // after that has run, which the project's `init` is the last of. A strict
@@ -4128,6 +4131,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
     let world = host.runtime.engine_mut().world_mut();
     let mut read_by_passes: Vec<String> = touched_paths.clone();
     read_by_passes.retain(|source| tell_passes(world, source));
+    let refused_copies = crate::asset_index::find_refused_copies(world, &touched_paths);
     // A clone, so the registry can be called against the asset manager, which
     // is a second resource of the same world.
     let Some(registry) = world.get_resource::<pill_engine::ImportRegistry>().cloned() else {
@@ -4173,6 +4177,11 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                 // Neither a `.meta` nor a file that only a pass reads makes its source an asset.
                 let is_wanted = !through_metadata && !read_by_passes.contains(&source);
                 if !is_wanted && !registry.is_loaded(assets, path) {
+                    continue;
+                }
+                // A copy that claims another file's guid stays unloaded. The
+                // index refuses it below and logs which file holds the guid.
+                if refused_copies.contains(&source) && !registry.is_loaded(assets, path) {
                     continue;
                 }
                 // The editor loads a file it writes at once, and the watcher

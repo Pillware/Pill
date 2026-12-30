@@ -271,6 +271,18 @@ impl AssetDatabase {
         }
     }
 
+    /// The path that holds the guid the file at `relative_path` claims, when
+    /// that is another file which still exists.
+    ///
+    /// The file is read from disk, so this answers for one the index has not
+    /// seen yet. `None` means the file may take its guid, or has none.
+    pub fn find_guid_owner(&self, relative_path: &str, registry: &ImportRegistry) -> Option<&str> {
+        let path = to_slash_path(relative_path);
+        let record = self.read_record(&path, registry)?;
+        let owner_path = self.paths_by_guid.get(&record.guid)?;
+        (*owner_path != path && self.find_file(owner_path).is_some()).then_some(owner_path.as_str())
+    }
+
     /// The asset with `guid`, if one is indexed.
     pub fn by_guid(&self, guid: AssetGuid) -> Option<&AssetRecord> {
         self.records.get(self.paths_by_guid.get(&guid)?)
@@ -775,6 +787,11 @@ mod tests {
         scratch.write_note("a.note", NOTE_GUID);
         let mut database = AssetDatabase::from_directory(&scratch.root, &registry);
         scratch.write_note("copy.note", NOTE_GUID);
+        assert_eq!(
+            database.find_guid_owner("copy.note", &registry),
+            Some("a.note")
+        );
+        assert_eq!(database.find_guid_owner("a.note", &registry), None);
         database.refresh("copy.note", &registry);
         assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
         assert_eq!(database.conflicts().len(), 1);
