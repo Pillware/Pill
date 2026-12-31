@@ -71,7 +71,7 @@ mod tests {
 
     // Current crate
     use crate::overrides::ThemeOverrides;
-    use crate::register::{load_overrides, ThemePathScope};
+    use crate::register::load_overrides;
     use crate::{register, THEME_SHARED_NAME};
 
     /// Held by every test that mounts the process-wide asset directory, so
@@ -146,8 +146,7 @@ mod tests {
 
         let mut world = World::new();
         register(&mut world);
-        let theme_handle =
-            load_overrides(&mut world, "ui/accent.theme", ThemePathScope::Game).unwrap();
+        let theme_handle = load_overrides(&mut world, "ui/accent.theme").unwrap();
         let assets = world.get_resource::<AssetManager>().unwrap();
         let loaded_theme = assets.get(theme_handle).expect("the theme stays loaded");
 

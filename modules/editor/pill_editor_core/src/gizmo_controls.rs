@@ -1,6 +1,6 @@
 //! The gizmo's shared controls: the tool and space rows, the snapping toggle
-//! and the scene grid's switch, as the scene context menu, the View menu and
-//! the Preferences tab draw them.
+//! and the scene grid's switch, as the scene context menu, the viewport
+//! toolbar and the Editor Settings tab draw them.
 //!
 //! # Responsibilities
 //!
@@ -20,7 +20,7 @@
 //! The file is plain data and pure functions over [`GizmoControlsState`]. A row
 //! queues the same kinds of edit the shortcuts and the viewport toolbar queue:
 //! `SetGizmoSettings` for a tool, one named space and snapping,
-//! `CycleGizmoSpace` for the space toggle and `SetPreferences` for the grid's
+//! `CycleGizmoSpace` for the space toggle and `SetEditorSettings` for the grid's
 //! switch - which writes the grid colour's alpha. The component gizmos'
 //! switch is in the viewport toolbar's viewport popup, which queues
 //! `SetGizmos`.
@@ -59,7 +59,7 @@ impl Default for GizmoControlsState<'_> {
         Self {
             gizmo_settings: GizmoSettings::default(),
             is_grid_visible: false,
-            grid_colour: crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT,
+            grid_colour: crate::editor_settings::VIEWPORT_GRID_COLOUR_DEFAULT,
             tool_frame_name: None,
             component_tools: &[],
         }
@@ -95,7 +95,7 @@ pub enum GizmoControl {
     Grid,
 }
 
-/// The three tools in the order the viewport menu and the Preferences tab
+/// The three tools in the order the viewport menu and the Editor Settings tab
 /// list them. Both surfaces draw their rows from this list, so a tool added
 /// here appears in both.
 pub const TOOL_ROWS: [GizmoControl; 3] = [
@@ -104,22 +104,22 @@ pub const TOOL_ROWS: [GizmoControl; 3] = [
     GizmoControl::Scale,
 ];
 
-/// One gizmo space as the viewport menu and the Preferences tab draw it: the
+/// One gizmo space as the viewport menu and the Editor Settings tab draw it: the
 /// value it selects, the long label the menu shows, the short one the
-/// Preferences row shows, and the icon both use.
+/// Editor Settings row shows, and the icon both use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceRow {
     /// The space this row selects.
     pub space: GizmoSpace,
     /// The long label the viewport menu shows.
     pub menu_label: &'static str,
-    /// The short label the Preferences tab shows.
+    /// The short label the Editor Settings tab shows.
     pub short_label: &'static str,
     /// The row's icon.
     pub icon: Icon,
 }
 
-/// Both spaces, in the order the viewport menu and the Preferences tab list
+/// Both spaces, in the order the viewport menu and the Editor Settings tab list
 /// them.
 pub const SPACE_ROWS: [SpaceRow; 2] = [
     SpaceRow {
@@ -240,7 +240,7 @@ impl GizmoControl {
     /// space row cycles to the next space, and the toggles flip their switch.
     ///
     /// The space row queues the cycle rather than one space, so it can reach a
-    /// frame the active tool offers. The viewport menu and the Preferences tab
+    /// frame the active tool offers. The viewport menu and the Editor Settings tab
     /// queue one named space through [`build_space_command`].
     pub fn build_command(self, controls_state: &GizmoControlsState) -> EditorCommand {
         match self {
@@ -269,12 +269,12 @@ impl GizmoControl {
                 grid_colour[3] = if controls_state.is_grid_visible {
                     0.0
                 } else {
-                    crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT[3]
+                    crate::editor_settings::VIEWPORT_GRID_COLOUR_DEFAULT[3]
                 };
-                EditorCommand::SetPreferences {
+                EditorCommand::SetEditorSettings {
                     values: vec![(
-                        crate::preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),
-                        crate::preferences::format_preference_color(&grid_colour),
+                        crate::editor_settings::VIEWPORT_GRID_COLOUR_KEY.to_string(),
+                        crate::editor_settings::format_setting_color(&grid_colour),
                     )],
                 }
             }
@@ -411,13 +411,13 @@ mod tests {
                 snap_angle: Some(true),
             }
         );
-        let grid_on_colour = crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT;
+        let grid_on_colour = crate::editor_settings::VIEWPORT_GRID_COLOUR_DEFAULT;
         assert_eq!(
             GizmoControl::Grid.build_command(&controls_state),
-            EditorCommand::SetPreferences {
+            EditorCommand::SetEditorSettings {
                 values: vec![(
-                    crate::preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),
-                    crate::preferences::format_preference_color(&grid_on_colour),
+                    crate::editor_settings::VIEWPORT_GRID_COLOUR_KEY.to_string(),
+                    crate::editor_settings::format_setting_color(&grid_on_colour),
                 )],
             }
         );
@@ -447,20 +447,20 @@ mod tests {
                 snap_angle: Some(false),
             }
         );
-        let mut grid_off_colour = crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT;
+        let mut grid_off_colour = crate::editor_settings::VIEWPORT_GRID_COLOUR_DEFAULT;
         grid_off_colour[3] = 0.0;
         assert_eq!(
             GizmoControl::Grid.build_command(&flipped_controls_state),
-            EditorCommand::SetPreferences {
+            EditorCommand::SetEditorSettings {
                 values: vec![(
-                    crate::preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),
-                    crate::preferences::format_preference_color(&grid_off_colour),
+                    crate::editor_settings::VIEWPORT_GRID_COLOUR_KEY.to_string(),
+                    crate::editor_settings::format_setting_color(&grid_off_colour),
                 )],
             }
         );
     }
 
-    /// The viewport menu and the Preferences tab draw the same tool rows, and
+    /// The viewport menu and the Editor Settings tab draw the same tool rows, and
     /// the spaces they list are the ones the space toggle names.
     #[test]
     fn the_menu_rows_are_the_shared_rows() {

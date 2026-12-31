@@ -177,8 +177,13 @@ pub fn add_menu_row(ui: &mut Ui, row: MenuRow<'_>) -> Response {
 
 /// Adds a row that ends in a chevron and opens a menu of its own, whose rows
 /// `add_contents` draws. The new menu takes the look of the one it is in.
+/// Returns the row's own response.
 #[track_caller]
-pub fn add_submenu_row(ui: &mut Ui, row: MenuRow<'_>, add_contents: &mut dyn FnMut(&mut Ui)) {
+pub fn add_submenu_row(
+    ui: &mut Ui,
+    row: MenuRow<'_>,
+    add_contents: &mut dyn FnMut(&mut Ui),
+) -> Response {
     let submenu_id = SubMenu::id_from_widget_id(ui.next_auto_id());
     let is_nested = is_in_menu(ui);
     let is_open =
@@ -200,6 +205,7 @@ pub fn add_submenu_row(ui: &mut Ui, row: MenuRow<'_>, add_contents: &mut dyn FnM
             .style(style::apply_editor_menu_style)
             .show(|ui| add_contents(ui));
     }
+    response
 }
 
 /// Adds the line that sets two groups of rows apart.

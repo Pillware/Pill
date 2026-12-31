@@ -59,7 +59,7 @@
 //! keeps its text and number at the left instead of centring them.
 //!
 //! Every panel that names a value - the Inspector's component fields and asset
-//! settings, Preferences, Project Settings and Statistics - takes the
+//! settings, Editor Settings, Project Settings and Statistics - takes the
 //! proportional column through [`draw_row`] and [`draw_value_row`], so a label
 //! and its control sit at the same places in each of them. Only the editor UI
 //! debugger's entry list keeps the fixed `editor.metrics.row_label_width`.

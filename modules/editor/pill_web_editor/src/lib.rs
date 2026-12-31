@@ -791,8 +791,8 @@ fn run_scripted_command(
 
 /// Queues one play command for the frame boundary's drain, unrecorded.
 ///
-/// The same command the desktop editor's toolbar, its View menu row and its
-/// scripted channel queue, so a session is never an undo step in either
+/// The same command the desktop editor's toolbar and its scripted channel
+/// queue, so a session is never an undo step in either
 /// posture.
 fn queue_play_command(engine: &mut pill_engine_core::Engine, command: EditorCommand) {
     if let Some(pending_commands) = engine
@@ -855,7 +855,7 @@ fn queue_gizmo_tool(
 /// Capture the snapshot the shell's tabs read.
 ///
 /// The entity, system and component tiers come from the world. The asset rows,
-/// the standalone types and the preferences document keep their defaults.
+/// the standalone types and the editor settings document keep their defaults.
 fn publish_snapshot(engine: &mut pill_engine_core::Engine, revision: u64) {
     // Step 1: capture the engine-owned tiers and the selected entities' rows.
     let (detail, selected_details) = engine

@@ -27,7 +27,7 @@ DESCRIPTION
     the shutdown to the process exit.
 
     Every launch reads and writes a sandboxed LOCALAPPDATA under
-    `local/pill-mark/`, never your own layout or preferences. An unrecorded
+    `local/pill-mark/`, never your own layout or editor settings. An unrecorded
     warm-up launch writes that sandbox's first layout and makes the cargo
     batch a no-op; the measured launches are a returning user's start.
 

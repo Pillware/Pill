@@ -2,7 +2,7 @@
 
 The same cube as `../cube/`, with as little on disk as a project can get away
 with: one `res/models/cube.obj`, deliberately without a `.meta` beside it, and
-no scene file or editor theme. The material is a builder call in both projects.
+no scene file. The material is a builder call in both projects.
 
 Both projects import the model with `MetadataPolicy.ReadIfPresent`: it decodes
 under the importer's defaults and its guid lives only in memory, so the `res`

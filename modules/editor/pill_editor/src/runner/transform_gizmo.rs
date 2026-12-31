@@ -320,7 +320,7 @@ impl EditorWindow {
     ///
     /// The switch is queued as the same [`EditorCommand::SetGizmoSettings`] that
     /// the viewport toolbar rows, the viewport context menu and the
-    /// Preferences tab queue. The editor API's tool event therefore has one
+    /// Editor Settings tab queue. The editor API's tool event therefore has one
     /// source, and a shortcut cannot go around it.
     pub(super) fn set_gizmo_tool(&mut self, mode: GizmoMode) {
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -347,7 +347,7 @@ impl EditorWindow {
 
     /// Returns the handle length, in world units, at `gizmo_origin` in
     /// `view`: a constant fraction of that view's camera distance scaled by
-    /// the `editor.gizmo_scale` preference, clamped so the handles neither
+    /// the `editor.gizmo_scale` setting, clamped so the handles neither
     /// become too small to grab nor cover the scene.
     pub(super) fn handle_length(&self, view: usize, gizmo_origin: [f32; 3]) -> f32 {
         (gizmo::distance(self.cameras[view].displayed().eye(), gizmo_origin)

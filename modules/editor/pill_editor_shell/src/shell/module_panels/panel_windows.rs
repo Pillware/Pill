@@ -163,24 +163,17 @@ pub fn draw_panel_windows(
             }
             continue;
         }
-        let mut open = true;
-        let response = egui::Window::new(window.title.as_str())
-            .id(egui::Id::new(("pill_editor.panel_window", &window.id)))
-            .open(&mut open)
-            .default_width(window.width)
-            .default_height(window.height)
-            .resizable(true)
-            .show(egui_context, |ui| {
-                ui.set_width(window.width);
+        let dialog = DialogWindow::new(
+            egui::Id::new(("pill_editor.panel_window", &window.id)),
+            window.title.as_str(),
+        )
+        .with_body_width(window.width)
+        .with_movable_height(window.height);
+        let is_close_clicked =
+            draw_dialog_window(egui_context, &dialog, overlay_regions, &mut |ui| {
                 draw_panel_body(ui, panel_commands);
             });
-        if let Some(response) = response {
-            // Publish the window's rectangle: a click on it belongs to the UI,
-            // never to a scene view behind it.
-            claim_overlay_region(response.response.rect, overlay_regions);
-        }
-        // The title bar's close button is what turns `open` false.
-        if !open {
+        if is_close_clicked {
             window_session.close(&window.source, &window.id);
         }
     }

@@ -9,7 +9,7 @@
 //! - [`draw_problem_row`]: one row - the severity icon, the location and the
 //!   message - which reacts to the pointer only when it names a file.
 //! - Turn a click on a row that names a file into an open request for the
-//!   executable, which knows the `code_editor_command` preference and may
+//!   executable, which knows the `code_editor_command` setting and may
 //!   spawn a process.
 //!
 //! # Design

@@ -1,4 +1,4 @@
-"""The editor suite's preferences and theme steps.
+"""The editor suite's editor settings and theme steps.
 
 Moved verbatim from `test_editor_egui.py`; the tools it reads through come
 from `editor_step_support`, the log vocabulary from `editor_log_tokens`.
@@ -8,7 +8,6 @@ import re
 
 import yaml
 
-from core.projects import THEMED_PROJECT_FONT
 from core import log_layout
 from core.editor_log_tokens import (
     CAMERA_SMOOTHING_TOKEN,
@@ -25,15 +24,15 @@ from core.editor_log_tokens import (
     GIZMO_DRAG_PRESS_TOKEN,
     GIZMO_DRAG_RELEASED_TOKEN,
     GIZMO_DRAG_STARTED_TOKEN,
-    GIZMO_PREFERENCES_WRITTEN_TOKEN,
+    GIZMO_SETTINGS_WRITTEN_TOKEN,
     GIZMO_SCALE_TOKEN,
     HISTORY_TRIMMED_TOKEN,
-    PREFERENCES_APPLIED_TOKEN,
-    PREFERENCES_DUMP_TOKEN,
-    PREFERENCES_SAVED_TOKEN,
-    PREFERENCE_EDIT_QUEUED_TOKEN,
-    PREFERENCE_PREVIEW_QUEUED_TOKEN,
-    PREFERENCE_PREVIEW_TOKEN,
+    EDITOR_SETTINGS_APPLIED_TOKEN,
+    EDITOR_SETTINGS_DUMP_TOKEN,
+    EDITOR_SETTINGS_SAVED_TOKEN,
+    EDITOR_SETTING_EDIT_QUEUED_TOKEN,
+    EDITOR_SETTING_PREVIEW_QUEUED_TOKEN,
+    EDITOR_SETTING_PREVIEW_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -44,17 +43,15 @@ from editor_step_support import (
     occurrence_count,
     wait_applied,
     wait_for_entity_count,
-    write_editor_theme,
-    write_theme_file,
 )
 
 # The editor's default `editor.gizmo_scale`, the value the handles are drawn at
-# before a step changes it (`pill_editor_core::preferences::GIZMO_SCALE_DEFAULT`).
+# before a step changes it (`pill_editor_core::editor_settings::GIZMO_SCALE_DEFAULT`).
 GIZMO_SCALE_DEFAULT = 0.8
 
 
-def run_preferences_and_theme_steps(state: StepState) -> None:
-    """The steps through: the theme layers merge in order, live, and refuse individually."""
+def run_editor_settings_and_theme_steps(state: StepState) -> None:
+    """The steps through: the user's theme file merges live, and a broken one is refused."""
     session = state.session
 
     wait_applied(session, state.applied_before, "delete undo applied")
@@ -67,19 +64,19 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     )
     print_ok("entity create, delete and undo round-trip")
 
-    # Step 4d: the Preferences tab - the file's rows through
+    # Step 4d: the Editor Settings tab - the file's rows through
     # the scripted channel, the live halves the reader applies (the
     # history limits and the snapping steps), and the per-project gizmo
     # entry the tool choices persist.
-    preferences_path = session.sandbox / "RustHybridEcs" / "preferences.yaml"
+    editor_settings_path = session.sandbox / "RustHybridEcs" / "editor_settings.yaml"
 
-    def wait_preference_value(key: str, expected: str, label: str) -> None:
-        """Waits until the preferences document's dotted `key` shows `expected`."""
+    def wait_editor_setting_value(key: str, expected: str, label: str) -> None:
+        """Waits until the editor settings document's dotted `key` shows `expected`."""
 
         def probe(_text: str):
-            if not preferences_path.is_file():
+            if not editor_settings_path.is_file():
                 return None
-            current = yaml.safe_load(preferences_path.read_text(encoding="utf-8"))
+            current = yaml.safe_load(editor_settings_path.read_text(encoding="utf-8"))
             for segment in key.split("."):
                 current = current.get(segment) if isinstance(current, dict) else None
                 if current is None:
@@ -89,27 +86,27 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         session.wait_until(
             probe,
             30,
-            f"{label}: {key} is not {expected!r} in {preferences_path}\n",
+            f"{label}: {key} is not {expected!r} in {editor_settings_path}\n",
             label=label,
-            # Poll until the save lands on disk.
+            # Poll until the save arrives on disk.
             poll=0.2,
         )
 
     # The seed proves the startup read: the live reader applied its cap
     # and the tab's view carries its rows.
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(PREFERENCES_APPLIED_TOKEN), r"[^\n]*step_cap=400\s"),
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), r"[^\n]*step_cap=400\s"),
         30,
         "the seeded step cap applied",
     )
     begin = session.length()
-    session.send("dump preferences")
-    session.wait(re.escape(PREFERENCES_DUMP_TOKEN), 30, "preferences dumped", begin)
+    session.send("dump editor_settings")
+    session.wait(re.escape(EDITOR_SETTINGS_DUMP_TOKEN), 30, "editor settings dumped", begin)
     dump = session.read_since(begin)
     assert re.search(r'snapping_translation="0\.25"', dump), dump[-600:]
     assert re.search(r'history_step_cap="400"', dump), dump[-600:]
     assert re.search(r'project="scene"', dump), dump[-600:]
-    print_ok("the seeded preferences reached the tab's view")
+    print_ok("the seeded editor settings reached the tab's view")
 
     # The defaults: a 29-point gizmo icon and a 3.0 fly-speed multiplier.
     assert re.search(r'gizmo_icon_size="29"', dump), dump[-600:]
@@ -118,15 +115,15 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
 
     # A live preview reaches the running editor at once without writing the
     # file, and when the preview stops arriving the reader goes back to the
-    # file's value with no preferences saved line.
-    saved_before_preview = occurrence_count(session, re.escape(PREFERENCES_SAVED_TOKEN))
+    # file's value with no editor settings saved line.
+    saved_before_preview = occurrence_count(session, re.escape(EDITOR_SETTINGS_SAVED_TOKEN))
     begin = session.length()
-    session.send("preview preference editor.gizmo_scale 2")
+    session.send("preview editor_setting editor.gizmo_scale 2")
     session.wait(
-        re.escape(PREFERENCE_PREVIEW_QUEUED_TOKEN), 30, "the preview queued", begin
+        re.escape(EDITOR_SETTING_PREVIEW_QUEUED_TOKEN), 30, "the preview queued", begin
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(PREFERENCE_PREVIEW_TOKEN), r"\s+keys=1\s"),
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_SETTING_PREVIEW_TOKEN), r"\s+keys=1\s"),
         30,
         "the preview applied",
         begin,
@@ -137,7 +134,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         "the gizmo scale previewed",
         begin,
     )
-    previewed_file = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
+    previewed_file = yaml.safe_load(editor_settings_path.read_text(encoding="utf-8")) or {}
     assert (previewed_file.get("editor") or {}).get("gizmo_scale") != 2, (
         "a preview wrote editor.gizmo_scale to the file: {}".format(previewed_file)
     )
@@ -148,30 +145,30 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         begin,
     )
     assert (
-        occurrence_count(session, re.escape(PREFERENCES_SAVED_TOKEN))
+        occurrence_count(session, re.escape(EDITOR_SETTINGS_SAVED_TOKEN))
         == saved_before_preview
-    ), "a preview produced a preferences saved line"
+    ), "a preview produced an editor settings saved line"
     print_ok("a live preview applied without writing the file and then dropped back")
 
     # One row through the scripted save: the file, the tab's view and
     # the live reader all follow.
     begin = session.length()
     applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
-    session.send("edit preference snapping_steps.rotation_degrees 7.5")
+    session.send("edit editor_setting snapping_steps.rotation_degrees 7.5")
     session.wait(
-        re.escape(PREFERENCE_EDIT_QUEUED_TOKEN), 30, "the preference edit queued", begin
+        re.escape(EDITOR_SETTING_EDIT_QUEUED_TOKEN), 30, "the editor setting edit queued", begin
     )
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the preferences saved", begin)
-    wait_applied(session, applied_before, "the preference row applied")
-    wait_preference_value(
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the editor settings saved", begin)
+    wait_applied(session, applied_before, "the editor setting row applied")
+    wait_editor_setting_value(
         "snapping_steps.rotation_degrees", "7.5", "the file carries the saved row"
     )
     session.wait(
-        re.escape(PREFERENCES_APPLIED_TOKEN), 30, "the live reader reapplied", begin
+        re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), 30, "the live reader reapplied", begin
     )
     begin = session.length()
-    session.send("dump preferences")
-    session.wait(re.escape(PREFERENCES_DUMP_TOKEN), 30, "preferences dumped again", begin)
+    session.send("dump editor_settings")
+    session.wait(re.escape(EDITOR_SETTINGS_DUMP_TOKEN), 30, "editor settings dumped again", begin)
     assert re.search(
         r'snapping_rotation_degrees="7\.5"', session.read_since(begin)
     ), session.read_since(begin)[-600:]
@@ -183,24 +180,24 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     begin = session.length()
     session.send("command editor.tool_translate")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), r'\s+project="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_SETTINGS_WRITTEN_TOKEN), r'\s+project="scene"'),
         30,
         "the tool choice persisted",
         begin,
     )
-    wait_preference_value(
+    wait_editor_setting_value(
         "gizmo.projects.scene.mode",
         "translate",
         "the project entry carries the tool choice",
     )
     begin = session.length()
-    session.send("edit preference snapping_steps.translation 0.3")
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the translate step saved", begin)
-    wait_preference_value(
+    session.send("edit editor_setting snapping_steps.translation 0.3")
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the translate step saved", begin)
+    wait_editor_setting_value(
         "snapping_steps.translation", "0.3", "the file carries the translate step"
     )
     session.wait(
-        re.escape(PREFERENCES_APPLIED_TOKEN), 30, "the reader reapplied the step", begin
+        re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), 30, "the reader reapplied the step", begin
     )
     begin = session.length()
     session.send("command editor.tool_snap_toggle")
@@ -211,7 +208,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), 30, "the snap toggle persisted", begin
+        re.escape(GIZMO_SETTINGS_WRITTEN_TOKEN), 30, "the snap toggle persisted", begin
     )
     begin = session.length()
     session.send("gizmo drag x 30 0")
@@ -243,7 +240,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         begin,
     )
 
-    # The gizmo's scale: the preference resizes the handles on the next
+    # The gizmo's scale: the editor setting resizes the handles on the next
     # frame, the anchor log reports the world length they were built at, and
     # a press still grabs the X handle at the new size.
     length_field = r"[^\n]*\blength=([-\d.eE+]+)"
@@ -254,9 +251,9 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     assert anchors_before, "no gizmo anchor reported the handles' length"
     base_length = float(anchors_before[-1])
     begin = session.length()
-    session.send("edit preference editor.gizmo_scale 2")
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the gizmo scale saved", begin)
-    wait_preference_value("editor.gizmo_scale", "2", "the file carries the gizmo scale")
+    session.send("edit editor_setting editor.gizmo_scale 2")
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the gizmo scale saved", begin)
+    wait_editor_setting_value("editor.gizmo_scale", "2", "the file carries the gizmo scale")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=2\.0\s"),
         30,
@@ -264,8 +261,8 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         begin,
     )
     anchor_begin = session.length()
-    session.send("dump preferences")
-    session.wait(re.escape(PREFERENCES_DUMP_TOKEN), 30, "preferences dumped for the scale", begin)
+    session.send("dump editor_settings")
+    session.wait(re.escape(EDITOR_SETTINGS_DUMP_TOKEN), 30, "editor settings dumped for the scale", begin)
     assert re.search(r'gizmo_scale="2"', session.read_since(begin)), (
         "the tab's view does not carry the gizmo scale: " + session.read_since(begin)[-600:]
     )
@@ -312,7 +309,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     )
     print_ok("a press still grabs the X handle at the scaled size")
     restore_begin = session.length()
-    session.send(f"edit preference editor.gizmo_scale {GIZMO_SCALE_DEFAULT}")
+    session.send(f"edit editor_setting editor.gizmo_scale {GIZMO_SCALE_DEFAULT}")
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=" + re.escape(str(GIZMO_SCALE_DEFAULT))
@@ -336,7 +333,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
                 for motion, expected_speed in expected_speeds.items()
             )
             begin = session.length()
-            session.send(f"edit preference {speed_key} {speed_text}")
+            session.send(f"edit editor_setting {speed_key} {speed_text}")
             session.wait(
                 log_layout.message_then_fields_pattern(
                     re.escape(CAMERA_SPEEDS_TOKEN), expected_speed_fields
@@ -372,7 +369,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         ),
     ):
         begin = session.length()
-        session.send(f"edit preference {key} {stored_text}")
+        session.send(f"edit editor_setting {key} {stored_text}")
         session.wait(
             log_layout.message_then_fields_pattern(
                 re.escape(CAMERA_SMOOTHING_TOKEN), expected_fields
@@ -387,19 +384,19 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     # trims at once, and the restored cap stops the trimming - the
     # later steps' undo needs a working history.
     begin = session.length()
-    session.send("edit preference history_step_cap 2")
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the tiny cap saved", begin)
+    session.send("edit editor_setting history_step_cap 2")
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the tiny cap saved", begin)
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(PREFERENCES_APPLIED_TOKEN), r"[^\n]*step_cap=2\s"),
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), r"[^\n]*step_cap=2\s"),
         30,
         "the tiny cap applied",
         begin,
     )
     session.wait(re.escape(HISTORY_TRIMMED_TOKEN), 30, "the history trimmed", begin)
     begin = session.length()
-    session.send("edit preference history_step_cap 500")
+    session.send("edit editor_setting history_step_cap 500")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(PREFERENCES_APPLIED_TOKEN), r"[^\n]*step_cap=500\s"),
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), r"[^\n]*step_cap=500\s"),
         30,
         "the cap restored",
         begin,
@@ -411,30 +408,27 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     begin = session.length()
     session.send("command editor.tool_rotate")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), r'\s+project="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_SETTINGS_WRITTEN_TOKEN), r'\s+project="scene"'),
         30,
         "the second tool choice persisted",
         begin,
     )
-    wait_preference_value(
+    wait_editor_setting_value(
         "gizmo.projects.scene.mode", "rotate", "the project entry followed"
     )
-    wait_preference_value("gizmo.mode", "rotate", "the last-used mode followed")
+    wait_editor_setting_value("gizmo.mode", "rotate", "the last-used mode followed")
     begin = session.length()
-    session.send("dump preferences")
-    session.wait(re.escape(PREFERENCES_DUMP_TOKEN), 30, "preferences dumped once more", begin)
+    session.send("dump editor_settings")
+    session.wait(re.escape(EDITOR_SETTINGS_DUMP_TOKEN), 30, "editor settings dumped once more", begin)
     assert re.search(
         r"remembered=true[^\n]*mode=Some\(Rotate\)", session.read_since(begin)
     ), session.read_since(begin)[-600:]
     print_ok("the project's remembered tool round-trips")
 
-    # Step 4d2: the editor's theme layers. Three layers
-    # sit over the code default - the user's file, named by the `theme`
-    # preference and read from the state directory, and the project's file
-    # under `res/editor/`, named by the settings' `editor.theme` - and the
-    # project wins where both name the same item. Every step goes through
-    # the files a person would edit; `dump theme` reports the merge the
-    # shell installs.
+    # Step 4d2: the editor's theme. The user's file, named by the `theme`
+    # setting and read from the state directory, is merged over the code
+    # default. Every step goes through the files a person would edit;
+    # `dump theme` reports the merge the shell installs.
 
     # 1. The user's file: an accent and a panel fill over the code default,
     # one colour of the editor's own section and the gap inside a tab title.
@@ -456,8 +450,8 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         encoding="utf-8",
     )
     begin = session.length()
-    session.send("edit preference theme theme_user.theme")
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the theme row saved", begin)
+    session.send("edit editor_setting theme theme_user.theme")
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the theme row saved", begin)
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code,user\s+generation=\d+"),
         60,
@@ -479,7 +473,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     )
     editor_tokens_text = session.request(
         "dump theme",
-        re.escape(EDITOR_TOKENS_DUMP_TOKEN) + r"[^\n]*line_hover=#123456",
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_TOKENS_DUMP_TOKEN), r"[^\n]*line_hover=#123456"),
         30,
         "the user file's editor colour applied",
     )
@@ -491,122 +485,34 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     assert re.search(r"\binstalled_panel_title_icon_gap=7\b", editor_tokens_text), editor_tokens_text
     print_ok("the user file's tab title gap installed live")
 
-    # 2. The project's own file names only the accent: it wins over the
-    # user's accent and leaves the user's panel fill alone.
-    write_theme_file(
-        state.theme_root / "editor.theme",
-        "000000000000000000000000000000b1",
-        {"palette": {"accent": "#33d17a"}},
-    )
+    # 2. Editing the file reaches the editor with no other action.
     begin = session.length()
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code,user,project\s+generation=\d+"),
-        60,
-        "the project layer merged",
-        begin,
-    )
-    project_generation = assert_theme(
-        dump_theme(session, "the project layer dumped"),
-        "code,user,project",
-        "#33d17a",
-        "#101820",
-        "the project's accent won and the user's panel fill stayed",
-    )
-    assert project_generation > user_generation, (
-        "the project layer did not raise the generation: {}".format(
-            (user_generation, project_generation)
-        )
-    )
-
-    # 3. Editing the project's file reaches the editor: the store
-    # reimports it and the merge runs again.
-    write_theme_file(
-        state.theme_root / "editor.theme",
-        "000000000000000000000000000000b1",
-        {"palette": {"accent": "#0aa1ff"}},
-    )
-    begin = session.length()
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code,user,project\s+generation=\d+"),
-        60,
-        "the edited project layer merged",
-        begin,
-    )
-    edited_generation = assert_theme(
-        dump_theme(session, "the edited project layer dumped"),
-        "code,user,project",
-        "#0aa1ff",
-        "#101820",
-        "an edited project theme re-applied",
-    )
-    assert edited_generation > project_generation, (
-        "the edited project file did not raise the generation: {}".format(
-            (project_generation, edited_generation)
-        )
-    )
-
-    # 4. The settings' `editor.theme` points the project layer at another file
-    # without a restart.
-    write_theme_file(
-        state.theme_root / "alt.theme",
-        "000000000000000000000000000000b2",
-        {"palette": {"accent": "#d17a33"}},
-    )
-    write_editor_theme(state.project_settings_path, "editor/alt.theme")
-    begin = session.length()
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code,user,project\s+generation=\d+"),
-        60,
-        "the named project layer merged",
-        begin,
-    )
-    switched = dump_theme(session, "the named project layer dumped")
-    assert "project=editor/alt.theme" in switched, switched
-    switched_generation = assert_theme(
-        switched,
-        "code,user,project",
-        "#d17a33",
-        "#101820",
-        "the settings file switched the project layer live",
-    )
-    assert switched_generation > edited_generation, (
-        "the switched layer did not raise the generation: {}".format(
-            (edited_generation, switched_generation)
-        )
-    )
-
-    # 5. A path outside `editor/` is refused with the rule, and the
-    # remaining layers still apply.
-    write_editor_theme(state.project_settings_path, "ui/x.theme")
-    begin = session.length()
-    session.wait(
-        re.escape(EDITOR_THEME_REFUSED_TOKEN)
-        + r"project: [^\n]*must be under `editor/`",
-        60,
-        "the out-of-scope theme refused with the rule",
-        begin,
+    user_theme_path.write_text(
+        "palette:\n  accent: '#0aa1ff'\n  panel: '#101820'\n", encoding="utf-8"
     )
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code,user\s+generation=\d+"),
         60,
-        "the refused project layer skipped",
+        "the edited user file merged",
         begin,
     )
-    refused = dump_theme(session, "the refused project layer dumped")
-    assert "project=none" in refused, refused
-    assert_theme(
-        refused,
+    edited_generation = assert_theme(
+        dump_theme(session, "the edited user file dumped"),
         "code,user",
-        "#ff488c",
+        "#0aa1ff",
         "#101820",
-        "a refused project layer left the user's layer in force",
+        "an edited theme file re-applied",
+    )
+    assert edited_generation > user_generation, (
+        "the edited file did not raise the generation: {}".format(
+            (user_generation, edited_generation)
+        )
     )
 
-    # 6. A name an earlier build understood names no file: it is reported
-    # once, and the project layer still applies.
-    write_editor_theme(state.project_settings_path, None)
+    # 3. A name an earlier build understood names no file: it is reported once,
+    # and the code default is what is left.
     begin = session.length()
-    session.send("edit preference theme dark")
+    session.send("edit editor_setting theme dark")
     session.wait(
         re.escape(EDITOR_THEME_LEGACY_TOKEN)
         + r" 'dark' is not a file; no user layer",
@@ -615,27 +521,30 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code,project\s+generation=\d+"),
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_THEME_RESOLVED_TOKEN), r"\s+layers=code\s+generation=\d+"),
         60,
-        "the project layer alone applied",
+        "the code default alone applied",
         begin,
     )
+    default_theme_line = dump_theme(session, "the legacy name dumped")
+    default_accent = re.search(r"accent=(#[0-9a-f]+)", default_theme_line).group(1)
+    assert default_accent != "#0aa1ff", default_theme_line
     assert_theme(
-        dump_theme(session, "the legacy name dumped"),
-        "code,project",
-        "#0aa1ff",
+        default_theme_line,
+        "code",
+        default_accent,
         "#1a1a1d",
-        "a legacy theme name left the project layer alone",
+        "a legacy theme name left the code default",
     )
 
-    # 7. A user file the merge refuses is named with its item, and the
-    # project layer still applies: one broken file costs only itself.
+    # 4. A file the merge refuses is named with its item, and none of its
+    # values apply.
     broken_path = session.sandbox / "RustHybridEcs" / "broken.theme"
     broken_path.write_text(
         "palette:\n  accent: not-a-colour\n", encoding="utf-8"
     )
     begin = session.length()
-    session.send("edit preference theme broken.theme")
+    session.send("edit editor_setting theme broken.theme")
     session.wait(
         re.escape(EDITOR_THEME_REFUSED_TOKEN)
         + r"user: [^\n]*palette\.accent",
@@ -645,22 +554,12 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     )
     assert_theme(
         dump_theme(session, "the broken user layer dumped"),
-        "code,project",
-        "#0aa1ff",
+        "code",
+        default_accent,
         "#1a1a1d",
-        "a refused user layer left the project's layer in force",
+        "a refused theme file left the code default in force",
     )
-    print_ok("the theme layers merge in order, live, and refuse individually")
-
-    # 8. The project layer's font. A `.ttf` under
-    # `res/editor/` loads through the project's asset store and installs
-    # ahead of the editor's own families; a path that ships nothing is
-    # refused by name and leaves that family to the built-ins.
-    font_directory = state.theme_root / "fonts"
-    font_directory.mkdir(parents=True, exist_ok=True)
-    (font_directory / "Silkscreen-Regular.ttf").write_bytes(
-        THEMED_PROJECT_FONT.read_bytes()
-    )
+    print_ok("the user's theme file merges live, and a broken one is refused")
 
     state.applied_before = applied_before
     state.begin = begin
@@ -668,11 +567,11 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
 
 def _area_entry(context: "StepContext") -> None:
     """Runs this area against the run's shared state."""
-    run_preferences_and_theme_steps(context.state)
+    run_editor_settings_and_theme_steps(context.state)
 
 
 AREA = StepArea(
-    name="preferences_and_theme",
+    name="editor_settings_and_theme",
     order=8,
     run=_area_entry,
     needs=("count_before",),

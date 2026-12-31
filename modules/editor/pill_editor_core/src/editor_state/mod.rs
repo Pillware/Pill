@@ -1149,8 +1149,8 @@ pub struct EditorSnapshot {
     pub asset_detail: Option<AssetDetail>,
     /// Whether the engine's system phase is paused.
     pub paused: bool,
-    /// Whether Play brings the Game tab forward, from `editor.focus_game_on_play`
-    /// in the project's settings. The executable fills it in; a snapshot
+    /// Whether Play brings the Game tab forward, from the editor setting
+    /// `editor.focus_game_on_play`. The executable fills it in; a snapshot
     /// captured without one assumes the switch is on.
     pub focus_game_on_play: bool,
     /// Whether the frame is edited or played. While playing, the menu bar and
@@ -1172,8 +1172,8 @@ pub struct EditorSnapshot {
     /// menu draws them and a click queues the row's `RunElementMenu`.
     pub element_menu: Vec<crate::tools::ElementMenuEntry>,
     /// The scene viewport's settings: the camera's field of view, the
-    /// background colour and the grid's line colour. The View menu, the Scene
-    /// tab's menu and the viewport toolbar read them.
+    /// background colour and the grid's line colour. The Scene tab's
+    /// menu and the viewport toolbar read them.
     pub viewport: crate::commands::ViewportSettings,
     /// Whether the engine's component gizmos draw. The viewport toolbar's
     /// popup checks it against the registry's switch.
@@ -1191,18 +1191,18 @@ pub struct EditorSnapshot {
     /// registry.
     pub last_builtin_mode: Option<crate::gizmo::GizmoMode>,
     /// One row per registered component gizmo: the type, the package that
-    /// declared it and whether an editor hid it. The Preferences tab draws a
+    /// declared it and whether an editor hid it. The Editor Settings tab draws a
     /// switch for each of them.
     pub gizmo_types: Vec<GizmoTypeView>,
-    /// The preferences file's values and the current project's remembered
-    /// entry. The Preferences tab's rows read them.
-    pub preferences: crate::preferences::PreferencesView,
-    /// Every declared setting of the project, its modules, the engine, the host
-    /// and the editor, with where each value comes from. The Project Settings
+    /// The editor settings file's values and the current project's remembered
+    /// entry. The Editor Settings tab's rows read them.
+    pub editor_settings: crate::editor_settings::EditorSettingsView,
+    /// Every declared setting of the project, its modules, the engine and the
+    /// host, with where each value comes from. The Project Settings
     /// tab draws them.
     pub project_settings: crate::project_settings::ProjectSettingsView,
     /// The theme the editor's UI paints with: the code
-    /// default merged with the user's and the project's layers.
+    /// default merged with the user's theme file.
     pub theme: pill_ui_theme::Theme,
     /// The generation the executable last resolved the theme at. It moves
     /// whenever a layer, an override or a font changes. The shell installs
@@ -1271,7 +1271,7 @@ pub struct ComponentToolRow {
     pub active: bool,
 }
 
-/// One registered component gizmo, as the Preferences tab lists it.
+/// One registered component gizmo, as the Editor Settings tab lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GizmoTypeView {
     /// The component's registered type name, the key a visibility write
@@ -1317,7 +1317,7 @@ impl EditorSnapshot {
     ///   listing the executable builds),
     /// - `primary_entity_detail` and `selected_details` (the selected
     ///   entities' rows),
-    /// - `preferences` (the reader's view of the preferences document),
+    /// - `editor_settings` (the reader's view of the editor settings document),
     /// - the four theme fields (the executable resolves the layers),
     /// - `undo_depth` and `redo_depth` (the executable owns the history).
     ///
@@ -1391,7 +1391,7 @@ impl EditorSnapshot {
                         .collect()
                 })
                 .unwrap_or_default(),
-            preferences: crate::preferences::PreferencesView::default(),
+            editor_settings: crate::editor_settings::EditorSettingsView::default(),
             project_settings: crate::project_settings::ProjectSettingsView::default(),
             // The code default, until the executable resolves its layers. This
             // way every posture's first frame paints the editor's own look
@@ -1567,7 +1567,7 @@ impl EditorSnapshot {
             active_tool,
             last_builtin_mode,
             gizmo_types,
-            preferences,
+            editor_settings,
         );
         if previous.theme_generation != current.theme_generation
             || previous.theme_layers != current.theme_layers

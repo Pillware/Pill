@@ -51,8 +51,6 @@ from editor_step_support import (
     read_toolbar_cell,
     wait_applied,
     wait_for_frame_advance,
-    write_editor_theme,
-    write_theme_file,
 )
 
 
@@ -67,26 +65,17 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     """The steps through: three scene views hold three independent cameras."""
     session = state.session
 
-    # The theme file below names a project font. The Preferences area puts the
-    # file under `res/editor/fonts/` in a full run, so a subset that skips that
-    # area writes it here: an absent font is refused, and the step would then
-    # read the built-in signature as its own baseline.
-    font_directory = state.theme_root / "fonts"
+    # The user's theme file names a font beside it. A path that holds nothing is
+    # refused by name and leaves that family to the built-in fonts.
+    state_directory = session.sandbox / "RustHybridEcs"
+    font_directory = state_directory / "fonts"
     font_directory.mkdir(parents=True, exist_ok=True)
-    themed_font_path = font_directory / THEMED_PROJECT_FONT.name
-    if not themed_font_path.is_file():
-        themed_font_path.write_bytes(THEMED_PROJECT_FONT.read_bytes())
-
-    write_theme_file(
-        state.theme_root / "font.theme",
-        "000000000000000000000000000000b3",
-        {
-            "palette": {"accent": "#33d17a"},
-            "fonts": {"body": "editor/fonts/missing.ttf"},
-        },
-    )
-    write_editor_theme(state.project_settings_path, "editor/font.theme")
+    (font_directory / THEMED_PROJECT_FONT.name).write_bytes(THEMED_PROJECT_FONT.read_bytes())
+    font_theme_path = state_directory / "font.theme"
+    font_theme_text = "palette:\n  accent: '#33d17a'\nfonts:\n  body: fonts/{}\n"
+    font_theme_path.write_text(font_theme_text.format("missing.ttf"), encoding="utf-8")
     begin = session.length()
+    session.send("edit editor_setting theme font.theme")
     session.wait(
         re.escape(EDITOR_FONT_REFUSED_TOKEN) + r"[^\n]*missing\.ttf",
         60,
@@ -98,19 +87,14 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     installed_before = re.findall(
         r"signature=([0-9a-f]{16})", session.text()
     )[-1]
-    write_theme_file(
-        state.theme_root / "font.theme",
-        "000000000000000000000000000000b3",
-        {
-            "palette": {"accent": "#33d17a"},
-            "fonts": {"body": "editor/fonts/Silkscreen-Regular.ttf"},
-        },
-    )
     begin = session.length()
+    font_theme_path.write_text(
+        font_theme_text.format(THEMED_PROJECT_FONT.name), encoding="utf-8"
+    )
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EDITOR_FONTS_INSTALLED_TOKEN), r"\s+signature=([0-9a-f]{16})"),
         60,
-        "the project's font installed",
+        "the theme file's font installed",
         begin,
     )
     installed_after = re.findall(r"signature=([0-9a-f]{16})", session.read_since(begin))[-1]
@@ -120,13 +104,13 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
         )
     )
     assert_theme(
-        dump_theme(session, "the project font dumped"),
-        "code,project",
+        dump_theme(session, "the theme file with a font dumped"),
+        "code,user",
         "#33d17a",
         "#1a1a1d",
-        "the font's layer kept its own accent and the editor's panel",
+        "the file with a font kept its accent and the default panel",
     )
-    print_ok("a project font loads, installs and refuses with its name")
+    print_ok("a theme file's font loads, installs and refuses with its name")
     font_generation = int(
         re.search(r"generation=(\d+)", dump_theme(session, "the font step's last dump")).group(1)
     )

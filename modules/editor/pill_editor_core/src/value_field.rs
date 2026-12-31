@@ -11,17 +11,17 @@
 //! - [`NumberShape`]: how a number is edited - whole or fractional, its
 //!   bounds, and whether it is a slider or a drag value.
 //! - [`ValueKind`] and [`draw_stored_value`]: a value a panel keeps as text
-//!   (a preference, a project setting) drawn with the control its kind asks
+//!   (an editor setting, a project setting) drawn with the control its kind asks
 //!   for, with a reset button beside it ([`draw_stored_value_row`]).
 //! - [`add_stretched_drag_value`] and [`read_continuous_phase`]: the drag value that
 //!   fills its column, and the phase a continuous control's response reports.
 //! - [`format_color_hex`] and [`parse_color_hex`]: a colour field's hex code
 //!   and the linear channels it stands for. A field spells a colour `RRGGBB`
-//!   or `RRGGBBAA`; a preference file spells it `#rrggbbaa`, in lowercase.
+//!   or `RRGGBBAA`; an editor setting file spells it `#rrggbbaa`, in lowercase.
 //!
 //! # Design
 //!
-//! The Inspector, the Preferences and Project Settings tabs and the module
+//! The Inspector, the Editor Settings and Project Settings tabs and the module
 //! panels draw the same value the same way, so a number looks and behaves
 //! alike wherever it is edited. A panel converts its own model into one of
 //! these calls; nothing here knows where a value is stored.
@@ -35,7 +35,7 @@
 //! write is refused, so the control never shows the old value while the write
 //! is on its way. A stored control reports [`StoredValueEdit::Preview`] on
 //! every frame it is held and one [`StoredValueEdit::Write`] on release, which
-//! is the live preview the Preferences tab uses.
+//! is the live preview the Editor Settings tab uses.
 
 // Standard library
 use std::panic::Location;

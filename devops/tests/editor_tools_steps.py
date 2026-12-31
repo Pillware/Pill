@@ -118,7 +118,7 @@ def open_session(binary, project: str, name: str) -> EditorSession:
 
     The session keeps its own sandbox on purpose: the suite's shared editor is
     still running while these steps do, and two editors reading and writing one
-    set of layout and preference files is a race neither of them needs.
+    set of layout and editor setting files is a race neither of them needs.
     """
     session = EditorSession(
         "egui",

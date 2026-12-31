@@ -816,7 +816,10 @@ impl EditorWindow {
     ) {
         let window_attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(POPOUT_INITIAL_SIZE);
+            .with_inner_size(LogicalSize::new(
+                POPOUT_INITIAL_SIZE.0,
+                POPOUT_INITIAL_SIZE.1,
+            ));
         let window = match event_loop.create_window(window_attributes) {
             Ok(window) => window,
             Err(error) => {

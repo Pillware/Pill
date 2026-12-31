@@ -362,17 +362,17 @@ pub enum ScriptedCommand {
         /// Whether the system should end up enabled.
         enabled: bool,
     },
-    /// `edit preference <key> <value>` - one preferences row.
-    EditPreference {
-        /// The preference's dotted key.
+    /// `edit editor_setting <key> <value>` - one editor settings row.
+    EditEditorSetting {
+        /// The editor setting's dotted key.
         key: String,
         /// The new value, written as text.
         value: String,
     },
-    /// `preview preference <key> <value>` - one live preference preview,
-    /// queued without writing the preferences file.
-    PreviewPreference {
-        /// The preference's dotted key.
+    /// `preview editor_setting <key> <value>` - one live setting preview,
+    /// queued without writing the editor settings file.
+    PreviewEditorSetting {
+        /// The editor setting's dotted key.
         key: String,
         /// The previewed value, written as text.
         value: String,
@@ -409,6 +409,11 @@ pub enum ScriptedCommand {
     Redo,
     /// `command editor.scene_new_view` - dock one more scene view.
     NewSceneView,
+    /// `command editor.reset_layout` - put the default dock layout back.
+    ResetLayout,
+    /// `command editor.reset_factory_settings` - reset the editor's settings
+    /// files without the question the menu row asks first.
+    ResetFactorySettings,
     /// `popout <panel>` - move a panel into its own OS window. Add `redock` to
     /// put the panel back in the dock instead.
     Popout {
@@ -561,8 +566,8 @@ pub enum Dump {
     /// `dump elements` - the active tool's report for the selected entity, as
     /// the editor draws and picks it.
     Elements,
-    /// `dump preferences` - the preferences document and the live halves.
-    Preferences,
+    /// `dump editor_settings` - the editor settings document and the live halves.
+    EditorSettings,
     /// `dump settings` - every declared project setting with the value it holds
     /// and where that value comes from.
     ProjectSettings,
@@ -1157,12 +1162,12 @@ impl ScriptedCommand {
             }
             "camera" => camera(&mut cursor),
             "preview" => {
-                let preview_reason = "preview preference needs a key and a value";
+                let preview_reason = "preview editor_setting needs a key and a value";
                 match cursor.word() {
-                    Some("preference") => {
+                    Some("editor_setting") => {
                         let preview_key = cursor.word().ok_or_else(|| ParseError::new(preview_reason))?;
                         let preview_text = cursor.text(preview_reason)?;
-                        Ok(ScriptedCommand::PreviewPreference {
+                        Ok(ScriptedCommand::PreviewEditorSetting {
                             key: preview_key.to_string(), value: preview_text,
                         })
                     }
@@ -1519,7 +1524,7 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "systems" => Dump::Systems,
         "tools" => Dump::Tools,
         "elements" => Dump::Elements,
-        "preferences" => Dump::Preferences,
+        "editor_settings" => Dump::EditorSettings,
         "settings" => Dump::ProjectSettings,
         "theme" => Dump::Theme,
         "console" => Dump::Console,
@@ -1680,13 +1685,14 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             cursor.finish("edit system")?;
             Ok(ScriptedCommand::EditSystem { index, enabled })
         }
-        Some("preference") => {
-            let reason = "edit preference needs a key and a value";
+        Some("editor_setting") => {
+            let reason = "edit editor_setting needs a key and a value";
             let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let preference_value = cursor.text("edit preference needs a key and a value")?;
-            Ok(ScriptedCommand::EditPreference {
+            let editor_setting_value =
+                cursor.text("edit editor_setting needs a key and a value")?;
+            Ok(ScriptedCommand::EditEditorSetting {
                 key: key.to_string(),
-                value: preference_value,
+                value: editor_setting_value,
             })
         }
         Some("setting") => {
@@ -1814,6 +1820,8 @@ fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         "editor.paste" => ScriptedCommand::Paste,
         // One more scene view, the Window menu's own row.
         "editor.scene_new_view" => ScriptedCommand::NewSceneView,
+        "editor.reset_layout" => ScriptedCommand::ResetLayout,
+        "editor.reset_factory_settings" => ScriptedCommand::ResetFactorySettings,
         other => ScriptedCommand::Command {
             id: other.to_string(),
             target: scripted_target(cursor)?,
@@ -2258,6 +2266,14 @@ mod tests {
                 command: ScriptedCommand::NewSceneView,
             },
             Accept {
+                line: "command editor.reset_layout",
+                command: ScriptedCommand::ResetLayout,
+            },
+            Accept {
+                line: "command editor.reset_factory_settings",
+                command: ScriptedCommand::ResetFactorySettings,
+            },
+            Accept {
                 line: "popout inspector",
                 command: ScriptedCommand::Popout {
                     panel: EditorPanel::Inspector,
@@ -2459,8 +2475,8 @@ mod tests {
                 command: ScriptedCommand::Dump(Dump::Systems),
             },
             Accept {
-                line: "dump preferences",
-                command: ScriptedCommand::Dump(Dump::Preferences),
+                line: "dump editor_settings",
+                command: ScriptedCommand::Dump(Dump::EditorSettings),
             },
             Accept {
                 line: "dump theme",
@@ -2815,15 +2831,15 @@ mod tests {
                 },
             },
             Accept {
-                line: "edit preference keymap blender",
-                command: ScriptedCommand::EditPreference {
+                line: "edit editor_setting keymap blender",
+                command: ScriptedCommand::EditEditorSetting {
                     key: "keymap".to_string(),
                     value: "blender".to_string(),
                 },
             },
             Accept {
-                line: "preview preference editor.gizmo_scale 2",
-                command: ScriptedCommand::PreviewPreference {
+                line: "preview editor_setting editor.gizmo_scale 2",
+                command: ScriptedCommand::PreviewEditorSetting {
                     key: "editor.gizmo_scale".to_string(),
                     value: "2".to_string(),
                 },
@@ -2954,8 +2970,8 @@ mod tests {
             })
         );
         assert_eq!(
-            ScriptedCommand::parse(r#"edit preference note "say \"hi\"""#),
-            Ok(ScriptedCommand::EditPreference {
+            ScriptedCommand::parse(r#"edit editor_setting note "say \"hi\"""#),
+            Ok(ScriptedCommand::EditEditorSetting {
                 key: "note".to_string(),
                 value: "say \"hi\"".to_string(),
             })

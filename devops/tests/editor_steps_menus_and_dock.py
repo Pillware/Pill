@@ -10,7 +10,6 @@ from core import log_layout
 from core.editor_log_tokens import (
     EGUI_ROWS_TOKEN,
     ENTITY_ROW_TOKEN,
-    GIZMO_PREFERENCES_WRITTEN_TOKEN,
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
     INSPECTOR_ADD_ENTRY_PATTERN,
@@ -19,6 +18,7 @@ from core.editor_log_tokens import (
     INSPECTOR_SECTION_RECT_PATTERN,
     INSPECTOR_SECTION_TOKEN,
     MENU_BAR_RECT_PATTERN,
+    PALETTE_QUERY_TOKEN,
     SCENE_GRID_PATTERN,
     SCENE_GRID_STATE_TOKEN,
     SCENE_GRID_TOKEN,
@@ -27,6 +27,7 @@ from core.editor_log_tokens import (
     PANEL_ACTIVATED_TOKEN,
     VIEWPORT_DUMP_TOKEN,
 )
+from core.editor_session import EditorSession
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     print_ok,
@@ -48,6 +49,23 @@ from editor_step_support import (
 )
 
 
+# Runs the command titled `title` from the palette, once the palette has
+# filtered to it: the run takes the selected row, so an earlier run would take
+# another command.
+def run_palette_command(session: EditorSession, title: str) -> None:
+    begin = session.length()
+    session.send(f"palette {title}")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PALETTE_QUERY_TOKEN), rf'\s+query="{title}"\s+matches=1\s+first="{title}"'
+        ),
+        30,
+        f"the palette filtered to {title}",
+        begin,
+    )
+    session.send("palette run")
+
+
 def run_menus_and_dock_steps(state: StepState) -> None:
     """The steps through: the Add Component button added {chosen} and the suite removed it."""
     session = state.session
@@ -65,7 +83,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
 
     # Step 4g: the infinite scene grid - the view-bound scene
-    # viewports draw it under the world; the View menu's Grid row flips the
+    # viewports draw it under the world; the palette's Grid command flips the
     # renderer's one switch, and the resolution names only the scene
     # surfaces (the game viewport never draws it).
     step_begin = session.length()
@@ -76,7 +94,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert on_line.group(1) == "true" and on_line.group(3) == "1,2,3", on_line.group(0)
     print_ok(f"the grid is on over the scene viewports ({on_line.group(3)})")
     begin = session.length()
-    menu_click(session, "view", "Grid", "Grid")
+    run_palette_command(session, "Grid")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(SCENE_GRID_STATE_TOKEN), r"\s+enabled=false"),
         30,
@@ -94,7 +112,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
     print_ok("the grid switched off and stopped naming surfaces")
     begin = session.length()
-    menu_click(session, "view", "Grid", "Grid")
+    run_palette_command(session, "Grid")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(SCENE_GRID_STATE_TOKEN), r"\s+enabled=true"),
         30,
@@ -103,14 +121,14 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
     picks = session.read_since(step_begin)
     assert "scene pick" not in picks, (
-        "a grid row click reached the scene: {}".format(picks[-500:])
+        "a palette run reached the scene: {}".format(picks[-500:])
     )
-    print_ok("the grid toggles through the View menu's Grid row")
+    print_ok("the grid toggles through the palette's Grid command")
 
-    # Step 4h: the menu bar - the pill mark and the six titles
+    # Step 4h: the menu bar - the pill mark and the three titles
     # above the dock. Every item runs the action its panel runs, so the
     # assertions are the same tokens: a panel activated, a recorded create
-    # and its undo, the snapping switch.
+    # and its undo.
     bar = session.find(MENU_BAR_RECT_PATTERN)
     assert bar, "the menu bar never reported its rectangle"
     bar_rect = (float(bar.group(1)), float(bar.group(2)), float(bar.group(3)))
@@ -120,9 +138,9 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert bar_rect[2] > 200.0, f"the bar is too narrow to hold the menus: {bar_rect}"
     assert bar_height >= 20.0, f"the bar is too short to hold the mark: {bar_height}"
     titles = {name: menu_title_rect(session, name) for name in
-              ("file", "edit", "create", "view", "window", "help")}
+              ("file", "edit", "window")}
     ordered = sorted(titles.items(), key=lambda item: item[1][0])
-    assert [name for name, _ in ordered] == ["file", "edit", "create", "view", "window", "help"], (
+    assert [name for name, _ in ordered] == ["file", "edit", "window"], (
         "the titles are out of Unity's order: {}".format(ordered)
     )
     first_title_left = titles["file"][0]
@@ -131,7 +149,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert first_title_left >= 30.0, (
         "the mark's room is missing before the first title: {}".format(first_title_left)
     )
-    print_ok(f"the bar holds the mark and six titles from x={first_title_left:.0f}")
+    print_ok(f"the bar holds the mark and three titles from x={first_title_left:.0f}")
 
     # The Window menu brings the Systems tab forward - the same
     # activation the scripted `tab` command takes.
@@ -144,15 +162,15 @@ def run_menus_and_dock_steps(state: StepState) -> None:
         begin,
     )
 
-    # Create -> New Entity records an entity; Edit -> Undo takes it back.
+    # The palette's New Entity records an entity; Edit -> Undo takes it back.
     count_before = entity_count(session)
     begin = session.length()
-    menu_click(session, "create", "New Entity", "New Entity")
-    wait_for_entity_count(session, count_before + 1, "the Create menu's new entity")
+    run_palette_command(session, "New Entity")
+    wait_for_entity_count(session, count_before + 1, "the palette's new entity")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(HISTORY_PUSH_TOKEN), r'\s+label="new entity"'),
         30,
-        "the Create menu's step recorded",
+        "the palette's step recorded",
         begin,
     )
     begin = session.length()
@@ -164,31 +182,14 @@ def run_menus_and_dock_steps(state: StepState) -> None:
         begin,
     )
     wait_for_entity_count(session, count_before, "the undo removed the menu's entity")
-    print_ok("the Create and Edit menus round-trip a recorded step")
+    print_ok("the palette and the Edit menu round-trip a recorded step")
 
-    # View -> Snap flips both snapping flags at once, twice, so the suite
-    # leaves them where it found them.
-    begin = session.length()
-    menu_click(session, "view", "Snap", "Snap")
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), r"[^\n]*snap=true"),
-        30,
-        "the View menu turned snapping on",
-        begin,
-    )
-    begin = session.length()
-    menu_click(session, "view", "Snap", "Snap")
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), r"[^\n]*snap=false"),
-        30,
-        "the View menu turned snapping back off",
-        begin,
-    )
+    # Every menu click above belonged to the UI.
     picks = session.read_since(step_begin)
     assert "scene pick" not in picks, (
         "a menu item click reached the scene: {}".format(picks[-500:])
     )
-    print_ok("the View menu drives the gizmo's snapping, and its menus stay off the scene")
+    print_ok("the menus stay off the scene")
 
     # Step 4i: the Unity-style Inspector - one collapsible
     # section per component (a caret, a duotone icon, the label), typed

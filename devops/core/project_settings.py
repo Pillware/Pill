@@ -8,7 +8,7 @@ DESCRIPTION
     `project_settings.local.yaml` beside it is the optional uncommitted
     override only a local build reads (`read_local=True`). `ProjectSettings`
     parses the document once and answers what the devops scripts check of it:
-    the `host`, `engine` and `editor` sections, the `modules:` table, the
+    the `host` and `engine` sections, the `modules:` table, the
     enabled and disabled module lists, the renderer the enabled modules select,
     its build options, and the project's name and artifact binary name.
 
@@ -92,7 +92,7 @@ class ProjectSettings:
         self.document = read_document(self.project_root, read_local=read_local)
 
     def section(self, entry: str) -> dict:
-        """Returns one entry's settings (`host`, `engine` or `editor`)."""
+        """Returns one entry's settings (`host` or `engine`)."""
         section = self.document.get(entry) or {}
         if not isinstance(section, dict):
             raise ValueError(f"{self.settings_path}: `{entry}:` must be a mapping")
@@ -261,7 +261,7 @@ def load_settings(project_root: Path, *, read_local: bool = False) -> dict:
 
 
 def settings_section(project_root: Path, entry: str, *, read_local: bool = False) -> dict:
-    """Returns one entry's settings (`host`, `engine` or `editor`)."""
+    """Returns one entry's settings (`host` or `engine`)."""
     return ProjectSettings(project_root, read_local=read_local).section(entry)
 
 

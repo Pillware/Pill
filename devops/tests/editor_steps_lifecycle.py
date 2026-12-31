@@ -31,6 +31,7 @@ from core.editor_log_tokens import (
     EDITOR_SHELL_LOADED_TOKEN,
     EGUI_PANEL_UNDOCKED_TOKEN,
     ENTITIES_DUMP_TOKEN,
+    FACTORY_SETTINGS_RESTORED_TOKEN,
     ENTITY_ROW_TOKEN,
     FIELD_TOKEN,
     FRAME_HEARTBEAT_TOKEN,
@@ -52,8 +53,9 @@ from core.editor_log_tokens import (
     PANEL_WINDOW_OPENED_TOKEN,
     PANEL_WINDOW_REQUESTED_TOKEN,
     PAUSE_TOGGLED_TOKEN,
-    PREFERENCES_DUMP_TOKEN,
-    PREFERENCES_SAVED_TOKEN,
+    EDITOR_KEYBINDINGS_APPLIED_TOKEN,
+    EDITOR_SETTINGS_DUMP_TOKEN,
+    EDITOR_SETTINGS_SAVED_TOKEN,
     PROBLEMS_DUMP_TOKEN,
     PROBLEM_ROW_TOKEN,
     QUIT_REQUESTED_TOKEN,
@@ -171,7 +173,7 @@ def step_11_layout_survives_restart(
         binary=binary,
         sandbox=session.sandbox,
     )
-    restart.start(preferences={"editor.continuous_redraw": True})
+    restart.start(editor_settings={"editor.continuous_redraw": True})
     try:
         restart.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "restart startup"
         )
@@ -322,7 +324,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
         test_seconds=180,
         binary=binary,
     )
-    recovered.start(preferences={"editor.continuous_redraw": True})
+    recovered.start(editor_settings={"editor.continuous_redraw": True})
     try:
         recovered.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "recovery startup"
         )
@@ -374,7 +376,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
             binary=binary,
             sandbox=recovered.sandbox,
         )
-        survivor.start(preferences={"editor.continuous_redraw": True})
+        survivor.start(editor_settings={"editor.continuous_redraw": True})
         try:
             survivor.wait_for_match(re.escape(RECOVERED_STATE_TOKEN),
                 120,
@@ -388,6 +390,38 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
                     restored
                 )
             )
+            # The reset puts the floating tab back into the default groups.
+            survivor.send("command editor.reset_layout")
+            reset_dock = survivor.request(
+                "dump dock", DOCK_DUMP_PATTERN, 60, "the dock after a reset"
+            )
+            assert re.search(r"surfaces=1\b", reset_dock), (
+                "the layout reset left a floating tab: {}".format(reset_dock)
+            )
+            print_ok("the layout reset put the default dock back")
+            # The factory reset puts both settings files aside, and nothing
+            # the running editor holds writes the settings file again.
+            survivor.write_keybindings({"preset": "blender"})
+            begin = survivor.length()
+            survivor.send("command editor.reset_factory_settings")
+            survivor.wait(
+                re.escape(FACTORY_SETTINGS_RESTORED_TOKEN), 30, "the factory reset", begin
+            )
+            survivor.wait(
+                log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=pill\s+overrides=0"),
+                30,
+                "the default shortcuts applied after the reset",
+                begin,
+            )
+            state_directory = survivor.editor_state_directory
+            for file_name in ("editor_settings.yaml", "keybindings.yaml"):
+                assert not (state_directory / file_name).exists(), (
+                    f"the factory reset left {file_name} behind"
+                )
+                assert (state_directory / f"{file_name}.bak").is_file(), (
+                    f"the factory reset kept no copy of {file_name}"
+                )
+            print_ok("the factory reset put the settings files aside")
             begin = survivor.length()
             survivor.send("quit")
             survivor.wait(
@@ -414,7 +448,7 @@ def step_12_redraw_cadence(binary: Path, project: str) -> None:
     cadence = EditorSession(
         "egui", "cadence", project=project, test_seconds=180, binary=binary
     )
-    cadence.start(preferences={"editor.continuous_redraw": False})
+    cadence.start(editor_settings={"editor.continuous_redraw": False})
     try:
         cadence.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "cadence startup"
         )
@@ -472,14 +506,14 @@ def step_12_redraw_cadence(binary: Path, project: str) -> None:
 
 def step_13_no_overlay_posture(binary: Path, project: str) -> None:
     # Step 13: the no-overlay posture. The `editor.ui_overlay: false`
-    # preference puts the UI on the window's own surface instead of the composition
+    # setting puts the UI on the window's own surface instead of the composition
     # overlay; the editor must still start, dock and edit, and the warning must
     # be said once rather than every frame.
     plain = EditorSession(
         "egui", "no-overlay", project=project, test_seconds=180, binary=binary
     )
     plain.start(
-        preferences={
+        editor_settings={
             "editor.ui_overlay": False,
             "editor.continuous_redraw": True,
         }
@@ -513,16 +547,16 @@ def step_13_no_overlay_posture(binary: Path, project: str) -> None:
             "the undocked tab did not become a surface: {}".format(dock[-600:])
         )
         assert "statistics" in dock, "the dock never named the undocked tab"
-        # Edits: a preference row goes through the same queued path a click
+        # Edits: an editor setting row goes through the same queued path a click
         # takes, and reads back through the dump.
         begin = plain.length()
-        plain.send("edit preference snapping_steps.rotation_degrees 9.5")
+        plain.send("edit editor_setting snapping_steps.rotation_degrees 9.5")
         plain.wait(
-            re.escape(PREFERENCES_SAVED_TOKEN), 60, "the edit saved", begin
+            re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 60, "the edit saved", begin
         )
         begin = plain.length()
-        plain.send("dump preferences")
-        plain.wait(re.escape(PREFERENCES_DUMP_TOKEN), 60, "the edit read back", begin)
+        plain.send("dump editor_settings")
+        plain.wait(re.escape(EDITOR_SETTINGS_DUMP_TOKEN), 60, "the edit read back", begin)
         assert re.search(
             r'snapping_rotation_degrees="9\.5"', plain.read_since(begin)
         ), plain.read_since(begin)[-600:]
@@ -542,7 +576,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     )
     panels.start(
         extra_env={"PILL_TEST_PANEL_SLOW": "1"},
-        preferences={"editor.continuous_redraw": True},
+        editor_settings={"editor.continuous_redraw": True},
     )
     try:
         panels.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "panel startup"
@@ -914,7 +948,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         binary=binary,
         sandbox=panels.sandbox,
     )
-    panels_restart.start(preferences={"editor.continuous_redraw": True})
+    panels_restart.start(editor_settings={"editor.continuous_redraw": True})
     try:
         panels_restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN),
             120,
@@ -964,7 +998,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     staged_shell = MODULES_ROOT / "target" / "hot" / "pill_editor_shell.dll"
     staged_shell.unlink(missing_ok=True)
     try:
-        safe.start(preferences={"editor.continuous_redraw": True})
+        safe.start(editor_settings={"editor.continuous_redraw": True})
         try:
             safe.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "safe-mode startup"
             )

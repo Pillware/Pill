@@ -126,17 +126,13 @@ asset:
     body: fonts/Silkscreen-Regular.ttf
 ```
 
-The editor's own look is three layers - its code default, the user's file named
-by the `theme` row in `preferences.yaml`, and the project's `editor/` layer.
-A project configures the last one in its `project_settings.yaml`:
+The editor's own look is its code default with one file of the same shape over
+it: the user's, named by the `theme` row in `editor_settings.yaml` and read beside
+that file. A project has no say in it. Everything about the editor is
+the choice of the person using it, and everything about the game is in the
+project's `project_settings.yaml`.
 
-```yaml
-editor:
-  theme: "editor/my_theme.theme"   # below res; default: editor/editor.theme
-  focus_game_on_play: true         # Play brings the Game tab forward; default: true
-```
-
-The same file holds the project's modules and the `host:` and `engine:`
+That file holds the project's modules and the `host:` and `engine:`
 entries, so one file answers what a run loads and how it behaves; the
 resolution order is the declared default, the file, `project_settings.local.yaml`
 and a `PILL__` environment variable.

@@ -1,5 +1,5 @@
 //! The tag: a short state word in a fully rounded pill, such as `Play` beside
-//! a system or `Restart` beside a preference.
+//! a system or `Restart` beside an editor setting.
 //!
 //! # Responsibilities
 //!

@@ -181,7 +181,7 @@ pub fn draw_inspector_panel(
     }
 }
 
-/// Draws the asset subject: the header with the asset's file name and type,
+/// Draws the asset subject: the header with the asset's name and type,
 /// then its import settings as editable rows. The header's tooltip holds the
 /// asset's whole path.
 ///
@@ -203,38 +203,20 @@ pub fn draw_asset_inspector(
         ui.label(format!("asset {selected_asset_key} is not listed"));
         return;
     };
-    let editor_tokens = style::editor_tokens();
-    let inspector_header_metrics = editor_tokens.inspector_header;
+    let inspector_header_metrics = style::editor_tokens().inspector_header;
     let asset_key = asset_detail.key();
-    let file_name = asset_key.rsplit('/').next().unwrap_or(&asset_key);
-    let standalone_tag = asset_detail
-        .listing_row
-        .standalone
-        .then(|| tag::Tag::new("Standalone"));
     draw_subject_header(
         ui,
         SubjectHeader {
             icon: asset_icon(&asset_detail.listing_row, &editor_snapshot.icons),
-            name: file_name,
+            name: browser::format_asset_name(&asset_key),
             name_tooltip: Some(&asset_key),
-            second_line_height: if standalone_tag.is_some() {
-                editor_tokens.tag.height
-            } else {
-                inspector_header_metrics.second_line_height
-            },
+            second_line_height: inspector_header_metrics.second_line_height,
         },
         &mut |ui| {
-            // The tag keeps its whole width, so a long type name is cut
-            // before it.
-            ui.spacing_mut().item_spacing.x = inspector_header_metrics.tag_gap;
-            let tag_width = standalone_tag.map_or(0.0, |standalone_tag| {
-                standalone_tag.measure_size(ui).x + inspector_header_metrics.tag_gap
-            });
-            let type_width = ui.available_width() - tag_width;
-            draw_second_line_text(ui, asset_detail.listing_row.kind.text(), type_width);
-            if let Some(standalone_tag) = standalone_tag {
-                tag::add_tag(ui, standalone_tag);
-            }
+            let type_name = inspector::shorten_type_name(asset_detail.listing_row.kind.text());
+            let type_label = labels::format_display_label(type_name);
+            draw_second_line_text(ui, &type_label, ui.available_width());
         },
         &mut |_ui| {},
     );
@@ -632,7 +614,7 @@ pub fn draw_entity_inspector(
 }
 
 /// Draws one component section's header through the shared section header
-/// (`section::draw_section_header`): the band, the foldout caret, the
+/// (`section::draw_section_header`): the bar, the foldout caret, the
 /// component's duotone icon and its label.
 ///
 /// Returns the header's response and, when `command_count` is above zero, the
@@ -936,13 +918,13 @@ mod tests {
         assert!(
             painted_texts
                 .iter()
-                .any(|(text, _)| text.as_str() == "rock.png"),
-            "the asset state names the asset by its file: {painted_texts:?}"
+                .any(|(text, _)| text.as_str() == "rock"),
+            "the asset state names the asset without its extension: {painted_texts:?}"
         );
         assert!(
             painted_texts
                 .iter()
-                .any(|(text, _)| text.as_str() == "file"),
+                .any(|(text, _)| text.as_str() == "File"),
             "the asset state paints the asset's type: {painted_texts:?}"
         );
         assert!(
@@ -959,8 +941,8 @@ mod tests {
         );
     }
 
-    /// An asset's document is drawn as sections: one named after the asset's
-    /// type, then one per group. A parameter is one row under its own name,
+    /// An asset's document is drawn as sections: General for the
+    /// asset's own values, then one per group. A parameter is one row under its own name,
     /// whether the asset can be edited or not.
     #[test]
     fn an_assets_settings_are_drawn_as_sections() {
@@ -974,8 +956,9 @@ mod tests {
                 .asset_detail
                 .as_mut()
                 .expect("the fixture has an asset");
-            asset_detail.listing_row.kind =
-                pill_editor_core::editor_state::AssetKind::Type("tests::Paint".to_string());
+            asset_detail.listing_row.kind = pill_editor_core::editor_state::AssetKind::Type(
+                "tests::PaintOverrides".to_string(),
+            );
             asset_detail.listing_row.read_only = read_only;
             asset_detail.import_settings_document = Some(serde_json::json!({
                 "parameters": { "gloss": { "Scalar": 0.3 } },
@@ -991,7 +974,20 @@ mod tests {
             }];
             let (painted_texts, _) =
                 draw_inspector_in_tab(&egui_context, &editor_snapshot, &editor_selection);
-            for expected_text in ["Paint", "Textures", "Parameters", "Offset", "Base", "Gloss"] {
+            assert!(
+                painted_texts
+                    .iter()
+                    .any(|(text, _)| text.as_str() == "Paint Overrides"),
+                "read_only={read_only}: the type is named in words, without its crate: {painted_texts:?}"
+            );
+            for expected_text in [
+                "General",
+                "Textures",
+                "Parameters",
+                "Offset",
+                "Base",
+                "Gloss",
+            ] {
                 assert!(
                     painted_texts
                         .iter()

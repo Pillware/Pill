@@ -1,13 +1,13 @@
-//! The editor's modal dialogs: the generic prompt every editor prompt is
-//! built on.
+//! The editor's dialogs: the window every one of them is drawn in, the prompt
+//! every question is built on, and the prompts of the shell itself.
 //!
 //! # Responsibilities
 //!
+//! - [`dialog_window`]: the title strip, close button and body every dialog is
+//!   drawn with.
 //! - [`prompt`]: the modal prompt every editor prompt is built from - a title,
 //!   a body the caller draws, and a row of answers.
-//!
-//! # Design
-//!
+//! - [`factory_reset`]: the question before the editor's settings are reset.
 
 // Current crate
 // Unused in this build, but kept on purpose. A generated patch replays this
@@ -17,6 +17,23 @@
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
+
+/// The [`dialog_window`] module: the title strip, close button and body every
+/// dialog is drawn with.
+pub mod dialog_window;
+
+pub use dialog_window::{
+    draw_dialog_contents, draw_dialog_title_strip, draw_dialog_window, DialogWindow,
+};
+
+/// The [`factory_reset`] module: the question before the editor's settings are
+/// reset.
+pub mod factory_reset;
+
+pub use factory_reset::{
+    draw_factory_reset_prompt, FACTORY_RESET_BUTTONS, FACTORY_RESET_CANCEL_BUTTON_INDEX,
+    FACTORY_RESET_CONFIRM_BUTTON_INDEX,
+};
 
 /// The [`prompt`] module: the modal prompt every editor prompt is built from -
 /// a title, a body the caller draws, and a row of answers.

@@ -13,7 +13,7 @@
 //! A `.meta` sidecar and a standalone asset file are both YAML documents with
 //! the same header: `format_version`, `asset_type` and `guid`, followed by the
 //! type's body under `settings` or `asset`. The editor's state files (dock
-//! layout, preferences, keybindings, recovery snapshot) are plain YAML
+//! layout, editor settings, keybindings, recovery snapshot) are plain YAML
 //! mappings without that header. They all read and write through the same two
 //! functions, so the engine, the development host and the editors cannot
 //! drift apart on the file format.

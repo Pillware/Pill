@@ -36,7 +36,7 @@ from core.editor_log_tokens import (
     NAVIGATION_SNAP_STARTED_TOKEN,
     NAVIGATION_ZOOM_TOKEN,
     PANEL_ACTIVATED_TOKEN,
-    PREFERENCES_SAVED_TOKEN,
+    EDITOR_SETTINGS_SAVED_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
@@ -344,10 +344,10 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     )
     print_ok("held forward moved the flying camera {:.3f} units in its own space".format(flown))
 
-    preferences_path = session.sandbox / "RustHybridEcs" / "preferences.yaml"
+    editor_settings_path = session.sandbox / "RustHybridEcs" / "editor_settings.yaml"
     # The default speed after two wheel lines, as the file stores it.
     expected_fly_speed = round(FLY_SPEED_DEFAULT * 1.15 ** 2, 2)
-    before_tuning = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
+    before_tuning = yaml.safe_load(editor_settings_path.read_text(encoding="utf-8")) or {}
     assert (before_tuning.get("editor") or {}).get("fly_speed") != expected_fly_speed, (
         "a flight wrote editor.fly_speed before the release: {}".format(before_tuning)
     )
@@ -375,11 +375,11 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         "the tuned fly speed saved",
         begin,
     )
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the fly speed preference written", begin)
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the fly speed setting written", begin)
 
     def read_written_fly_speed(_text):
         try:
-            document = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
+            document = yaml.safe_load(editor_settings_path.read_text(encoding="utf-8")) or {}
         except (OSError, yaml.YAMLError):
             document = {}
         stored = (document.get("editor") or {}).get("fly_speed")
@@ -395,8 +395,8 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     print_ok("the wheel tuned the flight speed and release saved editor.fly_speed")
 
     begin = session.length()
-    session.send(f"edit preference editor.fly_speed {FLY_SPEED_DEFAULT}")
-    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the fly speed restored", begin)
+    session.send(f"edit editor_setting editor.fly_speed {FLY_SPEED_DEFAULT}")
+    session.wait(re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 30, "the fly speed restored", begin)
 
 
 def _area_entry(context: "StepContext") -> None:

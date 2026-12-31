@@ -203,6 +203,8 @@ token_group! {
         control_hover: Rgba = Rgba::rgb(52, 52, 58),
         /// A disabled button's fill.
         control_disabled: Rgba = Rgba::rgb(31, 31, 35),
+        /// A section header's bar, slightly lighter than the panel behind it.
+        section_header: Rgba = Rgba::rgb(30, 30, 34),
         /// A switch's track while it is on.
         switch_on: Rgba = Rgba::rgb(164, 164, 172),
         /// A switch's track while it is on, under the pointer.
@@ -518,10 +520,10 @@ token_group! {
     /// A section header's spacing.
     SectionMetrics, SectionMetricsOverrides, "editor.section" {
         /// The space between a header row's ends and its contents.
-        side_padding: f32 = 4.0,
+        side_padding: f32 = 0.0,
         /// The space under an open section's last row.
         bottom_gap: f32 = 6.0,
-        /// The width of the line along the top of a section header's band.
+        /// The width of the line along the top of a section header's bar.
         separator_width: f32 = 1.0,
         /// The height of a header row; its contents are centred in it.
         header_height: f32 = 28.0,
@@ -842,6 +844,8 @@ token_group! {
         play_button_extra_width: f32 = 12.0,
         /// The height of the logo in the About window.
         about_mark_height: f32 = 40.0,
+        /// The width of the prompt that confirms the factory reset.
+        factory_reset_prompt_width: f32 = 380.0,
     }
 }
 
@@ -1099,8 +1103,11 @@ token_group! {
         zoom_bar_height: f32 = 28.0,
         /// The space between that bar's parts.
         zoom_part_gap: f32 = 8.0,
-        /// The size of the icon before the tile size slider.
-        zoom_icon_size: f32 = 12.0,
+        /// The side of the button before the tile size slider, which switches
+        /// between tiles and a list.
+        view_button_size: f32 = 20.0,
+        /// The size of that button's icon.
+        view_icon_size: f32 = 14.0,
         /// The tile size slider's width.
         zoom_slider_width: f32 = 120.0,
         /// The tile size slider's height.
@@ -1121,6 +1128,14 @@ token_group! {
         tile_icon_ratio: f32 = 0.6,
         /// A tile's corner radius.
         tile_corner_radius: f32 = 4.0,
+        /// The height of a row of the list view.
+        list_row_height: f32 = 24.0,
+        /// The space at both ends of a list row.
+        list_row_side_padding: f32 = 6.0,
+        /// The side of a list row's preview or icon.
+        list_icon_size: f32 = 18.0,
+        /// The space between a list row's icon and its name.
+        list_part_gap: f32 = 8.0,
         /// The height of the strip that names the folder a dropped file goes
         /// into.
         drop_strip_height: f32 = 28.0,
@@ -1197,14 +1212,12 @@ token_group! {
         bottom_padding: f32 = 8.0,
         /// The height of the name's line.
         name_line_height: f32 = 18.0,
-        /// The height of a second line that holds text alone.
+        /// The height of the second line.
         second_line_height: f32 = 15.0,
         /// The second line's text size.
         second_line_text_size: f32 = 11.0,
         /// The space between the two lines.
         line_gap: f32 = 1.0,
-        /// The space between the second line's text and a tag after it.
-        tag_gap: f32 = 6.0,
     }
 }
 

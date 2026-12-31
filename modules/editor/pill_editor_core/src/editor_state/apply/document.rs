@@ -1,11 +1,11 @@
 //! Applies the document command family: the scene document commands, the
-//! preferences and the project settings files.
+//! editor settings and the project settings files.
 //!
 //! # Responsibilities
 //!
 //! - Apply the scene document commands (new, open, save, save as), clearing
 //!   the unsaved marker when one succeeds.
-//! - Apply a preferences change as one read-modify-write of the preferences
+//! - Apply an editor settings change as one read-modify-write of the editor settings
 //!   file.
 //! - Apply the project settings edits (one setting, a reset, and the build
 //!   targets), each answering with the `RestoreSettingsFiles` inverse that
@@ -15,7 +15,7 @@
 //!
 //! One `match` over the family's own variants, called from
 //! [`EditorCommand::apply_one`](super::EditorCommand); a command of another
-//! family hits `unreachable!`. The preferences and scene commands answer
+//! family hits `unreachable!`. The editor settings and scene commands answer
 //! [`CommandOutcome::plain()`], because they cannot be undone; every project
 //! settings edit answers with a [`CommandOutcome`] that carries its inverse.
 
@@ -33,7 +33,7 @@ use super::*;
 ///
 /// Returns a message naming the command and the reason when:
 ///
-/// - the preferences file cannot be read or written, a key name is empty, or
+/// - the editor settings file cannot be read or written, a key name is empty, or
 ///   a dotted key's parent already holds a value that is not a JSON object;
 /// - a project settings file cannot be read, written or removed, or an edit to
 ///   its text is refused: a malformed setting path, a name that cannot be a
@@ -52,34 +52,35 @@ pub(super) fn apply(
     command: &EditorCommand,
 ) -> Result<CommandOutcome, String> {
     match command {
-        EditorCommand::SetPreferences { values } => {
+        EditorCommand::SetEditorSettings { values } => {
             // Read the whole file, change only the given keys and write it
             // back, so keys another writer owns (the per-project gizmo entry)
             // survive. Blank text removes the key, so its reader goes back to
             // its own default.
             let layout_directory = crate::layout::layout_directory();
-            let mut preferences_document = crate::preferences::read_document(&layout_directory)
-                .map_err(|message| format!("{command:?}: {message}"))?;
+            let mut editor_settings_document =
+                crate::editor_settings::read_document(&layout_directory)
+                    .map_err(|message| format!("{command:?}: {message}"))?;
             let mut written_key_count = 0usize;
             for (key, text) in values {
                 written_key_count += 1;
                 if text.trim().is_empty() {
-                    crate::preferences::remove_key(&mut preferences_document, key);
+                    crate::editor_settings::remove_key(&mut editor_settings_document, key);
                     continue;
                 }
-                crate::preferences::set_key(
-                    &mut preferences_document,
+                crate::editor_settings::set_key(
+                    &mut editor_settings_document,
                     key,
-                    crate::preferences::parse_preference_value(text),
+                    crate::editor_settings::parse_editor_setting_value(text),
                 )
                 .map_err(|message| format!("{command:?}: {message}"))?;
             }
-            crate::preferences::write_document(&layout_directory, &preferences_document)
+            crate::editor_settings::write_document(&layout_directory, &editor_settings_document)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 keys = written_key_count,
-                "preferences saved"
+                "editor settings saved"
             );
             Ok(CommandOutcome::plain())
         }

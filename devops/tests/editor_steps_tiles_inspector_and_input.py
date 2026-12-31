@@ -323,11 +323,11 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         pressed_begin,
     )
 
-    # The asset previews: the preference turns them on,
+    # The asset previews: the editor setting turns them on,
     # the grid queues only the tiles it drew, and the texture's rendered
     # pixels come back as an image the tile draws. One request per frame,
     # so the assertions are the request line and then the finished image.
-    session.send("edit preference editor.render_asset_previews true")
+    session.send("edit editor_setting editor.render_asset_previews true")
     session.send("browser textures")
     session.send("panel assets")
     preview_begin = session.length()
@@ -432,7 +432,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # Off again, so the rest of the run costs no preview work, and the
     # Inspector goes back on top of the column the grid shared, whose rows
     # the steps below read.
-    session.send("edit preference editor.render_asset_previews false")
+    session.send("edit editor_setting editor.render_asset_previews false")
     session.send("panel inspector")
 
     # The Inspector draws one subject at a time: the editor opens with none,

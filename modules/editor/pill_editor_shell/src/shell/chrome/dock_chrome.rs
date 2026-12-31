@@ -28,16 +28,16 @@ pub fn panel_icon(tab: EditorPanel) -> icons::Icon {
         // Every scene view shows the same grid, so they share one icon.
         EditorPanel::Scene(_) => icons::Icon::GridFour,
         EditorPanel::Game => icons::Icon::MonitorPlay,
-        EditorPanel::Entities => icons::Icon::TreeStructure,
-        EditorPanel::Systems => icons::Icon::Gear,
+        EditorPanel::Entities => icons::Icon::TreeView,
+        EditorPanel::Systems => icons::Icon::Cpu,
         EditorPanel::Inspector => icons::Icon::SlidersHorizontal,
         EditorPanel::Assets => icons::Icon::FolderOpen,
         // The icon set has no terminal glyph, so the Console tab uses the
         // code brackets: the closest mark to a command prompt the set has.
         EditorPanel::Console => icons::Icon::Code,
         EditorPanel::Problems => icons::Icon::XCircle,
-        EditorPanel::Statistics => icons::Icon::Gear,
-        EditorPanel::Preferences => icons::Icon::Faders,
+        EditorPanel::Statistics => icons::Icon::ChartLine,
+        EditorPanel::EditorSettings => icons::Icon::Gear,
         EditorPanel::ProjectSettings => icons::Icon::Gear,
         // The UI debugger pins the element it picks, so the tab carries the map
         // pin.

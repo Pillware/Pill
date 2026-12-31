@@ -223,13 +223,13 @@ impl EditorWindow {
         // so the editor's next rewrite of the notice list cannot erase them.
         self.apply_hook_notices();
         // Step 3c: write the gizmo's settings and its hidden component types
-        // back when they changed, then read the live preference, theme and
+        // back when they changed, then read the live setting, theme and
         // keybinding files. The console takes the log ring's new lines and
         // applies the Console tab's filters to them. All of it is before the
         // snapshot, so the tabs show the state this frame's edits left.
         self.persist_gizmo_settings();
         self.persist_gizmo_visibility();
-        self.watch_preferences();
+        self.watch_editor_settings();
         self.watch_theme();
         self.watch_keybindings();
         self.publish_console_lines();

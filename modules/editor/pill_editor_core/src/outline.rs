@@ -30,7 +30,8 @@ const CORNER_SEGMENT_COUNT: usize = 4;
 
 /// Paints a dashed outline just inside `outline_rect`, its corners rounded
 /// by `corner_radius`. The dash and the gap are the theme's `editor.metrics`
-/// `dash_length` and `dash_gap`.
+/// `dash_length` and `dash_gap`. A rectangle with no room inside the stroke
+/// paints nothing: a panel squeezed to nothing still draws its fields.
 pub fn paint_dashed_outline(
     painter: &Painter,
     outline_rect: Rect,
@@ -40,6 +41,9 @@ pub fn paint_dashed_outline(
     let editor_metrics = style::editor_metrics();
     // The stroke is centred on its path, so the path sits half a width in.
     let path_rect = outline_rect.shrink(stroke.width / 2.0);
+    if !path_rect.is_positive() {
+        return;
+    }
     painter.extend(Shape::dashed_line(
         &build_rounded_path(path_rect, corner_radius - stroke.width / 2.0),
         stroke,
@@ -95,7 +99,8 @@ pub fn select_drop_border_color(does_fit: bool) -> Color32 {
 }
 
 /// Builds the closed path around `rect`, clockwise from the left end of its
-/// top edge, with each corner drawn as short straight pieces.
+/// top edge, with each corner drawn as short straight pieces. `rect` must have
+/// a positive width and height.
 fn build_rounded_path(rect: Rect, corner_radius: f32) -> Vec<Pos2> {
     let limited_radius = corner_radius.clamp(0.0, rect.width().min(rect.height()) / 2.0);
     // Each corner's circle centre, and the angle its arc starts at: the arcs
@@ -185,6 +190,33 @@ mod tests {
         let path_bounds = Rect::from_points(&build_rounded_path(OUTLINE_RECT, 500.0));
         assert!(path_bounds.min.distance(OUTLINE_RECT.min) < 0.01);
         assert!(path_bounds.max.distance(OUTLINE_RECT.max) < 0.01);
+    }
+
+    /// A field in a panel squeezed to nothing has a rectangle narrower than its
+    /// own stroke. It paints no outline, and it does not panic.
+    #[test]
+    fn a_rectangle_with_no_room_inside_paints_nothing() {
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            for size in [
+                egui::vec2(0.0, 28.0),
+                egui::vec2(0.5, 28.0),
+                egui::vec2(100.0, 0.0),
+            ] {
+                paint_dashed_outline(
+                    ui.painter(),
+                    Rect::from_min_size(OUTLINE_RECT.min, size),
+                    4.0,
+                    Stroke::new(1.0, style::control_hover()),
+                );
+            }
+        });
+        frame_output.textures_delta.clear();
+        assert!(!frame_output
+            .shapes
+            .iter()
+            .any(|clipped| matches!(clipped.shape, egui::Shape::LineSegment { .. })));
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! Asset previews on the editor's side: the preference that turns them on, and
+//! Asset previews on the editor's side: the editor setting that turns them on, and
 //! the preview each listing row asks for.
 //!
 //! # Responsibilities
 //!
-//! - [`RENDER_PREVIEWS_KEY`] and [`should_render_previews`]: the preference a
-//!   person turns on or off in the Preferences tab.
+//! - [`RENDER_PREVIEWS_KEY`] and [`should_render_previews`]: the editor setting a
+//!   person turns on or off in the Editor Settings tab.
 //! - [`select_preview_asset`]: which renderer preview a listing row asks for,
 //!   from its asset type, its file and its guid.
 //! - [`find_preview_asset`]: the same choice for the key the panel names a row
@@ -31,21 +31,21 @@ use crate::editor_state::AssetListing;
 // Constants
 // =============================================================================
 
-/// The preferences key that holds whether rendered asset previews are on.
+/// The editor settings key that holds whether rendered asset previews are on.
 pub const RENDER_PREVIEWS_KEY: &str = "editor.render_asset_previews";
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Whether the preferences document asks for rendered asset previews.
+/// Whether the editor settings document asks for rendered asset previews.
 ///
 /// A stored `false` turns them off, whether it is a boolean or the text
 /// `false` (letter case and surrounding spaces are ignored). Any other value
-/// leaves them on, and a missing key does too, so a fresh preferences file
+/// leaves them on, and a missing key does too, so a fresh editor settings file
 /// renders previews.
-pub fn should_render_previews(preferences_document: &Map<String, Value>) -> bool {
-    match crate::preferences::lookup(preferences_document, RENDER_PREVIEWS_KEY) {
+pub fn should_render_previews(editor_settings_document: &Map<String, Value>) -> bool {
+    match crate::editor_settings::lookup(editor_settings_document, RENDER_PREVIEWS_KEY) {
         Some(Value::Bool(enabled)) => *enabled,
         Some(Value::String(text)) => !text.trim().eq_ignore_ascii_case("false"),
         _ => true,
@@ -167,51 +167,51 @@ mod tests {
         }
     }
 
-    /// The preference reads a boolean or a string. A missing key renders the
+    /// The editor setting reads a boolean or a string. A missing key renders the
     /// previews, and only a stored `false` - as a boolean or as the text
     /// `false` - turns them off.
     #[test]
-    fn the_preview_preference_reads_booleans_and_strings_and_defaults_on() {
-        let mut preferences_document = Map::new();
-        assert!(should_render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+    fn the_preview_setting_reads_booleans_and_strings_and_defaults_on() {
+        let mut editor_settings_document = Map::new();
+        assert!(should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::Bool(true),
         )
         .unwrap();
-        assert!(should_render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+        assert!(should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::Bool(false),
         )
         .unwrap();
-        assert!(!should_render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+        assert!(!should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::String(" TRUE ".to_string()),
         )
         .unwrap();
-        assert!(should_render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+        assert!(should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::String("false".to_string()),
         )
         .unwrap();
-        assert!(!should_render_previews(&preferences_document));
+        assert!(!should_render_previews(&editor_settings_document));
         // Anything that is not the text `false`, ignoring case and spaces,
         // leaves the previews on. A typo must not take the feature away from
         // someone who asked for it.
-        crate::preferences::set_key(
-            &mut preferences_document,
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::String("yes".to_string()),
         )
         .unwrap();
-        assert!(should_render_previews(&preferences_document));
+        assert!(should_render_previews(&editor_settings_document));
     }
 
     /// A row's preview comes from its type's last segment. A texture and a

@@ -392,7 +392,7 @@ pub fn log_toolbar_cell(
 /// share the tab's fitted column. `label` itself keys the draft.
 ///
 /// While a drag runs, the number is kept as a draft in egui's memory, keyed by
-/// the popup and `label`. The preferences file sends the stored text back a
+/// the popup and `label`. The editor settings file sends the stored text back a
 /// frame or more after a write. If a drag started from that stored text on
 /// every frame, each frame's movement would be lost and the number would never
 /// move.
@@ -837,13 +837,15 @@ pub fn draw_toolbar_popup(
     let toolbar_metrics = style::editor_tokens().toolbar;
     let popup_id = egui::Id::new(("viewport-toolbar-popup", view));
     let snapshot = viewer.snapshot;
-    let mut preference_writes: Vec<(String, String)> = Vec::new();
+    let mut editor_setting_writes: Vec<(String, String)> = Vec::new();
     let floating_popup = match popup {
         ViewportToolbarPopup::GridSnapSteps => {
             let translate_text = snapshot
-                .preferences
+                .editor_settings
                 .find_row_text("snapping_steps.translation");
-            let scale_text = snapshot.preferences.find_row_text("snapping_steps.scale");
+            let scale_text = snapshot
+                .editor_settings
+                .find_row_text("snapping_steps.scale");
             popup::draw_floating_popup(
                 egui_ui,
                 popup_id,
@@ -857,19 +859,20 @@ pub fn draw_toolbar_popup(
                         translate_text,
                         (0.0, 100.0),
                     ) {
-                        preference_writes.push(("snapping_steps.translation".to_string(), text));
+                        editor_setting_writes
+                            .push(("snapping_steps.translation".to_string(), text));
                     }
                     if let Some(text) =
                         draw_popup_number_field(popup_ui, "scale step", scale_text, (0.0, 100.0))
                     {
-                        preference_writes.push(("snapping_steps.scale".to_string(), text));
+                        editor_setting_writes.push(("snapping_steps.scale".to_string(), text));
                     }
                 },
             )
         }
         ViewportToolbarPopup::AngleSnapSteps => {
             let rotate_text = snapshot
-                .preferences
+                .editor_settings
                 .find_row_text("snapping_steps.rotation_degrees");
             popup::draw_floating_popup(
                 egui_ui,
@@ -884,7 +887,7 @@ pub fn draw_toolbar_popup(
                         rotate_text,
                         (0.0, 360.0),
                     ) {
-                        preference_writes
+                        editor_setting_writes
                             .push(("snapping_steps.rotation_degrees".to_string(), text));
                     }
                 },
@@ -929,12 +932,12 @@ pub fn draw_toolbar_popup(
             let fov_text = format!("{}", snapshot.viewport.fov);
             let grid_line_width_text = format!("{}", snapshot.viewport.grid_line_width);
             let fov_bounds = (
-                f64::from(preferences::VIEWPORT_FOV_RANGE.0),
-                f64::from(preferences::VIEWPORT_FOV_RANGE.1),
+                f64::from(editor_settings::VIEWPORT_FOV_RANGE.0),
+                f64::from(editor_settings::VIEWPORT_FOV_RANGE.1),
             );
             let grid_line_width_bounds = (
-                f64::from(preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.0),
-                f64::from(preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1),
+                f64::from(editor_settings::VIEWPORT_GRID_LINE_WIDTH_RANGE.0),
+                f64::from(editor_settings::VIEWPORT_GRID_LINE_WIDTH_RANGE.1),
             );
             let viewport_floating_popup = popup::draw_floating_popup(
                 egui_ui,
@@ -955,7 +958,8 @@ pub fn draw_toolbar_popup(
                     if let Some(text) =
                         draw_popup_number_field(popup_ui, "FOV", &fov_text, fov_bounds)
                     {
-                        preference_writes.push((preferences::VIEWPORT_FOV_KEY.to_string(), text));
+                        editor_setting_writes
+                            .push((editor_settings::VIEWPORT_FOV_KEY.to_string(), text));
                     }
                     let (background_change, background_picker) = draw_popup_color_field(
                         popup_ui,
@@ -964,9 +968,9 @@ pub fn draw_toolbar_popup(
                         snapshot.viewport.background,
                     );
                     if let Some(background) = background_change {
-                        preference_writes.push((
-                            preferences::VIEWPORT_BACKGROUND_KEY.to_string(),
-                            preferences::format_preference_color(&background),
+                        editor_setting_writes.push((
+                            editor_settings::VIEWPORT_BACKGROUND_KEY.to_string(),
+                            editor_settings::format_setting_color(&background),
                         ));
                     }
                     if let Some(background_picker_rect) = background_picker {
@@ -979,9 +983,9 @@ pub fn draw_toolbar_popup(
                         snapshot.viewport.grid_colour,
                     );
                     if let Some(grid_colour) = grid_change {
-                        preference_writes.push((
-                            preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),
-                            preferences::format_preference_color(&grid_colour),
+                        editor_setting_writes.push((
+                            editor_settings::VIEWPORT_GRID_COLOUR_KEY.to_string(),
+                            editor_settings::format_setting_color(&grid_colour),
                         ));
                     }
                     if let Some(grid_picker_rect) = grid_picker {
@@ -993,8 +997,10 @@ pub fn draw_toolbar_popup(
                         &grid_line_width_text,
                         grid_line_width_bounds,
                     ) {
-                        preference_writes
-                            .push((preferences::VIEWPORT_GRID_LINE_WIDTH_KEY.to_string(), text));
+                        editor_setting_writes.push((
+                            editor_settings::VIEWPORT_GRID_LINE_WIDTH_KEY.to_string(),
+                            text,
+                        ));
                     }
                 },
             );
@@ -1010,11 +1016,11 @@ pub fn draw_toolbar_popup(
             viewport_floating_popup
         }
     };
-    if !preference_writes.is_empty() {
+    if !editor_setting_writes.is_empty() {
         viewer
             .pending_editor_commands
-            .push(vec![EditorCommand::SetPreferences {
-                values: preference_writes,
+            .push(vec![EditorCommand::SetEditorSettings {
+                values: editor_setting_writes,
             }]);
     }
     if floating_popup.pressed_outside {
@@ -1595,7 +1601,7 @@ mod tests {
 
     /// A drag on a popup number field moves the number on every frame, even
     /// though the stored text still holds the value the drag started from.
-    /// The preferences file sends that stored text back later. Releasing the
+    /// The editor settings file sends that stored text back later. Releasing the
     /// drag writes the final number once more.
     #[test]
     fn a_popup_number_drag_moves_on_every_frame() {

@@ -21,6 +21,7 @@ from core.editor_log_tokens import (
     PLAY_RESTORED_PANEL_TOKEN,
     PLAY_TOGGLED_TOKEN,
     PLAY_TOOLBAR_RECT_TOKEN,
+    EDITOR_SETTINGS_APPLIED_TOKEN,
     PROBE_CREATE_TOKEN,
     PROBE_DESTROY_TOKEN,
     PROBE_START_TOKEN,
@@ -458,6 +459,46 @@ def run_play_mode_steps(state: StepState) -> None:
         begin,
     )
     print_ok("play mode: pause, resume and step reach the engine")
+
+    # Step 8: the editor setting that keeps Play from bringing the Game tab forward.
+    # The dump is answered by a frame after the mode changed, so the shell has
+    # already decided about the tab when it arrives.
+    begin = session.length()
+    session.send("edit editor_setting editor.focus_game_on_play false")
+    session.wait(
+        re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), 30, "the focus setting applied", begin
+    )
+    begin = session.length()
+    session.send("command editor.play")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PLAY_TOGGLED_TOKEN), r"\s+mode=\"playing\""
+        ),
+        30,
+        "Play started with the focus turned off",
+        begin,
+    )
+    play_dump(session, "the unfocused session settled")
+    play_dump(session, "the unfocused session drew another frame")
+    assert PLAY_FOCUSED_GAME_PANEL_TOKEN not in session.read_since(begin), (
+        "Play brought the Game tab forward with the editor setting off"
+    )
+    begin = session.length()
+    session.send("command editor.stop")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PLAY_TOGGLED_TOKEN), r"\s+mode=\"editing\""
+        ),
+        30,
+        "the unfocused session stopped",
+        begin,
+    )
+    begin = session.length()
+    session.send("edit editor_setting editor.focus_game_on_play true")
+    session.wait(
+        re.escape(EDITOR_SETTINGS_APPLIED_TOKEN), 30, "the focus setting restored", begin
+    )
+    print_ok("play mode: the editor setting keeps the Game tab where it is")
 
 
 def wait_for_probe(session, token: str, fields: str, since: int) -> str:

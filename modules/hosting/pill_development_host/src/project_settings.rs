@@ -3,9 +3,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Declares the `host`, `engine` and `editor` entries: the switches the
-//!   development host obeys, the values a shipped build starts with, and the
-//!   editor's project layer.
+//! - Declares the `host` and `engine` entries: the switches the development
+//!   host obeys and the values a shipped build starts with.
 //! - Reads `project_settings.yaml` and `project_settings.local.yaml`, in that
 //!   order, into the engine's settings documents, which hold only what the
 //!   files set.
@@ -287,47 +286,6 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
     ],
 );
 
-/// The editor's project layer: `editor: {}` in the project's file.
-pub(crate) const EDITOR_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::new(
-    "editor",
-    &[
-        SettingSpec::new(
-            "",
-            "theme",
-            SettingDefault::Text(""),
-            "The project's editor theme, as a path below `res`.",
-        ),
-        SettingSpec::new(
-            "",
-            "focus_game_on_play",
-            SettingDefault::Bool(true),
-            "Whether Play brings the Game tab forward.",
-        ),
-    ],
-);
-
-// =============================================================================
-// EditorSettings
-// =============================================================================
-
-/// The editor's project layer, as `editor:` declares it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditorSettings {
-    /// The `theme:` value: a path below the project's `res`.
-    pub editor_theme: Option<String>,
-    /// Whether Play brings the Game tab forward.
-    pub focus_game_on_play: bool,
-}
-
-impl Default for EditorSettings {
-    fn default() -> Self {
-        Self {
-            editor_theme: None,
-            focus_game_on_play: true,
-        }
-    }
-}
-
 // =============================================================================
 // ProjectMetadata
 // =============================================================================
@@ -385,10 +343,10 @@ impl Default for ProjectSettings {
     /// An embedder that wraps a [`ProjectModuleConfig`](crate::config::ProjectModuleConfig)
     /// with no settings file of its own starts here.
     fn default() -> Self {
-        let schemas = [HOST_SETTINGS, ENGINE_SETTINGS, EDITOR_SETTINGS];
+        let schemas = [HOST_SETTINGS, ENGINE_SETTINGS];
         let resolved = resolve(SettingsResolutionInput {
             schemas: &schemas,
-            loaded_entries: &["engine", "host", "editor"],
+            loaded_entries: &["engine", "host"],
             disabled_entries: &[],
             deferred_entries: &[],
             project: None,
@@ -445,10 +403,9 @@ pub(crate) fn resolve_with_modules(
         &environment,
     );
     let mut loaded_entries: Vec<&str> = enabled_modules.iter().map(String::as_str).collect();
-    loaded_entries.extend(["engine", "host", "editor"]);
+    loaded_entries.extend(["engine", "host"]);
     let disabled_entries: Vec<&str> = disabled_modules.iter().map(String::as_str).collect();
-    let mut schemas: Vec<ModuleSettingsSchema> =
-        vec![HOST_SETTINGS, ENGINE_SETTINGS, EDITOR_SETTINGS];
+    let mut schemas: Vec<ModuleSettingsSchema> = vec![HOST_SETTINGS, ENGINE_SETTINGS];
     schemas.extend(module_schemas.iter().copied());
     resolve(SettingsResolutionInput {
         schemas: &schemas,
@@ -469,13 +426,13 @@ pub(crate) fn resolve_with_modules(
     })
 }
 
-/// The settings entries the host declares: `host`, `engine` and `editor`.
+/// The settings entries the host declares: `host` and `engine`.
 ///
 /// A module declares its own entry in its crate, so a reader that wants every
-/// schema - the editor's Project Settings tab, for one - takes these three and
+/// schema - the editor's Project Settings tab, for one - takes these two and
 /// adds what the loaded modules registered.
-pub fn declared_settings_schemas() -> [ModuleSettingsSchema; 3] {
-    [HOST_SETTINGS, ENGINE_SETTINGS, EDITOR_SETTINGS]
+pub fn declared_settings_schemas() -> [ModuleSettingsSchema; 2] {
+    [HOST_SETTINGS, ENGINE_SETTINGS]
 }
 
 /// The project's two settings files, read once each: the project file's path
@@ -564,10 +521,10 @@ impl ProjectSettings {
         // registers the schema when it loads. Those entries are deferred to the
         // second resolution, which runs after the modules have loaded, so this
         // one neither checks nor reports them.
-        let loaded_entries: Vec<&str> = vec!["engine", "host", "editor"];
+        let loaded_entries: Vec<&str> = vec!["engine", "host"];
         let deferred_entries: Vec<&str> = enabled_modules.iter().map(String::as_str).collect();
         let disabled_entries: Vec<&str> = disabled_modules.iter().map(String::as_str).collect();
-        let schemas = [HOST_SETTINGS, ENGINE_SETTINGS, EDITOR_SETTINGS];
+        let schemas = [HOST_SETTINGS, ENGINE_SETTINGS];
         let resolved = resolve(SettingsResolutionInput {
             schemas: &schemas,
             loaded_entries: &loaded_entries,
@@ -963,54 +920,6 @@ impl LoggingValues {
 // Reading
 // =============================================================================
 
-/// Reads the editor's project layer from a project's files.
-///
-/// A project with no settings file has no project layer; that is not an error,
-/// because the editor opens whatever project it is pointed at.
-///
-/// # Errors
-///
-/// Returns a message naming the file when it exists but cannot be read or is
-/// not valid YAML.
-pub fn read_editor_settings(project_directory: &Path) -> Result<EditorSettings, String> {
-    let project = read_optional_document(project_directory, PROJECT_SETTINGS_FILE)?;
-    let local = read_optional_document(project_directory, PROJECT_SETTINGS_LOCAL_FILE)?;
-    let environment = SettingsEnvironment::from_process();
-    let schemas = [EDITOR_SETTINGS];
-    let resolved = resolve(SettingsResolutionInput {
-        schemas: &schemas,
-        loaded_entries: &["editor"],
-        disabled_entries: &[],
-        deferred_entries: &[],
-        project: project.as_ref(),
-        local: local.as_ref(),
-        environment: &environment,
-        strict: false,
-    })
-    .map_err(|errors| errors.to_string())?;
-    let theme = resolved.text("editor", "theme", "").trim().to_string();
-    Ok(EditorSettings {
-        editor_theme: (!theme.is_empty()).then_some(theme),
-        focus_game_on_play: resolved.boolean("editor", "focus_game_on_play", true),
-    })
-}
-
-/// Reads one settings file into a document, when it exists.
-fn read_optional_document(
-    project_directory: &Path,
-    file_name: &str,
-) -> Result<Option<SettingsDocument>, String> {
-    let path = project_directory.join(file_name);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("`{}` could not be read: {error}", path.display()))?;
-    SettingsDocument::from_yaml_text(&text)
-        .map(Some)
-        .map_err(|error| format!("`{}`: {error}", path.display()))
-}
-
 /// Reads a settings file's text.
 fn read_settings_text(path: &Path) -> Result<String, ConfigError> {
     std::fs::read_to_string(path).map_err(|source| ConfigError::ProjectSettingsFileReadFailed {
@@ -1321,19 +1230,19 @@ modules:
             .any(|diagnostic| diagnostic.path == "renderer"));
     }
 
+    /// The editor's own settings are the person's, so an `editor:` entry in a
+    /// project is reported like any other name nothing declares.
     #[test]
-    fn the_editor_entry_reads_its_two_values() {
+    fn an_editor_entry_is_reported_as_unknown() {
         let directory = project_with(
-            "name: \"Probe\"\nbuild_binary_name: \"Probe\"\neditor:\n  theme: \"editor/editor.theme\"\n  focus_game_on_play: false\n",
+            "name: \"Probe\"\nbuild_binary_name: \"Probe\"\neditor:\n  focus_game_on_play: false\n",
         );
+        let project_settings = ProjectSettings::read(directory.path()).expect("warn mode reads");
 
-        assert_eq!(
-            read_editor_settings(directory.path()).expect("the project reads"),
-            EditorSettings {
-                editor_theme: Some("editor/editor.theme".to_string()),
-                focus_game_on_play: false,
-            }
-        );
+        let diagnostics = project_settings.resolved().diagnostics();
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.path == "editor"));
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //!   them, their carets and the drag targets.
 //! - [`draw_assets_path_bar`], [`draw_assets_zoom_bar`] and
 //!   [`draw_assets_grid`]: the path strip with the count of entries, the item
-//!   count with the tile size slider, and the tiles.
+//!   count with the tile size slider and the button that switches between tiles
+//!   and a list, and the tiles or list rows.
 //!
 //! # Design
 //!
@@ -33,7 +34,8 @@ use pill_editor_shell::shell::*;
 /// A tile dragged onto a folder row or a folder tile moves the file into that
 /// folder. A folder's menu, and the empty space around the tiles, offer the
 /// container menu: make an asset in that folder, or open the folder in the
-/// file manager. A file's menu renames and deletes it.
+/// file manager. A file's menu renames it, deletes it, shows it in the file
+/// manager and copies its path.
 #[pill_hot_fn]
 pub fn draw_assets_panel(
     ui: &mut egui::Ui,
@@ -116,7 +118,7 @@ pub fn draw_assets_panel(
         .frame(egui::Frame::NONE)
         .exact_size(assets_metrics.zoom_bar_height)
         .show(ui, |ui| {
-            draw_assets_zoom_bar(ui, &snapshot.assets, browser);
+            draw_assets_zoom_bar(ui, snapshot, browser, writes.pending);
         });
     let grid_frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(
         assets_metrics.grid_side_padding,
@@ -402,39 +404,36 @@ pub fn draw_folder_tree_rows(
         );
         let row_response = row_outcome.response;
         // A folder's menu makes an asset inside it, or opens it in the file
-        // manager. A module's file opens no menu, because nothing may be
-        // written to it.
+        // manager. A file's menu acts on the selected file.
         if row_response.secondary_clicked() && !is_folder {
             select_asset(writes.selection, &row_path);
         }
-        if is_folder || !listing.read_only {
-            open_context_menu(
-                "assets tree",
-                &row_response,
-                writes.overlay_regions,
-                &mut |ui| {
-                    if is_folder {
-                        draw_asset_container_menu(
-                            ui,
-                            snapshot,
-                            writes.selection,
-                            writes.dialog,
-                            writes.pending,
-                            &row_path,
-                        );
-                    } else {
-                        draw_asset_menu_items(
-                            ui,
-                            snapshot,
-                            writes.selection,
-                            writes.dialog,
-                            writes.pending,
-                            writes.placements,
-                        );
-                    }
-                },
-            );
-        }
+        open_context_menu(
+            "assets tree",
+            &row_response,
+            writes.overlay_regions,
+            &mut |ui| {
+                if is_folder {
+                    draw_asset_container_menu(
+                        ui,
+                        snapshot,
+                        writes.selection,
+                        writes.dialog,
+                        writes.pending,
+                        &row_path,
+                    );
+                } else {
+                    draw_asset_menu_items(
+                        ui,
+                        snapshot,
+                        writes.selection,
+                        writes.dialog,
+                        writes.pending,
+                        writes.placements,
+                    );
+                }
+            },
+        );
         if is_folder {
             // A module's resource tree takes no drops, because nothing may be
             // written into it.
@@ -508,11 +507,16 @@ pub struct TreeRowOutcome {
 }
 
 /// Draws one folder or file row across the tree: a guide line per folder it is
-/// in, its caret or type icon and its name. The current row takes the selection
+/// in, its caret or type icon and its name, a file's with its extension muted
+/// after it. The current row takes the selection
 /// colours, and the line of the folder that holds it is drawn brighter.
 pub fn draw_tree_row(ui: &mut egui::Ui, tree_row: &TreeRow<'_>) -> TreeRowOutcome {
     let assets_metrics = style::editor_tokens().assets;
-    let row_name = browser::split_file_name(tree_row.path);
+    let (row_name, extension) = if tree_row.is_folder {
+        (browser::split_file_name(tree_row.path), "")
+    } else {
+        browser::split_asset_name(tree_row.path)
+    };
     let is_current = tree_row.path == tree_row.current_path;
     // Step 1: Claim the row, then its caret over it, so a press on the caret
     // folds the row instead of opening the folder.
@@ -606,8 +610,14 @@ pub fn draw_tree_row(ui: &mut egui::Ui, tree_row: &TreeRow<'_>) -> TreeRowOutcom
             ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    let name_layout_job = build_asset_name_layout(
+        row_name,
+        extension,
+        &egui::FontSelection::Default.resolve(name_ui.style()),
+        name_color,
+    );
     name_ui.add(
-        egui::Label::new(egui::RichText::new(row_name).color(name_color))
+        egui::Label::new(name_layout_job)
             .selectable(false)
             .truncate()
             .show_tooltip_when_elided(false),
@@ -716,12 +726,18 @@ pub fn draw_path_segment(ui: &mut egui::Ui, label: &str, is_open_folder: bool) -
 }
 
 /// Draws the strip under the grid: how many items the open folder lists
-/// directly, and the tile size slider, which resizes every tile as it moves.
+/// directly, the button that switches between tiles and a list, and the tile
+/// size slider, which resizes every tile as it moves.
+///
+/// The switch queues an editor setting, so the choice survives a restart. The
+/// slider is disabled while the list shows, because it sizes only tiles.
 pub fn draw_assets_zoom_bar(
     ui: &mut egui::Ui,
-    assets: &[AssetListing],
+    snapshot: &EditorSnapshot,
     browser: &mut ProjectBrowser,
+    pending: &mut PendingEditorCommands,
 ) {
+    let is_list_view = snapshot.editor_settings.assets_list_view;
     let assets_metrics = style::editor_tokens().assets;
     let bar_size = egui::vec2(ui.available_width(), assets_metrics.zoom_bar_height);
     let (bar_rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
@@ -731,11 +747,10 @@ pub fn draw_assets_zoom_bar(
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     bar_ui.spacing_mut().item_spacing.x = assets_metrics.zoom_part_gap;
-    // Step 1: The slider, at the right end, and the icon that says what it
-    // sizes.
+    // Step 1: The slider, at the right end.
     let mut tile_size = f64::from(browser.tile_size_points);
     let tile_size_slider = bar_ui
-        .scope(|ui| {
+        .add_enabled_ui(!is_list_view, |ui| {
             ui.spacing_mut().interact_size.y = assets_metrics.zoom_slider_height;
             ui.add(
                 slider::ValueSlider::new(
@@ -754,18 +769,30 @@ pub fn draw_assets_zoom_bar(
         widgets::record_response(ElementRole::Slider, Some("tile size"), tile_size_slider),
         "Tile size",
     );
-    let (icon_rect, _) = bar_ui.allocate_exact_size(
-        egui::Vec2::splat(assets_metrics.zoom_icon_size),
-        egui::Sense::hover(),
+    // Step 2: The switch, which carries the icon of the view a click opens.
+    let (view_icon, view_tooltip) = if is_list_view {
+        (icons::Icon::GridFour, "Show as tiles")
+    } else {
+        (icons::Icon::ListBullets, "Show as list")
+    };
+    let view_button = icons::IconButton::new(view_icon, "")
+        .fixed_size(egui::Vec2::splat(assets_metrics.view_button_size))
+        .icon_size(assets_metrics.view_icon_size);
+    let view_response = tooltip::on_hover_text(
+        icons::add_icon_button(&mut bar_ui, view_button),
+        view_tooltip,
     );
-    icons::paint_duotone(
-        bar_ui.painter(),
-        icon_rect,
-        icons::Icon::GridFour,
-        style::text_muted(),
-    );
-    // Step 2: The count, in the room that is left.
-    let item_count = browser::list_children(assets, &browser.folder).len();
+    if view_response.clicked() {
+        let shows_list_next = !is_list_view;
+        pending.push(vec![EditorCommand::SetEditorSettings {
+            values: vec![(
+                editor_settings::ASSETS_LIST_VIEW_KEY.to_string(),
+                shows_list_next.to_string(),
+            )],
+        }]);
+    }
+    // Step 3: The count, in the room that is left.
+    let item_count = browser::list_children(&snapshot.assets, &browser.folder).len();
     let count_text = if item_count == 1 {
         "1 item".to_owned()
     } else {
@@ -783,8 +810,9 @@ pub fn draw_assets_zoom_bar(
     });
 }
 
-/// Draws the open folder's tiles: its folders first, then its files, each an
-/// icon with its own name under it. The pane below the last row takes a
+/// Draws the open folder's entries, its folders first and then its files: as
+/// tiles, each an icon with its own name under it, or as a list with one entry
+/// per row, as the editor settings ask. The pane below the last row takes a
 /// dropped tile into the open folder, and a right-click there opens the
 /// container menu of the open folder.
 pub fn draw_assets_grid(
@@ -794,7 +822,7 @@ pub fn draw_assets_grid(
     writes: &mut AssetTileWrites<'_>,
     reveal: &mut RevealSession,
 ) {
-    let cell_size = measure_tile_size(browser.tile_size_points);
+    let is_list_view = snapshot.editor_settings.assets_list_view;
     let open_folder = browser.folder.clone();
     let mut flash = reveal.poll_flash(pill_core::platform::Instant::now());
     if flash.is_some() {
@@ -810,8 +838,15 @@ pub fn draw_assets_grid(
             // egui's item spacing would add a gutter between tiles and push a
             // full row's last column past the pane's width.
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            let column_count =
-                browser::compute_tile_column_count(ui.available_width(), cell_size.x);
+            let (cell_size, column_count) = if is_list_view {
+                let row_height = style::editor_tokens().assets.list_row_height;
+                (egui::vec2(ui.available_width(), row_height), 1)
+            } else {
+                let tile_size = measure_tile_size(browser.tile_size_points);
+                let tile_column_count =
+                    browser::compute_tile_column_count(ui.available_width(), tile_size.x);
+                (tile_size, tile_column_count)
+            };
             let child_rows = browser::list_children(&snapshot.assets, &open_folder);
             // Step 1: claim the pane behind the tiles. A right-click anywhere
             // the tiles do not cover opens the container menu, and a tile
@@ -1002,7 +1037,7 @@ mod tests {
                     };
                     draw_assets_tree(ui, &snapshot, &mut browser, &mut writes);
                     draw_assets_path_bar(ui, &mut browser, snapshot.assets.len());
-                    draw_assets_zoom_bar(ui, &snapshot.assets, &mut browser);
+                    draw_assets_zoom_bar(ui, &snapshot, &mut browser, writes.pending);
                     draw_assets_grid(
                         ui,
                         &snapshot,
@@ -1013,7 +1048,8 @@ mod tests {
                 }
                 let font = egui::TextStyle::Small.resolve(ui.style());
                 let layout_job = tile_name_layout_job(
-                    "a_name_that_is_much_too_long_for_a_tile.png",
+                    "a_name_that_is_much_too_long_for_a_tile",
+                    ".png",
                     &font,
                     egui::Color32::WHITE,
                     40.0,
@@ -1121,5 +1157,203 @@ mod tests {
                 .has_scrolled,
             "the reveal scrolled its tile into view"
         );
+    }
+
+    /// Runs one pass of the zoom bar and the grid over the `models` folder and
+    /// returns the texts it painted.
+    fn run_browser_pass(
+        egui_context: &egui::Context,
+        events: Vec<egui::Event>,
+        snapshot: &EditorSnapshot,
+        browser: &mut ProjectBrowser,
+        selection: &mut EditorSelection,
+        pending: &mut PendingEditorCommands,
+    ) -> Vec<(String, egui::Rect)> {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 320.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut frame_output = egui_context.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_assets_zoom_bar(ui, snapshot, browser, pending);
+                let mut writes = AssetTileWrites {
+                    selection: &mut *selection,
+                    dialog: &mut None,
+                    pending: &mut *pending,
+                    overlay_regions: &mut Vec::new(),
+                    drag_out: &mut None,
+                    previews: &mut pill_editor_core::session::PreviewStates::default(),
+                    placements: &mut PlacementHost {
+                        commands: &[],
+                        states: &pill_editor_core::placements::CommandStates::default(),
+                        draws: &pill_editor_core::placements::CommandDraws::default(),
+                        invocations: &mut Vec::new(),
+                    },
+                };
+                draw_assets_grid(
+                    ui,
+                    snapshot,
+                    browser,
+                    &mut writes,
+                    &mut RevealSession::default(),
+                );
+            });
+        });
+        frame_output.textures_delta.clear();
+        collect_painted_texts(&frame_output.shapes)
+    }
+
+    /// The list gives every entry a row of its own as wide as the pane, with
+    /// the name and its extension at the left, and a click on a row selects its
+    /// asset as a click on a tile does.
+    #[test]
+    fn the_list_view_draws_full_width_rows_that_select_on_click() {
+        let engine = Engine::new();
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        snapshot.assets = browser_fixture();
+        snapshot.editor_settings.assets_list_view = true;
+        let mut browser = ProjectBrowser::default();
+        assert!(browser.open_folder("models"));
+        let mut selection = EditorSelection::default();
+        let mut pending = PendingEditorCommands::default();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut painted_texts = Vec::new();
+        for _ in 0..2 {
+            painted_texts = run_browser_pass(
+                &egui_context,
+                Vec::new(),
+                &snapshot,
+                &mut browser,
+                &mut selection,
+                &mut pending,
+            );
+        }
+        let find_row_rect = |key: &str| {
+            browser
+                .tile_rects
+                .get(&key.to_string())
+                .expect("the row records its rectangle")
+        };
+        let folder_rect = find_row_rect("models/nested");
+        let file_rect = find_row_rect("models/cube.obj");
+        assert_eq!(folder_rect.x_range(), file_rect.x_range());
+        assert_eq!(folder_rect.bottom(), file_rect.top());
+        let find_text_rect = |text: &str| {
+            painted_texts
+                .iter()
+                .find(|(painted_text, _)| painted_text == text)
+                .unwrap_or_else(|| panic!("{text} is not painted: {painted_texts:?}"))
+                .1
+        };
+        assert!(file_rect.contains_rect(find_text_rect("cube.obj")));
+        assert!(folder_rect.contains_rect(find_text_rect("nested")));
+        for event in click_events_at(file_rect.center()) {
+            run_browser_pass(
+                &egui_context,
+                vec![event],
+                &snapshot,
+                &mut browser,
+                &mut selection,
+                &mut pending,
+            );
+        }
+        assert_eq!(selection.asset_path(), Some("models/cube.obj"));
+    }
+
+    /// A tile keeps a short extension beside the name, and moves one that does
+    /// not fit there onto the second row as a whole.
+    #[test]
+    fn a_tile_never_breaks_inside_an_extension_that_fits_a_row() {
+        let engine = Engine::new();
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        snapshot.assets = browser_fixture();
+        let mut render_pass_listing = snapshot
+            .assets
+            .iter()
+            .find(|listing| listing.path == "models/cube.obj")
+            .expect("the fixture holds the mesh")
+            .clone();
+        render_pass_listing.path = "models/shadow.render_pass".to_string();
+        snapshot.assets.push(render_pass_listing);
+        let mut browser = ProjectBrowser::default();
+        assert!(browser.open_folder("models"));
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let painted_texts = run_browser_pass(
+            &egui_context,
+            Vec::new(),
+            &snapshot,
+            &mut browser,
+            &mut EditorSelection::default(),
+            &mut PendingEditorCommands::default(),
+        );
+        for expected_text in ["cube.obj", "shadow\n.render_pass"] {
+            assert!(
+                painted_texts.iter().any(|(text, _)| text == expected_text),
+                "{expected_text:?} is not painted: {painted_texts:?}"
+            );
+        }
+    }
+
+    /// The button beside the slider queues the setting for the view that is
+    /// not showing.
+    #[test]
+    fn the_view_button_queues_the_other_view() {
+        let engine = Engine::new();
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        snapshot.assets = browser_fixture();
+        let assets_metrics = style::editor_tokens().assets;
+        for is_list_view in [false, true] {
+            snapshot.editor_settings.assets_list_view = is_list_view;
+            let mut pending = PendingEditorCommands::default();
+            let egui_context = egui::Context::default();
+            style::apply_current_theme(&egui_context);
+            let mut bar_rect = egui::Rect::NOTHING;
+            let mut draw_bar = |events: Vec<egui::Event>| {
+                run_pass_with(&egui_context, events, &mut |ui| {
+                    bar_rect = egui::Rect::from_min_size(
+                        ui.available_rect_before_wrap().min,
+                        egui::vec2(ui.available_width(), assets_metrics.zoom_bar_height),
+                    );
+                    draw_assets_zoom_bar(
+                        ui,
+                        &snapshot,
+                        &mut ProjectBrowser::default(),
+                        &mut pending,
+                    );
+                });
+                bar_rect
+            };
+            let drawn_bar_rect = draw_bar(Vec::new());
+            let button_center = egui::pos2(
+                drawn_bar_rect.right()
+                    - assets_metrics.bar_padding
+                    - assets_metrics.zoom_slider_width
+                    - assets_metrics.zoom_part_gap
+                    - assets_metrics.view_button_size * 0.5,
+                drawn_bar_rect.center().y,
+            );
+            for event in click_events_at(button_center) {
+                draw_bar(vec![event]);
+            }
+            let [batch] = pending.batches.as_slice() else {
+                panic!("one click queues one batch: {:?}", pending.batches);
+            };
+            let [EditorCommand::SetEditorSettings { values }] = batch.commands.as_slice() else {
+                panic!("the batch writes the setting: {batch:?}");
+            };
+            assert_eq!(
+                values.as_slice(),
+                [(
+                    editor_settings::ASSETS_LIST_VIEW_KEY.to_string(),
+                    (!is_list_view).to_string()
+                )]
+            );
+        }
     }
 }

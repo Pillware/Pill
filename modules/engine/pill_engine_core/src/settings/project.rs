@@ -534,7 +534,7 @@ impl SettingSpec {
 /// host or the editor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModuleSettingsSchema {
-    /// The entry's name: a crate name, or `engine`, `host` or `editor`.
+    /// The entry's name: a crate name, `engine` or `host`.
     pub module: &'static str,
     /// The declared settings, `enabled` first.
     pub settings: &'static [SettingSpec],
@@ -663,7 +663,7 @@ impl OwnedSettingSpec {
 /// produces this form.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OwnedSettingsSchema {
-    /// The entry's name: a crate name, or `engine`, `host` or `editor`.
+    /// The entry's name: a crate name, `engine` or `host`.
     pub module: String,
     /// The declared settings, `enabled` first.
     pub settings: Vec<OwnedSettingSpec>,
@@ -1162,8 +1162,8 @@ impl Error for SettingsDocumentError {}
 /// override sets.
 ///
 /// The document keeps only what the file gave it. A top-level table is an
-/// entry. The tables under `modules:` become one entry each, and `engine`,
-/// `host` and `editor` are entries of their own. A top-level scalar is project
+/// entry. The tables under `modules:` become one entry each, and `engine`
+/// and `host` are entries of their own. A top-level scalar is project
 /// metadata when it is one of [`PROJECT_METADATA_KEYS`]; any other scalar is a
 /// setting in the wrong place.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1447,8 +1447,8 @@ impl SettingsEnvironment {
 pub struct SettingsResolutionInput<'a> {
     /// The declared schemas, in any order.
     pub schemas: &'a [ModuleSettingsSchema],
-    /// The entries whose code is present: the enabled modules, plus `engine`,
-    /// `host` and `editor`.
+    /// The entries whose code is present: the enabled modules, plus `engine`
+    /// and `host`.
     pub loaded_entries: &'a [&'a str],
     /// The entries the project lists but turned off. Their settings are not
     /// checked, and that is reported once per entry.
@@ -1750,7 +1750,7 @@ pub fn resolve_layers(
                 };
                 let mut diagnostic = SettingsDiagnostic::new(
                     path,
-                    "no such entry: it is neither a listed module nor the engine, host or editor",
+                    "no such entry: it is neither a listed module nor the engine or the host",
                 );
                 if let Some(suggestion) =
                     closest_candidate(entry, schemas.keys().map(|name| (*name).to_string()))
@@ -1776,8 +1776,8 @@ pub fn resolve_layers(
             };
             resolved.report(SettingsDiagnostic::new(
                 path,
-                "a top-level key is not a setting; put it under a module entry, `engine:`, \
-                 `host:` or `editor:`",
+                "a top-level key is not a setting; put it under a module entry, `engine:` \
+                 or `host:`",
             ));
         }
     }
@@ -1960,14 +1960,14 @@ fn resolve_setting(
     )
 }
 
-/// Whether an entry is one of the three the host reads itself: `engine`,
-/// `host` or `editor`. Every other entry is a module.
+/// Whether an entry is one of the two the host reads itself: `engine` or
+/// `host`. Every other entry is a module.
 pub fn is_host_entry(module: &str) -> bool {
     HOST_ENTRIES.contains(&module)
 }
 
 /// The entries the host reads itself, beside every module's own.
-pub const HOST_ENTRIES: [&str; 3] = ["engine", "host", "editor"];
+pub const HOST_ENTRIES: [&str; 2] = ["engine", "host"];
 
 /// Checks a document value against its declaration.
 fn accept(spec: &SettingView<'_>, setting_value: &SettingsValue) -> Result<SettingsValue, String> {

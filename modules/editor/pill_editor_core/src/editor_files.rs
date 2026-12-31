@@ -10,7 +10,7 @@
 //!
 //! # Design
 //!
-//! The documents differ - a dock layout, the preferences map, the recovery
+//! The documents differ - a dock layout, the editor settings map, the recovery
 //! snapshot, the keybindings - so the helpers are generic over `serde`, and
 //! every function that touches the disk takes a full path. What the documents
 //! share is the file handling, and that is what this module holds.
@@ -25,11 +25,11 @@
 //!   only for `NotFound`. A document that exists and cannot be read or parsed
 //!   is an error, never a blank slate. Folding it into an empty one would let
 //!   the next save write a file holding only the keys it set, erasing every
-//!   unrelated preference.
+//!   unrelated setting.
 //! - **A rename replaces.** `std::fs::rename` maps to `MoveFileExW` with
 //!   `MOVEFILE_REPLACE_EXISTING` on Windows and to `rename(2)` elsewhere, so it
 //!   replaces an existing target on every platform the editor ships on. The
-//!   two-save tests in `preferences` and `layout::persistence` check it.
+//!   two-save tests in `editor_settings` and `layout::persistence` check it.
 
 // Standard library
 use std::fmt;

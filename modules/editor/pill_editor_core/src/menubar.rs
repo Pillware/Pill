@@ -9,8 +9,8 @@
 //! - The mark's rectangle inside the bar's content band
 //!   ([`measure_mark_rect`]).
 //! - The menus' contents as plain data: one row per registered command whose
-//!   menu path names the menu, and the action a click asks for
-//!   ([`MenuAction`]).
+//!   menu path names the menu, the submenus the longer paths open, and the
+//!   action a click asks for ([`MenuAction`]).
 //!
 //! Nothing here draws. The shell adds one button per menu in [`Menu::ALL`] and
 //! egui lays the buttons out, so the bar follows the theme and the font
@@ -44,42 +44,25 @@ pub const MENU_TITLE_COUNT: usize = Menu::ALL.len();
 /// One menu of the bar. The variants are in the order the titles are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Menu {
-    /// The scene rows, the `.meta` sidecar write, the Preferences tab and
-    /// quitting the editor.
+    /// The scene rows, the `.meta` sidecar write, the two settings tabs, the
+    /// Help submenu and quitting the editor.
     File,
-    /// History, the clipboard, entity deletion and the Project Settings tab.
+    /// History, the clipboard and entity deletion.
     Edit,
-    /// A new entity, a new scene and a new asset.
-    Create,
-    /// The gizmo's tool, space and snapping, the scene grid, the simulation
-    /// controls and the editor UI debugger.
-    View,
     /// The dock's tabs and one more scene view.
     Window,
-    /// The About window.
-    Help,
 }
 
 impl Menu {
     /// Every menu, in the order the titles follow the mark.
-    pub const ALL: [Menu; 6] = [
-        Menu::File,
-        Menu::Edit,
-        Menu::Create,
-        Menu::View,
-        Menu::Window,
-        Menu::Help,
-    ];
+    pub const ALL: [Menu; 3] = [Menu::File, Menu::Edit, Menu::Window];
 
     /// Returns the label the bar draws for this menu.
     pub fn title(self) -> &'static str {
         match self {
             Menu::File => "File",
             Menu::Edit => "Edit",
-            Menu::Create => "Create",
-            Menu::View => "View",
             Menu::Window => "Window",
-            Menu::Help => "Help",
         }
     }
 
@@ -89,10 +72,7 @@ impl Menu {
         match self {
             Menu::File => "file",
             Menu::Edit => "edit",
-            Menu::Create => "create",
-            Menu::View => "view",
             Menu::Window => "window",
-            Menu::Help => "help",
         }
     }
 }
@@ -115,15 +95,22 @@ pub struct MenuView<'a> {
     /// The registered commands in registration order. A row exists when one
     /// of these names this menu and the model has an action for it.
     pub commands: &'a [CommandView],
-    /// Whether the editor UI debugger is on, so its View menu row shows the
-    /// state it toggles.
+    /// Whether the editor UI debugger is on, so its row shows the state it
+    /// toggles.
     pub is_ui_debugger_enabled: bool,
 }
 
-/// One row of a menu: a separator or an item a click can act on.
+/// One row of a menu: a separator, a submenu or an item a click can act on.
 pub enum MenuEntry {
     /// A horizontal rule between groups.
     Separator,
+    /// A row that ends in a chevron and opens a menu of its own beside it.
+    Submenu {
+        /// The row's label: the path segment its commands share.
+        label: String,
+        /// The rows of the menu it opens, which can hold submenus too.
+        entries: Vec<MenuEntry>,
+    },
     /// An item the reader can click.
     Action {
         /// The row's label. It is the command's title, except on a gizmo control
@@ -175,12 +162,16 @@ pub enum MenuAction {
     ActivatePanel(EditorPanel),
     /// Dock one more scene view, with its own camera.
     NewSceneView,
-    /// Start a play session, or stop the one that is running. The View menu's
-    /// play row carries it, and it queues the same command as the toolbar's
-    /// first button ([`build_play_toggle_command`]).
+    /// Put the default dock layout back.
+    ResetLayout,
+    /// Start a play session, or stop the one that is running. The
+    /// palette's play row carries it, and it queues the same command as the
+    /// toolbar's first button ([`build_play_toggle_command`]).
     TogglePlay,
     /// Open the About window.
     About,
+    /// Ask whether to put the editor's settings files back to their defaults.
+    ResetFactorySettings,
     /// Quit the editor.
     Quit,
     /// Copy, cut or paste. The shell queues the request, and the executable's
@@ -233,6 +224,10 @@ pub fn measure_mark_rect(content_band: Rect) -> Rect {
 /// Returns the entries of `menu`: one row per registered command whose menu
 /// path starts with this menu's title, in registration order.
 ///
+/// A path longer than two segments puts the row in a submenu: `File`, `Help`,
+/// `About` is a row of the Help submenu of File. The submenu stands where the
+/// first command that names it does, and the later ones join it.
+///
 /// No row is hard-coded here. A command that stops being registered loses its
 /// row, and a renamed command renames its row. The rules between groups come
 /// from the specs marked with
@@ -250,12 +245,60 @@ pub fn build_menu_entries(menu: Menu, menu_view: &MenuView<'_>) -> Vec<MenuEntry
         let Some(menu_entry) = build_command_menu_entry(command, menu_view) else {
             continue;
         };
-        if command.has_separator_before && !menu_entries.is_empty() {
-            menu_entries.push(MenuEntry::Separator);
-        }
-        menu_entries.push(menu_entry);
+        // The first segment names the menu and the last one the row itself.
+        let submenu_labels = command
+            .menu_path
+            .get(1..command.menu_path.len() - 1)
+            .unwrap_or_default();
+        insert_menu_entry(
+            &mut menu_entries,
+            submenu_labels,
+            command.has_separator_before,
+            menu_entry,
+        );
     }
     menu_entries
+}
+
+/// Adds `menu_entry` to the submenu that `submenu_labels` leads to, opening the
+/// submenus that are not there yet. No labels means `menu_entries` itself.
+///
+/// The rule `has_separator_before` asks for goes above the row, or above the
+/// submenu when this row is the one that opens it.
+fn insert_menu_entry(
+    menu_entries: &mut Vec<MenuEntry>,
+    submenu_labels: &[String],
+    has_separator_before: bool,
+    menu_entry: MenuEntry,
+) {
+    // Step 1: join a submenu an earlier command opened.
+    if let Some((submenu_label, nested_labels)) = submenu_labels.split_first() {
+        let open_submenu_entries = menu_entries.iter_mut().find_map(|entry| match entry {
+            MenuEntry::Submenu { label, entries } if label == submenu_label => Some(entries),
+            _ => None,
+        });
+        if let Some(submenu_entries) = open_submenu_entries {
+            insert_menu_entry(
+                submenu_entries,
+                nested_labels,
+                has_separator_before,
+                menu_entry,
+            );
+            return;
+        }
+    }
+    // Step 2: add the row here, inside the submenus it opens.
+    if has_separator_before && !menu_entries.is_empty() {
+        menu_entries.push(MenuEntry::Separator);
+    }
+    let added_entry = submenu_labels
+        .iter()
+        .rev()
+        .fold(menu_entry, |inner_entry, label| MenuEntry::Submenu {
+            label: label.clone(),
+            entries: vec![inner_entry],
+        });
+    menu_entries.push(added_entry);
 }
 
 /// Returns what running one registered command asks the editor to do.
@@ -277,7 +320,7 @@ pub fn build_command_action(
     };
     match build_command_menu_entry(command, &menu_view)? {
         MenuEntry::Action { action, .. } => Some(action),
-        MenuEntry::Separator => None,
+        MenuEntry::Separator | MenuEntry::Submenu { .. } => None,
     }
 }
 
@@ -402,15 +445,17 @@ fn build_command_menu_entry(command: &CommandView, menu_view: &MenuView<'_>) -> 
             );
             MenuAction::WriteAssetMeta
         }
-        "editor.preferences_open" => MenuAction::ActivatePanel(EditorPanel::Preferences),
+        "editor.editor_settings_open" => MenuAction::ActivatePanel(EditorPanel::EditorSettings),
         "editor.project_settings_open" => MenuAction::ActivatePanel(EditorPanel::ProjectSettings),
         "editor.ui_debugger_toggle" => {
             checked = Some(menu_view.is_ui_debugger_enabled);
             MenuAction::ToggleUiDebugger
         }
         "editor.scene_new_view" => MenuAction::NewSceneView,
+        "editor.reset_layout" => MenuAction::ResetLayout,
         "editor.quit" => MenuAction::Quit,
         "editor.about" => MenuAction::About,
+        "editor.reset_factory_settings" => MenuAction::ResetFactorySettings,
         // The play row shows the action a press takes, so it reads `Play`
         // while the editor is being edited and `Stop` while a game runs.
         "editor.play_toggle" => {
@@ -456,7 +501,7 @@ fn build_command_menu_entry(command: &CommandView, menu_view: &MenuView<'_>) -> 
 
 /// The play control's label for a run mode: what pressing it does.
 ///
-/// The toolbar's first button and the View menu's row share it, so both read
+/// The toolbar's first button and the play command's row share it, so both read
 /// `Play` while the editor is being edited and `Stop` while a game runs.
 pub fn select_play_title(run_mode: RunMode) -> &'static str {
     match run_mode {
@@ -513,10 +558,7 @@ mod tests {
     #[test]
     fn the_titles_keep_unity_order_after_the_mark() {
         let titles: Vec<&str> = Menu::ALL.iter().map(|menu| menu.title()).collect();
-        assert_eq!(
-            titles,
-            vec!["File", "Edit", "Create", "View", "Window", "Help"]
-        );
+        assert_eq!(titles, vec!["File", "Edit", "Window"]);
     }
 
     #[test]
@@ -591,12 +633,12 @@ mod tests {
     }
 
     /// Returns the label, the enabled flag and the check state of every action
-    /// row.
+    /// row, leaving out the rows of its submenus.
     fn collect_action_states(menu_entries: &[MenuEntry]) -> Vec<(String, bool, Option<bool>)> {
         menu_entries
             .iter()
             .filter_map(|entry| match entry {
-                MenuEntry::Separator => None,
+                MenuEntry::Separator | MenuEntry::Submenu { .. } => None,
                 MenuEntry::Action {
                     label,
                     enabled,
@@ -623,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn the_file_menu_offers_the_scene_rows_the_preferences_tab_and_quitting() {
+    fn the_file_menu_offers_the_scene_rows_the_editor_settings_tab_and_quitting() {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
@@ -631,29 +673,33 @@ mod tests {
             Menu::File,
             &build_menu_view(&snapshot, &selection, &commands),
         );
-        // Three rules split the rows into four groups: Open and Save, Save As
-        // with the sidecar write, the Preferences row and Quit.
+        // Three rules split the rows into four groups: New, Open and Save, Save As
+        // with the sidecar write, the two settings tabs with the Help submenu,
+        // and Quit.
         assert_eq!(
             collect_action_labels(&menu_entries),
             vec![
+                "New Scene",
                 "Open Scene",
                 "Save Scene",
                 "Save Scene As",
                 "Write Asset Meta",
-                "Editor Preferences",
+                "Editor Settings",
+                "Project Settings",
                 "Quit Editor",
             ]
         );
         // With nothing selected, the sidecar write is greyed out.
-        assert!(!collect_action_states(&menu_entries)[3].1);
+        assert!(!collect_action_states(&menu_entries)[4].1);
         assert!(
-            collect_action_states(&menu_entries)[4].1,
-            "the preferences tab always opens"
+            collect_action_states(&menu_entries)[5].1,
+            "the editor settings tab always opens"
         );
         assert_eq!(count_separators(&menu_entries), 3);
-        assert!(matches!(menu_entries[2], MenuEntry::Separator));
-        assert!(matches!(menu_entries[5], MenuEntry::Separator));
-        assert!(matches!(menu_entries[7], MenuEntry::Separator));
+        assert!(matches!(menu_entries[3], MenuEntry::Separator));
+        assert!(matches!(menu_entries[6], MenuEntry::Separator));
+        assert!(matches!(menu_entries[9], MenuEntry::Submenu { .. }));
+        assert!(matches!(menu_entries[10], MenuEntry::Separator));
     }
 
     #[test]
@@ -667,15 +713,7 @@ mod tests {
         );
         assert_eq!(
             collect_action_labels(&disabled_entries),
-            vec![
-                "Undo",
-                "Redo",
-                "Copy",
-                "Cut",
-                "Paste",
-                "Delete Entity",
-                "Project Settings"
-            ]
+            vec!["Undo", "Redo", "Copy", "Cut", "Paste", "Delete Entity"]
         );
         let disabled_action_rows = collect_action_states(&disabled_entries);
         assert!(!disabled_action_rows[0].1, "no undo history yet");
@@ -743,97 +781,106 @@ mod tests {
         }
     }
 
+    /// New Entity and Create Asset are the tabs' own actions: the bar lists
+    /// neither, and the palette runs both.
     #[test]
-    fn the_create_menu_builds_one_empty_entity() {
+    fn the_create_commands_are_in_no_menu_but_keep_their_actions() {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = build_menu_entries(
-            Menu::Create,
-            &build_menu_view(&snapshot, &selection, &commands),
-        );
-        // The entity create row, then one row for a scene and one for a
-        // standalone asset.
-        assert_eq!(
-            collect_action_labels(&menu_entries),
-            vec!["New Entity", "Create Scene", "Create Asset..."]
-        );
-        match &menu_entries[0] {
-            MenuEntry::Action {
-                action: MenuAction::Queue { label, commands },
-                ..
-            } => {
+        let build_action = |command_id: &str| {
+            let command = commands
+                .iter()
+                .find(|command| command.id == command_id)
+                .expect("the command is registered");
+            assert!(command.menu_path.is_empty(), "{command_id} has a menu row");
+            build_command_action(command, &snapshot, &selection)
+        };
+        assert!(matches!(
+            build_action("editor.asset.create"),
+            Some(MenuAction::CreateAsset)
+        ));
+        match build_action("editor.entity_create") {
+            Some(MenuAction::Queue { label, commands }) => {
                 assert_eq!(label, "new entity");
                 assert_eq!(
                     commands,
-                    &vec![EditorCommand::CreateEntity {
+                    vec![EditorCommand::CreateEntity {
                         components: Vec::new()
                     }]
                 );
             }
-            _ => panic!("the create row must queue the recorded step"),
+            _ => panic!("the create command must queue the recorded step"),
         }
     }
 
+    /// Returns the row `command_id` gets, wherever it is drawn.
+    fn build_row(command_id: &str, menu_view: &MenuView<'_>) -> (String, bool, Option<bool>) {
+        let command = menu_view
+            .commands
+            .iter()
+            .find(|command| command.id == command_id)
+            .expect("the command is registered");
+        let menu_entry =
+            build_command_menu_entry(command, menu_view).expect("the command has an action");
+        collect_action_states(&[menu_entry]).remove(0)
+    }
+
+    /// The gizmo, simulation and debugger commands have controls of their own,
+    /// so the bar lists none of them, and the palette can still run each one.
     #[test]
-    fn the_view_menu_mirrors_the_gizmo_control_rows_and_checks_the_active_ones() {
+    fn the_viewport_and_simulation_commands_are_in_no_menu_but_keep_their_actions() {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
-        let menu_entries = build_menu_entries(
-            Menu::View,
-            &build_menu_view(&snapshot, &selection, &commands),
-        );
-        // The gizmo controls in the panel's order, then the simulation
-        // controls after the last rule, and the editor UI debugger behind the
-        // rule that closes them. The play row shows what a press does, so it
-        // reads `Play` while the editor is being edited.
+        for command_id in [
+            "editor.tool_translate",
+            "editor.tool_rotate",
+            "editor.tool_scale",
+            "editor.tool_space_toggle",
+            "editor.tool_snap_toggle",
+            "editor.grid_toggle",
+            "editor.play_toggle",
+            "editor.pause_toggle",
+            "editor.step",
+            "editor.ui_debugger_toggle",
+        ] {
+            let command = commands
+                .iter()
+                .find(|command| command.id == command_id)
+                .expect("the command is registered");
+            assert!(command.menu_path.is_empty(), "{command_id} has a menu row");
+            assert!(
+                build_command_action(command, &snapshot, &selection).is_some(),
+                "{command_id} has no action"
+            );
+        }
+    }
+
+    /// A row of a command that toggles shows the state it is in.
+    #[test]
+    fn a_toggle_commands_row_shows_its_state() {
+        let commands = commands_fixture();
+        let snapshot = snapshot_fixture();
+        let selection = EditorSelection::default();
+        let mut menu_view = build_menu_view(&snapshot, &selection, &commands);
+        // A fresh engine starts on the translate tool.
+        assert_eq!(build_row("editor.tool_translate", &menu_view).2, Some(true));
+        assert_eq!(build_row("editor.tool_rotate", &menu_view).2, Some(false));
         assert_eq!(
-            collect_action_labels(&menu_entries),
-            vec![
-                "Translate",
-                "Rotate",
-                "Scale",
-                "World",
-                "Snap",
-                "Grid",
-                "Play",
-                "Pause / Resume Simulation",
-                "Step One Frame",
-                "Editor UI Debugger",
-            ]
+            build_row("editor.grid_toggle", &menu_view).2,
+            Some(snapshot.viewport.is_grid_visible())
         );
-        let action_rows = collect_action_states(&menu_entries);
-        // A fresh engine starts on the translate tool, in world space, with
-        // snapping off.
-        assert_eq!(action_rows[0].2, Some(true));
-        assert_eq!(action_rows[1].2, Some(false));
-        assert_eq!(action_rows[3].2, Some(false));
-        // The grid row mirrors the viewport's grid colour, which starts visible.
-        assert_eq!(action_rows[5].2, Some(snapshot.viewport.is_grid_visible()));
-        // Four rules split the rows: before the space row, before the grid
-        // row, before the simulation controls and before the debugger.
-        assert_eq!(count_separators(&menu_entries), 4);
-        // The six control rows that toggle carry a check state. The three
-        // simulation rows are plain actions, and the debugger row shows
-        // whether the debugger is on.
-        assert!(action_rows[..6].iter().all(|row| row.2.is_some()));
-        assert!(action_rows[6..9].iter().all(|row| row.2.is_none()));
-        assert_eq!(action_rows[9].2, Some(false));
-        // The debugger row toggles the debugger and shows whether it is on.
-        let mut toggled_debugger_view = build_menu_view(&snapshot, &selection, &commands);
-        toggled_debugger_view.is_ui_debugger_enabled = true;
+        assert_eq!(build_row("editor.step", &menu_view).2, None);
         assert_eq!(
-            collect_action_states(&build_menu_entries(Menu::View, &toggled_debugger_view))[9].2,
+            build_row("editor.ui_debugger_toggle", &menu_view).2,
+            Some(false)
+        );
+        menu_view.is_ui_debugger_enabled = true;
+        assert_eq!(
+            build_row("editor.ui_debugger_toggle", &menu_view).2,
             Some(true)
         );
-        assert!(matches!(
-            build_menu_entries(Menu::View, &toggled_debugger_view).last(),
-            Some(MenuEntry::Action {
-                action: MenuAction::ToggleUiDebugger,
-                ..
-            })
-        ));
     }
 
     #[test]
@@ -846,9 +893,10 @@ mod tests {
             &build_menu_view(&snapshot, &selection, &commands),
         );
         // The new-view row comes first, then one row per tab in the tab
-        // strip's order.
+        // strip's order, then the reset.
         let mut expected_labels: Vec<String> = vec!["New Scene View".to_string()];
         expected_labels.extend(EditorPanel::ALL.iter().map(|tab| tab.title()));
+        expected_labels.push("Reset Layout".to_string());
         assert_eq!(collect_action_labels(&menu_entries), expected_labels);
         assert!(matches!(
             menu_entries[0],
@@ -856,6 +904,13 @@ mod tests {
                 action: MenuAction::NewSceneView,
                 ..
             }
+        ));
+        assert!(matches!(
+            menu_entries.last(),
+            Some(MenuEntry::Action {
+                action: MenuAction::ResetLayout,
+                ..
+            })
         ));
         for (entry, tab) in menu_entries.iter().skip(1).zip(EditorPanel::ALL.iter()) {
             match entry {
@@ -868,26 +923,92 @@ mod tests {
         }
     }
 
+    /// Returns the rows of the submenu `submenu_label` opens.
+    fn find_submenu_entries<'a>(
+        menu_entries: &'a [MenuEntry],
+        submenu_label: &str,
+    ) -> &'a [MenuEntry] {
+        menu_entries
+            .iter()
+            .find_map(|entry| match entry {
+                MenuEntry::Submenu { label, entries } if label == submenu_label => {
+                    Some(entries.as_slice())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no submenu {submenu_label}"))
+    }
+
     #[test]
-    fn the_help_menu_opens_about() {
+    fn the_file_menus_help_submenu_opens_about_and_the_factory_reset() {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
         let menu_entries = build_menu_entries(
-            Menu::Help,
+            Menu::File,
             &build_menu_view(&snapshot, &selection, &commands),
         );
+        let help_entries = find_submenu_entries(&menu_entries, "Help");
         assert_eq!(
-            collect_action_labels(&menu_entries),
-            vec!["About Pill Editor"]
+            collect_action_labels(help_entries),
+            vec!["About Pill Editor", "Reset Factory Settings"]
         );
         assert!(matches!(
-            menu_entries[0],
-            MenuEntry::Action {
-                action: MenuAction::About,
-                ..
-            }
+            help_entries,
+            [
+                MenuEntry::Action {
+                    action: MenuAction::About,
+                    ..
+                },
+                MenuEntry::Action {
+                    action: MenuAction::ResetFactorySettings,
+                    ..
+                },
+            ]
         ));
+    }
+
+    /// Commands that share the middle of their paths share one submenu, at any
+    /// depth, even with another command registered between them.
+    #[test]
+    fn commands_with_longer_paths_share_their_submenus() {
+        let build_command = |menu_path: &[&str], has_separator_before: bool| CommandView {
+            id: format!("test_editor.{}", menu_path.join("_")),
+            title: menu_path[menu_path.len() - 1].to_string(),
+            menu_path: menu_path
+                .iter()
+                .map(|segment| segment.to_string())
+                .collect(),
+            has_separator_before,
+            command_owner: "test_editor".to_string(),
+            icon: None,
+            shortcut: None,
+            placements: Vec::new(),
+        };
+        let commands = [
+            build_command(&["Edit", "First"], false),
+            build_command(&["Edit", "Tools", "Cut"], true),
+            build_command(&["Edit", "Last"], false),
+            build_command(&["Edit", "Tools", "More", "Weld"], false),
+            build_command(&["Edit", "Tools", "Bend"], true),
+        ];
+        let snapshot = snapshot_fixture();
+        let selection = EditorSelection::default();
+        let menu_entries = build_menu_entries(
+            Menu::Edit,
+            &build_menu_view(&snapshot, &selection, &commands),
+        );
+        assert_eq!(collect_action_labels(&menu_entries), vec!["First", "Last"]);
+        // The command that opens the submenu puts its rule above the submenu.
+        assert!(matches!(menu_entries[1], MenuEntry::Separator));
+        assert_eq!(menu_entries.len(), 4);
+        let tool_entries = find_submenu_entries(&menu_entries, "Tools");
+        assert_eq!(collect_action_labels(tool_entries), vec!["Cut", "Bend"]);
+        assert_eq!(count_separators(tool_entries), 1);
+        assert_eq!(
+            collect_action_labels(find_submenu_entries(tool_entries, "More")),
+            vec!["Weld"]
+        );
     }
 
     #[test]
@@ -1063,33 +1184,21 @@ mod tests {
         assert!(!EditorCommand::ExitPlay.recordable());
     }
 
-    /// The View menu's play row greys nothing out and shows the same label the
+    /// The play command's row is never greyed out and shows the same label the
     /// toolbar's first button does.
     #[test]
-    fn the_view_menu_shows_the_play_row_for_both_modes() {
+    fn the_play_row_follows_the_run_mode() {
         let commands = commands_fixture();
         let selection = EditorSelection::default();
         let mut snapshot = snapshot_fixture();
-        let editing_entries = build_menu_entries(
-            Menu::View,
-            &build_menu_view(&snapshot, &selection, &commands),
-        );
-        assert!(collect_action_labels(&editing_entries).contains(&"Play".to_string()));
-        snapshot.run_mode = RunMode::Playing;
-        let playing_entries = build_menu_entries(
-            Menu::View,
-            &build_menu_view(&snapshot, &selection, &commands),
-        );
-        assert!(collect_action_labels(&playing_entries).contains(&"Stop".to_string()));
-        let action_rows = collect_action_states(&playing_entries);
-        let play_row_index = action_rows
-            .iter()
-            .position(|row| row.0 == "Stop")
-            .expect("the play row is in the View menu");
-        assert!(
-            action_rows[play_row_index].1,
-            "the play row is never greyed out"
-        );
+        for (run_mode, expected_label) in [(RunMode::Editing, "Play"), (RunMode::Playing, "Stop")] {
+            snapshot.run_mode = run_mode;
+            let menu_view = build_menu_view(&snapshot, &selection, &commands);
+            assert_eq!(
+                build_row("editor.play_toggle", &menu_view),
+                (expected_label.to_string(), true, None)
+            );
+        }
     }
 
     /// Returns a snapshot over a fresh engine, which the entry tests take

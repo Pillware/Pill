@@ -26,13 +26,15 @@ pub use pill_editor_core::browser::{self, ProjectBrowser};
 pub use pill_editor_core::check_box;
 pub use pill_editor_core::combo_button;
 pub use pill_editor_core::commands::{
-    find_command_shortcut, CommandInvocation, CommandTarget, CommandView, PendingEditorCommands,
+    find_command_shortcut, AssetPathForm, CommandInvocation, CommandTarget, CommandView,
+    PendingEditorCommands,
 };
 pub use pill_editor_core::console::{
     self as console, ConsoleChannel, ConsoleChannels, ConsoleFilterSettings, ConsoleLevelCounts,
     ConsoleLevels, ConsoleLine, ConsoleSelection, ConsoleSession, ConsoleState, ConsoleView,
 };
 pub use pill_editor_core::editor_icons;
+pub use pill_editor_core::editor_settings;
 pub use pill_editor_core::editor_state::{
     AssetFieldDecorator, AssetKind, AssetListing, AssetReferenceField, AssetReferenceLabel,
     ComponentView, EditorCommand, EditorSelection, EditorSnapshot, EngineAsset, EntityDetail,
@@ -65,7 +67,6 @@ pub use pill_editor_core::placements::{
     CommandDrawContext, CommandDraws, CommandState, CommandStates, UiSlot,
 };
 pub use pill_editor_core::popup;
-pub use pill_editor_core::preferences;
 pub use pill_editor_core::preview::{self, PreviewState};
 pub use pill_editor_core::problems;
 pub use pill_editor_core::project_settings;

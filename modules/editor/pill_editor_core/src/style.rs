@@ -473,6 +473,8 @@ editor_color_roles! {
     control_hover,
     /// A disabled button's fill.
     control_disabled,
+    /// A section header's bar, slightly lighter than the panel behind it.
+    section_header,
     /// A switch's track while it is on.
     switch_on,
     /// A switch's track while it is on, under the pointer.
@@ -1178,12 +1180,8 @@ pub fn resolve_named_text_style(style: &egui::Style, style_name: &str) -> egui::
 pub enum ThemeLayer {
     /// The editor's own default, built in code.
     Code,
-    /// The user's file, named by the `theme` preference.
+    /// The user's file, named by the `theme` setting.
     User,
-    /// The project's theme under `res/editor/`: the file `editor.theme` names
-    /// in the project's settings, or `editor/editor.theme` when the project
-    /// has that file and the setting names none.
-    Project,
 }
 
 impl ThemeLayer {
@@ -1192,7 +1190,6 @@ impl ThemeLayer {
         match self {
             Self::Code => "code",
             Self::User => "user",
-            Self::Project => "project",
         }
     }
 }
@@ -1230,14 +1227,6 @@ impl ThemeLayerSource {
         }
     }
 
-    /// The project's file at `path`.
-    pub fn from_project_file(path: impl Into<String>) -> Self {
-        Self {
-            layer: ThemeLayer::Project,
-            path: Some(path.into()),
-        }
-    }
-
     /// The path this layer loaded, or `none` for the code default.
     pub fn path_text(&self) -> &str {
         self.path.as_deref().unwrap_or("none")
@@ -1245,7 +1234,7 @@ impl ThemeLayerSource {
 }
 
 /// The layer names joined as the logs and `dump theme` print them
-/// (`code,user,project`).
+/// (`code,user`).
 pub fn format_layer_names(layers: &[ThemeLayerSource]) -> String {
     layers
         .iter()
@@ -1254,13 +1243,13 @@ pub fn format_layer_names(layers: &[ThemeLayerSource]) -> String {
         .join(",")
 }
 
-/// What the user's `theme` preference selected.
+/// What the user's `theme` setting selected.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UserThemeSelection {
-    /// The preference is absent or blank: no user layer.
+    /// The editor setting is absent or blank: no user layer.
     #[default]
     None,
-    /// A bare theme name such as `dark` or `light`, left over from a preference
+    /// A bare theme name such as `dark` or `light`, left over from an editor setting
     /// that named a theme instead of a file. The executable warns about it and
     /// adds no layer.
     LegacyName(String),
@@ -1269,38 +1258,35 @@ pub enum UserThemeSelection {
 }
 
 impl UserThemeSelection {
-    /// Reads the value of the `theme` preference.
+    /// Reads the value of the `theme` setting.
     ///
     /// A value ending in `.theme`, `.yaml` or `.yml` names a file. Anything
     /// else is a bare theme name, which adds no layer. A relative path is
-    /// joined to `state_directory`, the folder that holds the preferences
+    /// joined to `state_directory`, the folder that holds the editor settings
     /// file. A missing or blank value selects [`UserThemeSelection::None`].
-    pub fn from_preference(
-        preference_text: Option<&str>,
+    pub fn from_setting_text(
+        setting_text: Option<&str>,
         state_directory: &std::path::Path,
     ) -> Self {
-        let Some(preference_text) = preference_text
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
+        let Some(setting_text) = setting_text.map(str::trim).filter(|text| !text.is_empty()) else {
             return Self::None;
         };
-        if preference_text.ends_with(".theme")
-            || preference_text.ends_with(".yaml")
-            || preference_text.ends_with(".yml")
+        if setting_text.ends_with(".theme")
+            || setting_text.ends_with(".yaml")
+            || setting_text.ends_with(".yml")
         {
-            let path = std::path::Path::new(preference_text);
+            let path = std::path::Path::new(setting_text);
             return Self::File(if path.is_absolute() {
                 path.to_path_buf()
             } else {
                 state_directory.join(path)
             });
         }
-        Self::LegacyName(preference_text.to_string())
+        Self::LegacyName(setting_text.to_string())
     }
 }
 
-/// The result of merging the layers over the code default.
+/// The result of merging the user's layer over the code default.
 #[derive(Clone, Debug)]
 pub struct ThemeMerge {
     /// The merged theme.
@@ -1308,35 +1294,32 @@ pub struct ThemeMerge {
     /// The layers that were merged, in apply order; the code default is always
     /// first.
     pub layers: Vec<ThemeLayerSource>,
-    /// The layers that were refused and left out, each with the reason.
-    pub refused_layers: Vec<(ThemeLayer, String)>,
+    /// Why the user's layer was refused and left out, when it was.
+    pub user_layer_refusal: Option<String>,
 }
 
-/// Merges `user_layer` and then `project_layer` over `code_theme` and refuses
-/// a bad layer on its own.
+/// Merges `user_layer` over `code_theme`.
 ///
-/// A refused layer is skipped and named in [`ThemeMerge::refused_layers`], so
-/// one broken item never costs the other layer's values.
-/// [`ThemeMerge::layers`] lists only the layers that were applied.
-pub fn merge_layers(
+/// A layer with a bad item is left out whole, with the reason in
+/// [`ThemeMerge::user_layer_refusal`], so a broken file leaves the editor its
+/// default look. [`ThemeMerge::layers`] lists only the layers that were
+/// applied.
+pub fn merge_user_layer(
     code_theme: &Theme,
     user_layer: Option<(&ThemeLayerSource, &pill_ui_theme::ThemeOverrides)>,
-    project_layer: Option<(&ThemeLayerSource, &pill_ui_theme::ThemeOverrides)>,
 ) -> ThemeMerge {
     let mut theme_merge = ThemeMerge {
         theme: code_theme.clone(),
         layers: vec![ThemeLayerSource::code_default()],
-        refused_layers: Vec::new(),
+        user_layer_refusal: None,
     };
-    for (layer_source, overrides) in [user_layer, project_layer].into_iter().flatten() {
-        match theme_merge.theme.merged_with(overrides) {
+    if let Some((layer_source, overrides)) = user_layer {
+        match code_theme.merged_with(overrides) {
             Ok(theme) => {
                 theme_merge.theme = theme;
                 theme_merge.layers.push(layer_source.clone());
             }
-            Err(error) => theme_merge
-                .refused_layers
-                .push((layer_source.layer, error.to_string())),
+            Err(error) => theme_merge.user_layer_refusal = Some(error.to_string()),
         }
     }
     theme_merge
@@ -1420,15 +1403,10 @@ pub fn apply_theme(
             .iter()
             .find(|layer_source| layer_source.layer == ThemeLayer::User)
             .map_or("none", ThemeLayerSource::path_text);
-        let project_layer_path = layers
-            .iter()
-            .find(|layer_source| layer_source.layer == ThemeLayer::Project)
-            .map_or("none", ThemeLayerSource::path_text);
         pill_core::info!(
             target: telemetry_target::EDITOR,
             layers = %format_layer_names(layers),
             user = %user_layer_path,
-            project = %project_layer_path,
             generation,
             contexts,
             accent = %theme.palette.accent.hex(),
@@ -1797,29 +1775,29 @@ mod tests {
         assert_eq!(log_stripe(), to_egui_color(theme.palette.log_stripe));
     }
 
-    /// The preference's value: a file path (absolute or relative to the state
+    /// The editor setting's value: a file path (absolute or relative to the state
     /// directory), a bare theme name, or nothing.
     #[test]
-    fn the_user_layer_reads_a_preference_value() {
+    fn the_user_layer_reads_a_setting_value() {
         let state_directory = std::path::Path::new("C:/state");
         assert_eq!(
-            UserThemeSelection::from_preference(None, state_directory),
+            UserThemeSelection::from_setting_text(None, state_directory),
             UserThemeSelection::None
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("   "), state_directory),
+            UserThemeSelection::from_setting_text(Some("   "), state_directory),
             UserThemeSelection::None
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("dark"), state_directory),
+            UserThemeSelection::from_setting_text(Some("dark"), state_directory),
             UserThemeSelection::LegacyName("dark".to_string())
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("theme.yaml"), state_directory),
+            UserThemeSelection::from_setting_text(Some("theme.yaml"), state_directory),
             UserThemeSelection::File(state_directory.join("theme.yaml"))
         );
         assert_eq!(
-            UserThemeSelection::from_preference(Some("mine.theme"), state_directory),
+            UserThemeSelection::from_setting_text(Some("mine.theme"), state_directory),
             UserThemeSelection::File(state_directory.join("mine.theme"))
         );
         #[cfg(windows)]
@@ -1827,81 +1805,54 @@ mod tests {
         #[cfg(not(windows))]
         const ABSOLUTE_THEME_PATH: &str = "/elsewhere/mine.theme";
         assert_eq!(
-            UserThemeSelection::from_preference(Some(ABSOLUTE_THEME_PATH), state_directory),
+            UserThemeSelection::from_setting_text(Some(ABSOLUTE_THEME_PATH), state_directory),
             UserThemeSelection::File(std::path::PathBuf::from(ABSOLUTE_THEME_PATH))
         );
     }
 
-    /// The layers are applied in order, user first and project last. The
-    /// project's value wins where both name the same item, and the user's value
-    /// stays where only the user named it.
+    /// The user's value wins over the code default where the file names the
+    /// item, and the default stays everywhere else.
     #[test]
-    fn the_layers_merge_user_then_project() {
+    fn the_user_layer_merges_over_the_code_default() {
         let code_theme = default_theme();
-        let user_overrides = pill_ui_theme::ThemeOverrides::from_yaml_str(
-            "palette:\n  accent: \"#ff488c\"\n  panel: \"#101820\"\n",
-        )
-        .expect("user document");
-        let project_overrides =
-            pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: \"#33d17a\"\n")
-                .expect("project document");
-        let user_layer = ThemeLayerSource::from_user_file("theme.json");
-        let project_layer = ThemeLayerSource::from_project_file("editor/editor.theme");
+        let user_overrides =
+            pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: \"#ff488c\"\n")
+                .expect("user document");
+        let user_layer = ThemeLayerSource::from_user_file("mine.theme");
 
-        let theme_merge = merge_layers(
-            &code_theme,
-            Some((&user_layer, &user_overrides)),
-            Some((&project_layer, &project_overrides)),
-        );
+        let theme_merge = merge_user_layer(&code_theme, Some((&user_layer, &user_overrides)));
 
         assert_eq!(
             theme_merge.theme.palette.accent,
-            Rgba::parse("#33d17a").unwrap()
+            Rgba::parse("#ff488c").unwrap()
         );
-        assert_eq!(
-            theme_merge.theme.palette.panel,
-            Rgba::parse("#101820").unwrap()
-        );
-        assert!(theme_merge.refused_layers.is_empty());
+        assert_eq!(theme_merge.theme.palette.panel, code_theme.palette.panel);
+        assert_eq!(theme_merge.user_layer_refusal, None);
+        assert_eq!(format_layer_names(&theme_merge.layers), "code,user");
         assert_eq!(
             theme_merge.layers,
-            vec![
-                ThemeLayerSource::code_default(),
-                ThemeLayerSource::from_user_file("theme.json"),
-                ThemeLayerSource::from_project_file("editor/editor.theme"),
-            ]
+            vec![ThemeLayerSource::code_default(), user_layer]
         );
-        assert_eq!(format_layer_names(&theme_merge.layers), "code,user,project");
     }
 
-    /// A layer the merge refuses is named and skipped. The other layer still
-    /// applies, and the code default it fell back to is still there.
+    /// A file with a bad item is left out whole and the refusal names the
+    /// item, so the editor keeps its default look.
     #[test]
-    fn a_refused_layer_is_skipped_and_named() {
+    fn a_refused_user_layer_leaves_the_code_default() {
         let code_theme = default_theme();
         let user_overrides =
             pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: not-a-colour\n")
                 .expect("the document parses; the colour does not");
-        let project_overrides =
-            pill_ui_theme::ThemeOverrides::from_yaml_str("palette:\n  accent: \"#33d17a\"\n")
-                .expect("project document");
         let user_layer = ThemeLayerSource::from_user_file("broken.theme");
-        let project_layer = ThemeLayerSource::from_project_file("editor/editor.theme");
 
-        let theme_merge = merge_layers(
-            &code_theme,
-            Some((&user_layer, &user_overrides)),
-            Some((&project_layer, &project_overrides)),
-        );
+        let theme_merge = merge_user_layer(&code_theme, Some((&user_layer, &user_overrides)));
 
-        assert_eq!(
-            theme_merge.theme.palette.accent,
-            Rgba::parse("#33d17a").unwrap()
-        );
-        assert_eq!(theme_merge.refused_layers.len(), 1);
-        assert_eq!(theme_merge.refused_layers[0].0, ThemeLayer::User);
-        assert!(theme_merge.refused_layers[0].1.contains("palette.accent"));
-        assert_eq!(theme_merge.layers.len(), 2);
+        assert_eq!(theme_merge.theme, code_theme);
+        assert_eq!(theme_merge.layers, vec![ThemeLayerSource::code_default()]);
+        let refusal_text = theme_merge
+            .user_layer_refusal
+            .expect("the layer is refused");
+        assert!(refusal_text.contains("palette.accent"), "{refusal_text}");
     }
 
     /// The record follows the layer set. A new generation with the same tokens
@@ -2111,29 +2062,6 @@ mod tests {
             egui::TextStyle::Body,
             "a style without the editor's names falls back to the body style"
         );
-    }
-
-    /// The Rust cube example's theme file lists every shared theme item, so an
-    /// item left at an old default hides a restyled editor in that project.
-    /// Only its name and accents may differ from the built-in theme.
-    #[test]
-    fn the_cube_examples_theme_differs_only_in_its_accent() {
-        let theme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../examples/cube/cube_rust/res/editor/editor.theme");
-        let theme_text = std::fs::read_to_string(&theme_path).expect("the cube theme is readable");
-        let theme_document: serde_norway::Value =
-            serde_norway::from_str(&theme_text).expect("the cube theme is a YAML document");
-        let theme_overrides: pill_ui_theme::ThemeOverrides =
-            serde_norway::from_value(theme_document["asset"].clone())
-                .expect("the cube theme holds theme items");
-        let cube_theme = default_theme()
-            .merged_with(&theme_overrides)
-            .expect("the cube theme's values are valid");
-        let mut expected_theme = default_theme();
-        expected_theme.name = cube_theme.name.clone();
-        expected_theme.palette.accent = cube_theme.palette.accent;
-        expected_theme.palette.accent_hot = cube_theme.palette.accent_hot;
-        assert_eq!(format!("{cube_theme:#?}"), format!("{expected_theme:#?}"));
     }
 
     /// The code default's icon sizes are the design board's, with the viewport

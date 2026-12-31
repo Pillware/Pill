@@ -45,7 +45,7 @@ use crate::tools::{ElementMove, ElementTransform};
 ///
 /// This is a world resource, not shell state. The executable owns the drag
 /// (it holds the camera and receives the pick answers) and writes the
-/// preferences file; the shell only queues the commands. Both sides meet here,
+/// editor settings file; the shell only queues the commands. Both sides meet here,
 /// so a shell reload keeps the tool as it is, and the draw, the pick and the
 /// drag always agree about which handles are on screen.
 #[derive(Clone, Copy, Debug, Default)]
@@ -363,7 +363,7 @@ pub enum GizmoSpace {
 
 /// The tool's settings: what it edits, in which space, and how it snaps.
 ///
-/// The preferences file stores the mode, the space and the snapping flags. It
+/// The editor settings file stores the mode, the space and the snapping flags. It
 /// can also set the snapping steps, but a step written through the Inspector is
 /// not saved back to it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -2379,7 +2379,7 @@ mod tests {
         );
     }
 
-    /// The pick radius the runner passes is the preference's fraction of the
+    /// The pick radius the runner passes is the editor setting's fraction of the
     /// handle length plus the shared pixel padding converted at the handle's
     /// depth.
     #[test]

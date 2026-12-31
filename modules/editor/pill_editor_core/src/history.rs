@@ -7,7 +7,7 @@
 //! - Merge continuous edits of one control, such as a slider drag, into a
 //!   single step while they keep arriving close together.
 //! - Keep the history within the step cap and the memory budget the
-//!   preferences set, dropping the oldest entries first and reporting which
+//!   editor settings set, dropping the oldest entries first and reporting which
 //!   limit caused the drop.
 //! - Drop entries that name a component type or field a reload removed.
 //!
@@ -150,9 +150,9 @@ pub struct CommandHistory {
 }
 
 impl CommandHistory {
-    /// Steps kept when the preferences do not say otherwise.
+    /// Steps kept when the editor settings do not say otherwise.
     pub const DEFAULT_STEP_CAP: usize = 500;
-    /// Bytes kept when the preferences do not say otherwise.
+    /// Bytes kept when the editor settings do not say otherwise.
     pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
     /// Continuous edits within this window merge into one step.
     pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(400);
@@ -187,7 +187,7 @@ impl CommandHistory {
         self.memory_used_bytes = 0;
     }
 
-    /// Applies the limits the preferences set and drops the oldest entries
+    /// Applies the limits the editor settings set and drops the oldest entries
     /// until the history is within both of them.
     ///
     /// The returned outcome says how many entries this dropped and which limit
@@ -519,7 +519,7 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
                 kind.len() + elements.len() * std::mem::size_of::<u64>()
             }
             EditorCommand::RunElementMenu { item } => item.len(),
-            EditorCommand::SetPreferences { values } => values
+            EditorCommand::SetEditorSettings { values } => values
                 .iter()
                 .map(|(key, text)| key.len() + text.len())
                 .sum(),

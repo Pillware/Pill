@@ -7,7 +7,7 @@ can be compared directly.
 | Example                                      | What it shows                                                                                |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | [`cube`](cube/README.md)                     | The smallest drawn scene, with its mesh and material authored as files under `res`.          |
-| [`cube_no_editor`](cube_no_editor/README.md) | The same cube from one OBJ file and no metadata: no `.meta`, no scene file, no editor layer. |
+| [`cube_no_editor`](cube_no_editor/README.md) | The same cube from one OBJ file and no metadata: no `.meta`, no scene file. |
 | [`pills`](pills/README.md)                   | 200,000 pills drifting through a curl noise field, with an in-game tuning overlay.           |
 | [`headless`](headless/README.md)             | An ECS-only simulation: no module listed, no window, no GPU.                                |
 | [`cube_esp32`](cube_esp32/README.md)         | The cube on an ESP32-C6 DevKitC-1 or either XIAO: logs `hello`, and with `rendering` shows a rotating cube on an ST7789 panel. Rust only. |

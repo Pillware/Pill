@@ -665,38 +665,38 @@ impl EditorWindow {
         }
     }
 
-    /// Logs the preferences file's rows as the Preferences tab's view holds
+    /// Logs the editor settings file's rows as the Editor Settings tab's view holds
     /// them, then the project key and whether the file remembers it. This is
     /// the tab's exact data, so a suite can check a save or a tool choice
     /// without reading the tab's pixels.
-    pub(super) fn dump_preferences(&mut self) {
-        let preferences_view = PreferencesView::from_document(
-            &self.preferences_document,
+    pub(super) fn dump_editor_settings(&mut self) {
+        let editor_settings_view = EditorSettingsView::from_document(
+            &self.editor_settings_document,
             self.gizmo_project_name.as_deref(),
         );
         info!(
             target: telemetry_target::EDITOR,
-            keymap_preset = preferences_view.find_row_text("keymap_preset"),
-            gizmo_scale = preferences_view.find_row_text(preferences::GIZMO_SCALE_KEY),
-            gizmo_icon_size = preferences_view.find_row_text(preferences::GIZMO_ICON_SIZE_KEY),
-            fly_speed = preferences_view.find_row_text(preferences::FLY_SPEED_KEY),
-            code_editor_command = preferences_view.find_row_text("code_editor_command"),
-            snapping_translation = preferences_view.find_row_text("snapping_steps.translation"),
-            snapping_rotation_degrees = preferences_view.find_row_text("snapping_steps.rotation_degrees"),
-            snapping_scale = preferences_view.find_row_text("snapping_steps.scale"),
-            history_step_cap = preferences_view.find_row_text("history_step_cap"),
-            history_memory_budget_mb = preferences_view.find_row_text("history_memory_budget_mb"),
-            "[test] preferences"
+            keymap_preset = editor_settings_view.find_row_text("keymap_preset"),
+            gizmo_scale = editor_settings_view.find_row_text(editor_settings::GIZMO_SCALE_KEY),
+            gizmo_icon_size = editor_settings_view.find_row_text(editor_settings::GIZMO_ICON_SIZE_KEY),
+            fly_speed = editor_settings_view.find_row_text(editor_settings::FLY_SPEED_KEY),
+            code_editor_command = editor_settings_view.find_row_text("code_editor_command"),
+            snapping_translation = editor_settings_view.find_row_text("snapping_steps.translation"),
+            snapping_rotation_degrees = editor_settings_view.find_row_text("snapping_steps.rotation_degrees"),
+            snapping_scale = editor_settings_view.find_row_text("snapping_steps.scale"),
+            history_step_cap = editor_settings_view.find_row_text("history_step_cap"),
+            history_memory_budget_mb = editor_settings_view.find_row_text("history_memory_budget_mb"),
+            "[test] editor settings"
         );
         info!(
             target: telemetry_target::EDITOR,
-            project = preferences_view.project_name.as_deref().unwrap_or("-"),
-            remembered = preferences_view.project_remembered,
-            mode = ?preferences_view.project_gizmo_preferences.mode,
-            space = ?preferences_view.project_gizmo_preferences.space,
-            snap_grid = ?preferences_view.project_gizmo_preferences.snap_grid,
-            snap_angle = ?preferences_view.project_gizmo_preferences.snap_angle,
-            "[test] preferences project"
+            project = editor_settings_view.project_name.as_deref().unwrap_or("-"),
+            remembered = editor_settings_view.project_remembered,
+            mode = ?editor_settings_view.project_gizmo_settings.mode,
+            space = ?editor_settings_view.project_gizmo_settings.space,
+            snap_grid = ?editor_settings_view.project_gizmo_settings.snap_grid,
+            snap_angle = ?editor_settings_view.project_gizmo_settings.snap_angle,
+            "[test] editor settings project"
         );
     }
 
@@ -1030,16 +1030,10 @@ impl EditorWindow {
             .iter()
             .find(|layer_info| layer_info.layer == ThemeLayer::User)
             .map_or("none", ThemeLayerSource::path_text);
-        let project_layer_path = self
-            .theme_layers
-            .iter()
-            .find(|layer_info| layer_info.layer == ThemeLayer::Project)
-            .map_or("none", ThemeLayerSource::path_text);
         info!(
             target: telemetry_target::EDITOR,
             layers = %format_layer_names(&self.theme_layers),
             user = %user_layer_path,
-            project = %project_layer_path,
             generation = self.theme_generation,
             accent = %self.theme.palette.accent.hex(),
             panel = %self.theme.palette.panel.hex(),
@@ -1469,7 +1463,7 @@ impl EditorWindow {
                 Dump::Systems => self.dump_systems(),
                 Dump::Tools => self.dump_tools(),
                 Dump::Elements => self.dump_elements(),
-                Dump::Preferences => self.dump_preferences(),
+                Dump::EditorSettings => self.dump_editor_settings(),
                 Dump::ProjectSettings => self.dump_project_settings(),
                 Dump::Theme => self.dump_theme(),
                 Dump::Console => self.dump_console(),
@@ -1587,11 +1581,11 @@ impl EditorWindow {
             ScriptedCommand::EditSystem { index, enabled } => {
                 self.scripted_edit_system(index, enabled)
             }
-            ScriptedCommand::EditPreference { key, value } => {
-                self.scripted_edit_preference(&key, &value)
+            ScriptedCommand::EditEditorSetting { key, value } => {
+                self.scripted_edit_editor_setting(&key, &value)
             }
-            ScriptedCommand::PreviewPreference { key, value } => {
-                self.scripted_preview_preference(&key, &value)
+            ScriptedCommand::PreviewEditorSetting { key, value } => {
+                self.scripted_preview_editor_setting(&key, &value)
             }
             ScriptedCommand::EditProjectSetting { path, value, local } => {
                 reject_failed_scripted_step(
@@ -1627,6 +1621,8 @@ impl EditorWindow {
             ScriptedCommand::NewSceneView => {
                 reject_failed_scripted_step(scripted_line, self.scripted_new_scene_view())
             }
+            ScriptedCommand::ResetLayout => self.reset_layout(),
+            ScriptedCommand::ResetFactorySettings => self.reset_factory_settings(),
             ScriptedCommand::Popout { panel, redock } => {
                 reject_failed_scripted_step(scripted_line, self.scripted_popout(panel, redock))
             }
@@ -2145,14 +2141,14 @@ impl EditorWindow {
         }
     }
 
-    /// Runs one scripted preferences row (`edit preference <key> <value...>`):
-    /// the same `SetPreferences` batch the Preferences tab queues when a row's
+    /// Runs one scripted editor settings row (`edit editor_setting <key> <value...>`):
+    /// the same `SetEditorSettings` batch the Editor Settings tab queues when a row's
     /// value is committed, holding just that row. The value is everything
     /// after the key, so a text value keeps its spaces.
-    pub(super) fn scripted_edit_preference(&mut self, key: &str, value: &str) {
+    pub(super) fn scripted_edit_editor_setting(&mut self, key: &str, value: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push(vec![EditorCommand::SetPreferences {
+            pending.push(vec![EditorCommand::SetEditorSettings {
                 values: vec![(key.to_string(), value.to_string())],
             }]);
         }
@@ -2160,20 +2156,20 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             key,
             value,
-            "preference edit queued"
+            "editor setting edit queued"
         );
     }
 
-    /// Queues one live preference preview, the same pair a dragged
-    /// Preferences row queues each frame, without writing the file.
-    pub(super) fn scripted_preview_preference(&mut self, key: &str, value: &str) {
+    /// Queues one live setting preview, the same pair a dragged
+    /// Editor Settings row queues each frame, without writing the file.
+    pub(super) fn scripted_preview_editor_setting(&mut self, key: &str, value: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push_preference_preview(key.to_string(), value.to_string());
+            pending.push_editor_setting_preview(key.to_string(), value.to_string());
         }
         info!(
             target: telemetry_target::EDITOR,
-            key, value, "preference preview queued"
+            key, value, "editor setting preview queued"
         );
     }
 
@@ -3067,7 +3063,7 @@ impl EditorWindow {
 
     /// Runs `editor.pause_toggle` from the scripted channel: it queues the flip
     /// of the engine's pause flag, applied but never recorded. The play bar's
-    /// Pause/Resume button and the View menu's row queue the same command.
+    /// Pause/Resume button and shortcut queue the same command.
     pub(super) fn scripted_pause_toggle(&mut self) {
         let paused = self.host.host_mut().engine_mut().systems_paused();
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -3589,7 +3585,7 @@ impl EditorWindow {
         );
     }
 
-    /// Runs `editor_ui_debugger on|off|pick`: the state the View menu row, F12
+    /// Runs `editor_ui_debugger on|off|pick`: the state the palette, F12
     /// and the debugger tab's own button share.
     ///
     /// The state lives in the shell's session, so the next shell pass draws

@@ -102,9 +102,6 @@ mod scratch;
 // Re-exports
 // =============================================================================
 
-/// The theme path the project layer adds for the editor, used by the editor
-/// executable and never by a game build.
-pub use config::resolve_editor_theme;
 /// The host's configuration: the project, the extensions to load and the
 /// selected renderer.
 pub use config::{ExtensionConfig, HostConfig, ProjectModuleBackend, ProjectModuleConfig};
@@ -128,11 +125,9 @@ pub use pill_csharp_bridge::CSharpModuleConfig;
 /// What a frontend's loop needs from whatever runs the game. The development
 /// host implements it, as the shipping runtimes do.
 pub use pill_player::FrameDriver;
-/// The project's settings: the file pair, the declarations and the editor's
-/// layer.
+/// The project's settings: the file pair and the declarations.
 pub use project_settings::{
-    declared_settings_schemas, read_editor_settings, EditorSettings, ProjectSettings,
-    PROJECT_SETTINGS_FILE, PROJECT_SETTINGS_LOCAL_FILE,
+    declared_settings_schemas, ProjectSettings, PROJECT_SETTINGS_FILE, PROJECT_SETTINGS_LOCAL_FILE,
 };
 
 /// The project's assets as an editor tool sees them, plus the standalone asset

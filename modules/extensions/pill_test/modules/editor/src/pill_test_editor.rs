@@ -470,6 +470,7 @@ pub fn register(engine: &mut Engine) -> u32 {
         .place(UiSlot::inspector_component_header(PROBE_COMPONENT))
         .place(UiSlot::Toolbar);
     for preset in [
+        KeymapPreset::Pill,
         KeymapPreset::Blender,
         KeymapPreset::Unity,
         KeymapPreset::Godot,

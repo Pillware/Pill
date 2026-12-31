@@ -211,7 +211,7 @@ pub enum EditorCommand {
         tool: Option<String>,
     },
     /// Show or hide one component type's gizmo, which is a row in the
-    /// Preferences tab. The choice is written to the preferences file, so it
+    /// Editor Settings tab. The choice is written to the editor settings file, so it
     /// survives a reload.
     SetGizmoTypeVisible {
         /// The component's registered type name, as the gizmo registry holds
@@ -224,7 +224,7 @@ pub enum EditorCommand {
     ///
     /// The cycle is World, Local, then each frame the active tool offers, then
     /// World again. The applier owns the cycle rather than the rows that queue
-    /// it, so the viewport toolbar and the View menu share one order. A tool
+    /// it, so the viewport toolbar and the shortcut share one order. A tool
     /// with no frames cycles through the two spaces and back.
     CycleGizmoSpace,
     /// Move elements through the active tool. The payload is the world
@@ -451,13 +451,13 @@ pub enum EditorCommand {
         /// The element slot to restore.
         elements: ElementSelection,
     },
-    /// Write values to the preferences file: one `(key, text)` pair per edited
+    /// Write values to the editor settings file: one `(key, text)` pair per edited
     /// row. The apply reads the document, changes only those keys and writes it
     /// back, so keys other writers own survive. A pair whose text is blank
     /// removes its key, so the key's default applies again. The live reader
     /// picks the new values up (history limits, snapping steps) the next time
     /// it looks.
-    SetPreferences {
+    SetEditorSettings {
         /// `(key, text)` pairs. The keys are the file's own, and dots nest.
         values: Vec<(String, String)>,
     },
@@ -708,7 +708,7 @@ impl EditorCommand {
             | EditorCommand::SetGizmoTypeVisible { .. }
             | EditorCommand::CycleGizmoSpace
             | EditorCommand::StepOnce
-            | EditorCommand::SetPreferences { .. }
+            | EditorCommand::SetEditorSettings { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
             | EditorCommand::AddBuildTarget { .. }
@@ -815,7 +815,7 @@ impl EditorCommand {
             | EditorCommand::CycleGizmoSpace
             | EditorCommand::RunElementMenu { .. }
             | EditorCommand::StepOnce
-            | EditorCommand::SetPreferences { .. }
+            | EditorCommand::SetEditorSettings { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
             | EditorCommand::AddBuildTarget { .. }
@@ -881,7 +881,7 @@ impl EditorCommand {
             | EditorCommand::SelectResource { .. }
             | EditorCommand::RestoreSelection { .. }
             | EditorCommand::ArmEntityPick { .. } => CommandFamily::Selection,
-            EditorCommand::SetPreferences { .. }
+            EditorCommand::SetEditorSettings { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
             | EditorCommand::AddBuildTarget { .. }
@@ -960,7 +960,7 @@ pub enum CommandFamily {
     Engine,
     /// Selection changes and the request that arms the next scene click.
     Selection,
-    /// Scene documents, preferences and the project's settings files.
+    /// Scene documents, editor settings and the project's settings files.
     Document,
     /// Asset-file reads and writes, and their rollbacks.
     Asset,

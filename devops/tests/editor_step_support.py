@@ -26,6 +26,7 @@ from core.editor_log_tokens import (
     INSPECTOR_SECTION_RECT_PATTERN,
     MENU_ACTION_TOKEN,
     MENU_ENTRY_RECT_PATTERN,
+    MENU_ENTRY_RECT_TOKEN,
     MENU_OPENED_TOKEN,
     MENU_TITLE_RECT_PATTERN,
     REFERENCE_ROW_TOKEN,
@@ -48,30 +49,6 @@ def print_ok(label: str) -> None:
     `[OK]` of either kind.
     """
     print_step_ok(label)
-
-
-def write_editor_theme(project_settings_path: Path, theme) -> None:
-    """Sets or removes `editor.theme` in a project's settings file.
-
-    `theme=None` removes the key, and the `editor:` entry with it when nothing
-    else is left. Every other key is kept, so a step changes one value and the
-    project keeps the module list it runs with.
-    """
-    data = yaml.safe_load(project_settings_path.read_text(encoding="utf-8")) or {}
-    editor = data.get("editor")
-    if not isinstance(editor, dict):
-        editor = {}
-    if theme is None:
-        editor.pop("theme", None)
-    else:
-        editor["theme"] = theme
-    if editor:
-        data["editor"] = editor
-    else:
-        data.pop("editor", None)
-    project_settings_path.write_text(
-        yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
-    )
 
 
 def read_budget_exceeded(session: EditorSession) -> bool:
@@ -195,8 +172,24 @@ def menu_title_rect(session: EditorSession, name: str) -> tuple:
     )
 
 
-def menu_click(session: EditorSession, menu: str, label: str, action_label: str) -> None:
+def read_menu_entry_center(session: EditorSession, menu: str, label: str) -> tuple:
+    """The centre of one menu row, from the last rectangle it logged."""
+    row_match = newest_log_match(
+        session,
+        MENU_ENTRY_RECT_PATTERN,
+        ((1, menu), (2, label)),
+        label=f"the {menu} menu did not list {label!r}",
+    )
+    return rect_center(tuple(float(row_match.group(group)) for group in (3, 4, 5, 6)))
+
+
+def menu_click(
+    session: EditorSession, menu: str, label: str, action_label: str, submenu: str = ""
+) -> None:
     """Opens `menu`, clicks the `label` item and waits for its action's log line.
+
+    With `submenu`, the row of that name is clicked first and `label` is an
+    item of the menu it opens.
 
     Every menu is opened fresh: a click on an item closes its menu, so a
     recorded rectangle from an earlier opening would address a closed popup.
@@ -205,6 +198,7 @@ def menu_click(session: EditorSession, menu: str, label: str, action_label: str)
     laying the popup out swallows it: the click is retried once, with the
     rectangle read again, before the absence counts as a failure.
     """
+    item_menu = f"{menu}/{submenu.lower()}" if submenu else menu
     for attempt in (1, 2):
         center = rect_center(menu_title_rect(session, menu))
         session.request(
@@ -213,22 +207,24 @@ def menu_click(session: EditorSession, menu: str, label: str, action_label: str)
             30,
             f"the {menu} menu opened",
         )
-        found = [
-            match
-            for match in re.finditer(MENU_ENTRY_RECT_PATTERN, session.text())
-            if match.group(1) == menu and match.group(2) == label
-        ]
-        assert found, f"the {menu} menu did not list {label!r}: " + session.text()[-600:]
-        entry = found[-1]
-        x = float(entry.group(3)) + float(entry.group(5)) / 2.0
-        y = float(entry.group(4)) + float(entry.group(6)) / 2.0
+        if submenu:
+            x, y = read_menu_entry_center(session, menu, submenu)
+            session.send(f"click {x:.0f} {y:.0f}")
+            # A row logs its rectangle when it moves, so a submenu opened
+            # before is found in the log at once.
+            session.wait(
+                log_layout.message_then_fields_pattern(re.escape(MENU_ENTRY_RECT_TOKEN), rf'\s+menu="{item_menu}"\s+label="{re.escape(label)}"'),
+                30,
+                f"the {submenu} submenu opened",
+            )
+        x, y = read_menu_entry_center(session, item_menu, label)
         begin = session.length()
         session.send(f"click {x:.0f} {y:.0f}")
         try:
             session.wait(
-                log_layout.message_then_fields_pattern(re.escape(MENU_ACTION_TOKEN), rf'\s+menu="{menu}"\s+label="{re.escape(action_label)}"'),
+                log_layout.message_then_fields_pattern(re.escape(MENU_ACTION_TOKEN), rf'\s+menu="{item_menu}"\s+label="{re.escape(action_label)}"'),
                 30,
-                f"the {menu} menu ran {action_label!r}",
+                f"the {item_menu} menu ran {action_label!r}",
                 begin,
             )
             return
@@ -237,7 +233,7 @@ def menu_click(session: EditorSession, menu: str, label: str, action_label: str)
                 raise
             print(
                 "  [RETRY] the {} menu's {!r} click missed; retrying once".format(
-                    menu, label
+                    item_menu, label
                 )
             )
 
@@ -399,21 +395,6 @@ def write_preview_material(
         yaml.safe_dump(
             {"format_version": 1, **asset}, sort_keys=False, default_flow_style=False
         ),
-        encoding="utf-8",
-    )
-
-
-def write_theme_file(path: Path, guid: str, body) -> None:
-    """Writes one standalone `.theme` document, the shape the loader reads."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    document = {
-        "format_version": 1,
-        "asset_type": "pill_ui_theme::ThemeOverrides",
-        "guid": guid,
-        "asset": body,
-    }
-    path.write_text(
-        yaml.safe_dump(document, sort_keys=False, default_flow_style=False),
         encoding="utf-8",
     )
 
@@ -775,7 +756,6 @@ class StepState:
         self.flip_before = None
         self.count_before = None
         self.project_settings_path = None
-        self.theme_root = None
         self.font_generation = None
         self.showcase_rows = None
         self.slider = None

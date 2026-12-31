@@ -523,19 +523,19 @@ def check_editor_state_writers_share_one_path() -> None:
 
     session = EditorSession("probe-state-files")
     session.run_directory.mkdir(parents=True, exist_ok=True)
-    preferences = session.write_appdata_yaml("preferences.yaml", {"history_step_cap": 400})
+    editor_settings = session.write_appdata_yaml("editor_settings.yaml", {"history_step_cap": 400})
     keybindings = session.editor_state_directory / "keybindings.yaml"
     session.write_keybindings({"preset": "default"})
-    session.write_preferences({"history_step_cap": 200})
-    if preferences != session.editor_state_directory / "preferences.yaml":
+    session.write_editor_settings({"history_step_cap": 200})
+    if editor_settings != session.editor_state_directory / "editor_settings.yaml":
         fail(
             "write_appdata_yaml must write into editor_state_directory, "
-            f"not {preferences.parent}"
+            f"not {editor_settings.parent}"
         )
     if not keybindings.is_file():
         fail("write_keybindings must write into editor_state_directory")
     expected = {
-        "preferences.yaml": {"history_step_cap": 200},
+        "editor_settings.yaml": {"history_step_cap": 200},
         "keybindings.yaml": {"preset": "default"},
     }
     for name, document in expected.items():

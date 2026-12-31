@@ -40,6 +40,8 @@ STARTUP_BATCH_CRATES_TOKEN = "startup batch crates"
 # activated, how many overrides it resolved, and one line per chord two
 # commands answer to.
 EDITOR_KEYBINDINGS_APPLIED_TOKEN = "keybindings applied"
+# The editor settings and keybindings files were put aside; `files` counts them.
+FACTORY_SETTINGS_RESTORED_TOKEN = "factory settings restored"
 EDITOR_KEYBINDING_CONFLICT_TOKEN = "keybinding conflict"
 # A chord the registry resolved, and the same chord when the command it named
 # has no action in the executable yet.
@@ -425,21 +427,21 @@ SELECTION_FOLLOWED_TOKEN = "selection followed the move"
 SELECTION_FOLLOWED_CREATE_TOKEN = "selection followed the create"
 SELECTION_CLEARED_TOKEN = "selection cleared with the delete"
 COMMAND_FAILED_TOKEN = "command failed"
-PREFERENCES_DUMP_TOKEN = "[test] preferences"
-PREFERENCES_APPLIED_TOKEN = "preferences applied"
-PREFERENCES_SAVED_TOKEN = "preferences saved"
-PREFERENCE_EDIT_QUEUED_TOKEN = "preference edit queued"
-# The Preferences tab's live preview: the scripted line queued one, the
+EDITOR_SETTINGS_DUMP_TOKEN = "[test] editor settings"
+EDITOR_SETTINGS_APPLIED_TOKEN = "editor settings applied"
+EDITOR_SETTINGS_SAVED_TOKEN = "editor settings saved"
+EDITOR_SETTING_EDIT_QUEUED_TOKEN = "editor setting edit queued"
+# The Editor Settings tab's live preview: the scripted line queued one, the
 # executable logged the preview when it changed, and the flight tokens the
 # scene viewport's RMB free-fly gesture reports.
-PREFERENCE_PREVIEW_QUEUED_TOKEN = "preference preview queued"
-PREFERENCE_PREVIEW_TOKEN = "preference preview"
+EDITOR_SETTING_PREVIEW_QUEUED_TOKEN = "editor setting preview queued"
+EDITOR_SETTING_PREVIEW_TOKEN = "editor setting preview"
 CAMERA_FLIGHT_PRESS_TOKEN = "camera flight press"
 CAMERA_FLIGHT_STARTED_TOKEN = "camera flight started"
 CAMERA_FLIGHT_ENDED_TOKEN = "camera flight ended"
 CAMERA_FLIGHT_SPEED_TOKEN = "camera flight speed"
 CAMERA_FLIGHT_SPEED_SAVED_TOKEN = "camera flight speed saved"
-# The editor's theme layers: the executable logs each
+# The editor's theme: the executable logs each
 # resolution, the shell logs each install, the dump reports what the shell
 # would install, and a refused or legacy layer says so. The refusal token
 # stops where a `layer=` value starts inside the message, so the patterns
@@ -452,10 +454,10 @@ EDITOR_THEME_DUMP_TOKEN = "[test] theme"
 EDITOR_TOKENS_DUMP_TOKEN = "[test] editor tokens"
 EDITOR_THEME_REFUSED_TOKEN = "theme refused layer="
 EDITOR_THEME_LEGACY_TOKEN = "theme name"
-# The fonts a theme layer names: an install, a refusal.
+# The fonts a theme file names: an install, a refusal.
 EDITOR_FONTS_INSTALLED_TOKEN = "fonts installed"
 EDITOR_FONT_REFUSED_TOKEN = "font refused"
-GIZMO_PREFERENCES_WRITTEN_TOKEN = "gizmo preferences written"
+GIZMO_SETTINGS_WRITTEN_TOKEN = "gizmo settings written"
 HISTORY_TRIMMED_TOKEN = "history trimmed"
 GAME_VIEW_RECT_TOKEN = "game view rect"
 PANEL_ACTIVATED_TOKEN = "panel activated"
@@ -573,7 +575,8 @@ VIEWPORT_TOOLBAR_ITEM_PATTERN = (
 # The menu bar's runtime values, in the field order the shell logs them: the
 # strip's rectangle, each title's, and each open menu entry's - all in logical
 # points, the physical pixels of the click injections while the suite runs at a
-# scale factor of 1.
+# scale factor of 1. A submenu's rows name the menus that lead to them
+# (`menu="file/help"`).
 MENU_BAR_RECT_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(MENU_BAR_RECT_TOKEN), r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)")
 )
@@ -582,7 +585,7 @@ MENU_TITLE_RECT_PATTERN = (
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 MENU_ENTRY_RECT_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(MENU_ENTRY_RECT_TOKEN), r'\s+menu="([a-z]+)"\s+label="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)')
+    log_layout.message_then_fields_pattern(re.escape(MENU_ENTRY_RECT_TOKEN), r'\s+menu="([a-z/]+)"\s+label="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)')
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 # The Inspector's runtime values: a section header's rectangle (keyed by the

@@ -664,6 +664,8 @@ pub struct MenubarSession {
     pub entry_rects: LoggedRects<String>,
     /// Whether the About window is open.
     pub about_open: bool,
+    /// Whether the prompt that confirms `Reset Factory Settings` is open.
+    pub is_factory_reset_prompt_open: bool,
     /// The menu whose dropdown is open, while one is; the log reports each
     /// opening once so a suite can tell an open menu from a closed one.
     pub open_menu: Option<crate::menubar::Menu>,

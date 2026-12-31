@@ -210,7 +210,7 @@ class EditorSession:
 
     @property
     def sandbox(self) -> Path:
-        """The session's LOCALAPPDATA sandbox (layout, preferences, keymap)."""
+        """The session's LOCALAPPDATA sandbox (layout, editor settings, keymap)."""
         if self._sandbox_override is not None:
             return self._sandbox_override
         return self.run_directory / "{}-appdata".format(self.session)
@@ -219,7 +219,7 @@ class EditorSession:
     def editor_state_directory(self) -> Path:
         """The editor's own state folder inside the sandbox.
 
-        The layout, the preferences and the keybindings live here; a suite
+        The layout, the editor settings and the keybindings live here; a suite
         that wants a file the editor watches writes it through
         `write_keybindings` rather than guessing the path itself.
         """
@@ -228,7 +228,7 @@ class EditorSession:
     def write_state_yaml(self, name: str, document: Dict) -> Path:
         """Writes one of the editor's live-read state files, in one format.
 
-        The layout, the preferences and the keybindings all sit in
+        The layout, the editor settings and the keybindings all sit in
         `editor_state_directory`, and every one is written the same way: YAML
         in the editor's own dialect, keys sorted as the engine's own writer
         sorts them, and one trailing newline, so a suite's file reads like the
@@ -251,26 +251,26 @@ class EditorSession:
         """
         self.write_state_yaml("keybindings.yaml", document)
 
-    def write_preferences(self, document: Dict) -> None:
-        """Writes the preferences file the editor watches.
+    def write_editor_settings(self, document: Dict) -> None:
+        """Writes the editor settings file the editor watches.
 
         The editor applies the keys it knows on the next frame; the rest sit
-        in the document for the Preferences tab. A suite uses this to point
+        in the document for the Editor Settings tab. A suite uses this to point
         `code_editor_command` at a stub before clicking a Problems row.
         """
-        self.write_state_yaml("preferences.yaml", document)
+        self.write_state_yaml("editor_settings.yaml", document)
 
-    def merge_preferences(self, values: Dict[str, object]) -> Path:
-        """Sets dotted keys in the preferences file and keeps every other key.
+    def merge_editor_settings(self, values: Dict[str, object]) -> Path:
+        """Sets dotted keys in the editor settings file and keeps every other key.
 
         Each dot nests one mapping deeper, the way the editor reads the key, so
         `{"editor.continuous_redraw": True}` writes `editor: {continuous_redraw:
         true}`. The editor reads its startup switches (`editor.continuous_redraw`,
         `editor.ui_overlay`, `editor.detached_views`) from this file once, before
-        its first window, which is why `start` takes them as `preferences`.
+        its first window, which is why `start` takes them as `editor_settings`.
         Returns the path it wrote.
         """
-        path = self.editor_state_directory / "preferences.yaml"
+        path = self.editor_state_directory / "editor_settings.yaml"
         document: Dict[str, object] = {}
         if path.is_file():
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -287,7 +287,7 @@ class EditorSession:
                     current[segment] = child
                 current = child
             current[segments[-1]] = value
-        return self.write_state_yaml("preferences.yaml", document)
+        return self.write_state_yaml("editor_settings.yaml", document)
 
     @property
     def stub_editor_record(self) -> Path:
@@ -297,7 +297,7 @@ class EditorSession:
     def write_stub_editor(self) -> Path:
         """Writes a stub code editor and points `code_editor_command` at it.
 
-        The editor launches whatever the preference names, so the suite has to
+        The editor launches whatever the editor setting names, so the suite has to
         provide a program whose effect it can read. This one appends its
         argument - the row's `file:line` - to `stub-editor.txt` and exits.
         """
@@ -313,7 +313,7 @@ class EditorSession:
         # A record left by an earlier phase would satisfy the next wait before
         # the editor ever ran the command.
         self.stub_editor_record.unlink(missing_ok=True)
-        self.write_preferences(
+        self.write_editor_settings(
             {"code_editor_command": '"{}" "{}"'.format(sys.executable, stub)}
         )
         return stub
@@ -334,7 +334,7 @@ class EditorSession:
         extra_env: Optional[Dict[str, str]] = None,
         scripted: bool = True,
         preflight: Optional[Callable[[], Optional[str]]] = None,
-        preferences: Optional[Dict[str, object]] = None,
+        editor_settings: Optional[Dict[str, object]] = None,
     ) -> None:
         """Locks the host, clears strays, and launches the editor.
 
@@ -342,8 +342,8 @@ class EditorSession:
         written and its environment variables are left unset, for the runs that
         only prove startup and exit.
 
-        `preferences` holds dotted preference keys merged into the session's
-        preferences file before the launch (`merge_preferences`), such as
+        `editor_settings` holds dotted setting keys merged into the session's
+        editor settings file before the launch (`merge_editor_settings`), such as
         `{"editor.continuous_redraw": True}`, the switch most suites start with.
 
         `preflight` runs under the host lock, after the strays are cleared and
@@ -381,8 +381,8 @@ class EditorSession:
         self.sandbox.mkdir(parents=True, exist_ok=True)
         # The editor reads its startup switches before its first window, so
         # they are in the file before the process exists.
-        if preferences:
-            self.merge_preferences(preferences)
+        if editor_settings:
+            self.merge_editor_settings(editor_settings)
         self._reset_log_cursor()
         self._log_characters_read = 0
         environment = dict(os.environ)
@@ -390,7 +390,7 @@ class EditorSession:
         environment["LOCALAPPDATA"] = str(self.sandbox)
         # The editor keeps its state under `%LOCALAPPDATA%` on Windows and
         # under `$XDG_STATE_HOME` elsewhere; both point at the sandbox, so no
-        # session reads the user's own layout, preferences or recovery file.
+        # session reads the user's own layout, editor settings or recovery file.
         environment["XDG_STATE_HOME"] = str(self.sandbox)
         # A scripted `click x y` is in physical pixels, while the UI rectangles
         # the suites click (menus, toolbar cells, badges) are logged in egui

@@ -3,13 +3,14 @@
 //!
 //! # Responsibilities
 //!
-//! - [`draw_asset_tile`]: one grid tile - its preview or icon, its wrapped name,
-//!   the highlight behind a selected or hovered tile, and the clicks, menu and
-//!   drags it answers.
-//! - [`asset_icon`], [`asset_type_icon`] and [`tile_name_layout_job`]: the icon
-//!   a row draws and the layout of its name.
-//! - [`draw_asset_menu_items`] and [`draw_asset_container_menu`]: the menus a
-//!   file tile and a container offer.
+//! - [`draw_asset_tile`]: one grid tile or list row - its content, the highlight
+//!   behind a selected or hovered one, and the clicks, menu and drags it answers.
+//! - [`paint_tile_content`] and [`paint_list_row_content`]: the preview or icon
+//!   and the name of a tile and of a list row.
+//! - [`asset_icon`], [`asset_type_icon`], [`build_asset_name_layout`] and
+//!   [`tile_name_layout_job`]: the icon a row draws and the layout of its name.
+//! - [`draw_asset_menu_items`], [`draw_asset_path_menu_items`] and
+//!   [`draw_asset_container_menu`]: the menus a file tile and a container offer.
 //! - [`draw_asset_dialog_window`]: the create and rename dialogs.
 //! - [`remember_tile_rect`], [`remember_tree_row_rect`] and
 //!   [`remember_pane_rect`]: the rectangles a test suite aims a drag or a
@@ -39,6 +40,21 @@ pub const ASSETS_TILE_LABEL_MAX_ROW_COUNT: usize = 2;
 // =============================================================================
 // Types
 // =============================================================================
+
+/// What a tile or a list row shows of one entry, whichever of the two it is.
+pub struct AssetCellContent<'a> {
+    /// The entry's name: a file's without its extension.
+    pub shown_name: &'a str,
+    /// The file's extension with its dot, drawn muted after the name. Empty for
+    /// a folder and for a file without one.
+    pub extension: &'a str,
+    /// The icon of the entry's type.
+    pub icon: icons::Icon,
+    /// The rendered preview, once one exists.
+    pub preview: Option<&'a egui::TextureHandle>,
+    /// The colour of the name and the icon.
+    pub color: egui::Color32,
+}
 
 /// The handles a grid tile writes through: the selection a click moves, the
 /// dialog a menu entry opens, the commands it queues, the regions an open menu
@@ -214,9 +230,10 @@ pub fn measure_tile_size(tile_width: f32) -> egui::Vec2 {
     )
 }
 
-/// Draws one grid tile: its preview or type icon, its wrapped name, the
-/// highlight behind a selected or hovered tile, and the clicks, menu and drags
-/// it answers. A double click opens a folder, or a scene in the editor.
+/// Draws one entry of the open folder in a cell of `cell_size`: a grid tile, or
+/// a list row while the editor settings ask for the list. Both get the same
+/// highlight when selected or hovered, and answer the same clicks, menu and
+/// drags. A double click opens a folder, or a scene in the editor.
 pub fn draw_asset_tile(
     ui: &mut egui::Ui,
     row: &AssetListing,
@@ -226,7 +243,6 @@ pub fn draw_asset_tile(
     writes: &mut AssetTileWrites<'_>,
     tile_flash: Option<(&mut RevealFlash, f32)>,
 ) {
-    let icon_metrics = style::icon_metrics();
     let assets_metrics = style::editor_tokens().assets;
     // Step 1: claim the cell, remember its rectangle, and paint the highlight
     // a selected or hovered tile gets.
@@ -255,73 +271,31 @@ pub fn draw_asset_tile(
     if is_drop_target {
         paint_folder_drop_border(ui, tile_rect, assets_metrics.tile_corner_radius.into());
     }
-    // Step 2: draw the preview image, or the type icon alone, then the name
-    // under it.
-    let icon_side_points = cell_size.x * assets_metrics.tile_icon_ratio;
-    let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(
-            tile_rect.center().x - icon_side_points * 0.5,
-            tile_rect.min.y + assets_metrics.tile_vertical_padding,
-        ),
-        egui::vec2(icon_side_points, icon_side_points),
-    );
-    let icon_tint = if selected {
+    // Step 2: draw the entry's content in the look the editor settings ask for.
+    let content_color = if selected {
         style::text_strong()
     } else {
         visuals.text_color()
     };
-    // A finished preview fills the tile's picture area. The type icon stays in
-    // the preview's bottom-left corner, so a person still sees what the file
-    // is; until a preview exists, the icon alone is drawn.
     let preview_texture = writes.previews.get_ready_texture(&asset_key).cloned();
     writes.previews.push_visible(&asset_key);
-    match preview_texture {
-        Some(preview) => {
-            let preview_size = preview.size_vec2();
-            let preview_scale =
-                (icon_rect.width() / preview_size.x).min(icon_rect.height() / preview_size.y);
-            let preview_rect =
-                egui::Rect::from_center_size(icon_rect.center(), preview_size * preview_scale);
-            ui.painter().image(
-                preview.id(),
-                preview_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-            let badge_rect = egui::Rect::from_min_size(
-                egui::pos2(
-                    preview_rect.min.x,
-                    preview_rect.max.y - icon_metrics.asset_badge,
-                ),
-                egui::Vec2::splat(icon_metrics.asset_badge),
-            );
-            icons::paint_duotone(
-                ui.painter(),
-                badge_rect,
-                asset_icon(row, &snapshot.icons),
-                icon_tint,
-            );
-        }
-        None => icons::paint_duotone(
-            ui.painter(),
-            icon_rect,
-            asset_icon(row, &snapshot.icons),
-            icon_tint,
-        ),
+    let (shown_name, extension) = if browser::is_folder(row) {
+        (browser::split_file_name(&asset_key), "")
+    } else {
+        browser::split_asset_name(&asset_key)
+    };
+    let content = AssetCellContent {
+        shown_name,
+        extension,
+        icon: asset_icon(row, &snapshot.icons),
+        preview: preview_texture.as_ref(),
+        color: content_color,
+    };
+    if snapshot.editor_settings.assets_list_view {
+        paint_list_row_content(ui, tile_rect, &content);
+    } else {
+        paint_tile_content(ui, tile_rect, &content);
     }
-    let name_font = egui::TextStyle::Small.resolve(ui.style());
-    let tile_name_layout_job = tile_name_layout_job(
-        browser::split_file_name(&asset_key),
-        &name_font,
-        icon_tint,
-        cell_size.x - assets_metrics.tile_side_padding * 2.0,
-    );
-    let label_galley = ui.painter().layout_job(tile_name_layout_job);
-    let label_origin = egui::pos2(
-        tile_rect.center().x,
-        icon_rect.max.y + assets_metrics.tile_label_gap,
-    );
-    ui.painter().galley(label_origin, label_galley, icon_tint);
     // A reveal flashes the tile a focus request named: it is scrolled into
     // view once and outlined in the selection colour, faded as the flash runs
     // out. The selection stays where it was.
@@ -357,40 +331,36 @@ pub fn draw_asset_tile(
         writes.pending.push(vec![scene_open_command]);
     }
     // Step 4: select the tile on a right-click, then open its menu. A folder
-    // tile offers the container's menu; a file tile offers rename and delete. A
-    // module's file opens no menu at all: its contents may not be written, and
-    // it is no folder to open.
+    // tile offers the container's menu; a file tile offers the file's.
     if response.secondary_clicked() {
         select_asset(writes.selection, &asset_key);
     }
-    if browser::is_folder(row) || !row.read_only {
-        open_context_menu(
-            "assets tile",
-            &response,
-            writes.overlay_regions,
-            &mut |ui| {
-                if browser::is_folder(row) {
-                    draw_asset_container_menu(
-                        ui,
-                        snapshot,
-                        writes.selection,
-                        writes.dialog,
-                        writes.pending,
-                        &asset_key,
-                    );
-                } else {
-                    draw_asset_menu_items(
-                        ui,
-                        snapshot,
-                        writes.selection,
-                        writes.dialog,
-                        writes.pending,
-                        writes.placements,
-                    );
-                }
-            },
-        );
-    }
+    open_context_menu(
+        "assets tile",
+        &response,
+        writes.overlay_regions,
+        &mut |ui| {
+            if browser::is_folder(row) {
+                draw_asset_container_menu(
+                    ui,
+                    snapshot,
+                    writes.selection,
+                    writes.dialog,
+                    writes.pending,
+                    &asset_key,
+                );
+            } else {
+                draw_asset_menu_items(
+                    ui,
+                    snapshot,
+                    writes.selection,
+                    writes.dialog,
+                    writes.pending,
+                    writes.placements,
+                );
+            }
+        },
+    );
     // Step 5: carry the tile. A folder tile is a drop target, and every writable
     // tile is a drag source, so a file moves by dragging its tile onto a
     // folder. A module's folder takes no drop, because nothing may be written
@@ -420,6 +390,123 @@ pub fn draw_asset_tile(
         }
     }
     tooltip::on_hover_text(response, asset_key.as_str());
+}
+
+/// Paints a grid tile's content into `tile_rect`: the preview or the type icon,
+/// and the wrapped name under it.
+///
+/// A finished preview fills the tile's picture area. The type icon stays in the
+/// preview's bottom-left corner, so a person still sees what the file is; until
+/// a preview exists, the icon alone is drawn.
+pub fn paint_tile_content(ui: &egui::Ui, tile_rect: egui::Rect, content: &AssetCellContent<'_>) {
+    let assets_metrics = style::editor_tokens().assets;
+    let icon_side_points = tile_rect.width() * assets_metrics.tile_icon_ratio;
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            tile_rect.center().x - icon_side_points * 0.5,
+            tile_rect.min.y + assets_metrics.tile_vertical_padding,
+        ),
+        egui::Vec2::splat(icon_side_points),
+    );
+    match content.preview {
+        Some(preview) => {
+            let preview_rect = paint_preview(ui, icon_rect, preview);
+            let badge_size = style::icon_metrics().asset_badge;
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(preview_rect.min.x, preview_rect.max.y - badge_size),
+                egui::Vec2::splat(badge_size),
+            );
+            icons::paint_duotone(ui.painter(), badge_rect, content.icon, content.color);
+        }
+        None => icons::paint_duotone(ui.painter(), icon_rect, content.icon, content.color),
+    }
+    // An extension that does not fit beside the name goes whole onto the second
+    // row, because the wrap would otherwise break inside it.
+    let name_font = egui::TextStyle::Small.resolve(ui.style());
+    let row_width = tile_rect.width() - assets_metrics.tile_side_padding * 2.0;
+    let measure_width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_string(), name_font.clone(), content.color)
+            .size()
+            .x
+    };
+    let name_width = measure_width(content.shown_name);
+    let extension_width = measure_width(content.extension);
+    let is_extension_on_second_row = name_width + extension_width > row_width
+        && name_width <= row_width
+        && extension_width <= row_width;
+    let extension_text = if is_extension_on_second_row {
+        format!("\n{}", content.extension)
+    } else {
+        content.extension.to_string()
+    };
+    let name_layout_job = tile_name_layout_job(
+        content.shown_name,
+        &extension_text,
+        &name_font,
+        content.color,
+        row_width,
+    );
+    let name_galley = ui.painter().layout_job(name_layout_job);
+    let name_origin = egui::pos2(
+        tile_rect.center().x,
+        icon_rect.max.y + assets_metrics.tile_label_gap,
+    );
+    ui.painter().galley(name_origin, name_galley, content.color);
+}
+
+/// Paints a list row's content into `row_rect`: the preview or the type icon at
+/// the left and the name beside it, on one line, with an ellipsis when it does
+/// not fit.
+pub fn paint_list_row_content(ui: &egui::Ui, row_rect: egui::Rect, content: &AssetCellContent<'_>) {
+    let assets_metrics = style::editor_tokens().assets;
+    let content_rect = row_rect.shrink2(egui::vec2(assets_metrics.list_row_side_padding, 0.0));
+    // Step 1: the picture, which is too small to carry a type badge.
+    let icon_rect = egui::Align2::LEFT_CENTER.align_size_within_rect(
+        egui::Vec2::splat(assets_metrics.list_icon_size),
+        content_rect,
+    );
+    match content.preview {
+        Some(preview) => {
+            paint_preview(ui, icon_rect, preview);
+        }
+        None => icons::paint_duotone(ui.painter(), icon_rect, content.icon, content.color),
+    }
+    // Step 2: the name, in the room the picture leaves.
+    let name_left = icon_rect.right() + assets_metrics.list_part_gap;
+    let mut name_layout_job = build_asset_name_layout(
+        content.shown_name,
+        content.extension,
+        &egui::TextStyle::Small.resolve(ui.style()),
+        content.color,
+    );
+    name_layout_job.wrap =
+        egui::text::TextWrapping::truncate_at_width((content_rect.right() - name_left).max(0.0));
+    let name_galley = ui.painter().layout_job(name_layout_job);
+    let name_top = content_rect.center().y - name_galley.size().y * 0.5;
+    ui.painter()
+        .galley(egui::pos2(name_left, name_top), name_galley, content.color);
+}
+
+/// Paints `preview` as large as `picture_rect` allows without stretching it,
+/// centred there, and returns the rectangle it covers.
+pub fn paint_preview(
+    ui: &egui::Ui,
+    picture_rect: egui::Rect,
+    preview: &egui::TextureHandle,
+) -> egui::Rect {
+    let preview_size = preview.size_vec2();
+    let preview_scale =
+        (picture_rect.width() / preview_size.x).min(picture_rect.height() / preview_size.y);
+    let preview_rect =
+        egui::Rect::from_center_size(picture_rect.center(), preview_size * preview_scale);
+    ui.painter().image(
+        preview.id(),
+        preview_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    preview_rect
 }
 
 /// Returns the icon a row's tile draws.
@@ -466,12 +553,36 @@ pub fn asset_type_icon(
         "Texture" => icons::Icon::Image,
         "Material" => icons::Icon::Sphere,
         "Shader" => icons::Icon::Code,
-        "RenderPass" => icons::Icon::Faders,
+        "RenderPass" => icons::Icon::Cards,
+        // The Scene tab's own icon.
+        "Scene" => icons::Icon::GridFour,
+        "ThemeOverrides" => icons::Icon::Palette,
         _ => icons::Icon::File,
     }
 }
 
-/// Returns the layout job for a tile's name.
+/// Returns the layout of an asset's name in `name_color` followed by its
+/// `extension` in the muted text colour. The caller sets how the text wraps.
+pub fn build_asset_name_layout(
+    asset_name: &str,
+    extension: &str,
+    name_font: &egui::FontId,
+    name_color: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut layout_job = egui::text::LayoutJob::default();
+    for (text, text_color) in [(asset_name, name_color), (extension, style::text_muted())] {
+        if !text.is_empty() {
+            layout_job.append(
+                text,
+                0.0,
+                egui::TextFormat::simple(name_font.clone(), text_color),
+            );
+        }
+    }
+    layout_job
+}
+
+/// Returns the layout job for a tile's name and its muted `extension`.
 ///
 /// The name wraps to [`ASSETS_TILE_LABEL_MAX_ROW_COUNT`] rows at
 /// `wrap_width_points` points, and breaks inside a word when it must (a long
@@ -479,16 +590,13 @@ pub fn asset_type_icon(
 /// Each row is centred on the point the name is painted at.
 pub fn tile_name_layout_job(
     tile_name: &str,
+    extension: &str,
     name_font: &egui::FontId,
     name_color: egui::Color32,
     wrap_width_points: f32,
 ) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::simple(
-        tile_name.to_string(),
-        name_font.clone(),
-        name_color,
-        wrap_width_points,
-    );
+    let mut job = build_asset_name_layout(tile_name, extension, name_font, name_color);
+    job.wrap.max_width = wrap_width_points;
     job.halign = egui::Align::Center;
     for text_section in &mut job.sections {
         text_section.format.line_height =
@@ -500,10 +608,12 @@ pub fn tile_name_layout_job(
     job
 }
 
-/// Draws the menu a file tile offers: rename and delete, then the commands
-/// modules placed in a file's menu for this asset's extension. Creating an
-/// asset and opening a folder belong to a container's menu
-/// ([`draw_asset_container_menu`]), so a file's menu never carries them.
+/// Draws the menu the selected file offers: rename, the rows about its path
+/// ([`draw_asset_path_menu_items`]) and delete, then the commands modules placed
+/// in a file's menu for this asset's extension. Creating an asset belongs to a
+/// container's menu ([`draw_asset_container_menu`]).
+///
+/// A module's file may not be written, so its menu holds the path rows alone.
 pub fn draw_asset_menu_items(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
@@ -512,11 +622,20 @@ pub fn draw_asset_menu_items(
     pending: &mut PendingEditorCommands,
     placements: &mut PlacementHost<'_>,
 ) {
+    let Some(asset_key) = selection.asset_path() else {
+        return;
+    };
+    if assets::is_read_only_key(&snapshot.assets, asset_key) {
+        draw_asset_path_menu_items(ui, pending, asset_key);
+        return;
+    }
     let rename_row = MenuRow::new("Rename Asset...").with_icon(icons::Icon::PencilSimple);
     if add_menu_row(ui, rename_row).clicked() {
         assets::open_rename_dialog(dialog, selection, &snapshot.assets);
         ui.close();
     }
+    add_menu_separator(ui);
+    draw_asset_path_menu_items(ui, pending, asset_key);
     add_menu_separator(ui);
     let delete_row = MenuRow::new("Delete Asset")
         .with_icon(icons::Icon::Trash)
@@ -531,9 +650,6 @@ pub fn draw_asset_menu_items(
     }
     // The commands modules placed in a file's menu, for the extension of the
     // file this menu belongs to.
-    let Some(asset_key) = selection.asset_path() else {
-        return;
-    };
     let Some(extension) = std::path::Path::new(asset_key)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -546,6 +662,36 @@ pub fn draw_asset_menu_items(
     placements.draw_menu_section(ui, &ui_slot, &command_target, &|slot| {
         slot.matches_extension(&extension)
     });
+}
+
+/// Draws the menu rows about where the file `asset_key` is: show it in the
+/// system's file manager, and copy its path below the asset root or its full
+/// path. Nothing here changes the file.
+pub fn draw_asset_path_menu_items(
+    ui: &mut egui::Ui,
+    pending: &mut PendingEditorCommands,
+    asset_key: &str,
+) {
+    let reveal_row = MenuRow::new("Show in File Explorer").with_icon(icons::Icon::FolderOpen);
+    if add_menu_row(ui, reveal_row).clicked() {
+        pending.reveal_asset(asset_key);
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            path = asset_key,
+            "reveal queued"
+        );
+        ui.close();
+    }
+    for (row_label, path_form) in [
+        ("Copy Relative Path", AssetPathForm::Relative),
+        ("Copy Absolute Path", AssetPathForm::Absolute),
+    ] {
+        let copy_row = MenuRow::new(row_label).with_icon(icons::Icon::Copy);
+        if add_menu_row(ui, copy_row).clicked() {
+            pending.copy_asset_path(asset_key, path_form);
+            ui.close();
+        }
+    }
 }
 
 /// Draws the menu a container offers: the grid's empty strip and a folder tile.
@@ -625,12 +771,12 @@ pub fn draw_asset_dialog_window(
     };
     let mut submit_pressed = false;
     let mut cancel_pressed = false;
-    let dialog_window_response = egui::Window::new(title)
-        .id(egui::Id::new("pill_editor_shell.asset_dialog"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .collapsible(false)
-        .resizable(false)
-        .show(egui_context, |ui| {
+    let dialog_window = DialogWindow::new(egui::Id::new("pill_editor_shell.asset_dialog"), title);
+    let is_close_clicked = draw_dialog_window(
+        egui_context,
+        &dialog_window,
+        overlay_regions,
+        &mut |ui| {
             let Some(current_dialog) = dialog.as_mut() else {
                 return;
             };
@@ -654,8 +800,10 @@ pub fn draw_asset_dialog_window(
                     for standalone_type in &snapshot.standalone_types {
                         let chosen = *type_name == standalone_type.type_name;
                         let marker = if chosen { ">" } else { " " };
-                        let option_label =
-                            format!("{marker} {} (.{})", standalone_type.display_name, standalone_type.extension);
+                        let option_label = format!(
+                            "{marker} {} (.{})",
+                            standalone_type.display_name, standalone_type.extension
+                        );
                         if widgets::record_response(
                             ElementRole::ListRow,
                             Some(option_label.as_str()),
@@ -670,7 +818,11 @@ pub fn draw_asset_dialog_window(
                     ui.horizontal(|ui| {
                         ui.label("Name");
                         let name_field_response = ui.text_edit_singleline(name);
-                        widgets::record_response(ElementRole::TextField, Some("name"), name_field_response);
+                        widgets::record_response(
+                            ElementRole::TextField,
+                            Some("name"),
+                            name_field_response,
+                        );
                     });
                     if *kind != assets::CreateKind::Asset {
                         ui.label(
@@ -706,7 +858,11 @@ pub fn draw_asset_dialog_window(
                         let keep_checkbox_response = widgets::record_response(
                             ElementRole::Checkbox,
                             Some("Keep the existing guid"),
-                            check_box::add_check_box(ui, &mut keep_existing_guid, "Keep the existing guid"),
+                            check_box::add_check_box(
+                                ui,
+                                &mut keep_existing_guid,
+                                "Keep the existing guid",
+                            ),
                         );
                         if tooltip::on_hover_text(
                             keep_checkbox_response,
@@ -738,32 +894,15 @@ pub fn draw_asset_dialog_window(
             ui.separator();
             // Submit comes first, so the dialog's main action is the first
             // button in reading order.
-            ui.horizontal(|ui| {
-                if widgets::record_response(
-                    ElementRole::Button,
-                    Some(submit_label),
-                    ui.button(submit_label),
-                )
-                .clicked()
-                {
-                    submit_pressed = true;
-                }
-                if widgets::record_response(
-                    ElementRole::Button,
-                    Some("Cancel"),
-                    ui.button("Cancel"),
-                )
-                .clicked()
-                {
-                    cancel_pressed = true;
-                }
-            });
-        });
-    // Step 2: claim the window's rectangle, so a press inside it is the UI's.
-    if let Some(window) = dialog_window_response {
-        claim_overlay_region(window.response.rect, overlay_regions);
-    }
-    // Step 3: run the answer the buttons recorded.
+            let dialog_buttons = [PromptButton::new(submit_label), PromptButton::new("Cancel")];
+            match draw_prompt_buttons(ui, &dialog_buttons) {
+                Some(0) => submit_pressed = true,
+                Some(_) => cancel_pressed = true,
+                None => {}
+            }
+        },
+    );
+    // Step 2: run the answer the buttons recorded.
     if submit_pressed {
         match dialog.as_ref() {
             Some(AssetDialog::Create { .. }) => {
@@ -775,7 +914,7 @@ pub fn draw_asset_dialog_window(
             None => {}
         }
     }
-    if cancel_pressed {
+    if cancel_pressed || is_close_clicked {
         assets::cancel_dialog(dialog);
     }
 }
@@ -787,6 +926,24 @@ pub fn draw_asset_dialog_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The extension follows the name in the muted colour, and an entry without
+    /// one is the name alone.
+    #[test]
+    fn an_asset_name_is_followed_by_its_muted_extension() {
+        let name_font = egui::FontId::default();
+        let layout_job = build_asset_name_layout("cube", ".obj", &name_font, style::text());
+        assert_eq!(layout_job.text, "cube.obj");
+        let section_colors: Vec<egui::Color32> = layout_job
+            .sections
+            .iter()
+            .map(|section| section.format.color)
+            .collect();
+        assert_eq!(section_colors, [style::text(), style::text_muted()]);
+        let folder_layout_job = build_asset_name_layout("nested", "", &name_font, style::text());
+        assert_eq!(folder_layout_job.sections.len(), 1);
+    }
+    use pill_engine::Engine;
 
     #[test]
     fn tiles_pick_an_icon_from_the_kind_and_the_extension() {
@@ -881,12 +1038,82 @@ mod tests {
             asset_type_icon(&icons_declared, "pill_rendering::Shader"),
             icons::Icon::Code
         );
+        assert_eq!(
+            asset_type_icon(&icons_declared, "pill_rendering::RenderPass"),
+            icons::Icon::Cards
+        );
+        assert_eq!(
+            asset_type_icon(&icons_declared, "pill_engine::Scene"),
+            panel_icon(EditorPanel::Scene(0))
+        );
+        assert_eq!(
+            asset_type_icon(&icons_declared, "pill_ui_theme::ThemeOverrides"),
+            icons::Icon::Palette
+        );
         // A type with no shape of its own falls back to the plain file icon.
         assert_eq!(
             asset_type_icon(&icons_declared, "demo::Sound"),
             icons::Icon::File
         );
         assert_eq!(asset_type_icon(&icons_declared, ""), icons::Icon::File);
+    }
+
+    /// Draws the file menu for `asset_key` and returns the texts it painted.
+    fn draw_file_menu(asset_key: &str, read_only: bool) -> Vec<String> {
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&Engine::new(), 0);
+        snapshot.assets = vec![AssetListing {
+            root: String::new(),
+            path: asset_key.to_string(),
+            read_only,
+            kind: AssetKind::parse("pill_rendering::Mesh"),
+            standalone: false,
+            has_meta: false,
+            guid: None,
+        }];
+        let mut selection = EditorSelection::default();
+        selection.select_asset(asset_key.to_string());
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            draw_asset_menu_items(
+                ui,
+                &snapshot,
+                &selection,
+                &mut None,
+                &mut PendingEditorCommands::default(),
+                &mut PlacementHost {
+                    commands: &[],
+                    states: &pill_editor_core::placements::CommandStates::default(),
+                    draws: &pill_editor_core::placements::CommandDraws::default(),
+                    invocations: &mut Vec::new(),
+                },
+            );
+        });
+        frame_output.textures_delta.clear();
+        pill_editor_shell::shell::test_support::collect_painted_texts(&frame_output.shapes)
+            .into_iter()
+            .map(|(painted_text, _)| painted_text)
+            .collect()
+    }
+
+    /// A module's file offers its path and nothing that would write it.
+    #[test]
+    fn a_read_only_file_offers_the_path_rows_alone() {
+        let path_labels = [
+            "Show in File Explorer",
+            "Copy Relative Path",
+            "Copy Absolute Path",
+        ];
+        let writable_texts = draw_file_menu("models/cube.obj", false);
+        let read_only_texts = draw_file_menu("models/cube.obj", true);
+        for path_label in path_labels {
+            assert!(writable_texts.iter().any(|text| text == path_label));
+            assert!(read_only_texts.iter().any(|text| text == path_label));
+        }
+        for write_label in ["Rename Asset...", "Delete Asset"] {
+            assert!(writable_texts.iter().any(|text| text == write_label));
+            assert!(!read_only_texts.iter().any(|text| text == write_label));
+        }
     }
 
     #[test]

@@ -41,10 +41,10 @@ DESCRIPTION
     `PILL_METRICS_EXPORT`, so every frame's numbers reach a file beside the
     measurement. Its present mode is uncapped (`--present-mode`), GPU timing is
     on (`PILL__ENGINE__GPU_PROFILING=1`), the hot reload watchers are off, and
-    the `editor.continuous_redraw` preference is on so the editor draws every
+    the `editor.continuous_redraw` setting is on so the editor draws every
     frame instead of only when something changes. Every launch reads and
     writes a sandboxed LOCALAPPDATA under `local/pill-mark/`, never your own
-    layout or preferences.
+    layout or editor settings.
 
     The editor binary is built right before it is launched: a narrower build
     in between re-splits the shared DLLs and the launch would fail at load.
@@ -123,7 +123,7 @@ EXPORT_START_TIMEOUT_SECONDS = 60.0
 # The editor's state folder inside the LOCALAPPDATA sandbox, and the files the
 # benchmark writes or reads there.
 EDITOR_STATE_DIRECTORY_NAME = "RustHybridEcs"
-PREFERENCES_FILE_NAME = "preferences.yaml"
+EDITOR_SETTINGS_FILE_NAME = "editor_settings.yaml"
 RENDER_GRAPH_FILE_NAME = "render_graph.json"
 
 # The engine settings the launch overrides through the environment.
@@ -230,13 +230,13 @@ def describe_tab(tab_name: str) -> str:
     return tab_name.replace("_", " ").title()
 
 
-# Turns on continuous redraw in the sandbox's preferences, which the editor reads once at startup.
+# Turns on continuous redraw in the sandbox's editor settings, which the editor reads once at startup.
 # An editor that only redraws on demand stops drawing while nothing changes, so a window would
 # measure its idle poll instead of its frames.
-def write_continuous_redraw_preference(sandbox: Path) -> None:
+def write_continuous_redraw_setting(sandbox: Path) -> None:
     state_directory = sandbox / EDITOR_STATE_DIRECTORY_NAME
     state_directory.mkdir(parents=True, exist_ok=True)
-    (state_directory / PREFERENCES_FILE_NAME).write_text("editor:\n  continuous_redraw: true\n", encoding="utf-8")
+    (state_directory / EDITOR_SETTINGS_FILE_NAME).write_text("editor:\n  continuous_redraw: true\n", encoding="utf-8")
 
 
 # Reads the surfaces the captured frame drew from a `dump render_graph` document.
@@ -464,10 +464,10 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.note("The default layout keeps the viewport tabs in one dock group, so one of them is on screen at a time.")
     recorder.note("Continuous redraw is on and the hot reload watchers are off for the whole launch.")
 
-    # The sandbox starts empty for every benchmark run, with only the redraw preference written.
+    # The sandbox starts empty for every benchmark run, with only the redraw setting written.
     scratch = SCRATCH_ROOT / "editor_viewports"
     sandbox, commands_path = reset_editor_sandbox(scratch)
-    write_continuous_redraw_preference(sandbox)
+    write_continuous_redraw_setting(sandbox)
     state_directory = sandbox / EDITOR_STATE_DIRECTORY_NAME
     output_directory = context.output_directory()
     metrics_path = output_directory / "editor_viewports.metrics.jsonl"

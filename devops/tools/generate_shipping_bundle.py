@@ -162,10 +162,10 @@ from core.workspace_graph import (  # noqa: E402
 BUNDLE_CRATE_NAME = "pill_shipping_bundle"
 BUNDLE_DIRECTORY = Path("build") / BUNDLE_CRATE_NAME
 
-# The entries the host reads itself: `engine`, `host` and `editor`. They reach
+# The entries the host reads itself: `engine` and `host`. They reach
 # the engine and the frontend before any module registers, so a baked payload
 # always carries them.
-HOST_SETTINGS_ENTRIES = ("engine", "host", "editor")
+HOST_SETTINGS_ENTRIES = ("engine", "host")
 # Where a native project's sources live; the generator scans them for the
 # `register` half of the project's entry point.
 PROJECT_SOURCE_DIRECTORY_NAME = "src"

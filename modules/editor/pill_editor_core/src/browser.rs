@@ -11,7 +11,8 @@
 //!   it.
 //! - The listing helpers the panes use: [`list_children`],
 //!   [`list_child_folders`], [`build_breadcrumb`], [`split_parent_folder`],
-//!   [`split_file_name`] and [`compute_tile_column_count`].
+//!   [`split_file_name`], [`split_asset_name`], [`format_asset_name`] and
+//!   [`compute_tile_column_count`].
 //! - [`resolve_relative_drop_folder`]: where a dropped file goes, checked so a
 //!   folder outside the asset directory is refused instead of joined.
 //!
@@ -258,6 +259,27 @@ pub fn split_file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Splits the own name of the file at `path` into the name the editor shows and
+/// its last extension with the dot, so `materials/pill.pbr.material` is
+/// `pill.pbr` and `.material`.
+///
+/// A name that is only an extension, such as `.gitignore`, stays whole and has
+/// an empty extension. A folder's name has no extension, so a folder uses
+/// [`split_file_name`].
+pub fn split_asset_name(path: &str) -> (&str, &str) {
+    let file_name = split_file_name(path);
+    match file_name.rfind('.') {
+        Some(dot_index) if dot_index > 0 => file_name.split_at(dot_index),
+        _ => (file_name, ""),
+    }
+}
+
+/// Returns the name the editor shows for the file at `path`, without its
+/// extension: the first half of [`split_asset_name`].
+pub fn format_asset_name(path: &str) -> &str {
+    split_asset_name(path).0
+}
+
 /// Returns whether `path` is a direct child of `folder`. The empty folder is
 /// the asset root.
 pub fn is_direct_child(path: &str, folder: &str) -> bool {
@@ -376,6 +398,17 @@ fn sort_rows(rows: &mut [&AssetListing]) {
 mod tests {
     use super::*;
     use crate::editor_state::AssetKind;
+
+    #[test]
+    fn an_asset_name_drops_the_last_extension_only() {
+        assert_eq!(split_asset_name("models/cube.obj"), ("cube", ".obj"));
+        assert_eq!(split_asset_name("folder.v2/readme"), ("readme", ""));
+        assert_eq!(split_asset_name(".gitignore"), (".gitignore", ""));
+        assert_eq!(format_asset_name("models/cube.obj"), "cube");
+        assert_eq!(format_asset_name("materials/pill.pbr.material"), "pill.pbr");
+        assert_eq!(format_asset_name("folder.v2/readme"), "readme");
+        assert_eq!(format_asset_name(".gitignore"), ".gitignore");
+    }
 
     fn make_asset_row(path: &str, kind_label: &str) -> AssetListing {
         AssetListing {

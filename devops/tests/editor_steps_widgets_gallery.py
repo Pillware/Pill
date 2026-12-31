@@ -190,7 +190,7 @@ def run_widgets_gallery_steps(context: "StepContext") -> None:
         test_seconds=300,
         binary=context.binary,
     )
-    session.start(preferences={"editor.continuous_redraw": True})
+    session.start(editor_settings={"editor.continuous_redraw": True})
     try:
         session.wait_for_match(
             re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "gallery startup"

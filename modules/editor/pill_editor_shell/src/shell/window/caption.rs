@@ -687,7 +687,7 @@ mod tests {
         ));
         let buttons_left = button_cells(caption_strip_rect)[2].1.min.x;
         let mut menubar_session = MenubarSession::default();
-        // The six titles, placed edge to edge as the bar places them, and the play
+        // The titles, placed edge to edge as the bar places them, and the play
         // controls centred over the strip.
         for index in 0..menubar::MENU_TITLE_COUNT {
             let left = 36.0 + index as f32 * 44.0;
@@ -707,7 +707,7 @@ mod tests {
             .collect();
         assert_eq!(
             spans,
-            vec![(0.0, 36.0), (300.0, 360.0), (440.0, buttons_left)],
+            vec![(0.0, 36.0), (168.0, 360.0), (440.0, buttons_left)],
             "the strip's left end, the gap after the titles, and the gap after the controls"
         );
         assert!(zones

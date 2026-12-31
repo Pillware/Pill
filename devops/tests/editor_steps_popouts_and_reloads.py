@@ -160,6 +160,30 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     ), "the redocked tab did not return to the dock: {}".format(back[-600:])
     print_ok("the Inspector came back to the dock")
 
+    # The settings tabs draw read-only fields, and a tab is drawn once before
+    # its window exists: that first pass must have room for its rows.
+    for panel_name in ("editor_settings", "project_settings"):
+        begin = session.length()
+        session.send("popout {}".format(panel_name))
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="{}"'.format(panel_name)
+            ),
+            60,
+            "the {} window presented a frame".format(panel_name),
+            begin,
+        )
+        session.send("popout {} redock".format(panel_name))
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="{}"'.format(panel_name)
+            ),
+            60,
+            "the {} window closed".format(panel_name),
+            begin,
+        )
+    print_ok("the settings tabs pop out and come back")
+
     # A scene view popped out needs a window of its own: a child window
     # can never leave the editor's monitor, so the frontend rebuilds the
     # view on a top-level window placed at the pop-out's own rectangle.

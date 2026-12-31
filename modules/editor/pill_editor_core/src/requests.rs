@@ -58,6 +58,9 @@ pub struct ShellRequests {
     /// the code editor. Only the executable knows the configured editor
     /// command, so the shell hands over the line and it opens it.
     pub open_source: Option<SourceLocation>,
+    /// Whether the person confirmed `Reset Factory Settings`. The executable
+    /// owns the settings files, so it does the reset.
+    pub factory_reset_requested: bool,
 }
 
 /// One window control the shell's caption strip asked the executable to run.
@@ -158,6 +161,7 @@ impl ShellRequests {
             && self.invocations.is_empty()
             && self.window_controls.is_empty()
             && self.open_source.is_none()
+            && !self.factory_reset_requested
     }
 
     /// Queues one window control for the executable.
@@ -191,6 +195,7 @@ mod tests {
                 file: "shell/common/rows.rs".to_string(),
                 line: 165,
             }),
+            factory_reset_requested: true,
         };
         let drained_requests = requests.drain();
         assert_eq!(drained_requests.problem_open_index, Some(3));
@@ -211,6 +216,7 @@ mod tests {
                 line: 165,
             })
         );
+        assert!(drained_requests.factory_reset_requested);
         assert!(requests.is_empty());
         assert_eq!(requests, ShellRequests::default());
     }

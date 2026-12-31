@@ -9,7 +9,7 @@
 //! - Count the frames it drew, how many of them were asked for, and how often
 //!   it waited.
 //! - Draw every frame when the editor's `editor.continuous_redraw`
-//!   preference asks for it, the switch a profile or a suite sets.
+//!   setting asks for it, the switch a profile or a suite sets.
 //!
 //! # Rules
 //!

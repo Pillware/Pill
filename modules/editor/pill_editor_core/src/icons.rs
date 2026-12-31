@@ -76,15 +76,15 @@ pub enum Icon {
     CubeTransparent,
     /// A display with a play mark: the project's own view.
     MonitorPlay,
-    /// A hierarchy of nodes: the entity list.
+    /// A hierarchy of nodes: a reference to an entity.
     TreeStructure,
-    /// A cog: the system list.
+    /// A cog: the settings tabs, and the engine's own log lines.
     Gear,
     /// Three sliders: the selected entity's detail.
     SlidersHorizontal,
     /// An open folder: the asset browser.
     FolderOpen,
-    /// The fader bank: the preferences.
+    /// A bank of faders: a post-process profile.
     Faders,
     /// Arrows out of a centre: the translate tool.
     ArrowsOutCardinal,
@@ -190,7 +190,8 @@ pub enum Icon {
     Engine,
     /// A box with corner handles: one element's rectangle.
     BoundingBox,
-    /// A processor chip: the host, and an embedded device's own values.
+    /// A processor chip: the system list, the host, and an embedded device's own
+    /// values.
     Cpu,
     /// Rings with a marked middle: a build target.
     Target,
@@ -202,11 +203,23 @@ pub enum Icon {
     LockSimpleOpen,
     /// A photo camera: a camera component.
     Camera,
+    /// A line graph over two axes: the statistics.
+    ChartLine,
+    /// Indented rows joined by branches: the entity list.
+    TreeView,
+    /// Two overlapping sheets: put a text on the clipboard.
+    Copy,
+    /// A painter's palette: a theme.
+    Palette,
+    /// A card in front of another: a render pass.
+    Cards,
+    /// Lines of text behind bullets: show the entries as a list.
+    ListBullets,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 63] = [
+    pub const ALL: [Icon; 69] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -270,6 +283,12 @@ impl Icon {
         Icon::LockSimple,
         Icon::LockSimpleOpen,
         Icon::Camera,
+        Icon::ChartLine,
+        Icon::TreeView,
+        Icon::Copy,
+        Icon::Palette,
+        Icon::Cards,
+        Icon::ListBullets,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -339,6 +358,12 @@ impl Icon {
             Icon::LockSimple => 0xe308,
             Icon::LockSimpleOpen => 0xe30a,
             Icon::Camera => 0xe10e,
+            Icon::ChartLine => 0xe154,
+            Icon::TreeView => 0xee48,
+            Icon::Copy => 0xe1ca,
+            Icon::Palette => 0xe6c8,
+            Icon::Cards => 0xe0f8,
+            Icon::ListBullets => 0xe2f2,
         }
     }
 
@@ -408,6 +433,12 @@ impl Icon {
             Icon::LockSimple => "lock-simple",
             Icon::LockSimpleOpen => "lock-simple-open",
             Icon::Camera => "camera",
+            Icon::ChartLine => "chart-line",
+            Icon::TreeView => "tree-view",
+            Icon::Copy => "copy",
+            Icon::Palette => "palette",
+            Icon::Cards => "cards",
+            Icon::ListBullets => "list-bullets",
         }
     }
 
@@ -1209,6 +1240,12 @@ mod tests {
             (Icon::LockSimple, "lock-simple", 0xe308),
             (Icon::LockSimpleOpen, "lock-simple-open", 0xe30a),
             (Icon::Camera, "camera", 0xe10e),
+            (Icon::ChartLine, "chart-line", 0xe154),
+            (Icon::TreeView, "tree-view", 0xee48),
+            (Icon::Copy, "copy", 0xe1ca),
+            (Icon::Palette, "palette", 0xe6c8),
+            (Icon::Cards, "cards", 0xe0f8),
+            (Icon::ListBullets, "list-bullets", 0xe2f2),
         ] {
             assert_eq!(icon.name(), name);
             assert_eq!(icon.codepoint(), codepoint);

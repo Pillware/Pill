@@ -14,7 +14,7 @@
 //!
 //! The outline is a component gizmo: [`ColliderComponent`] declares it with
 //! `#[pill(gizmo = ...)]`, and the engine draws it for every entity that
-//! carries the component. An editor hides the type from its preferences; a
+//! carries the component. An editor hides the type from its settings; a
 //! development host draws it on its game surface. Nothing here registers a
 //! system, so a build that installs no gizmo pass pays nothing for the module.
 

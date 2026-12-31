@@ -7,6 +7,7 @@
 //!   bands.
 //! - [`bar`]: the menu bar's rows, the play toolbar and the actions they run.
 //! - [`palette`]: the searchable command popup.
+//! - [`popout`]: the frame around a panel that has a window of its own.
 //! - [`toasts`]: the popup notifications, stacked in the bottom-right corner.
 
 // Current crate
@@ -46,9 +47,11 @@ pub mod bar;
 pub use bar::draw_about_window;
 pub use bar::draw_menu_bar;
 pub use bar::draw_menu_body;
+pub use bar::draw_menu_entries;
 pub use bar::draw_play_band;
 pub use bar::draw_play_button;
 pub use bar::draw_play_toolbar;
+pub use bar::log_menu_entry_rect;
 pub use bar::play_band_corners;
 pub use bar::play_band_rect;
 pub use bar::run_menu_action;
@@ -58,6 +61,11 @@ pub use bar::run_play_control;
 pub mod palette;
 
 pub use palette::draw_palette_window;
+
+/// The [`popout`] module: the frame around a panel that has a window of its own.
+pub mod popout;
+
+pub use popout::draw_popout_frame;
 
 /// The [`toasts`] module: the popup notifications, stacked in the
 /// bottom-right corner.

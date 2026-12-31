@@ -5,7 +5,7 @@
 //!
 //! - `project_settings_panel`: draws the line that explains the source icons,
 //!   the picker of the layer an edit writes to, the Build targets section, then
-//!   one collapsible section per entry - `host`, `engine` and `editor`, then
+//!   one collapsible section per entry - `host` and `engine`, then
 //!   the modules the project lists - with one row per setting: its name, its
 //!   source icon with a tooltip, and its value in effect in the shared value
 //!   control.
@@ -100,13 +100,12 @@ pub fn draw_project_settings_panel(
     });
 }
 
-/// Returns the icon in the header of `entry_name`'s section: the host, the
-/// engine and the editor have their own, and every module shares one.
+/// Returns the icon in the header of `entry_name`'s section: the host and
+/// the engine have their own, and every module shares one.
 pub fn select_entry_icon(entry_name: &str) -> icons::Icon {
     match entry_name {
         "host" => icons::Icon::Cpu,
         "engine" => icons::Icon::Engine,
-        "editor" => icons::Icon::AppWindow,
         _ => icons::Icon::Cube,
     }
 }

@@ -14,7 +14,7 @@
 //!   word for a system's state and the recorded `SetSystemEnabled` edit its
 //!   switch queues, under the history label `system {system_index} on|off`.
 //! - [`build_pause_button_label`] and [`build_pause_toggle_command`]: the
-//!   Pause/Resume control. Its button, the View menu's row and the scripted
+//!   Pause/Resume control. Its button, its shortcut and the scripted
 //!   channel all read the engine's current pause state and queue the opposite.
 //!
 //! # Design

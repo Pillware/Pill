@@ -7,7 +7,7 @@
 //! - The actions a menu item runs (`File > Quit Editor`, the Window tab rows,
 //!   the gizmo rows), all through [`run_menu_action`], which the command
 //!   palette also calls.
-//! - The About window the Help menu opens.
+//! - The About window `File > Help` opens.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
@@ -20,7 +20,7 @@ use pill_editor_shell::shell::*;
 // Free Functions
 // =============================================================================
 
-/// Draws the menu bar above the dock: the Pill logo, then the six menu titles.
+/// Draws the menu bar above the dock: the Pill logo, then the menu titles.
 ///
 /// The bar is a top panel drawn before the dock, so the dock and every viewport
 /// rectangle the frame reports start below it. Each title's rectangle is
@@ -276,7 +276,7 @@ pub fn draw_play_band(
 /// follows the run mode, so one control both starts a session and ends it. The
 /// second button is a toggle: it keeps its icon and is highlighted while paused.
 /// The buttons have a background only while a session runs, paused or not.
-/// Every press queues the same command as the View menu's row and the scripted
+/// Every press queues the same command as its shortcut and the scripted
 /// channel queue. None of them is recorded, because a session is not an undo
 /// step. The group's rectangle joins the frame's overlay regions, so a click on
 /// it belongs to the UI and never picks in the scene.
@@ -438,24 +438,47 @@ pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut Edit
     );
 }
 
-/// Draws one open menu: the rows its model returns, each row's rectangle in
-/// the placement log, and the action a click runs.
+/// Draws one open menu: the rows its model returns, through
+/// [`draw_menu_entries`].
 pub fn draw_menu_body(
     ui: &mut egui::Ui,
     menu: menubar::Menu,
     menubar_session: &mut MenubarSession,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
-    // Step 1: Build the view the model reads and draw the rows it returns.
     let menu_view = menubar::MenuView {
         snapshot: viewer.snapshot,
         selection: viewer.selection,
         commands: &viewer.snapshot.commands,
         is_ui_debugger_enabled: viewer.ui_debugger.enabled,
     };
-    for menu_entry in menubar::build_menu_entries(menu, &menu_view) {
+    let menu_entries = menubar::build_menu_entries(menu, &menu_view);
+    draw_menu_entries(ui, menu.name(), &menu_entries, menubar_session, viewer);
+}
+
+/// Draws the rows of one menu or submenu and runs the one a click picks.
+///
+/// `menu_name` is the name the rows log their menu under: a menu's own
+/// (`file`), and for a submenu the names of the rows that lead to it
+/// (`file/help`).
+pub fn draw_menu_entries(
+    ui: &mut egui::Ui,
+    menu_name: &str,
+    menu_entries: &[menubar::MenuEntry],
+    menubar_session: &mut MenubarSession,
+    viewer: &mut EditorPanelViewer<'_>,
+) {
+    // Step 1: Draw the rows. A submenu draws its own rows while it is open.
+    for menu_entry in menu_entries {
         match menu_entry {
             menubar::MenuEntry::Separator => add_menu_separator(ui),
+            menubar::MenuEntry::Submenu { label, entries } => {
+                let submenu_name = format!("{menu_name}/{}", label.to_lowercase());
+                let row_response = add_submenu_row(ui, MenuRow::new(label), &mut |ui| {
+                    draw_menu_entries(ui, &submenu_name, entries, menubar_session, viewer);
+                });
+                log_menu_entry_rect(menu_name, label, row_response.rect, menubar_session);
+            }
             menubar::MenuEntry::Action {
                 label,
                 action,
@@ -464,32 +487,17 @@ pub fn draw_menu_body(
                 shortcut,
                 is_destructive,
             } => {
-                let mut row = MenuRow::new(&label)
+                let mut row = MenuRow::new(label)
                     .with_check(checked.unwrap_or(false))
                     .with_shortcut(shortcut.as_deref())
-                    .with_enabled(enabled);
-                if is_destructive {
+                    .with_enabled(*enabled);
+                if *is_destructive {
                     row = row.with_destructive_look();
                 }
                 let row_response = add_menu_row(ui, row);
-                let entry_key = format!("{}/{}", menu.name(), label);
-                if menubar_session
-                    .entry_rects
-                    .remember_exact(entry_key, row_response.rect)
-                {
-                    pill_core::debug!(
-                        target: telemetry_target::EDITOR,
-                        menu = menu.name(),
-                        label,
-                        x = row_response.rect.min.x,
-                        y = row_response.rect.min.y,
-                        width = row_response.rect.width(),
-                        height = row_response.rect.height(),
-                        "menu entry rect"
-                    );
-                }
+                log_menu_entry_rect(menu_name, label, row_response.rect, menubar_session);
                 if row_response.clicked() {
-                    run_menu_action(menu.name(), label.as_str(), action, menubar_session, viewer);
+                    run_menu_action(menu_name, label, action.clone(), menubar_session, viewer);
                     ui.close();
                 }
             }
@@ -498,6 +506,31 @@ pub fn draw_menu_body(
     // Step 2: Record the popup's rectangle as an overlay region, so a click on
     // it is the UI's and never a scene pick.
     claim_overlay_region(ui.min_rect(), &mut viewer.overlay_regions);
+}
+
+/// Logs where a menu row is drawn, once per placement, so a suite can click it.
+pub fn log_menu_entry_rect(
+    menu_name: &str,
+    label: &str,
+    row_rect: egui::Rect,
+    menubar_session: &mut MenubarSession,
+) {
+    let entry_key = format!("{menu_name}/{label}");
+    if menubar_session
+        .entry_rects
+        .remember_exact(entry_key, row_rect)
+    {
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            menu = menu_name,
+            label,
+            x = row_rect.min.x,
+            y = row_rect.min.y,
+            width = row_rect.width(),
+            height = row_rect.height(),
+            "menu entry rect"
+        );
+    }
 }
 
 /// Runs one menu item through the same calls the tabs, the viewport toolbar and
@@ -579,6 +612,10 @@ pub fn run_menu_action(
         menubar::MenuAction::NewSceneView => {
             viewer.deferred_frame_requests.scene_view_requested = true
         }
+        // Deferred for the same reason.
+        menubar::MenuAction::ResetLayout => {
+            viewer.deferred_frame_requests.layout_reset_requested = true
+        }
         // A command a module owns runs in that module. The shell cannot reach
         // it, so the invocation leaves with the pass and the executable hands
         // it to the inbox.
@@ -600,6 +637,10 @@ pub fn run_menu_action(
             }
         }
         menubar::MenuAction::About => menubar_session.about_open = true,
+        // The settings are only reset once the prompt is confirmed.
+        menubar::MenuAction::ResetFactorySettings => {
+            menubar_session.is_factory_reset_prompt_open = true
+        }
         menubar::MenuAction::Quit => viewer.deferred_frame_requests.quit_requested = true,
         // The shell cannot reach the OS clipboard. This call builds the
         // payload and queues a request; the executable carries it out at the
@@ -633,55 +674,50 @@ pub fn run_menu_action(
     );
 }
 
-/// Draws the About window: the logo, the editor's name and the shell's version.
-///
-/// While the window is open its rectangle joins the frame's overlay regions,
-/// so a click on it is the UI's and never a scene pick.
+/// Draws the About window: the logo, the editor's name and the shell's version,
+/// centred under each other in the shared dialog window.
 pub fn draw_about_window(
     egui_context: &egui::Context,
     open: &mut bool,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
-    let menu_bar_metrics = style::editor_tokens().menu_bar;
     if !*open {
         return;
     }
-    // Step 1: Draw the window.
-    let mut opened = *open;
-    let window_response = egui::Window::new("About Pill Editor")
-        .open(&mut opened)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(egui_context, |ui| {
-            ui.horizontal(|ui| {
-                let mark_height = menu_bar_metrics.about_mark_height;
-                let mark_size = egui::vec2(
-                    mark_height * menubar::measure_mark_width(&menu_bar_metrics)
-                        / menu_bar_metrics.mark_height,
-                    mark_height,
-                );
-                let (slot, _response) = ui.allocate_exact_size(mark_size, egui::Sense::hover());
-                let logo_tint = ui.visuals().text_color();
-                let logo_galley = ui.painter().layout_no_wrap(
-                    pill_editor_core::brand::LOGO_GLYPH.to_string(),
-                    make_logo_font(mark_height),
-                    logo_tint,
-                );
-                ui.painter().galley(slot.min, logo_galley, logo_tint);
-                ui.vertical(|ui| {
-                    ui.heading("Pill Editor");
-                    ui.label(format!("shell {}", env!("CARGO_PKG_VERSION")));
-                    ui.label("an egui frontend for the Pill engine");
-                });
-            });
+    let menu_bar_metrics = style::editor_tokens().menu_bar;
+    let mark_height = menu_bar_metrics.about_mark_height;
+    let mark_size = egui::vec2(
+        mark_height * menubar::measure_mark_width(&menu_bar_metrics) / menu_bar_metrics.mark_height,
+        mark_height,
+    );
+    // The width follows the logo's, so a theme that resizes the logo keeps the
+    // space around it.
+    let dialog = DialogWindow::new(
+        egui::Id::new("pill_editor_shell.about"),
+        "About Pill Editor",
+    )
+    .with_body_width(mark_size.x * 3.0);
+    let is_close_clicked = draw_dialog_window(egui_context, &dialog, overlay_regions, &mut |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(mark_height / 2.0);
+            let (mark_rect, _) = ui.allocate_exact_size(mark_size, egui::Sense::hover());
+            let logo_tint = style::text_strong();
+            let logo_galley = ui.painter().layout_no_wrap(
+                pill_editor_core::brand::LOGO_GLYPH.to_string(),
+                make_logo_font(mark_height),
+                logo_tint,
+            );
+            ui.painter().galley(mark_rect.min, logo_galley, logo_tint);
+            ui.add_space(ui.spacing().item_spacing.x);
+            ui.heading(egui::RichText::new("Pill Editor").color(style::text_strong()));
+            ui.label(
+                egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .color(style::text_muted()),
+            );
+            ui.add_space(mark_height / 2.0);
         });
-    // Step 2: Record the window's rectangle as an overlay region, and keep
-    // the open flag egui reports back.
-    if let Some(window) = window_response {
-        claim_overlay_region(window.response.rect, overlay_regions);
-    }
-    *open = opened;
+    });
+    *open = !is_close_clicked;
 }
 
 // =============================================================================

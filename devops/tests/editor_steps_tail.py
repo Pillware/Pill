@@ -202,11 +202,11 @@ def run_tail_steps(state: StepState) -> None:
     session.wait_occurrence(view_one, before + 1, 30, "second viewport surface")
     print_ok("second viewport undocked, its surface is live")
 
-    # Step 10: Help -> About opens the About window, and File -> Quit
+    # Step 10: File -> Help -> About opens the About window, and File -> Quit
     # Editor leaves through the shell's own request - the graceful quit
     # and its clean exit code.
-    menu_click(session, "help", "About Pill Editor", "About Pill Editor")
-    print_ok("the Help menu opened the About window")
+    menu_click(session, "file", "About Pill Editor", "About Pill Editor", submenu="Help")
+    print_ok("the Help submenu opened the About window")
     # The entity copy the restart session pastes is taken here, one step
     # before the quit. The clipboard is the OS's - any other program can
     # replace it - so the copy is refreshed right before the editor leaves

@@ -44,7 +44,7 @@ pub use pill_ui_frame::UiFrameSlot;
 /// rlib directly.
 pub use pill_ui_kit as kit;
 /// The theme data a project's UI installs.
-pub use pill_ui_theme::{Theme, ThemeOverrides, ThemePathScope};
+pub use pill_ui_theme::{Theme, ThemeOverrides};
 
 // External crates
 use egui::Context;
@@ -503,7 +503,7 @@ pub fn install_with_theme(engine: &mut Engine, install: ThemeInstall) {
         let mut override_path = override_path;
         let mut override_handle = None;
         if let Some(named_path) = override_path.clone() {
-            match pill_ui_theme::load_overrides(world, &named_path, ThemePathScope::Game) {
+            match pill_ui_theme::load_overrides(world, &named_path) {
                 Ok(loaded) => override_handle = Some(loaded),
                 Err(error) => {
                     pill_core::warn!(
@@ -576,7 +576,7 @@ fn resolve_fonts(world: &mut pill_engine_core::World, theme: &Theme) -> Resolved
         let Some(path) = path else {
             continue;
         };
-        match pill_ui_theme::load_font(world, &path, ThemePathScope::Game) {
+        match pill_ui_theme::load_font(world, &path) {
             Ok(loaded) => {
                 resolved.font_handles[index] = Some(loaded.handle);
                 resolved.font_versions[index] = loaded.version;

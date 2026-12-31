@@ -184,7 +184,7 @@ pub fn open_create_dialog(
 ///
 /// It is the same window a material or a pass is created in, and the target
 /// folder follows the selection the same way. `create_kind` says what
-/// confirming writes: an empty scene (the Create menu's row) or the current
+/// confirming writes: an empty scene (the File menu's New Scene) or the current
 /// world (Save Scene As). Neither touches the world until the queued step runs,
 /// so cancelling leaves the open scene as it was.
 ///

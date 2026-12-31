@@ -6,7 +6,7 @@
 //!   frame the executable draws, including the scene and game rectangles the
 //!   frontend places their child windows at.
 //! - The panel bodies ([`entities_panel`], [`systems_panel`],
-//!   [`draw_inspector_panel`], [`draw_assets_panel`], [`draw_preferences_panel`],
+//!   [`draw_inspector_panel`], [`draw_assets_panel`], [`draw_editor_settings_panel`],
 //!   all `#[pill_hot_fn]` so a body edit patches live). The scene and game
 //!   panels draw no body: they stay holes so the child windows under the
 //!   overlay show through.
@@ -83,6 +83,9 @@ pub mod panels;
 
 pub use panels::assets::*;
 pub use panels::console_panel::draw_console_panel;
+pub use panels::editor_settings_panel::draw_editor_settings_panel;
+pub use panels::editor_settings_panel::gizmo_mode_label;
+pub use panels::editor_settings_panel::gizmo_space_label;
 pub use panels::entities_panel::draw_entity_row;
 pub use panels::entities_panel::draw_entity_row_icon;
 pub use panels::entities_panel::entities_panel;
@@ -93,9 +96,6 @@ pub use panels::entities_panel::remember_hierarchy_row_rect;
 pub use panels::entities_panel::DraggedEntity;
 pub use panels::entities_panel::EntitiesPanelSession;
 pub use panels::inspector::*;
-pub use panels::preferences_panel::draw_preferences_panel;
-pub use panels::preferences_panel::gizmo_mode_label;
-pub use panels::preferences_panel::gizmo_space_label;
 pub use panels::problems_panel::draw_problems_panel;
 pub use panels::project_settings_panel::draw_project_settings_panel;
 pub use panels::statistics_panel::draw_statistics_panel;
@@ -130,7 +130,7 @@ pub struct EditorPanelViewer<'a> {
     pub snapshot: &'a EditorSnapshot,
     /// The shared selection the tabs read and write.
     pub selection: &'a mut EditorSelection,
-    /// The editor UI debugger's session state: the View menu, its tab, the
+    /// The editor UI debugger's session state: its shortcut, its tab, the
     /// picker and the overlay read and write it.
     pub ui_debugger: &'a mut EditorUiDebugger,
     /// The asset dialog that is open, if one is; the Assets tab and the
@@ -331,7 +331,7 @@ pub fn run_frame(
     // The executable merges the theme's layers and publishes the result on the
     // snapshot. Whenever the generation number changes, the shell copies the
     // theme, lets `adjust_editor_theme` change it, and installs it on the main
-    // context and on every popped-out one, so an edit to a preference or to
+    // context and on every popped-out one, so an edit to an editor setting or to
     // the project restyles the editor without a restart. The executable also
     // raises the generation after every patch and reload, so an edit to the
     // hook's body restyles it too.
@@ -433,7 +433,7 @@ pub fn run_frame(
     // The play session's tab focus, decided before the dock draws. Entering
     // Play remembers the tab that was in front and brings the Game view
     // forward, so the person sees what the session shows; Stop puts that tab
-    // back. The switch in the project's `editor.focus_game_on_play` can turn the
+    // back. The editor setting `editor.focus_game_on_play` can turn the
     // focus off, and then nothing moves.
     if shell_state.last_run_mode != Some(snapshot.run_mode) {
         let entering_play = snapshot.run_mode == pill_engine::RunMode::Playing;
@@ -609,6 +609,11 @@ pub fn run_frame(
                 &mut menubar.about_open,
                 &mut viewer.overlay_regions,
             );
+            pill_editor_shell::shell::draw_factory_reset_prompt(
+                ui.ctx(),
+                &mut menubar.is_factory_reset_prompt_open,
+                viewer.shell_requests,
+            );
             // The toast stack floats over the dock and every viewport it covers,
             // so its rows join the frame's overlay regions.
             pill_editor_shell::shell::draw_toasts(toasts, ui.ctx(), &mut viewer.overlay_regions);
@@ -754,37 +759,27 @@ pub fn run_popout_passes(
                 egui_context
             })
             .clone();
-        // A window the frontend has not reported yet gets a default record:
-        // an empty event list, so the pass draws without interaction.
-        let shell_input = popout_inputs
-            .inputs_by_panel
-            .get(&panel_name)
-            .cloned()
-            .unwrap_or_default();
+        let shell_input = popout_inputs.read_panel_input(&panel_name);
         let held_modifiers = egui_context.input(|input| input.modifiers);
         let raw_input = pill_editor_core::input::build_raw_input(&shell_input, held_modifiers);
         viewer.scene_rects = vec![None; dock.scene_view_count()];
         pill_editor_shell::shell::prelude::set_pass_view(view_index);
         let egui_output = egui_context.run_ui(raw_input, |ui| {
-            // The window has no dock around it, so it draws the one control
-            // the dock would give it: the Redock button.
-            let mut redock_clicked = false;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tab.title()).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    redock_clicked = icons::add_icon_button(
-                        ui,
-                        icons::IconButton::new(icons::Icon::ArrowSquareIn, "Redock"),
-                    )
-                    .clicked();
-                });
-            });
-            ui.separator();
+            // The window has no dock around it, so it draws the frame the dock
+            // would give the tab, and the Redock button.
+            let title = build_panel_title(panel_icon(tab), &tab.title(), None);
+            let has_background = viewer.clear_background(&tab);
+            let scroll_directions = viewer.scroll_bars(&tab);
+            let redock_clicked = pill_editor_shell::shell::draw_popout_frame(
+                ui,
+                title,
+                has_background,
+                scroll_directions,
+                &mut |ui| panel_body(viewer, ui, tab),
+            );
             if redock_clicked {
                 redock_tabs.push(tab);
             }
-            let mut popout_tab = tab;
-            <EditorPanelViewer<'_> as TabViewer>::ui(viewer, ui, &mut popout_tab);
             pill_editor_shell::shell::draw_ui_debugger_blocker(
                 ui,
                 viewer.ui_debugger,
@@ -1050,7 +1045,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
                 viewer.reveal,
             );
         }
-        EditorPanel::Preferences => draw_preferences_panel(
+        EditorPanel::EditorSettings => draw_editor_settings_panel(
             ui,
             viewer.snapshot,
             viewer.pending_editor_commands,

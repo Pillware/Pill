@@ -429,7 +429,7 @@ STYLE_LITERAL_AREAS = (
 )
 # Where a style `const` is refused: the shell, and the core modules that paint
 # widgets. The rest of the core holds camera maths, the 3D gizmo's geometry,
-# layout fractions and preference defaults, whose numbers are not the theme's.
+# layout fractions and editor setting defaults, whose numbers are not the theme's.
 STYLE_CONSTANT_AREAS = (
     "modules/editor/pill_editor_shell/",
     "modules/editor/pill_editor_core/src/combo_button.rs",

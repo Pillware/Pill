@@ -1,6 +1,6 @@
 """End-to-end acceptance for the egui editor frontend.
 
-PROTECTS: The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and preferences, theme layers, game view, viewport toolbar and grid, recovery and clean exit.
+PROTECTS: The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and editor settings, theme layers, game view, viewport toolbar and grid, recovery and clean exit.
 TIER: editor
 SETS: editor
 
@@ -29,22 +29,20 @@ undo, and the pause and step commands reaching the engine), the context
 menus (a real right-click opening the viewport's menu, and the menu
 actions' command paths: the entity create/delete pair with the delete's
 undo, a component detach and attach round-trip, and the gizmo tool, snap
-and space switches), the Preferences tab (a seeded preferences file whose
+and space switches), the Editor Settings tab (a seeded editor settings file whose
 step cap the live reader applies at startup, a scripted row whose save
 reaches the file and the reader, the saved snapping step steering a
 snapped drag, the history trimming at a tiny cap, and a tool choice
-persisting into the project's remembered entry), the editor's theme layers
-(a user file named by the `theme` preference, a project file under
-`res/editor/` that the settings' `editor.theme` re-points, an out-of-scope path
-refused with the rule, a legacy name reported and a broken user file
-refused while the other layer applies - each checked through `dump theme`),
+persisting into the project's remembered entry), the editor's theme (a user
+file named by the `theme` setting, edited live, a legacy name reported and
+a broken file refused - each checked through `dump theme`),
 the Game tab's viewport
 (the primary surface's child window placed at the tab's body while that tab
 is the visible one, and hidden with it), the viewport toolbar (two groups
 over the scene viewport's top edge whose cells switch the tool, its space and
 its snapping without picking the scene), the infinite
 scene grid (on over the scene viewports by default, switched off and on
-through the View menu's Grid row while the game viewport never draws it), a dock
+through the palette's Grid command while the game viewport never draws it), a dock
 rearrangement (an undocked
 tab) through the scripted channel, a live patch of the shell that keeps its
 frame counter running, a structural edit that reloads the shell and keeps the
@@ -56,7 +54,7 @@ the gallery table's order), and a clean exit.
 
 Each run keeps its log, sandbox and command file under
 `local/editor-validation/egui-<run id>/`. The sandbox belongs to that run: a
-fresh run starts from the preferences the suite seeds, and only the in-run
+fresh run starts from the editor settings the suite seeds, and only the in-run
 restart reuses the same sandbox, so the dock layout and the clipboard survive
 the quit. The only
 sources this suite edits are the shell module's, the example project's
@@ -358,10 +356,8 @@ def main() -> int:
     for meta_path in inspector_metas:
         assert meta_path.is_file(), f"the settings step's sidecar is missing: {meta_path}"
         original_metas[meta_path] = meta_path.read_bytes()
-    # The theme layers' files live under `res/editor/` and in
-    # the project root; the example ships neither, so the step writes them and
-    # the finally block takes them off the disk again.
-    theme_root = asset_root / "editor"
+    # The project settings steps write this file; the finally block puts it
+    # back.
     project_settings_path = asset_root.parent / "project_settings.yaml"
     original_project_settings = project_settings_path.read_bytes()
     # The phases wait for two row heartbeats, a scene-selection probe, a
@@ -375,12 +371,12 @@ def main() -> int:
         test_seconds=420,
         binary=binary,
     )
-    # The Preferences step seeds the file before the editor starts: the
+    # The Editor Settings step seeds the file before the editor starts: the
     # seeded cap proves the startup read of the live reader, and the
     # project's remembered entry keeps the tool at the defaults (translate,
     # world, unsnapped) so the earlier steps see the state they expect.
     session.write_appdata_yaml(
-        "preferences.yaml",
+        "editor_settings.yaml",
         {
             "history_step_cap": 400,
             "snapping_steps": {
@@ -400,7 +396,7 @@ def main() -> int:
         },
     )
     session.start(
-        preferences={"editor.continuous_redraw": True},
+        editor_settings={"editor.continuous_redraw": True},
         preflight=concurrent_workspace_build_refusal,
     )
     open_second_scene_view(session)
@@ -408,7 +404,6 @@ def main() -> int:
     state.session = session
     state.asset_root = asset_root
     state.project_settings_path = project_settings_path
-    state.theme_root = theme_root
     state.original_source = original_source
     state.original_systems_source = original_systems_source
     state.original_tab_source = original_tab_source
@@ -474,15 +469,6 @@ def main() -> int:
         # come back through undo.
         for meta_path, original in original_metas.items():
             meta_path.write_bytes(original)
-        # The theme layers' files, the font they name and the project's editor
-        # settings go together: the example ships none of them.
-        if theme_root.is_dir():
-            for theme_file in sorted(theme_root.rglob("*"), reverse=True):
-                if theme_file.is_file():
-                    theme_file.unlink(missing_ok=True)
-                elif theme_file.is_dir():
-                    theme_file.rmdir()
-            theme_root.rmdir()
         project_settings_path.write_bytes(original_project_settings)
 
     return 0

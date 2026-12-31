@@ -120,7 +120,7 @@ def suite_check(name: str, reason: str, steps: str = "") -> Check:
 # shared session, an unmapped file - keeps the full suite, because the change
 # can reach steps no single area owns.
 EDITOR_AREA_TAB_BODIES = {
-    "modules/editor/pill_editor_shell/src/shell/panels/preferences_panel*": "preferences_and_theme",
+    "modules/editor/pill_editor_shell/src/shell/panels/editor_settings_panel*": "editor_settings_and_theme",
     "modules/editor/pill_editor_shell/src/shell/panels/assets/assets_panel*": "assets_browser_and_pipeline",
     "modules/editor/pill_editor_shell/src/shell/panels/systems_panel*": "systems_components_and_entities",
 }

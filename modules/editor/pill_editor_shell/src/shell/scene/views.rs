@@ -280,9 +280,9 @@ pub fn draw_scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, 
     }
     // Step 2: one interaction rectangle per badge.
     //
-    // The snapshot has already parsed the icon size preference and clamped it
+    // The snapshot has already parsed the icon size setting and clamped it
     // to its range, so this only sizes the rectangle the mark sits under.
-    let icon_size = viewer.snapshot.preferences.gizmo_icon_size;
+    let icon_size = viewer.snapshot.editor_settings.gizmo_icon_size;
     let badge_size = icon_size + scene_metrics.badge_padding * 2.0;
     let mut picked_entity = None;
     for badge in badges {

@@ -147,7 +147,7 @@ def run_editor_api_steps(context: StepContext) -> None:
         test_seconds=420,
         binary=context.binary,
     )
-    session.start(preferences={"editor.continuous_redraw": True})
+    session.start(editor_settings={"editor.continuous_redraw": True})
     try:
         _drive_api(session)
     finally:

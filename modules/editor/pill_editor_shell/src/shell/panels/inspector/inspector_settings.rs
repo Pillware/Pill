@@ -386,7 +386,7 @@ pub fn draw_asset_settings_rows(
     if !own_entries.is_empty() || !own_references.is_empty() {
         let own_section = SettingsSection {
             settings_key: "",
-            title: inspector::format_component_label(settings_walk.asset_type_name),
+            title: "General",
             icon: assets_tiles::asset_type_icon(
                 settings_walk.icons_declared,
                 settings_walk.asset_type_name,

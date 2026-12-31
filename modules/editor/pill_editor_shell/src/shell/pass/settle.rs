@@ -78,6 +78,8 @@ pub struct FrameRequests {
     pub panel_close: Option<EditorPanel>,
     /// Whether the Window menu asked for one more scene view.
     pub scene_view_requested: bool,
+    /// Whether the Window menu asked for the default dock layout.
+    pub layout_reset_requested: bool,
     /// Whether a menu asked the editor to quit. The executable saves the dock
     /// layout and then ends the run.
     pub quit_requested: bool,
@@ -169,18 +171,23 @@ pub fn settle_pass(
             );
         }
     }
-    // Step 7: the pass was offered the modal's answer, so the next pass must
+    // Step 7: the Window menu's "Reset Layout", which replaces the dock tree
+    // and so waits like the others.
+    if viewer.deferred_frame_requests.layout_reset_requested {
+        dock.reset_to_default();
+    }
+    // Step 8: the pass was offered the modal's answer, so the next pass must
     // not act on it again. The copy lives on the viewer, which is what read
     // it, so no second flag has to agree with it.
     if viewer.panel_answer.is_some() {
         windows.answer = None;
     }
-    // Step 8: the panel a scripted window request named drew this pass, so
+    // Step 9: the panel a scripted window request named drew this pass, so
     // the request is spent.
     if viewer.pending_panel_window_used {
         *pending_panel_window = None;
     }
-    // Step 9: a panel the budget marked as too slow gets one toast, named
+    // Step 10: a panel the budget marked as too slow gets one toast, named
     // after its tab so the person can tell which panel it is. The budget is
     // complete only after the passes that timed the panels, and `has_queued_toast`
     // keeps the line to one.
@@ -197,7 +204,7 @@ pub fn settle_pass(
         );
         toasts.push_local(Notification::warning(warning_message));
     }
-    // Step 10: the asks this pass raised for the executable leave on the
+    // Step 11: the asks this pass raised for the executable leave on the
     // frame. One take moves the whole value, so no request is left behind by
     // a caller that answered one and forgot another.
     shell_frame.requests = std::mem::take(viewer.shell_requests);

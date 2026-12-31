@@ -10,9 +10,9 @@
 //!   two commands answer to.
 //! - Parse and format a chord as the `ctrl+shift+p` text the keybindings file
 //!   uses ([`Chord`], [`KeyName`]).
-//! - Model the keybindings and preferences files ([`KeybindingsFile`],
-//!   [`EditorPreferences`]) and read and write the gizmo settings a project
-//!   starts with ([`read_gizmo_settings`], [`write_gizmo_preferences`]).
+//! - Model the keybindings and editor settings files ([`KeybindingsFile`],
+//!   [`EditorSettings`]) and read and write the gizmo settings a project
+//!   starts with ([`read_gizmo_settings`], [`write_gizmo_settings`]).
 //!
 //! # Design
 //!
@@ -409,9 +409,12 @@ const LETTER_KEY_NAMES: [KeyName; 26] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeymapPreset {
-    /// The default preset: Blender-like shortcuts, with the scene camera's
-    /// pan on the plain middle button.
+    /// The editor's own preset and the default: Unity-like shortcuts, with
+    /// Blender's middle-button camera navigation.
     #[default]
+    Pill,
+    /// Blender-like shortcuts, with the scene camera's pan on the plain middle
+    /// button.
     Blender,
     /// Unity-like shortcuts.
     Unity,
@@ -422,10 +425,11 @@ pub enum KeymapPreset {
 }
 
 impl std::fmt::Display for KeymapPreset {
-    /// Writes the preset's name as the files spell it (`blender`, `unity`,
-    /// `godot`, `unreal`).
+    /// Writes the preset's name as the files spell it (`pill`, `blender`,
+    /// `unity`, `godot`, `unreal`).
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = match self {
+            Self::Pill => "pill",
             Self::Blender => "blender",
             Self::Unity => "unity",
             Self::Godot => "godot",
@@ -446,7 +450,9 @@ pub struct CommandSpec {
     pub id: String,
     /// The title that menus and the palette show.
     pub title: String,
-    /// Menu path (`["Edit", "Undo"]`); an empty path means no menu bar row.
+    /// Menu path (`["Edit", "Undo"]`); an empty path means no menu bar row, and
+    /// segments between the first and the last name submenus
+    /// (`["File", "Help", "About"]`).
     pub menu_path: Vec<String>,
     /// The default binding per preset; a preset that is absent leaves the
     /// command unbound in it.
@@ -600,13 +606,22 @@ impl CommandRegistry {
     /// Returns the chords a command currently answers to: the file's override
     /// when it names this command (an empty list means unbound), or the
     /// preset's defaults otherwise.
+    ///
+    /// A command with no chord for the Pill preset answers to its Unity one
+    /// there, because Pill's shortcuts follow Unity's. A module that binds only
+    /// the other presets so keeps its shortcut in the default one.
     pub fn effective_chords(&self, id: &str) -> Vec<Chord> {
         if let Some(chords) = self.chord_overrides.get(id) {
             return chords.clone();
         }
-        self.command(id)
-            .and_then(|spec| spec.shortcuts.get(&self.preset).cloned())
-            .unwrap_or_default()
+        let Some(spec) = self.command(id) else {
+            return Vec::new();
+        };
+        let mut preset_chords = spec.shortcuts.get(&self.preset);
+        if self.preset == KeymapPreset::Pill {
+            preset_chords = preset_chords.or_else(|| spec.shortcuts.get(&KeymapPreset::Unity));
+        }
+        preset_chords.cloned().unwrap_or_default()
     }
 
     /// Applies a keybindings file: switches to its preset when it names one,
@@ -849,21 +864,17 @@ pub fn build_menu_tree(registry: &CommandRegistry) -> BTreeMap<String, Vec<&Comm
 /// the run mode. A spec marked [`CommandSpec::separator`] has a line drawn
 /// above its row. Removing a spec here removes its row.
 fn builtin_commands() -> Vec<CommandSpec> {
-    use KeymapPreset::{Blender, Godot, Unity, Unreal};
+    use KeymapPreset::{Blender, Godot, Pill, Unity, Unreal};
     let mut commands = vec![
-        // The layout commands carry no menu row: `Menu::ALL` has no Layout
+        // Saving the layout carries no menu row: `Menu::ALL` has no Layout
         // menu, so a menu path here would describe a row the bar can never
         // draw.
         CommandSpec::new("editor.save_layout", "Save Layout")
+            .bind(Pill, "ctrl+shift+l")
             .bind(Blender, "ctrl+alt+s")
             .bind(Unity, "ctrl+shift+l")
             .bind(Godot, "ctrl+alt+l")
             .bind(Unreal, "ctrl+shift+l"),
-        CommandSpec::new("editor.reset_layout", "Reset Layout")
-            .bind(Blender, "ctrl+alt+r")
-            .bind(Unity, "alt+r")
-            .bind(Godot, "ctrl+alt+r")
-            .bind(Unreal, "alt+r"),
         // The pop-out pair: Pop Out moves a tab into its own window, and
         // Redock takes every tab of that window back into the main dock. The
         // tab's own context menu is the only place that knows which tab, so
@@ -872,18 +883,21 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("editor.popout_panel", "Pop Out Panel"),
         CommandSpec::new("editor.redock_panel", "Redock Popped Panels"),
         CommandSpec::new("editor.command_palette", "Command Palette")
+            .bind(Pill, "ctrl+shift+p")
             .bind(Blender, "f3")
             .bind(Unity, "ctrl+shift+p")
             .bind(Godot, "ctrl+shift+p")
             .bind(Unreal, "ctrl+shift+p"),
         CommandSpec::new("editor.undo", "Undo")
             .with_menu_path(&["Edit", "Undo"])
+            .bind(Pill, "ctrl+z")
             .bind(Blender, "ctrl+z")
             .bind(Unity, "ctrl+z")
             .bind(Godot, "ctrl+z")
             .bind(Unreal, "ctrl+z"),
         CommandSpec::new("editor.redo", "Redo")
             .with_menu_path(&["Edit", "Redo"])
+            .bind(Pill, "ctrl+y")
             .bind(Blender, "ctrl+shift+z")
             .bind(Unity, "ctrl+y")
             .bind(Godot, "ctrl+shift+z")
@@ -894,66 +908,61 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // handling is what carries the key.
         CommandSpec::new("editor.copy", "Copy")
             .with_menu_path(&["Edit", "Copy"])
+            .bind(Pill, "ctrl+c")
             .bind(Blender, "ctrl+c")
             .bind(Unity, "ctrl+c")
             .bind(Godot, "ctrl+c")
             .bind(Unreal, "ctrl+c"),
         CommandSpec::new("editor.cut", "Cut")
             .with_menu_path(&["Edit", "Cut"])
+            .bind(Pill, "ctrl+x")
             .bind(Blender, "ctrl+x")
             .bind(Unity, "ctrl+x")
             .bind(Godot, "ctrl+x")
             .bind(Unreal, "ctrl+x"),
         CommandSpec::new("editor.paste", "Paste")
             .with_menu_path(&["Edit", "Paste"])
+            .bind(Pill, "ctrl+v")
             .bind(Blender, "ctrl+v")
             .bind(Unity, "ctrl+v")
             .bind(Godot, "ctrl+v")
             .bind(Unreal, "ctrl+v"),
         // The transform tools: the chords are the ones Unity and
         // Unreal already use, and Blender's own grab/rotate/scale keys. The
-        // titles are the viewport toolbar's row labels, so the View menu, the
-        // panel and the palette show the same word for a tool.
+        // titles are the viewport toolbar's row labels, so the panel and
+        // the palette show the same word for a tool.
         CommandSpec::new("editor.tool_translate", "Translate")
-            .with_menu_path(&["View", "Translate"])
+            .bind(Pill, "w")
             .bind(Blender, "g")
             .bind(Unity, "w")
             .bind(Godot, "w")
             .bind(Unreal, "w"),
         CommandSpec::new("editor.tool_rotate", "Rotate")
-            .with_menu_path(&["View", "Rotate"])
+            .bind(Pill, "e")
             .bind(Blender, "r")
             .bind(Unity, "e")
             .bind(Godot, "e")
             .bind(Unreal, "e"),
         CommandSpec::new("editor.tool_scale", "Scale")
-            .with_menu_path(&["View", "Scale"])
+            .bind(Pill, "r")
             .bind(Blender, "s")
             .bind(Unity, "r")
             .bind(Godot, "r")
             .bind(Unreal, "r"),
-        // Unbound on purpose: the space toggle appears in the View menu, the
-        // palette and the viewport toolbar, and no preset has a free chord that
-        // would also mean "local". The title names both spaces. The menu row
-        // shows the space the gizmo is in, so the menu model replaces the title
-        // with that label.
-        CommandSpec::new("editor.tool_space_toggle", "Local / World Space")
-            .with_menu_path(&["View", "Local / World Space"])
-            .separator(),
+        // Unbound on purpose: the space toggle appears in the palette
+        // and the viewport toolbar, and no preset has a free chord that
+        // would also mean "local". The title names both spaces.
+        CommandSpec::new("editor.tool_space_toggle", "Local / World Space"),
         CommandSpec::new("editor.tool_snap_toggle", "Snap")
-            .with_menu_path(&["View", "Snap"])
+            .bind(Pill, "ctrl+shift+x")
             .bind(Blender, "shift+x")
             .bind(Unity, "ctrl+shift+x")
             .bind(Godot, "ctrl+shift+x")
             .bind(Unreal, "ctrl+shift+x"),
-        CommandSpec::new("editor.grid_toggle", "Grid")
-            .with_menu_path(&["View", "Grid"])
-            .separator(),
-        // The simulation controls close the View menu, behind a rule. Play
-        // opens the group and its title follows the run mode.
+        CommandSpec::new("editor.grid_toggle", "Grid"),
+        // The simulation controls, which the menu bar's play toolbar draws.
         CommandSpec::new("editor.play_toggle", "Play / Stop Simulation")
-            .with_menu_path(&["View", "Play / Stop Simulation"])
-            .separator()
+            .bind(Pill, "ctrl+p")
             .bind(Blender, "ctrl+p")
             .bind(Unity, "ctrl+p")
             .bind(Godot, "ctrl+p")
@@ -962,13 +971,13 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // preset but Blender's, so Pause takes Ctrl+Alt+P there. Blender's
         // pause stays on Space, which no other Blender binding uses.
         CommandSpec::new("editor.pause_toggle", "Pause / Resume Simulation")
-            .with_menu_path(&["View", "Pause / Resume Simulation"])
+            .bind(Pill, "ctrl+alt+p")
             .bind(Blender, "space")
             .bind(Unity, "ctrl+alt+p")
             .bind(Godot, "ctrl+alt+p")
             .bind(Unreal, "ctrl+alt+p"),
         CommandSpec::new("editor.step", "Step One Frame")
-            .with_menu_path(&["View", "Step One Frame"])
+            .bind(Pill, "f10")
             .bind(Blender, "right")
             .bind(Unity, "f10")
             .bind(Godot, "f6")
@@ -979,33 +988,32 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // menu row: the key works while the game has the pointer, when the
         // menu cannot be reached.
         CommandSpec::new("editor.game_input_release", "Release Game Input")
+            .bind(Pill, "f1")
             .bind(Blender, "f1")
             .bind(Unity, "f1")
             .bind(Godot, "f1")
             .bind(Unreal, "f1"),
-        // The editor UI debugger's toggle: a development tool, behind the
-        // simulation group's rule. F12 binds it in every preset, and a
+        // The editor UI debugger's toggle: a development tool. F12 binds it in every preset, and a
         // function key runs its command even while a text field has focus.
         CommandSpec::new("editor.ui_debugger_toggle", "Editor UI Debugger")
-            .with_menu_path(&["View", "Editor UI Debugger"])
-            .separator()
+            .bind(Pill, "f12")
             .bind(Blender, "f12")
             .bind(Unity, "f12")
             .bind(Godot, "f12")
             .bind(Unreal, "f12"),
         // The Entities tab's actions: creation makes one empty entity, and
-        // deletion clears the selection in the same step. No chords: the menu,
-        // the palette and the tab's context menu can all reach them.
-        CommandSpec::new("editor.entity_create", "New Entity")
-            .with_menu_path(&["Create", "New Entity"]),
+        // deletion clears the selection in the same step. No chords: the
+        // palette and the tab's context menu can both reach them.
+        CommandSpec::new("editor.entity_create", "New Entity"),
         CommandSpec::new("editor.entity_delete", "Delete Entity")
             .with_menu_path(&["Edit", "Delete Entity"])
             .separator(),
-        // The rows that open and write the scene document. Open acts on the
+        // The rows that create, open and write the scene document. Open acts on the
         // scene selected in the Assets tab. Save As carries no chord, like the
         // other chordless rows, because the menu and the palette reach it.
-        CommandSpec::new("editor.scene_new", "Create Scene")
-            .with_menu_path(&["Create", "Create Scene"])
+        CommandSpec::new("editor.scene_new", "New Scene")
+            .with_menu_path(&["File", "New Scene"])
+            .bind(Pill, "ctrl+n")
             .bind(Blender, "ctrl+n")
             .bind(Unity, "ctrl+n")
             .bind(Godot, "ctrl+n")
@@ -1013,6 +1021,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("editor.scene_open", "Open Scene").with_menu_path(&["File", "Open Scene"]),
         CommandSpec::new("editor.scene_save", "Save Scene")
             .with_menu_path(&["File", "Save Scene"])
+            .bind(Pill, "ctrl+s")
             .bind(Blender, "ctrl+s")
             .bind(Unity, "ctrl+s")
             .bind(Godot, "ctrl+s")
@@ -1020,29 +1029,32 @@ fn builtin_commands() -> Vec<CommandSpec> {
         CommandSpec::new("editor.scene_save_as", "Save Scene As")
             .with_menu_path(&["File", "Save Scene As"])
             .separator(),
-        // The Assets dialogs' buttons. Create keeps its menu row beside the
-        // entity and scene creates; Rename has none, because it acts on the file
-        // whose dialog opened it.
-        CommandSpec::new("editor.asset.create", "Create Asset...")
-            .with_menu_path(&["Create", "Create Asset..."]),
+        // The Assets dialogs' buttons. The Assets tab offers both, so neither
+        // has a menu bar row.
+        CommandSpec::new("editor.asset.create", "Create Asset..."),
         CommandSpec::new("editor.asset.rename", "Rename Asset"),
-        // File's trailing rows: the sidecar write, the Preferences tab and
+        // File's trailing rows: the sidecar write, the two settings tabs and
         // quitting.
         CommandSpec::new("editor.asset_write_meta", "Write Asset Meta")
             .with_menu_path(&["File", "Write Asset Meta"]),
-        CommandSpec::new("editor.preferences_open", "Editor Preferences")
-            .with_menu_path(&["File", "Editor Preferences"])
+        CommandSpec::new("editor.editor_settings_open", "Editor Settings")
+            .with_menu_path(&["File", "Editor Settings"])
             .separator(),
-        // Edit's row for the settings tab: every declared project and module
-        // setting, with the file each value comes from.
+        // The project's settings tab, under the editor's own: every declared
+        // project and module setting, with the file each value comes from.
         CommandSpec::new("editor.project_settings_open", "Project Settings")
-            .with_menu_path(&["Edit", "Project Settings"]),
+            .with_menu_path(&["File", "Project Settings"]),
+        // File's Help submenu, above the quit row.
+        CommandSpec::new("editor.about", "About Pill Editor").with_menu_path(&[
+            "File",
+            "Help",
+            "About Pill Editor",
+        ]),
+        CommandSpec::new("editor.reset_factory_settings", "Reset Factory Settings")
+            .with_menu_path(&["File", "Help", "Reset Factory Settings"]),
         CommandSpec::new("editor.quit", "Quit Editor")
             .with_menu_path(&["File", "Quit Editor"])
             .separator(),
-        // Help's one row.
-        CommandSpec::new("editor.about", "About Pill Editor")
-            .with_menu_path(&["Help", "About Pill Editor"]),
         // One more scene view, ahead of the Window menu's tab rows: no chord,
         // because the menu and the palette can reach it.
         CommandSpec::new("editor.scene_new_view", "New Scene View")
@@ -1062,6 +1074,17 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .with_menu_path(&["Window", title.as_str()]),
         );
     }
+    // The way back from any arrangement of those tabs, below them.
+    commands.push(
+        CommandSpec::new("editor.reset_layout", "Reset Layout")
+            .with_menu_path(&["Window", "Reset Layout"])
+            .separator()
+            .bind(Pill, "alt+r")
+            .bind(Blender, "ctrl+alt+r")
+            .bind(Unity, "alt+r")
+            .bind(Godot, "ctrl+alt+r")
+            .bind(Unreal, "alt+r"),
+    );
     commands
 }
 
@@ -1085,14 +1108,14 @@ pub struct KeybindingsFile {
     pub overrides: BTreeMap<String, Vec<String>>,
 }
 
-/// The typed view of the preferences file: the theme layer, the gizmo entry,
+/// The typed view of the editor settings file: the theme layer, the gizmo entry,
 /// the snapping steps, the viewport settings, the code editor command and the
 /// history limits.
 ///
-/// The Preferences tab reads and writes the same document key by key through
-/// [`crate::preferences`]; the two owners only ever change their own keys.
+/// The Editor Settings tab reads and writes the same document key by key through
+/// [`crate::editor_settings`]; the two owners only ever change their own keys.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EditorPreferences {
+pub struct EditorSettings {
     /// The user theme layer's file, absolute or relative to the state
     /// directory.
     #[serde(default)]
@@ -1102,10 +1125,10 @@ pub struct EditorPreferences {
     pub snapping_steps: Option<SnappingSteps>,
     /// The gizmo tool's persisted state.
     #[serde(default)]
-    pub gizmo: Option<GizmoPreferences>,
+    pub gizmo: Option<StoredGizmoSettings>,
     /// The scene viewport's persisted settings.
     #[serde(default)]
-    pub viewport: Option<ViewportPreferences>,
+    pub viewport: Option<StoredViewportSettings>,
     /// The command that opens the user's code editor.
     #[serde(default)]
     pub code_editor_command: Option<String>,
@@ -1120,7 +1143,7 @@ pub struct EditorPreferences {
 /// Snapping steps the gizmo's drags use.
 ///
 /// Every step has a default, because the toolbar's step popups and the
-/// Preferences rows write one key at a time: a file can hold the translation
+/// Editor Settings rows write one key at a time: a file can hold the translation
 /// step alone. A required field would make that file unreadable as a whole,
 /// and every other setting in it would fall back to its default too.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1136,19 +1159,19 @@ pub struct SnappingSteps {
     pub scale: f32,
 }
 
-/// The translation step a preferences file without one uses: the gizmo's own
+/// The translation step an editor settings file without one uses: the gizmo's own
 /// default.
 fn default_translation_step() -> f32 {
     crate::gizmo::GizmoSettings::default().translate_step
 }
 
-/// The rotation step a preferences file without one uses: the gizmo's own
+/// The rotation step an editor settings file without one uses: the gizmo's own
 /// default.
 fn default_rotation_step() -> f32 {
     crate::gizmo::GizmoSettings::default().rotate_step_degrees
 }
 
-/// The scale step a preferences file without one uses: the gizmo's own
+/// The scale step an editor settings file without one uses: the gizmo's own
 /// default.
 fn default_scale_step() -> f32 {
     crate::gizmo::GizmoSettings::default().scale_step
@@ -1160,7 +1183,7 @@ fn default_scale_step() -> f32 {
 /// The colours are `#rrggbbaa` text in the file, and the grid colour's alpha is
 /// the grid's visibility.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ViewportPreferences {
+pub struct StoredViewportSettings {
     /// The scene camera's vertical field of view, in degrees.
     #[serde(default)]
     pub fov: Option<f32>,
@@ -1194,10 +1217,10 @@ pub struct ViewportSettings {
 impl Default for ViewportSettings {
     fn default() -> Self {
         Self {
-            fov: crate::preferences::VIEWPORT_FOV_DEFAULT,
-            background: crate::preferences::VIEWPORT_BACKGROUND_DEFAULT,
-            grid_colour: crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT,
-            grid_line_width: crate::preferences::VIEWPORT_GRID_LINE_WIDTH_DEFAULT,
+            fov: crate::editor_settings::VIEWPORT_FOV_DEFAULT,
+            background: crate::editor_settings::VIEWPORT_BACKGROUND_DEFAULT,
+            grid_colour: crate::editor_settings::VIEWPORT_GRID_COLOUR_DEFAULT,
+            grid_line_width: crate::editor_settings::VIEWPORT_GRID_LINE_WIDTH_DEFAULT,
         }
     }
 }
@@ -1208,30 +1231,30 @@ impl ViewportSettings {
         self.grid_colour[3] > 0.0
     }
 
-    /// Builds the viewport settings a preferences document describes, using
+    /// Builds the viewport settings an editor settings document describes, using
     /// the default for any value the document leaves out or writes as invalid.
-    pub fn from_preferences(preferences: &EditorPreferences) -> Self {
-        let Some(viewport) = &preferences.viewport else {
+    pub fn from_editor_settings(editor_settings: &EditorSettings) -> Self {
+        let Some(viewport) = &editor_settings.viewport else {
             return Self::default();
         };
         let mut viewport_settings = Self::default();
         if let Some(fov) = viewport.fov.filter(|fov| fov.is_finite()) {
             viewport_settings.fov = fov.clamp(
-                crate::preferences::VIEWPORT_FOV_RANGE.0,
-                crate::preferences::VIEWPORT_FOV_RANGE.1,
+                crate::editor_settings::VIEWPORT_FOV_RANGE.0,
+                crate::editor_settings::VIEWPORT_FOV_RANGE.1,
             );
         }
         if let Some(background) = viewport
             .background
             .as_deref()
-            .and_then(crate::preferences::parse_preference_color)
+            .and_then(crate::editor_settings::parse_setting_color)
         {
             viewport_settings.background = background;
         }
         if let Some(grid_colour) = viewport
             .grid_colour
             .as_deref()
-            .and_then(crate::preferences::parse_preference_color)
+            .and_then(crate::editor_settings::parse_setting_color)
         {
             viewport_settings.grid_colour = grid_colour;
         }
@@ -1240,23 +1263,23 @@ impl ViewportSettings {
             .filter(|grid_line_width| grid_line_width.is_finite())
         {
             viewport_settings.grid_line_width = grid_line_width.clamp(
-                crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.0,
-                crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
+                crate::editor_settings::VIEWPORT_GRID_LINE_WIDTH_RANGE.0,
+                crate::editor_settings::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
             );
         }
         viewport_settings
     }
 }
 
-/// Reads the scene viewport's settings the preferences file holds. A missing or
+/// Reads the scene viewport's settings the editor settings file holds. A missing or
 /// unreadable file gives the defaults and never an error.
 pub fn read_viewport_settings(directory: &std::path::Path) -> ViewportSettings {
-    let preferences =
-        crate::editor_files::read_yaml::<EditorPreferences>(&directory.join(PREFERENCES_FILE))
+    let editor_settings =
+        crate::editor_files::read_yaml::<EditorSettings>(&directory.join(EDITOR_SETTINGS_FILE))
             .ok()
             .flatten()
             .unwrap_or_default();
-    ViewportSettings::from_preferences(&preferences)
+    ViewportSettings::from_editor_settings(&editor_settings)
 }
 
 /// The gizmo tool's persisted state.
@@ -1265,7 +1288,7 @@ pub fn read_viewport_settings(directory: &std::path::Path) -> ViewportSettings {
 /// choice per project, keyed by the project directory's name, so moving
 /// between projects brings each one's tool back.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct GizmoPreferences {
+pub struct StoredGizmoSettings {
     /// The last active mode, when one was chosen.
     #[serde(default)]
     pub mode: Option<crate::gizmo::GizmoMode>,
@@ -1288,12 +1311,12 @@ pub struct GizmoPreferences {
     pub hidden_types: Vec<String>,
     /// Per-project overrides, by project directory name.
     #[serde(default)]
-    pub projects: BTreeMap<String, GizmoProjectPreferences>,
+    pub projects: BTreeMap<String, StoredProjectGizmoSettings>,
 }
 
 /// One project's gizmo choices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct GizmoProjectPreferences {
+pub struct StoredProjectGizmoSettings {
     /// The project's last active mode.
     #[serde(default)]
     pub mode: Option<crate::gizmo::GizmoMode>,
@@ -1312,12 +1335,12 @@ pub struct GizmoProjectPreferences {
     pub snap: Option<bool>,
 }
 
-/// The preferences file's name, next to the layout file.
+/// The editor settings file's name, next to the layout file.
 ///
 /// Declared here rather than in an editor frontend: the executable reads the
 /// file and applies the shell's save commands to it, and both sides link this
 /// crate.
-pub const PREFERENCES_FILE: &str = "preferences.yaml";
+pub const EDITOR_SETTINGS_FILE: &str = "editor_settings.yaml";
 
 /// The keybindings file's name, next to the layout file.
 ///
@@ -1332,24 +1355,24 @@ pub const KEYBINDINGS_FILE: &str = "keybindings.yaml";
 /// remembered entry, then the defaults for anything neither sets. The snapping
 /// steps come from the file alone, one set for every project. A missing or
 /// unreadable file gives the defaults and never an error, so the tool works
-/// before anyone edits preferences.
+/// before anyone changes a setting.
 pub fn read_gizmo_settings(
     directory: &std::path::Path,
     project_directory_name: &str,
 ) -> crate::gizmo::GizmoSettings {
     // Step 1: read the file, treating a missing or unreadable one as empty.
-    let preferences =
-        crate::editor_files::read_yaml::<EditorPreferences>(&directory.join(PREFERENCES_FILE))
+    let editor_settings =
+        crate::editor_files::read_yaml::<EditorSettings>(&directory.join(EDITOR_SETTINGS_FILE))
             .ok()
             .flatten()
             .unwrap_or_default();
     let mut gizmo_settings = crate::gizmo::GizmoSettings::default();
-    if let Some(steps) = preferences.snapping_steps {
+    if let Some(steps) = editor_settings.snapping_steps {
         gizmo_settings.translate_step = steps.translation;
         gizmo_settings.rotate_step_degrees = steps.rotation_degrees;
         gizmo_settings.scale_step = steps.scale;
     }
-    let Some(gizmo) = &preferences.gizmo else {
+    let Some(gizmo) = &editor_settings.gizmo else {
         return gizmo_settings;
     };
     // Step 2: take the file's last-used values.
@@ -1391,7 +1414,7 @@ pub fn read_gizmo_settings(
     gizmo_settings
 }
 
-/// Writes one project's gizmo choices into the preferences file.
+/// Writes one project's gizmo choices into the editor settings file.
 ///
 /// This reads the document, changes only the gizmo keys and writes it back,
 /// so every other key survives. The top-level fields hold the values written
@@ -1404,7 +1427,7 @@ pub fn read_gizmo_settings(
 ///
 /// Returns a message when the file cannot be read, is not a YAML mapping, or
 /// cannot be written back.
-pub fn write_gizmo_preferences(
+pub fn write_gizmo_settings(
     directory: &std::path::Path,
     project_directory_name: &str,
     gizmo_settings: &crate::gizmo::GizmoSettings,
@@ -1412,7 +1435,7 @@ pub fn write_gizmo_preferences(
     // Edit the document rather than writing a new one. A document that cannot
     // be read stops the save; overwriting it with one holding only `gizmo`
     // would erase every other key.
-    crate::preferences::update_document(directory, |document| {
+    crate::editor_settings::update_document(directory, |document| {
         let mut gizmo = document
             .get("gizmo")
             .and_then(|gizmo_value| gizmo_value.as_object().cloned())
@@ -1447,7 +1470,7 @@ pub fn write_gizmo_preferences(
     })
 }
 
-/// Writes the component gizmo types the editor hides into the preferences
+/// Writes the component gizmo types the editor hides into the editor settings
 /// file.
 ///
 /// This reads the document, changes only the `gizmo.hidden_types` key and
@@ -1462,7 +1485,7 @@ pub fn write_gizmo_hidden_types(
     directory: &std::path::Path,
     hidden_types: &[String],
 ) -> Result<(), String> {
-    crate::preferences::update_document(directory, |document| {
+    crate::editor_settings::update_document(directory, |document| {
         let mut gizmo = document
             .get("gizmo")
             .and_then(|gizmo_value| gizmo_value.as_object().cloned())
@@ -1611,6 +1634,16 @@ impl pill_engine::Resource for CommandInbox {
     }
 }
 
+/// Which form of an asset's path a person asked to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetPathForm {
+    /// The path below the asset root, the one the editor shows and game code
+    /// loads the asset by.
+    Relative,
+    /// The file's full path on this computer.
+    Absolute,
+}
+
 /// The world resource holding the engine mutations queued by command
 /// handlers.
 ///
@@ -1629,6 +1662,10 @@ pub struct PendingEditorCommands {
     /// only the executable knows where the project lives and which file
     /// manager the OS has.
     pub reveal_asset_keys: Vec<String>,
+    /// Asset keys whose path the shell asked the executable to put on the
+    /// clipboard, with the form asked for, in request order. Only the
+    /// executable reaches the clipboard and knows where the asset root is.
+    pub asset_path_copies: Vec<(String, AssetPathForm)>,
     /// Keys the shell asked the editor to show in the Assets panel, in request
     /// order. Not commands either: moving a selection changes nothing in the
     /// world, and only the executable owns the panel's open folder.
@@ -1645,11 +1682,11 @@ pub struct PendingEditorCommands {
     /// executable takes them off this list the same way it takes the focus
     /// requests.
     pub scene_camera_requests: Vec<(u8, crate::navigation::SceneCameraRequest)>,
-    /// Preference-key previews the Preferences tab queued while a control is
+    /// Editor setting previews the Editor Settings tab queued while a control is
     /// dragged: one `(key, text)` pair per previewed row. The executable
     /// applies them over the file document without writing the file and takes
     /// the list each frame, so a preview that stops arriving disappears.
-    pub preference_previews: Vec<(String, String)>,
+    pub editor_setting_previews: Vec<(String, String)>,
 }
 
 impl PendingEditorCommands {
@@ -1703,6 +1740,17 @@ impl PendingEditorCommands {
         std::mem::take(&mut self.reveal_asset_keys)
     }
 
+    /// Asks the executable to put the path of `asset_key` on the clipboard in
+    /// the form `path_form` names.
+    pub fn copy_asset_path(&mut self, asset_key: impl Into<String>, path_form: AssetPathForm) {
+        self.asset_path_copies.push((asset_key.into(), path_form));
+    }
+
+    /// Takes the path copies that are waiting for the executable.
+    pub fn take_asset_path_copies(&mut self) -> Vec<(String, AssetPathForm)> {
+        std::mem::take(&mut self.asset_path_copies)
+    }
+
     /// Asks the editor to show `asset_key` in the Assets panel: the panel opens
     /// the folder that holds the asset and flashes it, without moving the
     /// selection.
@@ -1744,16 +1792,20 @@ impl PendingEditorCommands {
         std::mem::take(&mut self.scene_camera_requests)
     }
 
-    /// Queues a preference preview `(key, text)` for the running editor. The
-    /// pair is never written to the preferences file.
-    pub fn push_preference_preview(&mut self, preference_key: String, preview_text: String) {
-        self.preference_previews
-            .push((preference_key, preview_text));
+    /// Queues an editor setting preview `(key, text)` for the running editor. The
+    /// pair is never written to the editor settings file.
+    pub fn push_editor_setting_preview(
+        &mut self,
+        editor_setting_key: String,
+        preview_text: String,
+    ) {
+        self.editor_setting_previews
+            .push((editor_setting_key, preview_text));
     }
 
-    /// Takes the preference previews that are waiting for the executable.
-    pub fn take_preference_previews(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.preference_previews)
+    /// Takes the editor setting previews that are waiting for the executable.
+    pub fn take_editor_setting_previews(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.editor_setting_previews)
     }
 
     /// Queues an edit the history should record as one undo step.
@@ -1908,10 +1960,9 @@ mod tests {
     #[test]
     fn a_partial_snapping_block_keeps_the_rest_of_the_file_readable() {
         let file_text = "snapping_steps:\n  translation: 0.25\nviewport:\n  fov: 75\n  background: '#9c6c6cff'\n";
-        let file_preferences =
-            crate::editor_files::parse_yaml::<EditorPreferences>(file_text.as_bytes())
-                .expect("a partial snapping block parses");
-        let snapping_steps = file_preferences
+        let file_settings = crate::editor_files::parse_yaml::<EditorSettings>(file_text.as_bytes())
+            .expect("a partial snapping block parses");
+        let snapping_steps = file_settings
             .snapping_steps
             .expect("the snapping block is read");
         let gizmo_defaults = crate::gizmo::GizmoSettings::default();
@@ -1921,20 +1972,20 @@ mod tests {
             gizmo_defaults.rotate_step_degrees
         );
         assert_eq!(snapping_steps.scale, gizmo_defaults.scale_step);
-        let viewport_settings = ViewportSettings::from_preferences(&file_preferences);
+        let viewport_settings = ViewportSettings::from_editor_settings(&file_settings);
         assert_eq!(viewport_settings.fov, 75.0);
         assert_eq!(
             Some(viewport_settings.background),
-            crate::preferences::parse_preference_color("#9c6c6cff")
+            crate::editor_settings::parse_setting_color("#9c6c6cff")
         );
     }
 
-    /// The gizmo choices round-trip through the preferences file, and the
+    /// The gizmo choices round-trip through the editor settings file, and the
     /// keys another writer owns survive.
     #[test]
-    fn gizmo_preferences_round_trip_and_preserve_other_keys() {
+    fn gizmo_settings_round_trip_and_preserve_other_keys() {
         let directory = std::env::temp_dir().join(format!(
-            "ecs-gizmo-preferences-{}-{}",
+            "ecs-gizmo-settings-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1943,7 +1994,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
-            directory.join(PREFERENCES_FILE),
+            directory.join(EDITOR_SETTINGS_FILE),
             "theme: dark\nhistory_step_cap: 42\n",
         )
         .unwrap();
@@ -1954,16 +2005,16 @@ mod tests {
             snap_angle: true,
             ..crate::gizmo::GizmoSettings::default()
         };
-        write_gizmo_preferences(&directory, "italian_brainrot", &gizmo_settings).unwrap();
+        write_gizmo_settings(&directory, "italian_brainrot", &gizmo_settings).unwrap();
         // A second project's write keeps the first project's entry.
         let other_project_settings = crate::gizmo::GizmoSettings {
             mode: crate::gizmo::GizmoMode::Scale,
             ..crate::gizmo::GizmoSettings::default()
         };
-        write_gizmo_preferences(&directory, "project_rs", &other_project_settings).unwrap();
-        let preferences_bytes = std::fs::read(directory.join(PREFERENCES_FILE)).unwrap();
+        write_gizmo_settings(&directory, "project_rs", &other_project_settings).unwrap();
+        let editor_settings_bytes = std::fs::read(directory.join(EDITOR_SETTINGS_FILE)).unwrap();
         let document: serde_json::Value =
-            crate::editor_files::parse_yaml(&preferences_bytes).unwrap();
+            crate::editor_files::parse_yaml(&editor_settings_bytes).unwrap();
         assert_eq!(document["theme"], "dark");
         assert_eq!(document["history_step_cap"], 42);
         assert_eq!(
@@ -1990,7 +2041,7 @@ mod tests {
         // A profile whose layout was never saved has no directory yet: the
         // write creates it instead of failing.
         let fresh_directory = directory.join("unsaved-profile");
-        write_gizmo_preferences(&fresh_directory, "italian_brainrot", &gizmo_settings).unwrap();
+        write_gizmo_settings(&fresh_directory, "italian_brainrot", &gizmo_settings).unwrap();
         assert_eq!(
             read_gizmo_settings(&fresh_directory, "italian_brainrot").mode,
             crate::gizmo::GizmoMode::Rotate
@@ -1998,11 +2049,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A preferences file written by the older single snapping toggle starts a
+    /// An editor settings file written by the older single snapping toggle starts a
     /// session with both snapping flags on, and the next save replaces the old
     /// key with the two new ones.
     #[test]
-    fn an_old_single_snap_preference_turns_both_snapping_flags_on() {
+    fn an_old_single_snap_setting_turns_both_snapping_flags_on() {
         let directory = std::env::temp_dir().join(format!(
             "ecs-gizmo-snap-migration-{}-{}",
             std::process::id(),
@@ -2013,7 +2064,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
-            directory.join(PREFERENCES_FILE),
+            directory.join(EDITOR_SETTINGS_FILE),
             "gizmo:\n  snap: true\n  projects:\n    legacy_project:\n      snap: true\n",
         )
         .unwrap();
@@ -2034,9 +2085,9 @@ mod tests {
             snap_angle: true,
             ..crate::gizmo::GizmoSettings::default()
         };
-        write_gizmo_preferences(&directory, "legacy_project", &gizmo_settings).unwrap();
+        write_gizmo_settings(&directory, "legacy_project", &gizmo_settings).unwrap();
         let document: serde_json::Value = crate::editor_files::parse_yaml(
-            &std::fs::read(directory.join(PREFERENCES_FILE)).unwrap(),
+            &std::fs::read(directory.join(EDITOR_SETTINGS_FILE)).unwrap(),
         )
         .unwrap();
         assert!(document["gizmo"].get("snap").is_none());
@@ -2053,7 +2104,7 @@ mod tests {
         // A new key beside the old one wins over it, so a file carrying both
         // never turns a flag the person switched off back on.
         std::fs::write(
-            directory.join(PREFERENCES_FILE),
+            directory.join(EDITOR_SETTINGS_FILE),
             "gizmo:\n  snap: true\n  snap_grid: false\n  snap_angle: false\n",
         )
         .unwrap();
@@ -2066,50 +2117,50 @@ mod tests {
     /// when it holds them, and keep the default for a value it writes as
     /// invalid.
     #[test]
-    fn viewport_settings_resolve_from_preferences_with_defaults() {
+    fn viewport_settings_resolve_from_editor_settings_with_defaults() {
         assert_eq!(
-            ViewportSettings::from_preferences(&EditorPreferences::default()),
+            ViewportSettings::from_editor_settings(&EditorSettings::default()),
             ViewportSettings::default()
         );
         assert!(
             ViewportSettings::default().is_grid_visible(),
             "the grid starts visible"
         );
-        let mut preferences = EditorPreferences {
-            viewport: Some(ViewportPreferences {
+        let mut editor_settings = EditorSettings {
+            viewport: Some(StoredViewportSettings {
                 fov: Some(42.0),
                 background: Some("#00000000".to_string()),
                 grid_colour: Some("#ff0000ff".to_string()),
                 grid_line_width: Some(2.5),
             }),
-            ..EditorPreferences::default()
+            ..EditorSettings::default()
         };
-        let mut viewport_settings = ViewportSettings::from_preferences(&preferences);
+        let mut viewport_settings = ViewportSettings::from_editor_settings(&editor_settings);
         assert_eq!(viewport_settings.fov, 42.0);
         assert_eq!(viewport_settings.background[3], 0.0);
         assert!((viewport_settings.grid_colour[0] - 1.0).abs() < 0.001);
         assert_eq!(viewport_settings.grid_line_width, 2.5);
         assert!(viewport_settings.is_grid_visible());
 
-        preferences.viewport = Some(ViewportPreferences {
+        editor_settings.viewport = Some(StoredViewportSettings {
             fov: Some(500.0),
             background: Some("not a colour".to_string()),
             grid_colour: Some("#ff000000".to_string()),
             grid_line_width: Some(100.0),
         });
-        viewport_settings = ViewportSettings::from_preferences(&preferences);
+        viewport_settings = ViewportSettings::from_editor_settings(&editor_settings);
         assert_eq!(
             viewport_settings.fov,
-            crate::preferences::VIEWPORT_FOV_RANGE.1
+            crate::editor_settings::VIEWPORT_FOV_RANGE.1
         );
         assert_eq!(
             viewport_settings.grid_line_width,
-            crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
+            crate::editor_settings::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
             "a line width past the range is clamped to its widest"
         );
         assert_eq!(
             viewport_settings.background,
-            crate::preferences::VIEWPORT_BACKGROUND_DEFAULT
+            crate::editor_settings::VIEWPORT_BACKGROUND_DEFAULT
         );
         assert!(
             !viewport_settings.is_grid_visible(),
@@ -2134,7 +2185,17 @@ mod tests {
     fn presets_rebind_builtins_and_overrides_win() {
         let mut registry = CommandRegistry::with_builtins();
         let pause_command_id = "editor.pause_toggle";
-        // Blender is the default: Space pauses.
+        // Pill is the default and pauses on Ctrl+Alt+P; Blender on Space.
+        assert_eq!(registry.preset(), KeymapPreset::Pill);
+        assert_eq!(
+            registry.effective_chords(pause_command_id),
+            vec![Chord::with(KeyName::P, true, false, true)]
+        );
+        let blender_keybindings: KeybindingsFile =
+            serde_json::from_str(r#"{ "preset": "blender" }"#).unwrap();
+        assert!(registry
+            .apply_keybindings_file(&blender_keybindings)
+            .is_empty());
         assert_eq!(
             registry.effective_chords(pause_command_id),
             vec![Chord::without_modifiers(KeyName::Space)]
@@ -2171,6 +2232,32 @@ mod tests {
         assert!(registry.effective_chords(pause_command_id).is_empty());
     }
 
+    /// The default preset binds every built-in command the other presets bind,
+    /// and a module's command that names no Pill chord keeps its Unity one.
+    #[test]
+    fn the_pill_preset_binds_every_command_that_has_a_chord() {
+        let mut registry = CommandRegistry::with_builtins();
+        for spec in registry.commands() {
+            assert_eq!(
+                spec.shortcuts.contains_key(&KeymapPreset::Pill),
+                !spec.shortcuts.is_empty(),
+                "{} has a chord in some presets but none in Pill",
+                spec.id
+            );
+        }
+        assert!(registry.conflicts().is_empty());
+        registry.register(
+            "pill_gadget_editor",
+            vec![CommandSpec::new("gadget.snap", "Snap to Gadget")
+                .bind(KeymapPreset::Blender, "ctrl+j")
+                .bind(KeymapPreset::Unity, "ctrl+k")],
+        );
+        assert_eq!(
+            registry.effective_chords("gadget.snap"),
+            vec![Chord::with(KeyName::K, true, false, false)]
+        );
+    }
+
     /// The game input release command answers to F1 in every preset, F1 is
     /// free there, and a keybindings override rebinds it like any other
     /// command.
@@ -2178,7 +2265,7 @@ mod tests {
     fn the_release_command_answers_to_f1_in_every_preset() {
         let mut registry = CommandRegistry::with_builtins();
         let release_command_id = "editor.game_input_release";
-        for preset in ["blender", "unity", "godot", "unreal"] {
+        for preset in ["pill", "blender", "unity", "godot", "unreal"] {
             let keybindings: KeybindingsFile =
                 serde_json::from_str(&format!(r#"{{ "preset": "{preset}" }}"#)).unwrap();
             assert!(registry.apply_keybindings_file(&keybindings).is_empty());
@@ -2220,10 +2307,12 @@ mod tests {
             .iter()
             .any(|problem| problem.contains("editor.nope")));
         // The second file replaces the first one's overrides. Step takes
-        // space, which the Blender preset still gives to pause, so both
+        // space, which the Blender preset gives to pause, so both
         // commands answer to one chord.
-        let conflicting_keybindings: KeybindingsFile =
-            serde_json::from_str(r#"{ "overrides": { "editor.step": ["space"] } }"#).unwrap();
+        let conflicting_keybindings: KeybindingsFile = serde_json::from_str(
+            r#"{ "preset": "blender", "overrides": { "editor.step": ["space"] } }"#,
+        )
+        .unwrap();
         assert!(registry
             .apply_keybindings_file(&conflicting_keybindings)
             .is_empty());
@@ -2250,7 +2339,7 @@ mod tests {
         // The menu tree lists it under its top segment, beside the built-ins.
         let menus = build_menu_tree(&registry);
         assert!(menus.contains_key("Spline"));
-        assert!(menus.contains_key("View"));
+        assert!(menus.contains_key("Edit"));
         assert!(!menus.contains_key("editor.command_palette"));
         // The next generation re-registers; nothing duplicates.
         registry.register(
@@ -2273,10 +2362,10 @@ mod tests {
     fn resolve_finds_the_first_matching_command() {
         let registry = CommandRegistry::with_builtins();
         let modifiers = pill_engine::Modifiers::default();
-        let resolved_command = registry.resolve(pill_engine::KeyCode::Space, modifiers);
+        let resolved_command = registry.resolve(pill_engine::KeyCode::F10, modifiers);
         assert_eq!(
             resolved_command.map(|spec| spec.id.as_str()),
-            Some("editor.pause_toggle")
+            Some("editor.step")
         );
         assert!(registry
             .resolve(pill_engine::KeyCode::KeyQ, modifiers)
@@ -2294,7 +2383,7 @@ mod tests {
             "editor.redo",
             "editor.ui_debugger_toggle",
         ];
-        for preset in ["blender", "unity", "godot", "unreal"] {
+        for preset in ["pill", "blender", "unity", "godot", "unreal"] {
             let keybindings: KeybindingsFile =
                 serde_json::from_str(&format!(r#"{{ "preset": "{preset}" }}"#)).unwrap();
             assert!(registry.apply_keybindings_file(&keybindings).is_empty());

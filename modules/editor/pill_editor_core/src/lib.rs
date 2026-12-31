@@ -135,6 +135,9 @@ pub mod editor_files;
 /// The icon a component, resource or asset type declares the editor shows for
 /// it, and the one lookup every icon surface asks.
 pub mod editor_icons;
+/// The Editor Settings tab's shared vocabulary: the file's editable keys and their
+/// parsing.
+pub mod editor_settings;
 /// The editor's snapshots of the engine and the commands it applies to it.
 pub mod editor_state;
 /// The Entities tab's shared actions: the create and delete commands, queued
@@ -197,13 +200,10 @@ pub mod play_session;
 /// The floating popup a control opens under itself: a picker, a dropdown or a
 /// colour chooser, with the close rule every one of them shares.
 pub mod popup;
-/// The Preferences tab's shared vocabulary: the file's editable keys and their
-/// parsing.
-pub mod preferences;
 /// Fixed preview states for the widgets gallery: the states a cell draws a
 /// widget in and the response flags each one stands for.
 pub mod preview;
-/// Asset previews: the preference that turns them on and the tiles worth
+/// Asset previews: the editor setting that turns them on and the tiles worth
 /// drawing one for.
 pub mod previews;
 /// Build diagnostics: the problems the Problems panel shows.

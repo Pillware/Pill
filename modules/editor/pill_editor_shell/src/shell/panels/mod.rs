@@ -4,7 +4,7 @@
 //! # Responsibilities
 //!
 //! - The built-in panels: Console, Entities, Problems, Statistics, Systems,
-//!   Preferences, Project Settings and the Widgets Gallery.
+//!   Editor Settings, Project Settings and the Widgets Gallery.
 //! - [`assets`]: the Assets panel and its tiles.
 //! - [`inspector`]: the Inspector panel, its field rows, controls, asset
 //!   settings and resource section.
@@ -60,13 +60,13 @@ pub mod systems_panel;
 
 pub use systems_panel::systems_panel;
 
-/// The [`preferences_panel`] module: the Preferences tab - the editor-wide
+/// The [`editor_settings_panel`] module: the Editor Settings tab - the editor-wide
 /// rows and the project's gizmo state.
-pub mod preferences_panel;
+pub mod editor_settings_panel;
 
-pub use preferences_panel::draw_preferences_panel;
-pub use preferences_panel::gizmo_mode_label;
-pub use preferences_panel::gizmo_space_label;
+pub use editor_settings_panel::draw_editor_settings_panel;
+pub use editor_settings_panel::gizmo_mode_label;
+pub use editor_settings_panel::gizmo_space_label;
 
 /// The [`project_settings_panel`] module: the Project Settings tab - every
 /// declared setting with its source.
@@ -219,7 +219,7 @@ mod tests {
                         &mut RevealSession::default(),
                     );
                 }
-                draw_preferences_panel(
+                draw_editor_settings_panel(
                     ui,
                     &editor_snapshot,
                     &mut pending_editor_commands,
@@ -240,7 +240,7 @@ mod tests {
     }
 
     /// Every tab body drawn in a narrow tab stays inside it: the Entities,
-    /// Systems, Assets and Preferences tabs squash or shorten what does not fit
+    /// Systems, Assets and Editor Settings tabs squash or shorten what does not fit
     /// instead of reaching past the edge, where the dock would clip it.
     #[test]
     fn every_narrow_tab_body_stays_inside_the_tab() {
@@ -325,9 +325,9 @@ mod tests {
             }),
         ));
         extents.push((
-            "preferences",
+            "editor_settings",
             measure_narrow_tab_extent(&egui_context, TAB_WIDTH, &mut |ui| {
-                draw_preferences_panel(
+                draw_editor_settings_panel(
                     ui,
                     &editor_snapshot,
                     &mut pending_editor_commands,

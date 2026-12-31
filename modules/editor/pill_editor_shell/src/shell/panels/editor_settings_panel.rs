@@ -1,10 +1,10 @@
-//! The Preferences tab: the editor-wide preference rows and the project's
+//! The Editor Settings tab: the editor-wide setting rows and the project's
 //! gizmo rows.
 //!
 //! # Responsibilities
 //!
-//! - `preferences_panel`: draws the Editor, Project and Gizmos sections. The
-//!   Editor section has one row per editor-wide preference, in the shared
+//! - `editor_settings_panel`: draws the Editor, Project and Gizmos sections. The
+//!   Editor section has one row per editor-wide setting, in the shared
 //!   stored-value control its field's kind asks for: a committed change
 //!   writes its key at once, and a reset removes it. The Project section
 //!   shows the project's name, its remembered and active gizmo settings and
@@ -26,44 +26,44 @@
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
-/// The section key of the Preferences tab's editor-wide rows.
-pub const PREFERENCES_EDITOR_SECTION: &str = "preferences.editor";
+/// The section key of the Editor Settings tab's editor-wide rows.
+pub const EDITOR_SETTINGS_EDITOR_SECTION: &str = "editor_settings.editor";
 
-/// The section key of the Preferences tab's project rows.
-pub const PREFERENCES_PROJECT_SECTION: &str = "preferences.project";
+/// The section key of the Editor Settings tab's project rows.
+pub const EDITOR_SETTINGS_PROJECT_SECTION: &str = "editor_settings.project";
 
-/// The section key of the Preferences tab's component gizmo switches.
-pub const PREFERENCES_GIZMOS_SECTION: &str = "preferences.gizmos";
+/// The section key of the Editor Settings tab's component gizmo switches.
+pub const EDITOR_SETTINGS_GIZMOS_SECTION: &str = "editor_settings.gizmos";
 
-/// The value a remembered setting's row shows when the preferences file never
+/// The value a remembered setting's row shows when the editor settings file never
 /// saved it.
 pub const UNSET_LABEL: &str = "Unset";
 
-/// Draws the Preferences tab as three collapsible sections: the editor-wide
+/// Draws the Editor Settings tab as three collapsible sections: the editor-wide
 /// rows, then the project's name, its remembered and active gizmo settings and
 /// the buttons that change the gizmo, then one switch per component gizmo.
 /// `section_session` keeps which of them are folded.
 ///
 /// Each editor-wide row shows the file's value, or its field's fallback when
 /// the file has none, in the control its kind asks for. A change is written
-/// when it commits (a drag writes once, on release) as a `SetPreferences`
+/// when it commits (a drag writes once, on release) as a `SetEditorSettings`
 /// batch holding that one key, and the row's reset writes blank text, which
 /// removes the key. The gizmo buttons queue the same `SetGizmoSettings` commands
 /// the shortcuts, the menus and the scripted channel queue.
 #[pill_hot_fn]
-pub fn draw_preferences_panel(
+pub fn draw_editor_settings_panel(
     ui: &mut egui::Ui,
     editor_snapshot: &EditorSnapshot,
     pending_editor_commands: &mut PendingEditorCommands,
     section_session: &mut section::SectionSession,
 ) {
-    let preferences_view = &editor_snapshot.preferences;
+    let editor_settings_view = &editor_snapshot.editor_settings;
     egui::ScrollArea::vertical().show(ui, |ui| {
         // Step 1: The editor-wide rows.
         section::draw_section(
             ui,
             section_session,
-            PREFERENCES_EDITOR_SECTION,
+            EDITOR_SETTINGS_EDITOR_SECTION,
             "Editor",
             Some(icons::Icon::Gear),
             &mut |ui| {
@@ -71,10 +71,10 @@ pub fn draw_preferences_panel(
                 ui.add_space(section_gap);
                 rows::draw_caption(
                     ui,
-                    "Preferences file: a change is saved at once; reset puts the default back.",
+                    "Editor settings file: a change is saved at once; reset puts the default back.",
                 );
                 ui.add_space(section_gap * 0.5);
-                for field in preferences::PREFERENCE_FIELDS {
+                for field in editor_settings::EDITOR_SETTING_FIELDS {
                     let mut row_edit = None;
                     let label_tooltip = if field.needs_restart {
                         format!("{} (takes effect after a restart)", field.label)
@@ -84,12 +84,12 @@ pub fn draw_preferences_panel(
                     draw_row(ui, field.label, Some(&label_tooltip), &mut |ui| {
                         row_edit = value_field::draw_stored_value_row(
                             ui,
-                            egui::Id::new(("pill_editor_shell.preference", field.key)),
+                            egui::Id::new(("pill_editor_shell.editor_setting", field.key)),
                             &field.kind,
-                            preferences_view.find_row_text(field.key),
-                            preferences_view.is_stored(field.key),
-                            if preferences_view.is_stored(field.key) {
-                                "Remove the value from the preferences file, so the default applies."
+                            editor_settings_view.find_row_text(field.key),
+                            editor_settings_view.is_stored(field.key),
+                            if editor_settings_view.is_stored(field.key) {
+                                "Remove the value from the editor settings file, so the default applies."
                             } else {
                                 "The file holds no value; the default applies."
                             },
@@ -104,16 +104,16 @@ pub fn draw_preferences_panel(
                     match row_edit {
                         value_field::StoredValueEdit::Preview(text) => {
                             pending_editor_commands
-                                .push_preference_preview(field.key.to_string(), text);
+                                .push_editor_setting_preview(field.key.to_string(), text);
                         }
                         value_field::StoredValueEdit::Write(text) => {
                             pill_core::debug!(
                                 target: telemetry_target::EDITOR,
                                 key = field.key,
                                 value = text.as_str(),
-                                "preference applied"
+                                "editor setting applied"
                             );
-                            pending_editor_commands.push(vec![EditorCommand::SetPreferences {
+                            pending_editor_commands.push(vec![EditorCommand::SetEditorSettings {
                                 values: vec![(field.key.to_string(), text)],
                             }]);
                         }
@@ -122,9 +122,9 @@ pub fn draw_preferences_panel(
                                 target: telemetry_target::EDITOR,
                                 key = field.key,
                                 value = "",
-                                "preference applied"
+                                "editor setting applied"
                             );
-                            pending_editor_commands.push(vec![EditorCommand::SetPreferences {
+                            pending_editor_commands.push(vec![EditorCommand::SetEditorSettings {
                                 values: vec![(field.key.to_string(), String::new())],
                             }]);
                         }
@@ -137,7 +137,7 @@ pub fn draw_preferences_panel(
         section::draw_section(
             ui,
             section_session,
-            PREFERENCES_PROJECT_SECTION,
+            EDITOR_SETTINGS_PROJECT_SECTION,
             "Project",
             Some(icons::Icon::FolderOpen),
             &mut |ui| {
@@ -145,13 +145,13 @@ pub fn draw_preferences_panel(
                 rows::draw_read_only_row(
                     ui,
                     "project",
-                    preferences_view
+                    editor_settings_view
                         .project_name
                         .as_deref()
                         .unwrap_or("Unknown"),
                 );
-                let remembered_gizmo = &preferences_view.project_gizmo_preferences;
-                if preferences_view.project_remembered {
+                let remembered_gizmo = &editor_settings_view.project_gizmo_settings;
+                if editor_settings_view.project_remembered {
                     for (label, value_text) in [
                         (
                             "remembered mode",
@@ -202,13 +202,13 @@ pub fn draw_preferences_panel(
                 });
             },
         );
-        // Step 4: One switch per registered component gizmo. The choice is a
-        // preference, so the executable writes it to the file and applies it
+        // Step 4: One switch per registered component gizmo. The choice is an
+        // editor setting, so the executable writes it to the file and applies it
         // again after a reload.
         section::draw_section(
             ui,
             section_session,
-            PREFERENCES_GIZMOS_SECTION,
+            EDITOR_SETTINGS_GIZMOS_SECTION,
             "Gizmos",
             Some(icons::Icon::ArrowsOutCardinal),
             &mut |ui| {
@@ -307,7 +307,7 @@ pub fn draw_gizmo_button_row(
     }
 }
 
-/// Returns the name of one gizmo mode, as the Preferences tab's rows show it.
+/// Returns the name of one gizmo mode, as the Editor Settings tab's rows show it.
 pub fn gizmo_mode_label(mode: GizmoMode) -> &'static str {
     match mode {
         GizmoMode::Translate => "Translate",
@@ -316,7 +316,7 @@ pub fn gizmo_mode_label(mode: GizmoMode) -> &'static str {
     }
 }
 
-/// Returns the name of one gizmo space, as the Preferences tab's rows show it.
+/// Returns the name of one gizmo space, as the Editor Settings tab's rows show it.
 pub fn gizmo_space_label(space: GizmoSpace) -> &'static str {
     match space {
         GizmoSpace::World => "World",
@@ -343,10 +343,10 @@ mod tests {
     use crate::shell::test_support::*;
     use pill_engine::Engine;
 
-    /// Drawing the Preferences tab queues no command: a row writes only when
+    /// Drawing the Editor Settings tab queues no command: a row writes only when
     /// a change commits.
     #[test]
-    fn drawing_the_preferences_tab_queues_nothing() {
+    fn drawing_the_editor_settings_tab_queues_nothing() {
         let engine = Engine::new();
         let editor_snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut pending_editor_commands = PendingEditorCommands::default();
@@ -355,7 +355,7 @@ mod tests {
         run_pass_with(&egui_context, Vec::new(), &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_max_width(420.0);
-                draw_preferences_panel(
+                draw_editor_settings_panel(
                     ui,
                     &editor_snapshot,
                     &mut pending_editor_commands,
@@ -369,11 +369,11 @@ mod tests {
         );
     }
 
-    /// A Preferences tab draws every row of the tab in one label column, fitted
+    /// An Editor Settings tab draws every row of the tab in one label column, fitted
     /// to the widest label the tab drew, so the controls keep the rest of a
     /// wide panel.
     #[test]
-    fn a_wide_preferences_panel_fits_its_labels() {
+    fn a_wide_editor_settings_panel_fits_its_labels() {
         let row_metrics = style::editor_metrics();
         const PANEL_WIDTH: f32 = 900.0;
         let engine = Engine::new();
@@ -385,8 +385,8 @@ mod tests {
             run_pass_with(egui_context, Vec::new(), &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.set_max_width(PANEL_WIDTH);
-                    begin_panel_rows(ui, "preferences_test");
-                    draw_preferences_panel(
+                    begin_panel_rows(ui, "editor_settings_test");
+                    draw_editor_settings_panel(
                         ui,
                         &editor_snapshot,
                         &mut pending_editor_commands,

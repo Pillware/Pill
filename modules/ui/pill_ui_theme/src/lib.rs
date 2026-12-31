@@ -51,7 +51,7 @@ pub use asset::THEME_SHARED_NAME;
 pub use editor_tokens::{EditorTokens, EditorTokensOverrides};
 pub use font::{FontAsset, FontImportSettings, FONT_SHARED_NAME};
 pub use overrides::ThemeOverrides;
-pub use register::{load_font, load_overrides, register, LoadedFont, ThemePathScope};
+pub use register::{load_font, load_overrides, register, LoadedFont};
 pub use theme::{
     FontFamilyName, Palette, Rgba, Shadow, Shape, Spacing, Stroke, TextStyle, Theme, ThemeError,
     ThemeFontPaths, WidgetStates, WidgetStyle,

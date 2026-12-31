@@ -209,8 +209,8 @@ impl TextStyle {
 /// The font paths a theme names, resolved by each consumer.
 ///
 /// A merge carries the paths and not the font bytes. The game loads a path as
-/// a `FontAsset`, the editor's project layer does the same, and the editor's
-/// user layer reads the file from disk.
+/// a `FontAsset`, and the editor reads the file from disk, beside the user's
+/// theme file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThemeFontPaths {
     /// The body font's path.

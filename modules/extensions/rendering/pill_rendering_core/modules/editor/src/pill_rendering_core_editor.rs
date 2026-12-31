@@ -135,7 +135,7 @@ pub const DECLARED_ICONS: [(&str, Icon, bool); 9] = [
     ("pill_rendering::Material", Icon::Sphere, false),
     ("pill_rendering::Texture", Icon::Image, false),
     ("pill_rendering::Shader", Icon::Code, false),
-    ("pill_rendering::RenderPass", Icon::Faders, false),
+    ("pill_rendering::RenderPass", Icon::Cards, false),
     ("pill_rendering::PostProcessProfile", Icon::Faders, false),
 ];
 

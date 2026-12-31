@@ -97,12 +97,12 @@ pub(super) struct EditorWindow {
     pub(super) camera_drag: Option<CameraDrag>,
     /// The RMB free-fly gesture in a scene view, from the press to its release.
     pub(super) camera_flight: Option<CameraFlight>,
-    /// The fly-speed multiplier the preferences file names, cached for the next
+    /// The fly-speed multiplier the editor settings file names, cached for the next
     /// flight.
     pub(super) fly_speed: f32,
-    /// The multipliers on the mouse gestures, from the preferences.
+    /// The multipliers on the mouse gestures, from the editor settings.
     pub(super) camera_speeds: CameraSpeeds,
-    /// How long each kind of camera motion eases for, from the preferences.
+    /// How long each kind of camera motion eases for, from the editor settings.
     pub(super) camera_smoothing: CameraSmoothing,
     /// Which free-fly movement keys are held.
     pub(super) flight_keys: FlightKeys,
@@ -114,7 +114,7 @@ pub(super) struct EditorWindow {
     /// the state the next frame's list starts from. A chord pressed and
     /// released within one frame is read correctly only from there.
     pub(super) frame_start_modifiers: KeyboardModifiers,
-    /// The keymap preset the preferences name. It decides which mouse chords
+    /// The keymap preset the editor settings name. It decides which mouse chords
     /// the viewport navigation uses.
     pub(super) keymap: KeymapPreset,
     /// Whether each view's published camera binding is stale. Navigation marks
@@ -191,13 +191,13 @@ pub(super) struct EditorWindow {
     /// The handle under the pointer, when one is.
     pub(super) hovered_handle: Option<u32>,
     /// The handle hit radius as a fraction of the handle length, from the
-    /// preferences file: the hover test and the press share it.
+    /// editor settings file: the hover test and the press share it.
     pub(super) gizmo_hit_radius: f32,
-    /// The transform gizmo's scale, from the preferences file: a multiplier
+    /// The transform gizmo's scale, from the editor settings file: a multiplier
     /// on the handle length the geometry, the press's grab point and the
     /// hover test all measure from.
     pub(super) gizmo_scale: f32,
-    /// Whether the preferences file asks for rendered asset previews.
+    /// Whether the editor settings file asks for rendered asset previews.
     pub(super) render_previews: bool,
     /// The preview images the renderer has not answered yet, keyed by the
     /// image id the preview request returned.
@@ -246,10 +246,10 @@ pub(super) struct EditorWindow {
     /// The path `asset_detail` was captured for, so the capture follows the
     /// selection without a disk read every frame.
     pub(super) asset_detail_path: Option<String>,
-    /// The preferences file's text and stamp, read again when the file moves.
+    /// The editor settings file's text and stamp, read again when the file moves.
     /// On a change, the live reader applies the history limits and the
     /// snapping steps.
-    pub(super) preferences: StateFileWatch,
+    pub(super) editor_settings: StateFileWatch,
     /// The keybindings file: a change re-applies the preset and the overrides
     /// to the command registry.
     pub(super) keybindings: StateFileWatch,
@@ -259,21 +259,21 @@ pub(super) struct EditorWindow {
     pub(super) keybindings_applied: bool,
     /// The telemetry capture ring the Console tab reads.
     pub(super) log_buffer: pill_core::telemetry::capture::LogBuffer,
-    /// The parsed preferences document the snapshot's view and the scripted
+    /// The parsed editor settings document the snapshot's view and the scripted
     /// dump build on.
-    pub(super) preferences_document: serde_json::Map<String, serde_json::Value>,
-    /// The preferences file's own document, before any live preview overlays
+    pub(super) editor_settings_document: serde_json::Map<String, serde_json::Value>,
+    /// The editor settings file's own document, before any live preview overlays
     /// it.
-    pub(super) preferences_file_document: serde_json::Map<String, serde_json::Value>,
-    /// The live preference previews the Preferences tab sent this frame.
-    pub(super) preference_previews: std::collections::BTreeMap<String, String>,
-    /// The scene viewport's settings, resolved from the preferences file: the
+    pub(super) editor_settings_file_document: serde_json::Map<String, serde_json::Value>,
+    /// The live setting previews the Editor Settings tab sent this frame.
+    pub(super) editor_setting_previews: std::collections::BTreeMap<String, String>,
+    /// The scene viewport's settings, resolved from the editor settings file: the
     /// camera's field of view, the background colour, and the grid's colour
     /// and line width. The camera bindings, the frame's background and the
     /// grid all read it.
     pub(super) viewport_settings: ViewportSettings,
     /// The theme the editor's UI paints with: the code default, merged with
-    /// the user's file and the project's layer.
+    /// the user's file.
     pub(super) theme: pill_ui_theme::Theme,
     /// The generation of the theme the layers resolved to. It moves when a
     /// resolution changes the theme, and the shell installs the new theme
@@ -290,15 +290,15 @@ pub(super) struct EditorWindow {
     /// The theme generation the fallback context paints with, so the no-shell
     /// posture follows a theme change the same way the shell does.
     pub(super) fallback_theme_generation: u64,
-    /// The project directory name the per-project preferences are keyed by.
+    /// The project directory name the per-project editor settings are keyed by.
     pub(super) gizmo_project_name: Option<String>,
     /// The project's own name, as its settings file spells it. The window's
     /// title and the caption strip's right end both name it.
     pub(super) project_name: std::sync::Arc<str>,
-    /// The gizmo settings last written to the preferences file, so an
+    /// The gizmo settings last written to the editor settings file, so an
     /// unchanged tool writes nothing.
     pub(super) last_written_gizmo_settings: Option<GizmoSettings>,
-    /// The hidden component gizmo types last written to the preferences file,
+    /// The hidden component gizmo types last written to the editor settings file,
     /// so an unchanged list writes nothing. `None` means the file has not been
     /// read yet, which is how the first frame knows not to write its empty
     /// list over the file's.
@@ -423,44 +423,29 @@ pub(super) struct EditorWindow {
     pub(super) panel_requests: Vec<PanelRequest>,
 }
 
-/// How many font families a theme layer may name, in
+/// How many font families a theme file may name, in
 /// [`ThemeFonts`](pill_editor_core::kit::style::ThemeFonts) order.
 pub(super) const THEME_FONT_FAMILY_COUNT: usize = 4;
 
 /// What the last theme resolution read.
 ///
-/// The executable resolves the layers itself. It reads the `theme` preference,
-/// the user's file, the project's `editor.theme` setting and the project's
-/// layer (through the asset store). Keeping what each read produced lets a
-/// poll skip the merge when nothing moved.
+/// The executable resolves the theme itself, from the `theme` setting and
+/// the user's file it names. Keeping what each read produced lets a poll skip
+/// the merge when nothing moved.
 #[derive(Default)]
 pub(super) struct ThemeWatch {
-    /// The preference's value, as last resolved.
+    /// The editor setting's value, as last resolved.
     pub(super) selection: UserThemeSelection,
     /// The user file's metadata when it was last read.
     pub(super) user_stamp: FileStamp,
     /// The legacy name already reported, so one value logs once.
     pub(super) legacy_logged: Option<String>,
-    /// `project_settings.yaml`'s metadata when it was last read.
-    pub(super) settings_stamp: FileStamp,
-    /// `project_settings.local.yaml`'s metadata when it was last read.
-    pub(super) local_settings_stamp: FileStamp,
-    /// The settings file's last read, or the message that refused it.
-    pub(super) editor_settings_read: Option<Result<pill_development_host::EditorSettings, String>>,
-    /// The project layer's path, as last resolved.
-    pub(super) project_path: Option<String>,
-    /// The project layer's file metadata when it was last read.
-    pub(super) project_stamp: FileStamp,
-    /// The project layer's handle in the asset store.
-    pub(super) project_handle: Option<pill_engine_core::Handle<ThemeOverrides>>,
-    /// The handle's content version when it was last merged.
-    pub(super) project_version: Option<u64>,
-    /// Where each family's font comes from, as last resolved (body, display,
-    /// monospace, semibold).
-    pub(super) font_sources: [Option<FontSource>; THEME_FONT_FAMILY_COUNT],
-    /// The resolved source files' metadata when they were last read.
+    /// The file each family's font is read from, as last resolved (body,
+    /// display, monospace, semibold).
+    pub(super) font_paths: [Option<std::path::PathBuf>; THEME_FONT_FAMILY_COUNT],
+    /// The font files' metadata when they were last read.
     pub(super) font_stamps: [FileStamp; THEME_FONT_FAMILY_COUNT],
-    /// The font bytes the sources gave, as last installed.
+    /// The font bytes the files gave, as last installed.
     pub(super) fonts: pill_editor_core::kit::style::ThemeFonts,
     /// The refusal text last logged per input (a layer, a merge result or a
     /// font file), so a poll that re-reads an unchanged broken file stays
@@ -490,15 +475,6 @@ impl ThemeWatch {
     pub(super) fn clear_refusal(&mut self, input_key: &str) {
         self.logged_refusal_texts_by_input.remove(input_key);
     }
-}
-/// Where one font family's bytes come from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum FontSource {
-    /// A `.ttf`/`.otf` below the project's `res/editor/`, loaded through the
-    /// project's asset store - the project layer's fonts.
-    Project(String),
-    /// A file beside the user's theme document, read from disk.
-    User(std::path::PathBuf),
 }
 /// A scripted left-button drag in progress: where the press goes, where the
 /// pointer moves to, and how far along the drag is.
@@ -895,9 +871,8 @@ impl EditorWindow {
         // history, the entity-pick request and the scene session. The shell
         // re-claims the same set on load.
         ensure_command_resources(world);
-        // The editor's project layer loads through the project's asset store,
-        // so the `.theme` type is registered here even when the project itself
-        // installs no theme.
+        // The `.theme` type is registered here even when the project installs
+        // no theme, so the Assets tab can always create and show one.
         pill_ui_theme::register(world);
         // The Console tab's history and filters, filled each frame from the
         // telemetry capture ring.
@@ -941,7 +916,7 @@ impl EditorWindow {
         // The scene viewport's settings reach the renderer through the surface
         // camera resource: the grid starts on because its colour's alpha starts
         // above zero, and the viewport's background and grid colours come from
-        // the preferences file. The View menu's Grid row and the viewport
+        // the editor settings file. The scene menu's Grid row and the viewport
         // toolbar's grid colour field toggle it by writing the grid colour's
         // alpha.
         {
@@ -971,7 +946,7 @@ impl EditorWindow {
             active_view_index: 0,
             camera_drag: None,
             camera_flight: None,
-            fly_speed: preferences::FLY_SPEED_DEFAULT,
+            fly_speed: editor_settings::FLY_SPEED_DEFAULT,
             camera_speeds: CameraSpeeds::default(),
             camera_smoothing: CameraSmoothing::default(),
             flight_keys: FlightKeys::default(),
@@ -1035,13 +1010,13 @@ impl EditorWindow {
             ime_rect: None,
             asset_detail: None,
             asset_detail_path: None,
-            preferences: StateFileWatch::new(layout_directory().join(PREFERENCES_FILE)),
+            editor_settings: StateFileWatch::new(layout_directory().join(EDITOR_SETTINGS_FILE)),
             keybindings: StateFileWatch::new(layout_directory().join(KEYBINDINGS_FILE)),
             keybindings_applied: false,
             log_buffer,
-            preferences_document: serde_json::Map::new(),
-            preferences_file_document: serde_json::Map::new(),
-            preference_previews: std::collections::BTreeMap::new(),
+            editor_settings_document: serde_json::Map::new(),
+            editor_settings_file_document: serde_json::Map::new(),
+            editor_setting_previews: std::collections::BTreeMap::new(),
             viewport_settings,
             // The code default until the first poll resolves the layers. The
             // generation matches what `EditorShellState::new` installed, so a
@@ -1083,11 +1058,11 @@ impl EditorWindow {
             quit_requested: false,
             cadence: {
                 let cadence =
-                    RedrawCadence::new(super::startup_preferences().is_continuous_redraw_enabled);
+                    RedrawCadence::new(super::startup_settings().is_continuous_redraw_enabled);
                 if cadence.draws_every_frame() {
                     info!(
                         target: telemetry_target::EDITOR,
-                        preference = pill_editor_core::preferences::CONTINUOUS_REDRAW_KEY,
+                        editor_setting = pill_editor_core::editor_settings::CONTINUOUS_REDRAW_KEY,
                         "redraw continuous"
                     );
                 } else {

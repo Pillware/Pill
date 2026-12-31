@@ -1,5 +1,5 @@
 # The cube whose model is a shipped OBJ and whose material is code: no `.meta`,
-# no scene file, no editor layer.
+# no scene file.
 #
 # Its sibling `cube` ships the same model with a committed `cube.obj.meta`; this
 # project imports it with `MetadataPolicy::ReadIfPresent`, so nothing is written

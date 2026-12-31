@@ -3988,7 +3988,7 @@ fn guid_text(guid: Option<AssetGuid>) -> String {
 /// A strict project cannot stop here: the modules are already loaded, and the
 /// teardown that a start-up error would skip is what keeps their values safe.
 /// So a strict run reports the problem and keeps the values it has. The strict
-/// switch still fails a bad `host:`, `engine:` or `editor:` setting, which is
+/// switch still fails a bad `host:` or `engine:` setting, which is
 /// caught before anything loads.
 fn apply_declared_module_settings(engine: &mut Engine, project_directory: &Path) {
     let registrations: Vec<_> = engine.module_settings_registrations().copied().collect();

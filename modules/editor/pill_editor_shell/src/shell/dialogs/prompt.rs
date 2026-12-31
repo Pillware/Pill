@@ -71,9 +71,9 @@ pub struct Prompt<'a> {
     /// The modal's identity. It must stay the same from frame to frame while
     /// the prompt is open, and differ between prompts open at once.
     pub id: egui::Id,
-    /// The heading above the body.
+    /// The title in the strip above the body.
     pub title: &'a str,
-    /// The prompt's width, in points.
+    /// The body's width, in points.
     pub width: f32,
     /// The answers, left to right. A prompt answers with an index into this
     /// list.
@@ -126,9 +126,12 @@ impl<'a> Prompt<'a> {
 // Free Functions
 // =============================================================================
 
-/// Draws `prompt` as an egui modal: its title, then the caller's `body`, then
-/// its buttons. Returns the index of the button the person chose this frame,
-/// by click or by the key bound to it.
+/// Draws `prompt` as an egui modal: the shared dialog strip with its title,
+/// then the caller's `body`, then its buttons. Returns the index of the button
+/// the person chose this frame, by click or by the key bound to it.
+///
+/// The strip's close button answers what Escape answers, and is disabled when
+/// Escape answers nothing.
 ///
 /// The modal darkens the editor and takes its input, so the caller publishes
 /// no overlay rectangle for it. A busy prompt draws the body and its busy line
@@ -139,38 +142,50 @@ pub fn draw_prompt_window(
     prompt: &Prompt<'_>,
     body: &mut dyn FnMut(&mut egui::Ui),
 ) -> Option<usize> {
+    let is_busy = prompt.busy_text.is_some();
+    let find_bound_index = |button_index: Option<usize>| {
+        button_index.filter(|&index| index < prompt.buttons.len() && !is_busy)
+    };
+    let enter_answer_index = find_bound_index(prompt.enter_button_index);
+    let escape_answer_index = find_bound_index(prompt.escape_button_index);
+    let modal_frame = egui::Frame::window(&egui_context.global_style()).inner_margin(0);
     egui::Modal::new(prompt.id)
         .backdrop_color(style::modal_backdrop())
+        .frame(modal_frame)
         .show(egui_context, |ui| {
-            // Step 1: the question and what it is about.
-            ui.set_width(prompt.width);
-            ui.heading(prompt.title);
-            ui.separator();
-            body(ui);
-            ui.separator();
-            // Step 2: a busy prompt only says so; its caller ends the work and
-            // closes it.
-            if let Some(busy_text) = prompt.busy_text {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(busy_text);
-                });
-                return None;
-            }
-            // Step 3: the buttons, then the keys bound to them.
-            let clicked_button_index = draw_prompt_buttons(ui, prompt.buttons);
+            let mut clicked_button_index = None;
+            ui.set_max_width(prompt.width + ui.spacing().window_margin.sum().x);
+            let is_close_clicked = draw_dialog_contents(
+                ui,
+                prompt.title,
+                Some(prompt.width),
+                escape_answer_index.is_some(),
+                &mut |ui| {
+                    // Step 1: what the question is about.
+                    body(ui);
+                    ui.separator();
+                    // Step 2: the buttons. A busy prompt only says so; its
+                    // caller ends the work and closes it.
+                    if let Some(busy_text) = prompt.busy_text {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(busy_text);
+                        });
+                    } else {
+                        clicked_button_index = draw_prompt_buttons(ui, prompt.buttons);
+                    }
+                },
+            );
+            // Step 3: the keys and the close button.
             let (enter_pressed, escape_pressed) = ui.input(|input| {
                 (
                     input.key_pressed(egui::Key::Enter),
                     input.key_pressed(egui::Key::Escape),
                 )
             });
-            let bound_index = |button_index: Option<usize>| {
-                button_index.filter(|&index| index < prompt.buttons.len())
-            };
             clicked_button_index
-                .or(bound_index(prompt.enter_button_index).filter(|_| enter_pressed))
-                .or(bound_index(prompt.escape_button_index).filter(|_| escape_pressed))
+                .or(enter_answer_index.filter(|_| enter_pressed))
+                .or(escape_answer_index.filter(|_| escape_pressed || is_close_clicked))
         })
         .inner
 }
@@ -215,6 +230,7 @@ mod tests {
     #[test]
     fn a_prompt_answers_its_keys_with_their_buttons() {
         let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
         let buttons = [
             PromptButton::new("Keep"),
             PromptButton::new_destructive("Discard"),
@@ -238,11 +254,48 @@ mod tests {
         }
     }
 
+    /// The strip's close button answers what Escape answers.
+    #[test]
+    fn the_close_button_answers_like_escape() {
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let buttons = [PromptButton::new("Keep"), PromptButton::new("Cancel")];
+        let prompt = Prompt::new(egui::Id::new("test.close"), "Question", 300.0, &buttons)
+            .with_enter(0)
+            .with_escape(1);
+        let mut close_button_rect = egui::Rect::NOTHING;
+        // The modal is centred on its size from the pass before, so the button
+        // is read from a settled pass.
+        for _ in 0..3 {
+            let mut editor_ui_debugger = EditorUiDebugger::default();
+            editor_ui_debugger.set_enabled(true);
+            begin_pass(&editor_ui_debugger);
+            run_pass_with(&egui_context, Vec::new(), &mut |ui| {
+                draw_prompt_window(ui.ctx(), &prompt, &mut |_ui| ());
+            });
+            end_pass(&mut editor_ui_debugger);
+            close_button_rect = editor_ui_debugger
+                .elements
+                .iter()
+                .find(|recorded| recorded.role == ElementRole::IconButton)
+                .expect("the prompt draws its close button")
+                .rect;
+        }
+        let mut answer_index = None;
+        run_pass_with(
+            &egui_context,
+            click_events_at(close_button_rect.center()),
+            &mut |ui| answer_index = draw_prompt_window(ui.ctx(), &prompt, &mut |_ui| ()),
+        );
+        assert_eq!(answer_index, Some(1));
+    }
+
     /// A busy prompt still draws its body but takes no answer, and a key bound to
     /// a button the prompt does not have answers nothing.
     #[test]
     fn a_busy_prompt_and_an_unbound_key_answer_nothing() {
         let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
         let buttons = [PromptButton::new("Apply")];
         let busy_prompt = Prompt::new(egui::Id::new("test.busy"), "Busy", 300.0, &buttons)
             .with_enter(0)

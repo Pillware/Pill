@@ -38,7 +38,7 @@ use pill_development_host::{take_notices, HostConfig, HostNotice, RenderingHost}
 use pill_editor_core::assets::{self, AssetDialog};
 use pill_editor_core::boundary::{
     build_shell_frame, EditorShellFrame, EditorShellInput, EguiPopoutInputs, ShellBadge,
-    ShellGizmoLabel, ShellMarquee, ShellRect, DEFAULT_SCENE_VIEW_COUNT,
+    ShellGizmoLabel, ShellMarquee, ShellRect, DEFAULT_SCENE_VIEW_COUNT, POPOUT_INITIAL_SIZE,
 };
 use pill_editor_core::cadence::{FrameDemand, FrameWake, RedrawCadence};
 use pill_editor_core::camera::{
@@ -48,14 +48,15 @@ use pill_editor_core::camera_smoothing::{CameraSmoothing, SmoothedCamera};
 use pill_editor_core::clipboard::{self, ClipboardAction, ClipboardRequest, EditorClipboard};
 use pill_editor_core::commands::{
     ensure_command_resources, ensure_resource, ensure_resource_with, read_gizmo_settings,
-    read_viewport_settings, write_gizmo_hidden_types, write_gizmo_preferences, CommandInbox,
-    CommandInvocation, CommandRegistrations, CommandRegistry, CommandTarget, EditorPreferences,
-    KeybindingsFile, KeymapPreset, PendingEditorCommands, ViewportSettings, BUILTIN_COMMAND_OWNER,
-    KEYBINDINGS_FILE, PREFERENCES_FILE,
+    read_viewport_settings, write_gizmo_hidden_types, write_gizmo_settings, AssetPathForm,
+    CommandInbox, CommandInvocation, CommandRegistrations, CommandRegistry, CommandTarget,
+    EditorSettings, KeybindingsFile, KeymapPreset, PendingEditorCommands, ViewportSettings,
+    BUILTIN_COMMAND_OWNER, EDITOR_SETTINGS_FILE, KEYBINDINGS_FILE,
 };
 use pill_editor_core::console::{ConsoleChannel, ConsoleLine, ConsoleState};
 use pill_editor_core::drain::{self, HistoryDirection};
 use pill_editor_core::editor_files;
+use pill_editor_core::editor_settings::{self, EditorSettingsView};
 use pill_editor_core::editor_state::{
     AssetDetail, AssetKind, AssetListing, AssetReferenceField, EditorCommand, EditorSelection,
     EditorSnapshot, ElementRef, EntityPickRequest, SelectionClick, StandaloneAssetType,
@@ -77,7 +78,6 @@ use pill_editor_core::panels::{
     ModuleLiveness, PanelCommand, PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest,
 };
 use pill_editor_core::placements::CommandDraws;
-use pill_editor_core::preferences::{self, PreferencesView};
 use pill_editor_core::previews;
 use pill_editor_core::problems::{self as problem_parser, Severity};
 use pill_editor_core::project_settings::{ProjectSettingsView, SettingProvenance};
@@ -89,7 +89,7 @@ use pill_editor_core::scripted::{
 use pill_editor_core::session::{EditorShellState, RevealTarget};
 use pill_editor_core::state_watch::StateFileWatch;
 use pill_editor_core::style::{
-    format_layer_names, merge_layers, ThemeLayer, ThemeLayerSource, UserThemeSelection,
+    format_layer_names, merge_user_layer, ThemeLayer, ThemeLayerSource, UserThemeSelection,
 };
 use pill_editor_core::systems;
 use pill_editor_core::tools;
@@ -110,7 +110,7 @@ use pill_renderer_api::editor::{
     editor_view_surfaces, PickHit, PickRequests, PickResults, SelectionOutlines,
 };
 use pill_renderer_api::gizmos::{GizmoRegistry, GizmoSelection};
-use pill_ui_theme::{load_overrides, ThemeOverrides, ThemePathScope};
+use pill_ui_theme::ThemeOverrides;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -133,7 +133,7 @@ use crate::test_channel::{self, TestChannel};
 // The window's state and the helper types its methods take, imported here so
 // the method modules read them through `use super::*`.
 use editor_window::{
-    CameraFlight, EditorWindow, FontSource, MarqueeDrag, ScriptedDrag, ScriptedDragStage,
+    CameraFlight, EditorWindow, MarqueeDrag, ScriptedDrag, ScriptedDragStage,
     THEME_FONT_FAMILY_COUNT,
 };
 
@@ -175,7 +175,7 @@ pub const WAYLAND_ENVIRONMENT_VARIABLE: &str = "PILL_EDITOR_WAYLAND";
 const SHELL_MODULE_NAME: &str = "pill_editor_shell";
 
 /// The code-editor command the Problems rows and the Editor UI Debugger run
-/// when the `code_editor_command` preference is empty: VS Code's command line,
+/// when the `code_editor_command` setting is empty: VS Code's command line,
 /// reusing a window that is already open, with `--goto` reading the
 /// `file:line` the runner appends.
 const DEFAULT_CODE_EDITOR_COMMAND: &str = "code --reuse-window --goto";
@@ -190,11 +190,6 @@ const MINIMUM_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(960.0, 600.0);
 
 /// The scene view's initial size in logical pixels.
 const INITIAL_SCENE_SIZE: LogicalSize<f64> = LogicalSize::new(640.0, 480.0);
-
-/// A popped-out tab window's initial size in logical pixels: tall and narrow
-/// enough for the Inspector and the Assets panel, and the person resizes it
-/// from there.
-const POPOUT_INITIAL_SIZE: LogicalSize<f64> = LogicalSize::new(520.0, 720.0);
 
 /// The margins of the scene view's rectangle while no shell module reports the
 /// dock's own: the safe-mode fallback posture, in logical pixels. Only the
@@ -242,15 +237,15 @@ const GIZMO_GUIDE_SPAN_HANDLE_LENGTHS: f32 = 200.0;
 
 /// The default radius around a handle that the hover test uses, as a fraction
 /// of the handle length. It is about as wide as the line the overlay draws.
-/// The preferences' `editor.gizmo_hit_radius` overrides it, and the hover and
+/// The editor settings' `editor.gizmo_hit_radius` overrides it, and the hover and
 /// the press both read the one value. `gizmo::hit_radius` adds the shared
 /// pixel padding on top of it.
-const GIZMO_HIT_RADIUS_DEFAULT: f32 = preferences::GIZMO_HIT_RADIUS_DEFAULT;
+const GIZMO_HIT_RADIUS_DEFAULT: f32 = editor_settings::GIZMO_HIT_RADIUS_DEFAULT;
 
-/// The gizmo scale a preferences file without `editor.gizmo_scale` draws at:
-/// the default handle size. The preferences override it, and
+/// The gizmo scale an editor settings file without `editor.gizmo_scale` draws at:
+/// the default handle size. The editor settings override it, and
 /// `EditorWindow::handle_length` multiplies the base handle length by it.
-const GIZMO_SCALE_DEFAULT: f32 = preferences::GIZMO_SCALE_DEFAULT;
+const GIZMO_SCALE_DEFAULT: f32 = editor_settings::GIZMO_SCALE_DEFAULT;
 
 /// One dash (and one gap) of the translation displacement line, as a
 /// fraction of the handle length.
@@ -282,23 +277,27 @@ const EDITOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 // Overlay Surface
 // =============================================================================
 
-/// The switches the preferences file sets for this run: continuous redraw,
+/// The switches the editor settings file sets for this run: continuous redraw,
 /// the UI overlay and detached view windows.
 ///
 /// The file is read the first time a switch is asked for, before the first
 /// window, and the answer holds for the whole run: each switch decides how
 /// a window is built or how the frame loop runs, so an edit to the file
 /// takes effect at the next start.
-fn startup_preferences() -> preferences::StartupPreferences {
-    static STARTUP_PREFERENCES: std::sync::OnceLock<preferences::StartupPreferences> =
+fn startup_settings() -> editor_settings::StartupSettings {
+    static STARTUP_SETTINGS: std::sync::OnceLock<editor_settings::StartupSettings> =
         std::sync::OnceLock::new();
-    *STARTUP_PREFERENCES.get_or_init(|| preferences::read_startup_preferences(&layout_directory()))
+    *STARTUP_SETTINGS.get_or_init(|| {
+        let state_directory = layout_directory();
+        editor_settings::adopt_former_file(&state_directory);
+        editor_settings::read_startup_settings(&state_directory)
+    })
 }
 
-/// Whether the preferences turn the UI overlay off, which puts the UI on the
+/// Whether the editor settings turn the UI overlay off, which puts the UI on the
 /// window's own surface.
 fn no_overlay_requested() -> bool {
-    !startup_preferences().is_ui_overlay_enabled
+    !startup_settings().is_ui_overlay_enabled
 }
 
 /// Picks the display backend the editor's windows need.
@@ -373,7 +372,7 @@ fn create_overlay(
     if no_overlay {
         warn!(
             target: telemetry_target::EDITOR,
-            preference = preferences::UI_OVERLAY_KEY,
+            editor_setting = editor_settings::UI_OVERLAY_KEY,
             "no overlay posture: the UI is drawn on the window surface"
         );
         return create_window_overlay(instance, adapter, device, window, surface_size);
@@ -1409,14 +1408,14 @@ impl EditorWindow {
         }
     }
 
-    /// Queues one preferences write for the fly-speed multiplier the wheel set
+    /// Queues one editor settings write for the fly-speed multiplier the wheel set
     /// during a flight.
     fn save_fly_speed(&mut self, fly_speed: f32) {
-        let fly_speed_text = preferences::format_fly_speed(fly_speed);
+        let fly_speed_text = editor_settings::format_fly_speed(fly_speed);
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push(vec![EditorCommand::SetPreferences {
-                values: vec![(preferences::FLY_SPEED_KEY.to_string(), fly_speed_text)],
+            pending.push(vec![EditorCommand::SetEditorSettings {
+                values: vec![(editor_settings::FLY_SPEED_KEY.to_string(), fly_speed_text)],
             }]);
         }
         debug!(
@@ -1473,7 +1472,7 @@ impl EditorWindow {
     /// Update the hovered handle from the pointer's ray, tested against the
     /// handles the last frame drew. The radius follows the handle length, so it
     /// matches the drawn line rather than a fixed world distance, and the
-    /// preference scales it. An element handle answers before the gizmo does,
+    /// editor setting scales it. An element handle answers before the gizmo does,
     /// because the points draw on top of it.
     fn update_hover(&mut self, view: usize, point: (f32, f32)) {
         if self.gizmo_drag.is_some() || self.camera_drag.is_some() {
@@ -1982,7 +1981,7 @@ impl EditorWindow {
 
     /// The side of one icon's quad, in the surface's pixels.
     ///
-    /// The icon size preference is in logical points, so it follows the display
+    /// The icon size setting is in logical points, so it follows the display
     /// scale, and the sheet's margin is divided out so the mark itself draws at
     /// that size rather than at the cell's.
     fn badge_size_pixels(&self) -> f32 {
@@ -1992,8 +1991,8 @@ impl EditorWindow {
             .engine()
             .world()
             .get_resource::<pill_editor_core::editor_state::EditorSnapshot>()
-            .map(|snapshot| snapshot.preferences.gizmo_icon_size)
-            .unwrap_or(pill_editor_core::preferences::GIZMO_ICON_SIZE_DEFAULT);
+            .map(|snapshot| snapshot.editor_settings.gizmo_icon_size)
+            .unwrap_or(pill_editor_core::editor_settings::GIZMO_ICON_SIZE_DEFAULT);
         icon_size_points * self.scale_factor / pill_editor_core::icon_sheet::SHEET_MARK_FRACTION
     }
 
@@ -2293,6 +2292,7 @@ impl EditorWindow {
                 CommandAction::PlayToggle => self.scripted_play_toggle(),
                 CommandAction::ToggleUiDebugger => self.toggle_ui_debugger(),
                 CommandAction::GameInputRelease => self.release_game_input("shortcut"),
+                CommandAction::ResetLayout => self.reset_layout(),
             }
         } else {
             // The registry only resolves ids something registered, so an id
@@ -2300,6 +2300,76 @@ impl EditorWindow {
             self.invoke_command(CommandInvocation::without_target(command));
         }
         true
+    }
+
+    /// Puts the default dock layout back, for the shortcut and the scripted
+    /// channel. The Window menu's row resets it in the shell.
+    fn reset_layout(&mut self) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
+            warn!(
+                target: telemetry_target::EDITOR,
+                "a layout reset needs the shell module's state"
+            );
+            return;
+        };
+        shell_state.dock.reset_to_default();
+    }
+
+    /// Puts every editor setting and shortcut back to its default, for the
+    /// confirmed menu row and the scripted channel.
+    ///
+    /// The settings and keybindings files are put aside, and their watches apply
+    /// the defaults from the next frame. The gizmo's tool, space and snapping
+    /// live in the world and are written to the file whenever they change, so
+    /// they are reset here too: a stale value would bring the file back.
+    fn reset_factory_settings(&mut self) {
+        // Step 1: put the files aside.
+        let moved_file_count = match editor_settings::reset_state_files(&layout_directory()) {
+            Ok(moved_file_count) => moved_file_count,
+            Err(message) => {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    error = message.as_str(),
+                    "factory settings reset failed"
+                );
+                self.push_toast(
+                    Notification::failure("Factory settings not restored").with_detail(message),
+                );
+                return;
+            }
+        };
+        // Step 2: reset the gizmo. Making a tool active applies the space
+        // remembered for it, so the remembered spaces go first and the settings
+        // are written last.
+        let gizmo_settings = GizmoSettings::default();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(space_choices) = world.get_resource_mut::<tools::ToolSpaceChoices>() {
+            *space_choices = tools::ToolSpaceChoices::default();
+        }
+        let tool_name = tools::BuiltinTool::from(gizmo_settings.mode).name();
+        if let Err(message) = tools::activate_tool(world, Some(tool_name)) {
+            warn!(
+                target: telemetry_target::EDITOR,
+                error = message.as_str(),
+                "default tool not activated"
+            );
+        }
+        if let Some(gizmo_state) = world.get_resource_mut::<GizmoState>() {
+            gizmo_state.settings = gizmo_settings;
+            gizmo_state.tool_frame = None;
+        }
+        self.last_written_gizmo_settings = Some(gizmo_settings);
+        // Step 3: say what happened, and what still waits for a restart.
+        info!(
+            target: telemetry_target::EDITOR,
+            files = moved_file_count,
+            "factory settings restored"
+        );
+        self.push_toast(
+            Notification::success("Factory settings restored")
+                .with_detail("Settings marked Restart change at the next start.".to_string()),
+        );
     }
 
     /// Turns the editor UI debugger on or off from F12, and brings its tab
@@ -3008,23 +3078,15 @@ impl EditorWindow {
             .iter()
             .map(|camera| navigation::SceneCameraView::from_camera(camera.displayed()))
             .collect();
-        snapshot.preferences = PreferencesView::from_effective_and_stored_documents(
-            &self.preferences_document,
-            &self.preferences_file_document,
+        snapshot.editor_settings = EditorSettingsView::from_effective_and_stored_documents(
+            &self.editor_settings_document,
+            &self.editor_settings_file_document,
             self.gizmo_project_name.as_deref(),
         );
         snapshot.viewport = self.viewport_settings;
         snapshot.project_settings = project_settings_view;
-        // The project's switch for the Game tab focus, read from the
-        // settings' `editor:` entry and defaulting to on when it says
-        // nothing.
-        snapshot.focus_game_on_play = self
-            .theme_watch
-            .editor_settings_read
-            .as_ref()
-            .and_then(|project_settings| project_settings.as_ref().ok())
-            .map(|project_settings| project_settings.focus_game_on_play)
-            .unwrap_or(true);
+        snapshot.focus_game_on_play =
+            editor_settings::read_focus_game_on_play(&self.editor_settings_document);
         // The theme the shell installs. The executable owns the layers, so the
         // merged theme travels on the snapshot together with the generation
         // number that tells the shell whether to install it again.
@@ -3075,12 +3137,13 @@ impl EditorWindow {
     /// The batches themselves are applied by the shared core drain
     /// ([`pill_editor_core::drain::apply_pending_batches`]), so the browser editor runs
     /// exactly this contract. The parts only this executable can do are the
-    /// asset listing refresh a file batch asks for and the reveal and focus
-    /// requests.
+    /// asset listing refresh a file batch asks for and the reveal, path copy and
+    /// focus requests.
     fn apply_pending_commands(&mut self) {
         // Step 1: Carry out the requests only this side can: file-manager
-        // reveals and focus changes.
+        // reveals, path copies and focus changes.
         self.apply_reveals();
+        self.apply_asset_path_copies();
         self.apply_focuses();
         // Step 2: Apply the queued batches through the shared drain.
         let now_millis = self.started_at.elapsed().as_millis() as u64;
@@ -3285,30 +3348,8 @@ impl EditorWindow {
         if reveal_paths.is_empty() {
             return;
         }
-        let Some(asset_root) = self
-            .host
-            .host_mut()
-            .asset_directory()
-            .map(std::path::Path::to_path_buf)
-        else {
-            for path in reveal_paths {
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    path = path.as_str(),
-                    "reveal refused: the host knows no asset directory"
-                );
-            }
-            return;
-        };
-        // A module's resources live outside the project's tree, so a key under
-        // the extensions root resolves against that module's own directory.
-        let module_roots: Vec<(String, std::path::PathBuf)> =
-            pill_engine_core::asset_store::module_roots()
-                .into_iter()
-                .map(|root| (root.module, root.directory))
-                .collect();
         for path in reveal_paths {
-            match assets::resolve_reveal_target(&asset_root, &module_roots, &path) {
+            match self.resolve_asset_file_path(&path) {
                 Ok(target) => {
                     open_in_file_manager(&target);
                     debug!(
@@ -3328,7 +3369,73 @@ impl EditorWindow {
         }
     }
 
-    /// Write a changed gizmo choice to the project's preferences entry.
+    /// Put the path of every asset the shell asked for on the clipboard.
+    ///
+    /// The relative form is the asset's own key. The absolute form is refused
+    /// for the same reasons a reveal is, and the person is told, because the
+    /// clipboard then still holds its earlier text.
+    fn apply_asset_path_copies(&mut self) {
+        let path_copies = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            world
+                .get_resource_mut::<PendingEditorCommands>()
+                .map(|pending| pending.take_asset_path_copies())
+                .unwrap_or_default()
+        };
+        for (asset_key, path_form) in path_copies {
+            let copied_path = match path_form {
+                AssetPathForm::Relative => Ok(asset_key.clone()),
+                AssetPathForm::Absolute => self
+                    .resolve_asset_file_path(&asset_key)
+                    .map(|file_path| format_absolute_path(&file_path)),
+            };
+            match copied_path {
+                Ok(path_text) => {
+                    debug!(
+                        target: telemetry_target::EDITOR,
+                        path = path_text.as_str(),
+                        "asset path copied"
+                    );
+                    self.write_os_clipboard(&path_text, true);
+                }
+                Err(message) => {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        path = asset_key.as_str(),
+                        error = message.as_str(),
+                        "asset path copy refused"
+                    );
+                    self.push_toast(Notification::warning("Path not copied").with_detail(message));
+                }
+            }
+        }
+    }
+
+    /// Returns the file or folder on disk that `asset_key` names.
+    ///
+    /// A module's resources live outside the project's tree, so a key under the
+    /// extensions root resolves against that module's own directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the host has no asset directory, the key leaves
+    /// its root, or no loaded extension holds it.
+    fn resolve_asset_file_path(&mut self, asset_key: &str) -> Result<std::path::PathBuf, String> {
+        let asset_root = self
+            .host
+            .host_mut()
+            .asset_directory()
+            .map(std::path::Path::to_path_buf)
+            .ok_or("the host knows no asset directory")?;
+        let module_roots: Vec<(String, std::path::PathBuf)> =
+            pill_engine_core::asset_store::module_roots()
+                .into_iter()
+                .map(|root| (root.module, root.directory))
+                .collect();
+        assets::resolve_reveal_target(&asset_root, &module_roots, asset_key)
+    }
+
+    /// Write a changed gizmo choice to the project's editor settings entry.
     ///
     /// The executable owns this write because it is the side that knows the
     /// project. The file coming back through the live reader is what keeps the
@@ -3353,7 +3460,7 @@ impl EditorWindow {
             return;
         };
         let state_directory = layout_directory();
-        match write_gizmo_preferences(&state_directory, &project_key, &gizmo_settings) {
+        match write_gizmo_settings(&state_directory, &project_key, &gizmo_settings) {
             Ok(()) => debug!(
                 target: telemetry_target::EDITOR,
                 project = project_key.as_str(),
@@ -3361,17 +3468,17 @@ impl EditorWindow {
                 snap = gizmo_settings.is_snapping(gizmo_settings.mode),
                 snap_grid = gizmo_settings.snap_grid,
                 snap_angle = gizmo_settings.snap_angle,
-                "gizmo preferences written"
+                "gizmo settings written"
             ),
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
                 error = error.as_str(),
-                "gizmo preferences write failed"
+                "gizmo settings write failed"
             ),
         }
     }
 
-    /// Write the component gizmo types the editor hides to the preferences
+    /// Write the component gizmo types the editor hides to the editor settings
     /// file when the list moved.
     ///
     /// The list is what a reload and the next session start from, so the
@@ -3399,7 +3506,7 @@ impl EditorWindow {
         let is_first_read = self.last_written_hidden_gizmo_types.is_none();
         self.last_written_hidden_gizmo_types = Some(hidden_types.clone());
         // The first observation is the empty registry the session starts with,
-        // before `watch_preferences` applied the file; writing it back would
+        // before `watch_editor_settings` applied the file; writing it back would
         // erase the list the file holds.
         if is_first_read && hidden_types.is_empty() {
             return;
@@ -3419,13 +3526,13 @@ impl EditorWindow {
         }
     }
 
-    /// Reads the preferences file and applies its settings whenever its text
-    /// changes, and applies the Preferences tab's live previews over the
+    /// Reads the editor settings file and applies its settings whenever its text
+    /// changes, and applies the Editor Settings tab's live previews over the
     /// file's document without writing it.
     ///
     /// The settings applied here are the camera keymap, the gizmo's scale and
     /// hit radius, the snapping steps, the hidden component types, the asset
-    /// previews and the history limits. The snapshot's preferences view, the
+    /// previews and the history limits. The snapshot's editor settings view, the
     /// live settings readers and the dump all read one effective document:
     /// the file's own document with this frame's previews laid over it.
     ///
@@ -3436,18 +3543,18 @@ impl EditorWindow {
     /// the world state holds, so the stale copy a persisting write leaves
     /// behind never moves the live tool. The snapping steps come from the
     /// file, one set for every project.
-    fn watch_preferences(&mut self) {
-        let file_update = self.preferences.poll(self.frame_index);
+    fn watch_editor_settings(&mut self) {
+        let file_update = self.editor_settings.poll(self.frame_index);
         let previews: std::collections::BTreeMap<String, String> = {
             let world = self.host.host_mut().engine_mut().world_mut();
             world
                 .get_resource_mut::<PendingEditorCommands>()
-                .map(PendingEditorCommands::take_preference_previews)
+                .map(PendingEditorCommands::take_editor_setting_previews)
                 .unwrap_or_default()
                 .into_iter()
                 .collect()
         };
-        let previews_changed = previews != self.preference_previews;
+        let previews_changed = previews != self.editor_setting_previews;
         if file_update.is_none() && !previews_changed {
             return;
         }
@@ -3455,9 +3562,9 @@ impl EditorWindow {
         // Step 1: Parse the file's document when its text moved. It is the
         // base the live previews are overlaid on.
         if file_changed {
-            let preferences_text = self.preferences.last_read_text().map(str::to_string);
-            self.preferences_file_document = match preferences_text.as_deref() {
-                Some(text) => match preferences::parse_document(text) {
+            let editor_settings_text = self.editor_settings.last_read_text().map(str::to_string);
+            self.editor_settings_file_document = match editor_settings_text.as_deref() {
+                Some(text) => match editor_settings::parse_document(text) {
                     Ok(document) => document,
                     Err(message) => {
                         // A file the editor cannot parse is shown as the
@@ -3467,7 +3574,7 @@ impl EditorWindow {
                         warn!(
                             target: telemetry_target::EDITOR,
                             error = message.as_str(),
-                            "preferences refused"
+                            "editor settings refused"
                         );
                         serde_json::Map::new()
                     }
@@ -3479,37 +3586,37 @@ impl EditorWindow {
             debug!(
                 target: telemetry_target::EDITOR,
                 keys = previews.len(),
-                "preference preview"
+                "editor setting preview"
             );
         }
-        self.preference_previews = previews;
-        let overlaid_document = preferences::merge_preference_previews(
-            &self.preferences_file_document,
-            &self.preference_previews,
+        self.editor_setting_previews = previews;
+        let overlaid_document = editor_settings::merge_editor_setting_previews(
+            &self.editor_settings_file_document,
+            &self.editor_setting_previews,
         );
         // A typed read that fails leaves every typed setting at its default:
         // the viewport's, the snapping steps and the history limits. It is
         // logged as a warning, because a file whose values all stop applying at
         // once otherwise looks like controls that do nothing.
-        let file_preferences = match serde_json::from_value::<EditorPreferences>(
+        let file_settings = match serde_json::from_value::<EditorSettings>(
             serde_json::Value::Object(overlaid_document.clone()),
         ) {
-            Ok(file_preferences) => file_preferences,
+            Ok(file_settings) => file_settings,
             Err(error) => {
                 let message = error.to_string();
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = message.as_str(),
-                    "preferences settings refused"
+                    "editor settings values refused"
                 );
-                EditorPreferences::default()
+                EditorSettings::default()
             }
         };
-        self.preferences_document = overlaid_document;
+        self.editor_settings_document = overlaid_document;
         // Step 2: Apply the settings that change while the editor runs. The
         // keymap preset the file names drives the viewport navigation chords;
-        // Blender's table stands until the file says otherwise.
-        let keymap = preferences::read_keymap_preset(&self.preferences_document);
+        // the default preset's table stands until the file says otherwise.
+        let keymap = editor_settings::read_keymap_preset(&self.editor_settings_document);
         if keymap != self.keymap {
             self.keymap = keymap;
             debug!(
@@ -3518,9 +3625,10 @@ impl EditorWindow {
                 "camera keymap"
             );
         }
-        // The gizmo's hit radius is a preference: the hover and the
+        // The gizmo's hit radius is an editor setting: the hover and the
         // press read this cached value, so one edit moves both.
-        let gizmo_hit_radius = preferences::read_gizmo_hit_radius(&self.preferences_document);
+        let gizmo_hit_radius =
+            editor_settings::read_gizmo_hit_radius(&self.editor_settings_document);
         if (gizmo_hit_radius - self.gizmo_hit_radius).abs() > f32::EPSILON {
             self.gizmo_hit_radius = gizmo_hit_radius;
             debug!(
@@ -3529,10 +3637,10 @@ impl EditorWindow {
                 "gizmo hit radius"
             );
         }
-        // The gizmo's scale is a preference too: the next frame builds the
+        // The gizmo's scale is an editor setting too: the next frame builds the
         // handles, projects the press's grab point and sizes the hover test
         // from this cached value.
-        let gizmo_scale = preferences::read_gizmo_scale(&self.preferences_document);
+        let gizmo_scale = editor_settings::read_gizmo_scale(&self.editor_settings_document);
         if (gizmo_scale - self.gizmo_scale).abs() > f32::EPSILON {
             self.gizmo_scale = gizmo_scale;
             debug!(
@@ -3543,7 +3651,7 @@ impl EditorWindow {
         }
         // The free-fly speed multiplier is cached for the next flight, and a
         // wheel-tuned flight writes it back on release.
-        let fly_speed = preferences::read_fly_speed(&self.preferences_document);
+        let fly_speed = editor_settings::read_fly_speed(&self.editor_settings_document);
         if (fly_speed - self.fly_speed).abs() > f32::EPSILON {
             self.fly_speed = fly_speed;
             debug!(
@@ -3552,7 +3660,7 @@ impl EditorWindow {
             );
         }
         // The gesture speeds apply from the next pointer move or wheel line.
-        let camera_speeds = preferences::read_camera_speeds(&self.preferences_document);
+        let camera_speeds = editor_settings::read_camera_speeds(&self.editor_settings_document);
         if camera_speeds != self.camera_speeds {
             self.camera_speeds = camera_speeds;
             debug!(
@@ -3565,7 +3673,8 @@ impl EditorWindow {
         }
         // The smoothing times apply from the next frame, also to a camera that
         // is still easing.
-        let camera_smoothing = preferences::read_camera_smoothing(&self.preferences_document);
+        let camera_smoothing =
+            editor_settings::read_camera_smoothing(&self.editor_settings_document);
         if camera_smoothing != self.camera_smoothing {
             self.camera_smoothing = camera_smoothing;
             let to_milliseconds = |seconds: f32| (seconds * 1000.0).round() as u32;
@@ -3578,10 +3687,10 @@ impl EditorWindow {
                 "camera smoothing"
             );
         }
-        // Asset previews are the preference's to switch:
+        // Asset previews are the editor setting's to switch:
         // turning them off drops the images already made, so the tiles go back
         // to their icons rather than showing a stale picture.
-        let render_previews = previews::should_render_previews(&self.preferences_document);
+        let render_previews = previews::should_render_previews(&self.editor_settings_document);
         if render_previews != self.render_previews {
             self.render_previews = render_previews;
             if !render_previews {
@@ -3615,10 +3724,10 @@ impl EditorWindow {
         }
         // Step 3: Apply the history limits and the snapping steps.
         let world = self.host.host_mut().engine_mut().world_mut();
-        let step_cap = file_preferences
+        let step_cap = file_settings
             .history_step_cap
             .unwrap_or(CommandHistory::DEFAULT_STEP_CAP);
-        let memory_megabytes = file_preferences
+        let memory_megabytes = file_settings
             .history_memory_budget_mb
             .unwrap_or(CommandHistory::DEFAULT_MEMORY_BUDGET_BYTES / (1024 * 1024));
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
@@ -3628,7 +3737,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     step_cap,
                     memory_mb = memory_megabytes,
-                    "preferences applied"
+                    "editor settings applied"
                 );
             }
             if trim_outcome.dropped_step_count > 0 {
@@ -3642,7 +3751,7 @@ impl EditorWindow {
         }
         if let (Some(state), Some(steps)) = (
             world.get_resource_mut::<GizmoState>(),
-            file_preferences.snapping_steps,
+            file_settings.snapping_steps,
         ) {
             state.settings.translate_step = steps.translation;
             state.settings.rotate_step_degrees = steps.rotation_degrees;
@@ -3652,7 +3761,7 @@ impl EditorWindow {
         // the background colour and the grid's colour. A moved field of view
         // republishes every view's camera binding, and a grid whose colour
         // gained or lost its alpha moves the renderer's grid switch.
-        let viewport_settings = ViewportSettings::from_preferences(&file_preferences);
+        let viewport_settings = ViewportSettings::from_editor_settings(&file_settings);
         if viewport_settings != self.viewport_settings {
             if viewport_settings.fov != self.viewport_settings.fov {
                 self.camera_dirty.fill(true);
@@ -3683,7 +3792,7 @@ impl EditorWindow {
         // Step 4: the component gizmo types the file hides. Applying the list
         // here is what brings a hidden type back hidden after a reload, and
         // what a restart reads first.
-        let hidden_types = preferences::read_hidden_gizmo_types(&self.preferences_document);
+        let hidden_types = editor_settings::read_hidden_gizmo_types(&self.editor_settings_document);
         if self.last_written_hidden_gizmo_types.as_ref() != Some(&hidden_types) {
             if let Some(gizmo_registry) = world.get_resource_mut::<GizmoRegistry>() {
                 // Read the registered types first, so the loop below does not
@@ -3695,7 +3804,7 @@ impl EditorWindow {
                     .collect();
                 // Every registered type takes the file's answer, which also
                 // clears a hide the file no longer holds. Each real change logs
-                // the same line the Preferences tab's own switch does.
+                // the same line the Editor Settings tab's own switch does.
                 for type_name in &registered_type_names {
                     let visible = !hidden_types.iter().any(|hidden| hidden == type_name);
                     if gizmo_registry.is_type_visible(type_name) == visible {
@@ -3714,17 +3823,12 @@ impl EditorWindow {
         }
     }
 
-    /// Resolves the editor's theme layers again, and records a new generation
-    /// when the result changed.
+    /// Resolves the editor's theme again, and records a new generation when
+    /// the result changed.
     ///
-    /// Two layers sit over the code default. The user's layer is the file the
-    /// `theme` preference names, read from disk. The project's layer is the
-    /// file the settings' `editor.theme` names, loaded through the project's
-    /// asset store so the host's watcher reimports an edited file. Where both
-    /// name the same item, the project wins.
-    ///
-    /// A layer that cannot be read, loaded or merged logs a warning and is
-    /// skipped, so one broken file never costs the other layers' values. A
+    /// The theme is the code default with the user's layer over it: the file
+    /// the `theme` setting names, read from disk. A layer that cannot be
+    /// read or merged logs a warning and the code default stays. A
     /// result that matches the theme already applied leaves the generation
     /// alone. The poll re-merges at least once per
     /// [`pill_editor_core::state_watch::STATE_FILE_POLL_FRAME_COUNT`] frames and
@@ -3732,15 +3836,13 @@ impl EditorWindow {
     fn watch_theme(&mut self) {
         let state_file_poll_due = self.frame_index.is_multiple_of(STATE_FILE_POLL_FRAME_COUNT);
         let state_directory = layout_directory();
-        // Step 1: the user layer. The preferences reader ran before this, so
+        // Step 1: the user layer. The editor settings reader ran before this, so
         // the document is this frame's.
-        let theme_preference = preferences::lookup(
-            &self.preferences_document,
-            preferences::THEME_PREFERENCE_KEY,
-        )
-        .and_then(|theme_preference_value| theme_preference_value.as_str().map(str::to_string));
+        let theme_setting =
+            editor_settings::lookup(&self.editor_settings_document, editor_settings::THEME_KEY)
+                .and_then(|theme_setting_value| theme_setting_value.as_str().map(str::to_string));
         let selection =
-            UserThemeSelection::from_preference(theme_preference.as_deref(), &state_directory);
+            UserThemeSelection::from_setting_text(theme_setting.as_deref(), &state_directory);
         let user_stamp = match &selection {
             UserThemeSelection::File(path) => FileStamp::from_path(path),
             _ => FileStamp::default(),
@@ -3760,74 +3862,6 @@ impl EditorWindow {
                 );
             }
         }
-        // Step 2: the project layer's settings file. The project root is the
-        // parent of the asset directory the host resolved.
-        let project_directory = self
-            .host
-            .host()
-            .asset_directory()
-            .and_then(std::path::Path::parent)
-            .map(std::path::Path::to_path_buf);
-        let settings_stamp = project_directory
-            .as_ref()
-            .map(|directory| {
-                FileStamp::from_path(&directory.join(pill_development_host::PROJECT_SETTINGS_FILE))
-            })
-            .unwrap_or_default();
-        let local_settings_stamp = project_directory
-            .as_ref()
-            .map(|directory| {
-                FileStamp::from_path(
-                    &directory.join(pill_development_host::PROJECT_SETTINGS_LOCAL_FILE),
-                )
-            })
-            .unwrap_or_default();
-        if settings_stamp != self.theme_watch.settings_stamp
-            || local_settings_stamp != self.theme_watch.local_settings_stamp
-            || self.theme_watch.editor_settings_read.is_none()
-        {
-            self.theme_watch.settings_stamp = settings_stamp;
-            self.theme_watch.local_settings_stamp = local_settings_stamp;
-            self.theme_watch.editor_settings_read = Some(match &project_directory {
-                Some(directory) => pill_development_host::read_editor_settings(directory),
-                None => Ok(pill_development_host::EditorSettings::default()),
-            });
-            match &self.theme_watch.editor_settings_read {
-                Some(Err(message)) => {
-                    let refusal_text = message.clone();
-                    if self
-                        .theme_watch
-                        .record_refusal("project_settings", &refusal_text)
-                    {
-                        warn!(
-                            target: telemetry_target::EDITOR,
-                            "theme refused layer=project: {refusal_text}"
-                        );
-                    }
-                }
-                _ => self.theme_watch.clear_refusal("project_settings"),
-            }
-        }
-        let project_path = match (&project_directory, &self.theme_watch.editor_settings_read) {
-            (Some(directory), Some(Ok(settings))) => {
-                pill_development_host::resolve_editor_theme(directory, settings)
-            }
-            _ => None,
-        };
-        let project_path_moved = project_path != self.theme_watch.project_path;
-        self.theme_watch.project_path = project_path;
-        // The file itself is stamped too, so an edit reaches the editor even
-        // when the host's watcher has not reimported it yet. That is one stat
-        // per poll.
-        let project_stamp = self
-            .host
-            .host()
-            .asset_directory()
-            .zip(self.theme_watch.project_path.as_ref())
-            .map(|(root, path)| FileStamp::from_path(&root.join(path)))
-            .unwrap_or_default();
-        let project_file_moved = project_stamp != self.theme_watch.project_stamp;
-        self.theme_watch.project_stamp = project_stamp;
         // The font files the applied theme names are watched the same way,
         // with one stamp per family. An edit to a font re-installs it without
         // waiting for a theme change.
@@ -3838,28 +3872,15 @@ impl EditorWindow {
             self.theme_watch.clear_refusal("user");
             self.theme_watch.clear_refusal("merge:user");
         }
-        if project_path_moved || project_file_moved {
-            self.theme_watch.clear_refusal("project");
-            self.theme_watch.clear_refusal("merge:project");
-        }
         if fonts_moved {
             self.theme_watch
                 .logged_refusal_texts_by_input
                 .retain(|slot, _| !slot.starts_with("font:"));
         }
-        if !user_layer_moved
-            && !project_path_moved
-            && !project_file_moved
-            && !fonts_moved
-            && !state_file_poll_due
-            && self.project_layer_settled()
-        {
+        if !user_layer_moved && !fonts_moved && !state_file_poll_due {
             return;
         }
-        // Step 3: the project layer's document, loaded when the path changed
-        // and re-read when its file did.
-        let project_overrides = self.load_project_layer(project_path_moved, project_file_moved);
-        // Step 4: the user layer's document. A file that does not parse is a
+        // Step 2: the user layer's document. A file that does not parse is a
         // refused layer, not an empty one.
         // Each refusal logs once per distinct text: the poll re-reads an
         // unchanged broken file every cadence tick.
@@ -3894,7 +3915,7 @@ impl EditorWindow {
             },
             _ => None,
         };
-        // Step 5: merge in order, and publish a new generation when the result
+        // Step 3: merge, and publish a new generation when the result
         // is not the theme already painted.
         let user_layer_info = match &selection {
             UserThemeSelection::File(path) => {
@@ -3902,53 +3923,28 @@ impl EditorWindow {
             }
             _ => None,
         };
-        let project_layer_info = self
-            .theme_watch
-            .project_path
-            .clone()
-            .map(ThemeLayerSource::from_project_file);
         let user_layer_pair = user_layer_info.as_ref().zip(user_overrides.as_ref());
-        let project_layer_pair = project_layer_info.as_ref().zip(project_overrides.as_ref());
-        let theme_merge = merge_layers(
-            &pill_editor_core::style::default_theme(),
-            user_layer_pair,
-            project_layer_pair,
-        );
-        // A merge refusal repeats on every poll while the layer is
-        // unchanged, so each layer's text logs once.
-        for slot in ["merge:user", "merge:project"] {
-            let still_refused = theme_merge
-                .refused_layers
-                .iter()
-                .any(|(layer, _)| format!("merge:{layer}") == slot);
-            if !still_refused {
-                self.theme_watch.clear_refusal(slot);
+        let theme_merge =
+            merge_user_layer(&pill_editor_core::style::default_theme(), user_layer_pair);
+        // A merge refusal repeats on every poll while the file is unchanged,
+        // so each text logs once.
+        match &theme_merge.user_layer_refusal {
+            Some(refusal_text) => {
+                if self.theme_watch.record_refusal("merge:user", refusal_text) {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        "theme refused layer=user: {refusal_text}"
+                    );
+                }
             }
+            None => self.theme_watch.clear_refusal("merge:user"),
         }
-        for (layer, refusal_text) in &theme_merge.refused_layers {
-            let input_key = format!("merge:{layer}");
-            if self
-                .theme_watch
-                .record_refusal(&input_key, &refusal_text.to_string())
-            {
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    "theme refused layer={layer}: {refusal_text}"
-                );
-            }
-        }
-        // Step 6: the fonts the applied layers name, each resolved against the
-        // layer that named it.
+        // Step 4: the fonts the user's file names, relative to its directory.
         let user_directory = match &selection {
             UserThemeSelection::File(path) => path.parent().map(std::path::Path::to_path_buf),
             _ => None,
         };
-        self.refresh_fonts(
-            &theme_merge.theme,
-            user_overrides.as_ref(),
-            project_overrides.as_ref(),
-            user_directory.as_deref(),
-        );
+        self.refresh_fonts(&theme_merge.theme, user_directory.as_deref());
         if theme_merge.theme == self.theme
             && theme_merge.layers == self.theme_layers
             && self.theme_watch.fonts == self.theme_fonts
@@ -3973,23 +3969,17 @@ impl EditorWindow {
         );
     }
 
-    /// Stamp each family's resolved font source and report whether one moved.
+    /// Stamps each family's font file and reports whether one moved.
     ///
     /// One `stat` per family per poll; a moved stamp makes the poll run the
     /// merge, which re-reads the fonts and installs them again.
     fn stamp_fonts(&mut self) -> bool {
         let mut font_moved = false;
-        for (index, source) in self.theme_watch.font_sources.iter().enumerate() {
-            let stamp = match source {
-                Some(FontSource::Project(path)) => self
-                    .host
-                    .host()
-                    .asset_directory()
-                    .map(|root| FileStamp::from_path(&root.join(path)))
-                    .unwrap_or_default(),
-                Some(FontSource::User(path)) => FileStamp::from_path(path),
-                None => FileStamp::default(),
-            };
+        for (index, font_path) in self.theme_watch.font_paths.iter().enumerate() {
+            let stamp = font_path
+                .as_deref()
+                .map(FileStamp::from_path)
+                .unwrap_or_default();
             if stamp != self.theme_watch.font_stamps[index] {
                 font_moved = true;
             }
@@ -3998,198 +3988,63 @@ impl EditorWindow {
         font_moved
     }
 
-    /// Load the fonts the applied layers name, as the bytes the UI kit
-    /// installs.
+    /// Reads the fonts `theme` names, as the bytes the UI kit installs.
     ///
-    /// The merged theme's paths say which family each layer named, so a layer
-    /// that names only `body` keeps the lower layer's other two. A project font
-    /// loads through the asset store and must be under `editor/`; a user font
-    /// is a file relative to the user document's own directory. A font that
-    /// cannot be loaded logs a warning and leaves its family to the built-in
-    /// ones, with the family name still registered.
+    /// `user_directory` is the folder of the user's theme file, which the font
+    /// paths are relative to. The code default names no font, so with no user
+    /// file there is none to read. A font that cannot be read logs a warning
+    /// and leaves its family to the built-in ones, with the family name still
+    /// registered.
     fn refresh_fonts(
         &mut self,
         theme: &pill_ui_theme::Theme,
-        user_overrides: Option<&ThemeOverrides>,
-        project_overrides: Option<&ThemeOverrides>,
         user_directory: Option<&std::path::Path>,
     ) {
-        let families: [(&Option<String>, Option<&String>, Option<&String>);
-            THEME_FONT_FAMILY_COUNT] = [
-            (
-                &theme.fonts.body,
-                user_overrides.and_then(|overrides| overrides.fonts.body.as_ref()),
-                project_overrides.and_then(|overrides| overrides.fonts.body.as_ref()),
-            ),
-            (
-                &theme.fonts.display,
-                user_overrides.and_then(|overrides| overrides.fonts.display.as_ref()),
-                project_overrides.and_then(|overrides| overrides.fonts.display.as_ref()),
-            ),
-            (
-                &theme.fonts.monospace,
-                user_overrides.and_then(|overrides| overrides.fonts.monospace.as_ref()),
-                project_overrides.and_then(|overrides| overrides.fonts.monospace.as_ref()),
-            ),
-            (
-                &theme.fonts.semibold,
-                user_overrides.and_then(|overrides| overrides.fonts.semibold.as_ref()),
-                project_overrides.and_then(|overrides| overrides.fonts.semibold.as_ref()),
-            ),
+        let theme_paths: [&Option<String>; THEME_FONT_FAMILY_COUNT] = [
+            &theme.fonts.body,
+            &theme.fonts.display,
+            &theme.fonts.monospace,
+            &theme.fonts.semibold,
         ];
-        let mut fonts = pill_editor_core::kit::style::ThemeFonts::default();
-        let mut font_sources: [Option<FontSource>; THEME_FONT_FAMILY_COUNT] = Default::default();
-        for (index, (merged, user_path, project_path)) in families.into_iter().enumerate() {
-            let Some(path) = merged.as_deref() else {
-                continue;
-            };
-            // The layer that named this family wins. The merged path always
-            // equals one of the two layer paths.
-            let source = if project_path.map(String::as_str) == Some(path) {
-                FontSource::Project(path.to_string())
-            } else if user_path.map(String::as_str) == Some(path) {
-                let user_font_path = match user_directory {
-                    Some(directory) => directory.join(path),
-                    None => std::path::PathBuf::from(path),
-                };
-                FontSource::User(user_font_path)
-            } else {
-                // The code default named this path, which the editor does not
-                // do, so there is no layer to resolve it against.
-                continue;
-            };
-            let bytes = self.read_font_bytes(&source);
-            font_sources[index] = Some(source);
-            match index {
-                0 => fonts.body = bytes,
-                1 => fonts.display = bytes,
-                2 => fonts.monospace = bytes,
-                _ => fonts.semibold = bytes,
-            }
-        }
-        self.theme_watch.font_sources = font_sources;
-        self.theme_watch.fonts = fonts;
+        let font_paths = theme_paths.map(|theme_path| {
+            user_directory
+                .zip(theme_path.as_ref())
+                .map(|(directory, relative_path)| directory.join(relative_path))
+        });
+        let [body, display, monospace, semibold] = font_paths
+            .each_ref()
+            .map(|font_path| self.read_font_bytes(font_path.as_deref()?));
+        self.theme_watch.fonts = pill_editor_core::kit::style::ThemeFonts {
+            body,
+            display,
+            monospace,
+            semibold,
+        };
+        self.theme_watch.font_paths = font_paths;
     }
 
-    /// The bytes one font source holds, or `None` with the refusal logged.
+    /// Reads the font file at `font_path`, or returns `None` with the refusal
+    /// logged.
     ///
-    /// A refusal logs once per source and text: the merge re-reads the fonts
-    /// on every poll it runs.
-    fn read_font_bytes(&mut self, source: &FontSource) -> Option<Vec<u8>> {
-        let input_key = match source {
-            FontSource::Project(project_path) => format!("font:project:{project_path}"),
-            FontSource::User(file) => format!("font:user:{}", file.display()),
-        };
-        match self.read_font_source(source) {
-            Ok(bytes) => {
+    /// A refusal logs once per file and text: the merge re-reads the fonts on
+    /// every poll it runs.
+    fn read_font_bytes(&mut self, font_path: &std::path::Path) -> Option<Vec<u8>> {
+        let input_key = format!("font:user:{}", font_path.display());
+        let refusal_text = match std::fs::read(font_path) {
+            Ok(bytes) if !bytes.is_empty() => {
                 self.theme_watch.clear_refusal(&input_key);
-                bytes
+                return Some(bytes);
             }
-            Err(refusal_text) => {
-                if self.theme_watch.record_refusal(&input_key, &refusal_text) {
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        "font refused: {refusal_text}"
-                    );
-                }
-                None
-            }
-        }
-    }
-
-    /// The bytes one font source holds (`None` when the store holds no
-    /// copy), or the refusal's text.
-    fn read_font_source(&mut self, source: &FontSource) -> Result<Option<Vec<u8>>, String> {
-        match source {
-            FontSource::Project(path) => {
-                let world = self.host.host_mut().engine_mut().world_mut();
-                let loaded_font = pill_ui_theme::load_font(world, path, ThemePathScope::Editor)?;
-                Ok(world
-                    .get_resource::<pill_engine_core::AssetManager>()
-                    .and_then(|assets| assets.get(loaded_font.handle))
-                    .map(|font| font.bytes.clone()))
-            }
-            FontSource::User(file) => match std::fs::read(file) {
-                Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
-                Ok(_) => Err(format!("`{}` is empty", file.display())),
-                Err(error) => Err(format!("`{}` could not be read: {error}", file.display())),
-            },
-        }
-    }
-
-    /// Whether the project layer's content is the version last merged, so a
-    /// poll that found no stamp moved can stop before merging.
-    fn project_layer_settled(&mut self) -> bool {
-        let Some(project_handle) = self.theme_watch.project_handle else {
-            return true;
+            Ok(_) => format!("`{}` is empty", font_path.display()),
+            Err(error) => format!("`{}` could not be read: {error}", font_path.display()),
         };
-        let world = self.host.host_mut().engine_mut().world();
-        let content_version = world
-            .get_resource::<pill_engine_core::AssetManager>()
-            .and_then(|assets| assets.content_version(project_handle));
-        content_version.is_none() || content_version == self.theme_watch.project_version
-    }
-
-    /// Load the project layer's document, reusing the cached handle.
-    ///
-    /// `project_path_moved` means the resolved path differs from the one the
-    /// handle was loaded from, so the file is imported (and scope-checked)
-    /// again. `project_file_moved` means the same file changed, so the store's
-    /// copy is read again.
-    fn load_project_layer(
-        &mut self,
-        project_path_moved: bool,
-        project_file_moved: bool,
-    ) -> Option<ThemeOverrides> {
-        let Some(project_path) = self.theme_watch.project_path.clone() else {
-            self.theme_watch.project_handle = None;
-            self.theme_watch.project_version = None;
-            return None;
-        };
-        if project_path_moved || self.theme_watch.project_handle.is_none() {
-            self.theme_watch.project_handle = None;
-            self.theme_watch.project_version = None;
-            let world = self.host.host_mut().engine_mut().world_mut();
-            match load_overrides(world, &project_path, ThemePathScope::Editor) {
-                Ok(handle) => {
-                    self.theme_watch.project_handle = Some(handle);
-                    self.theme_watch.clear_refusal("project");
-                }
-                Err(message) => {
-                    // A failed load leaves no handle, so every poll retries
-                    // it; the refusal logs once per distinct text.
-                    let refusal_text = message.to_string();
-                    if self.theme_watch.record_refusal("project", &refusal_text) {
-                        warn!(
-                            target: telemetry_target::EDITOR,
-                            "theme refused layer=project: {refusal_text}"
-                        );
-                    }
-                    return None;
-                }
-            }
-        } else if project_file_moved {
-            let world = self.host.host_mut().engine_mut().world_mut();
-            let assets = world.get_resource_mut::<pill_engine_core::AssetManager>()?;
-            if let Err(error) =
-                assets.reimport_standalone::<ThemeOverrides>(std::path::Path::new(&project_path))
-            {
-                let refusal_text = format!("`{project_path}` did not load: {error}");
-                if self.theme_watch.record_refusal("project", &refusal_text) {
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        "theme refused layer=project: {refusal_text}"
-                    );
-                }
-                return None;
-            }
-            self.theme_watch.clear_refusal("project");
+        if self.theme_watch.record_refusal(&input_key, &refusal_text) {
+            warn!(
+                target: telemetry_target::EDITOR,
+                "font refused: {refusal_text}"
+            );
         }
-        let project_handle = self.theme_watch.project_handle?;
-        let world = self.host.host_mut().engine_mut().world();
-        let assets = world.get_resource::<pill_engine_core::AssetManager>()?;
-        self.theme_watch.project_version = assets.content_version(project_handle);
-        assets.get(project_handle).cloned()
+        None
     }
 
     /// Apply the keybindings file whenever it changes.
@@ -4198,8 +4053,8 @@ impl EditorWindow {
     /// file, hands it over and reports what came back: the preset, the number
     /// of overrides, every problem the file had, and one line per chord that
     /// two commands now answer to. A missing or malformed file falls back to
-    /// [`editor_default_keybindings`], so Unity's table stands until the file
-    /// names a preset.
+    /// [`editor_default_keybindings`], so the default preset's table stands
+    /// until the file names another.
     fn watch_keybindings(&mut self) {
         // Until the registry has applied a file, every frame re-reads it: a
         // file that could not be applied is retried rather than skipped as
@@ -4270,9 +4125,9 @@ impl EditorWindow {
     /// asked for a row, and the scripted channel's `problem open`, which runs
     /// it at once so a suite's wait cannot race the spawn.
     ///
-    /// The `code_editor_command` preference names the program and its flags.
+    /// The `code_editor_command` setting names the program and its flags.
     /// The row's `file:line` is appended as one argument, which the command's
-    /// `--goto`-style flag reads. A missing or empty preference falls back to
+    /// `--goto`-style flag reads. A missing or empty setting falls back to
     /// [`DEFAULT_CODE_EDITOR_COMMAND`].
     fn open_problem(&mut self, problem_index: usize) {
         debug!(
@@ -4308,10 +4163,10 @@ impl EditorWindow {
     /// Returns the command it ran and the `file:line` argument on success, or
     /// the command and the spawn error on failure.
     ///
-    /// The `code_editor_command` preference names the program and its flags.
+    /// The `code_editor_command` setting names the program and its flags.
     /// The `file:line` is appended as one argument, which is the form VS Code's
     /// `--goto` and the other editors' command lines take. A missing or empty
-    /// preference falls back to [`DEFAULT_CODE_EDITOR_COMMAND`].
+    /// setting falls back to [`DEFAULT_CODE_EDITOR_COMMAND`].
     fn open_in_code_editor(
         &self,
         file: &str,
@@ -4322,10 +4177,10 @@ impl EditorWindow {
             None => file.to_string(),
         };
         let command = self
-            .preferences
+            .editor_settings
             .last_read_text()
-            .and_then(|text| editor_files::parse_yaml::<EditorPreferences>(text.as_bytes()).ok())
-            .and_then(|preferences| preferences.code_editor_command)
+            .and_then(|text| editor_files::parse_yaml::<EditorSettings>(text.as_bytes()).ok())
+            .and_then(|editor_settings| editor_settings.code_editor_command)
             .filter(|command| !command.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_CODE_EDITOR_COMMAND.to_string());
         let mut command_parts = split_command(&command).into_iter();
@@ -4752,6 +4607,9 @@ impl EditorWindow {
         }
         if let Some(source) = requests.open_source {
             self.open_source(&source);
+        }
+        if requests.factory_reset_requested {
+            self.reset_factory_settings();
         }
         // The commands a place asked a module to run, in click order.
         for invocation in requests.invocations {
@@ -5314,7 +5172,7 @@ impl SurfaceWindow {
         // Step 1: prefer a child window, so the view is composited inside
         // the editor's content area. winit takes the parent as a raw
         // handle; without one there is no child to try.
-        let detached_forced = startup_preferences().should_detach_views;
+        let detached_forced = startup_settings().should_detach_views;
         let child_attributes = (!detached_forced).then(|| {
             main_window.window_handle().ok().map(|window_handle| {
                 // SAFETY: `main` is alive - the caller passes it by reference
@@ -5334,7 +5192,7 @@ impl SurfaceWindow {
         if detached_forced {
             warn!(
                 target: telemetry_target::EDITOR,
-                preference = preferences::DETACHED_VIEWS_KEY,
+                editor_setting = editor_settings::DETACHED_VIEWS_KEY,
                 "child {window_kind} window forced off; using the detached fallback"
             );
         }
@@ -6044,6 +5902,8 @@ enum CommandAction {
     ToggleUiDebugger,
     /// Give the keyboard and mouse back to the editor.
     GameInputRelease,
+    /// Put the default dock layout back.
+    ResetLayout,
 }
 
 /// What an invocation is about, as the log line spells it.
@@ -6176,17 +6036,18 @@ fn command_action(command_id: &str) -> Option<CommandAction> {
         "editor.play_toggle" => Some(CommandAction::PlayToggle),
         "editor.ui_debugger_toggle" => Some(CommandAction::ToggleUiDebugger),
         "editor.game_input_release" => Some(CommandAction::GameInputRelease),
+        "editor.reset_layout" => Some(CommandAction::ResetLayout),
         _ => None,
     }
 }
 
 /// The bindings the editor starts with when there is no keybindings file.
 ///
-/// Unity's table, whose W/E/R the tool shortcuts use; the file's own `preset`
-/// replaces it as soon as one names a preset.
+/// The preset is named, so removing a file that chose another one goes back to
+/// the default.
 fn editor_default_keybindings() -> KeybindingsFile {
     KeybindingsFile {
-        preset: Some(KeymapPreset::Unity),
+        preset: Some(KeymapPreset::default()),
         ..Default::default()
     }
 }
@@ -6578,6 +6439,18 @@ fn open_in_file_manager(target_path: &std::path::Path) {
     }
 }
 
+/// Returns the full path of `file_path` as text another program accepts: from
+/// the drive or root, with the platform's own separators, and without the
+/// `\\?\` prefix Windows gives a canonical path.
+fn format_absolute_path(file_path: &std::path::Path) -> String {
+    let absolute_path = std::path::absolute(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let path_text = absolute_path.display().to_string();
+    match path_text.strip_prefix(r"\\?\") {
+        Some(plain_path) if !plain_path.starts_with("UNC") => plain_path.to_owned(),
+        _ => path_text,
+    }
+}
+
 /// Rebuilds `target_path` from its components, so its text carries the
 /// platform's own separators.
 ///
@@ -6667,6 +6540,20 @@ mod tests {
             !native.to_string_lossy().contains('/'),
             "a `/` makes Explorer fall back to Documents: {native:?}"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_copied_absolute_path_is_the_plain_windows_path() {
+        for file_path in [
+            r"C:\game\modules/../res/models/cube.obj",
+            r"\\?\C:\game\res\models\cube.obj",
+        ] {
+            assert_eq!(
+                format_absolute_path(std::path::Path::new(file_path)),
+                r"C:\game\res\models\cube.obj"
+            );
+        }
     }
 
     /// A bare program name takes the `PATHEXT` match in the first `PATH`
@@ -7267,7 +7154,7 @@ mod tests {
     }
 
     /// A state file is read when its metadata moves, and not before - the
-    /// preference and keybinding watchers run every drawn frame.
+    /// editor setting and keybinding watchers run every drawn frame.
     #[test]
     fn a_state_file_stamp_follows_the_file() {
         let path =

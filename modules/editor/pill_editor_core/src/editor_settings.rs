@@ -1,43 +1,50 @@
-//! The Preferences tab's shared vocabulary: the preferences file's editable
+//! The Editor Settings tab's shared vocabulary: the editor settings file's editable
 //! keys, the rules that turn row text into JSON, and the helpers that read and
 //! write the document.
 //!
 //! # Responsibilities
 //!
-//! - [`PREFERENCE_FIELDS`]: the editable rows the Preferences tab draws, in row
+//! - [`EDITOR_SETTING_FIELDS`]: the editable rows the Editor Settings tab draws, in row
 //!   order. Each row names its key in the file, the label it shows, and the
 //!   text a file without that key shows.
-//! - [`PreferencesView`]: the file's values as display strings, plus the parsed
+//! - [`EditorSettingsView`]: the file's values as display strings, plus the parsed
 //!   icon size and the project's remembered gizmo entry. The tab seeds its
 //!   buffers from this view.
-//! - [`parse_preference_value`], [`set_key`], [`read_document`],
+//! - [`parse_editor_setting_value`], [`set_key`], [`read_document`],
 //!   [`write_document`]: the text-to-JSON rule and the dotted-key document
-//!   access the `SetPreferences` command applies.
-//! - [`read_keymap_preset`]: the navigation preset the file selects, or Blender
+//!   access the `SetEditorSettings` command applies.
+//! - [`read_keymap_preset`]: the navigation preset the file selects, or Pill
 //!   when the file says nothing usable.
-//! - [`NumberPreference`]: the one parse-clamp rule for numeric preferences,
+//! - [`NumberSetting`]: the one parse-clamp rule for numeric settings,
 //!   and the readers that apply it: [`read_gizmo_scale`],
 //!   [`read_gizmo_hit_radius`], [`read_gizmo_icon_size`], [`read_fly_speed`],
 //!   [`read_camera_speeds`] and [`read_camera_smoothing`].
-//! - [`StartupPreferences`], [`read_startup_preferences`]: the three switches
+//! - [`read_focus_game_on_play`]: whether Play brings the Game tab forward.
+//! - [`read_assets_list_view`]: whether the Assets tab lists a folder in rows
+//!   instead of tiles.
+//! - [`StartupSettings`], [`read_startup_settings`]: the three switches
 //!   the editor reads once, before its first window: continuous redraw, the
 //!   UI overlay and detached view windows.
+//! - [`adopt_former_file`]: carries over a settings file saved under its former
+//!   name.
+//! - [`reset_state_files`]: puts the settings and keybindings files aside, so
+//!   the defaults apply.
 //! - [`update_document`]: reads, edits and writes the document in one step, for
 //!   a caller that updates only the keys it owns.
-//! - [`parse_preference_color`] and [`format_preference_color`]: the
-//!   `#rrggbbaa` text a colour preference stores, in lowercase, over the value
+//! - [`parse_setting_color`] and [`format_setting_color`]: the
+//!   `#rrggbbaa` text a colour setting stores, in lowercase, over the value
 //!   field's own conversion.
 //!
 //! # Design
 //!
-//! The preferences file is a YAML mapping with more than one writer. The
-//! `SetPreferences` command writes the editor-wide rows, and the executable
+//! The editor settings file is a YAML mapping with more than one writer. The
+//! `SetEditorSettings` command writes the editor-wide rows, and the executable
 //! writes the `gizmo` entry: the tool's choices, per project too, and the
 //! hidden gizmo types. Every write therefore reads the document first and
 //! changes only its own keys, so a key another writer left behind survives the
 //! save.
 //!
-//! A row writes the text of its value. [`parse_preference_value`] tries that
+//! A row writes the text of its value. [`parse_editor_setting_value`] tries that
 //! text as bare JSON first, so a number or a boolean round-trips, and stores it
 //! as a string otherwise. Blank text removes the key ([`remove_key`]), which is
 //! what a row's reset sends, so the key's reader goes back to its own
@@ -48,31 +55,41 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 // External crates
+use pill_core::telemetry::telemetry_target;
 use serde_json::{Map, Value};
 
 // Current crate
 use crate::camera::CameraSpeeds;
 use crate::camera_smoothing::CameraSmoothing;
-use crate::commands::{GizmoProjectPreferences, KeymapPreset, PREFERENCES_FILE};
+use crate::commands::{
+    KeymapPreset, StoredProjectGizmoSettings, EDITOR_SETTINGS_FILE, KEYBINDINGS_FILE,
+};
 use crate::value_field::{NumberShape, ValueKind};
 
 // =============================================================================
 // Constants
 // =============================================================================
 
-/// The preference key the editor's user theme layer is named under.
+/// The name [`EDITOR_SETTINGS_FILE`] had before the editor settings were called
+/// that. Only [`adopt_former_file`] looks for it.
+const FORMER_EDITOR_SETTINGS_FILE: &str = "preferences.yaml";
+
+/// What [`reset_state_files`] adds to the name of a file it puts aside.
+const BACKUP_FILE_SUFFIX: &str = ".bak";
+
+/// The setting key the editor's user theme layer is named under.
 ///
 /// The value is a `.theme`, `.yaml` or `.yml` file, either absolute or
 /// relative to the editor's state directory.
-pub const THEME_PREFERENCE_KEY: &str = "theme";
+pub const THEME_KEY: &str = "theme";
 
-/// The preference key the keymap preset lives under.
+/// The setting key the keymap preset lives under.
 pub const KEYMAP_PRESET_KEY: &str = "keymap_preset";
 
-/// The preference key the gizmo's hit radius lives under.
+/// The setting key the gizmo's hit radius lives under.
 pub const GIZMO_HIT_RADIUS_KEY: &str = "editor.gizmo_hit_radius";
 
-/// The preference key the transform gizmo's scale lives under.
+/// The setting key the transform gizmo's scale lives under.
 pub const GIZMO_SCALE_KEY: &str = "editor.gizmo_scale";
 
 /// The gizmo scale used when the file says nothing. It draws the handles at
@@ -85,10 +102,10 @@ pub const GIZMO_SCALE_DEFAULT: f32 = 0.8;
 /// large enough that the handles never cover the view.
 pub const GIZMO_SCALE_RANGE: (f32, f32) = (0.5, 2.5);
 
-/// The preference key the hidden component gizmo types live under.
+/// The setting key the hidden component gizmo types live under.
 ///
 /// The value is an array of registered component type names. A type named here
-/// draws no gizmo, which is the per-type switch the Preferences tab offers.
+/// draws no gizmo, which is the per-type switch the Editor Settings tab offers.
 pub const GIZMO_HIDDEN_TYPES_KEY: &str = "gizmo.hidden_types";
 
 /// The hit radius used when the file says nothing: about the width the overlay
@@ -100,26 +117,34 @@ pub const GIZMO_HIT_RADIUS_DEFAULT: f32 = 0.07;
 /// from.
 pub const GIZMO_HIT_RADIUS_RANGE: (f32, f32) = (0.01, 0.35);
 
-/// The preference key the scene badges' icon size lives under.
+/// The setting key the scene badges' icon size lives under.
 pub const GIZMO_ICON_SIZE_KEY: &str = "editor.gizmo_icon_size";
 
-/// The preference key that makes the editor draw every frame, instead of only
+/// The setting key that makes the editor draw every frame, instead of only
 /// the frames something asks for. A profile or a suite that measures the
 /// frame loop turns it on.
 pub const CONTINUOUS_REDRAW_KEY: &str = "editor.continuous_redraw";
 
-/// The preference key that decides whether the UI is drawn on an overlay
+/// The setting key that decides whether the UI is drawn on an overlay
 /// above the scene views. `false` draws it on the window's own surface, for a
 /// machine whose compositor refuses the overlay.
 pub const UI_OVERLAY_KEY: &str = "editor.ui_overlay";
 
-/// The preference key that opens every scene and game view in a top-level
+/// The setting key that decides whether Play brings the Game tab forward.
+pub const FOCUS_GAME_ON_PLAY_KEY: &str = "editor.focus_game_on_play";
+
+/// The setting key that decides whether the Assets tab shows the open folder as
+/// a list of rows instead of a grid of tiles. The button beside the tile size
+/// slider writes it.
+pub const ASSETS_LIST_VIEW_KEY: &str = "editor.assets_list_view";
+
+/// The setting key that opens every scene and game view in a top-level
 /// window of its own instead of a child window inside the dock.
 pub const DETACHED_VIEWS_KEY: &str = "editor.detached_views";
 
 /// The icon size used when the file says nothing, in points.
 ///
-/// It matches the Preferences row's fallback text, so a file without the key
+/// It matches the Editor Settings row's fallback text, so a file without the key
 /// shows the size the badges are drawn with.
 pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 29.0;
 
@@ -129,21 +154,21 @@ pub const GIZMO_ICON_SIZE_RANGE: (f32, f32) = (8.0, 64.0);
 
 /// The keymap presets the keymap row offers, in the order its dropdown lists
 /// them. [`read_keymap_preset`] reads the same names.
-pub const KEYMAP_PRESET_NAMES: &[&str] = &["blender", "unity", "godot", "unreal"];
+pub const KEYMAP_PRESET_NAMES: &[&str] = &["pill", "blender", "unity", "godot", "unreal"];
 
-/// The preference key the scene viewport's camera field of view lives under, in
+/// The setting key the scene viewport's camera field of view lives under, in
 /// degrees.
 pub const VIEWPORT_FOV_KEY: &str = "viewport.fov";
 
-/// The preference key the scene viewport's background colour lives under, as
+/// The setting key the scene viewport's background colour lives under, as
 /// `#rrggbbaa` text.
 pub const VIEWPORT_BACKGROUND_KEY: &str = "viewport.background";
 
-/// The preference key the scene grid's line colour lives under, as `#rrggbbaa`
+/// The setting key the scene grid's line colour lives under, as `#rrggbbaa`
 /// text. An alpha of zero hides the grid.
 pub const VIEWPORT_GRID_COLOUR_KEY: &str = "viewport.grid_colour";
 
-/// The preference key the scene grid's line width lives under, in pixels.
+/// The setting key the scene grid's line width lives under, in pixels.
 pub const VIEWPORT_GRID_LINE_WIDTH_KEY: &str = "viewport.grid_line_width";
 
 /// The field of view the scene camera uses when the file says nothing: the
@@ -172,7 +197,7 @@ pub const VIEWPORT_GRID_LINE_WIDTH_DEFAULT: f32 =
 pub const VIEWPORT_GRID_LINE_WIDTH_RANGE: (f32, f32) =
     pill_renderer_api::editor::GRID_LINE_WIDTH_RANGE;
 
-/// The preference key the viewport camera's free-fly speed multiplier lives
+/// The setting key the viewport camera's free-fly speed multiplier lives
 /// under.
 pub const FLY_SPEED_KEY: &str = "editor.fly_speed";
 
@@ -184,13 +209,13 @@ pub const FLY_SPEED_DEFAULT: f32 = 3.0;
 /// place something precisely up close, fast enough to cross a large scene.
 pub const FLY_SPEED_RANGE: (f32, f32) = (0.1, 10.0);
 
-/// The preference key the speed multiplier of a pan lives under.
+/// The setting key the speed multiplier of a pan lives under.
 pub const PAN_SPEED_KEY: &str = "editor.pan_speed";
 
-/// The preference key the speed multiplier of an orbit or a free-fly look lives under.
+/// The setting key the speed multiplier of an orbit or a free-fly look lives under.
 pub const ROTATION_SPEED_KEY: &str = "editor.rotate_speed";
 
-/// The preference key the speed multiplier of a zoom or a dolly lives under.
+/// The setting key the speed multiplier of a zoom or a dolly lives under.
 pub const ZOOM_SPEED_KEY: &str = "editor.zoom_speed";
 
 /// The speed multiplier of a pan when the file says nothing.
@@ -211,23 +236,23 @@ const GESTURE_SPEED: NumberShape = NumberShape::FRACTIONAL
     .with_slider(GESTURE_SPEED_RANGE.0 as f64, GESTURE_SPEED_RANGE.1 as f64)
     .with_max_decimals(2);
 
-/// The preference key that switches the scene viewports' camera smoothing.
+/// The setting key that switches the scene viewports' camera smoothing.
 /// `false` makes every camera motion immediate, whatever its own time says.
 pub const CAMERA_SMOOTHING_KEY: &str = "editor.camera_smoothing";
 
-/// The preference key the smoothing time of a pan lives under, in
+/// The setting key the smoothing time of a pan lives under, in
 /// milliseconds.
 pub const PAN_SMOOTHING_KEY: &str = "editor.pan_smoothing_milliseconds";
 
-/// The preference key the smoothing time of a free-fly movement lives under, in
+/// The setting key the smoothing time of a free-fly movement lives under, in
 /// milliseconds.
 pub const FLIGHT_SMOOTHING_KEY: &str = "editor.fly_smoothing_milliseconds";
 
-/// The preference key the smoothing time of an orbit or a free-fly look lives under, in
+/// The setting key the smoothing time of an orbit or a free-fly look lives under, in
 /// milliseconds.
 pub const ROTATION_SMOOTHING_KEY: &str = "editor.rotate_smoothing_milliseconds";
 
-/// The preference key the smoothing time of a zoom or a dolly lives under, in
+/// The setting key the smoothing time of a zoom or a dolly lives under, in
 /// milliseconds.
 pub const ZOOM_SMOOTHING_KEY: &str = "editor.zoom_smoothing_milliseconds";
 
@@ -265,22 +290,36 @@ const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds
 const POSITIVE_WHOLE: NumberShape = NumberShape::WHOLE.with_bounds(Some(1.0), None);
 
 /// The editable rows, in the order the tab draws them.
-pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
-    PreferenceField {
+pub const EDITOR_SETTING_FIELDS: [EditorSettingField; 26] = [
+    EditorSettingField {
         key: KEYMAP_PRESET_KEY,
         label: "keymap preset",
         needs_restart: false,
-        fallback: "blender",
+        fallback: "pill",
         kind: ValueKind::Choice(KEYMAP_PRESET_NAMES),
     },
-    PreferenceField {
+    EditorSettingField {
         key: crate::previews::RENDER_PREVIEWS_KEY,
         label: "render asset previews",
         needs_restart: false,
         fallback: "true",
         kind: ValueKind::Bool,
     },
-    PreferenceField {
+    EditorSettingField {
+        key: FOCUS_GAME_ON_PLAY_KEY,
+        label: "focus game on play",
+        needs_restart: false,
+        fallback: "true",
+        kind: ValueKind::Bool,
+    },
+    EditorSettingField {
+        key: ASSETS_LIST_VIEW_KEY,
+        label: "show assets as list",
+        needs_restart: false,
+        fallback: "false",
+        kind: ValueKind::Bool,
+    },
+    EditorSettingField {
         key: GIZMO_HIT_RADIUS_KEY,
         label: "gizmo hit radius",
         needs_restart: false,
@@ -294,7 +333,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
                 .with_max_decimals(2),
         ),
     },
-    PreferenceField {
+    EditorSettingField {
         key: GIZMO_SCALE_KEY,
         label: "gizmo scale",
         needs_restart: false,
@@ -305,7 +344,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
                 .with_max_decimals(2),
         ),
     },
-    PreferenceField {
+    EditorSettingField {
         key: GIZMO_ICON_SIZE_KEY,
         label: "gizmo icon size",
         needs_restart: false,
@@ -317,7 +356,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
             GIZMO_ICON_SIZE_RANGE.1 as f64,
         )),
     },
-    PreferenceField {
+    EditorSettingField {
         key: FLY_SPEED_KEY,
         label: "fly speed",
         needs_restart: false,
@@ -330,91 +369,91 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
                 .with_max_decimals(2),
         ),
     },
-    PreferenceField {
+    EditorSettingField {
         key: PAN_SPEED_KEY,
         label: "pan speed",
         needs_restart: false,
         fallback: "0.9",
         kind: ValueKind::Number(GESTURE_SPEED),
     },
-    PreferenceField {
+    EditorSettingField {
         key: ROTATION_SPEED_KEY,
         label: "rotate speed",
         needs_restart: false,
         fallback: "0.7",
         kind: ValueKind::Number(GESTURE_SPEED),
     },
-    PreferenceField {
+    EditorSettingField {
         key: ZOOM_SPEED_KEY,
         label: "zoom speed",
         needs_restart: false,
         fallback: "0.6",
         kind: ValueKind::Number(GESTURE_SPEED),
     },
-    PreferenceField {
+    EditorSettingField {
         key: CAMERA_SMOOTHING_KEY,
         label: "camera smoothing",
         needs_restart: false,
         fallback: "true",
         kind: ValueKind::Bool,
     },
-    PreferenceField {
+    EditorSettingField {
         key: PAN_SMOOTHING_KEY,
         label: "pan smoothing ms",
         needs_restart: false,
         fallback: "24",
         kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
     },
-    PreferenceField {
+    EditorSettingField {
         key: FLIGHT_SMOOTHING_KEY,
         label: "fly smoothing ms",
         needs_restart: false,
         fallback: "64",
         kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
     },
-    PreferenceField {
+    EditorSettingField {
         key: ROTATION_SMOOTHING_KEY,
         label: "rotate smoothing ms",
         needs_restart: false,
         fallback: "20",
         kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
     },
-    PreferenceField {
+    EditorSettingField {
         key: ZOOM_SMOOTHING_KEY,
         label: "zoom smoothing ms",
         needs_restart: false,
         fallback: "32",
         kind: ValueKind::Number(SMOOTHING_MILLISECONDS),
     },
-    PreferenceField {
+    EditorSettingField {
         key: "code_editor_command",
         label: "code editor command",
         needs_restart: false,
         fallback: "",
         kind: ValueKind::Text,
     },
-    PreferenceField {
+    EditorSettingField {
         key: "snapping_steps.translation",
         label: "snap translate step",
         needs_restart: false,
         fallback: "0.5",
         kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
-    PreferenceField {
+    EditorSettingField {
         key: "snapping_steps.rotation_degrees",
         label: "snap rotate degrees",
         needs_restart: false,
         fallback: "15",
         kind: ValueKind::Number(NumberShape::FRACTIONAL.with_bounds(Some(0.0), Some(360.0))),
     },
-    PreferenceField {
+    EditorSettingField {
         key: "snapping_steps.scale",
         label: "snap scale step",
         needs_restart: false,
         fallback: "0.1",
         kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
-    PreferenceField {
+    EditorSettingField {
         key: "history_step_cap",
         label: "undo step cap",
         needs_restart: false,
@@ -423,15 +462,15 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
         fallback: "500",
         kind: ValueKind::Number(POSITIVE_WHOLE),
     },
-    PreferenceField {
+    EditorSettingField {
         key: "history_memory_budget_mb",
         label: "undo memory MB",
         needs_restart: false,
         fallback: "256",
         kind: ValueKind::Number(POSITIVE_WHOLE),
     },
-    PreferenceField {
-        key: THEME_PREFERENCE_KEY,
+    EditorSettingField {
+        key: THEME_KEY,
         label: "theme file",
         needs_restart: false,
         fallback: "",
@@ -439,21 +478,21 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
     },
     // The three switches below are read once, before the first window, so a
     // change takes effect at the next start.
-    PreferenceField {
+    EditorSettingField {
         key: CONTINUOUS_REDRAW_KEY,
         label: "continuous redraw",
         needs_restart: true,
         fallback: "false",
         kind: ValueKind::Bool,
     },
-    PreferenceField {
+    EditorSettingField {
         key: UI_OVERLAY_KEY,
         label: "UI overlay",
         needs_restart: true,
         fallback: "true",
         kind: ValueKind::Bool,
     },
-    PreferenceField {
+    EditorSettingField {
         key: DETACHED_VIEWS_KEY,
         label: "detached views",
         needs_restart: true,
@@ -466,11 +505,11 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 24] = [
 // Types
 // =============================================================================
 
-/// One clamped numeric preference: its key, the default a missing key keeps,
+/// One clamped numeric setting: its key, the default a missing key keeps,
 /// and the range a file's value is clamped into.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NumberPreference {
-    /// The preference's dotted key.
+pub struct NumberSetting {
+    /// The editor setting's dotted key.
     pub key: &'static str,
     /// The value a missing or unusable key keeps.
     pub default: f32,
@@ -478,7 +517,7 @@ pub struct NumberPreference {
     pub range: (f32, f32),
 }
 
-impl NumberPreference {
+impl NumberSetting {
     /// Reads the key as a finite number, falling back to the default and
     /// clamping the result into the range.
     pub fn read(&self, document: &Map<String, Value>) -> f32 {
@@ -494,86 +533,86 @@ impl NumberPreference {
     }
 }
 
-/// The gizmo hit radius preference.
-pub const GIZMO_HIT_RADIUS_PREFERENCE: NumberPreference = NumberPreference {
+/// The gizmo hit radius setting.
+pub const GIZMO_HIT_RADIUS_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: GIZMO_HIT_RADIUS_KEY,
     default: GIZMO_HIT_RADIUS_DEFAULT,
     range: GIZMO_HIT_RADIUS_RANGE,
 };
 
-/// The gizmo scale preference.
-pub const GIZMO_SCALE_PREFERENCE: NumberPreference = NumberPreference {
+/// The gizmo scale setting.
+pub const GIZMO_SCALE_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: GIZMO_SCALE_KEY,
     default: GIZMO_SCALE_DEFAULT,
     range: GIZMO_SCALE_RANGE,
 };
 
-/// The scene badge icon size preference.
-pub const GIZMO_ICON_SIZE_PREFERENCE: NumberPreference = NumberPreference {
+/// The scene badge icon size setting.
+pub const GIZMO_ICON_SIZE_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: GIZMO_ICON_SIZE_KEY,
     default: GIZMO_ICON_SIZE_DEFAULT,
     range: GIZMO_ICON_SIZE_RANGE,
 };
 
-/// The viewport camera's free-fly speed preference.
-pub const FLY_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+/// The viewport camera's free-fly speed setting.
+pub const FLY_SPEED_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: FLY_SPEED_KEY,
     default: FLY_SPEED_DEFAULT,
     range: FLY_SPEED_RANGE,
 };
 
-/// The speed preference of a pan.
-pub const PAN_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+/// The speed setting of a pan.
+pub const PAN_SPEED_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: PAN_SPEED_KEY,
     default: PAN_SPEED_DEFAULT,
     range: GESTURE_SPEED_RANGE,
 };
 
-/// The speed preference of an orbit or a free-fly look.
-pub const ROTATION_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+/// The speed setting of an orbit or a free-fly look.
+pub const ROTATION_SPEED_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: ROTATION_SPEED_KEY,
     default: ROTATION_SPEED_DEFAULT,
     range: GESTURE_SPEED_RANGE,
 };
 
-/// The speed preference of a zoom or a dolly.
-pub const ZOOM_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+/// The speed setting of a zoom or a dolly.
+pub const ZOOM_SPEED_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: ZOOM_SPEED_KEY,
     default: ZOOM_SPEED_DEFAULT,
     range: GESTURE_SPEED_RANGE,
 };
 
-/// The smoothing time preference of a pan.
-pub const PAN_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+/// The smoothing time setting of a pan.
+pub const PAN_SMOOTHING_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: PAN_SMOOTHING_KEY,
     default: PAN_SMOOTHING_MILLISECONDS_DEFAULT,
     range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
 };
 
-/// The smoothing time preference of a free-fly movement.
-pub const FLIGHT_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+/// The smoothing time setting of a free-fly movement.
+pub const FLIGHT_SMOOTHING_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: FLIGHT_SMOOTHING_KEY,
     default: FLIGHT_SMOOTHING_MILLISECONDS_DEFAULT,
     range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
 };
 
-/// The smoothing time preference of an orbit or a free-fly look.
-pub const ROTATION_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+/// The smoothing time setting of an orbit or a free-fly look.
+pub const ROTATION_SMOOTHING_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: ROTATION_SMOOTHING_KEY,
     default: ROTATION_SMOOTHING_MILLISECONDS_DEFAULT,
     range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
 };
 
-/// The smoothing time preference of a zoom or a dolly.
-pub const ZOOM_SMOOTHING_PREFERENCE: NumberPreference = NumberPreference {
+/// The smoothing time setting of a zoom or a dolly.
+pub const ZOOM_SMOOTHING_EDITOR_SETTING: NumberSetting = NumberSetting {
     key: ZOOM_SMOOTHING_KEY,
     default: ZOOM_SMOOTHING_MILLISECONDS_DEFAULT,
     range: CAMERA_SMOOTHING_MILLISECONDS_RANGE,
 };
 
-/// One editable preference: the document key, the row's label, the text a
+/// One editable setting: the document key, the row's label, the text a
 /// file without the key shows and the kind of value it holds.
-pub struct PreferenceField {
+pub struct EditorSettingField {
     /// The file's key; a dot nests into an object.
     pub key: &'static str,
     /// The label the row shows.
@@ -593,7 +632,7 @@ pub struct PreferenceField {
 /// It holds one display string per editable key, the parsed icon size the
 /// badges are drawn with, and the project's remembered gizmo entry.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PreferencesView {
+pub struct EditorSettingsView {
     /// One display string per editable field, keyed like the fields. It is
     /// the file's value, without any live preview.
     pub row_text_by_key: BTreeMap<String, String>,
@@ -603,34 +642,38 @@ pub struct PreferencesView {
     /// The scene badges' icon size, in points. The shell draws with the number
     /// rather than with the row's text, and the number follows a live preview.
     pub gizmo_icon_size: f32,
+    /// Whether the Assets tab shows the open folder as a list of rows instead
+    /// of a grid of tiles.
+    pub assets_list_view: bool,
     /// The project key the per-project entry is remembered under.
     pub project_name: Option<String>,
     /// The project's remembered gizmo entry, as the file holds it. A file with
     /// no entry for this project leaves it at the defaults.
-    pub project_gizmo_preferences: GizmoProjectPreferences,
+    pub project_gizmo_settings: StoredProjectGizmoSettings,
     /// Whether the file carries the project's entry at all.
     pub project_remembered: bool,
 }
 
-impl Default for PreferencesView {
+impl Default for EditorSettingsView {
     fn default() -> Self {
         Self {
             row_text_by_key: BTreeMap::new(),
             stored_keys: BTreeSet::new(),
             gizmo_icon_size: GIZMO_ICON_SIZE_DEFAULT,
+            assets_list_view: false,
             project_name: None,
-            project_gizmo_preferences: GizmoProjectPreferences::default(),
+            project_gizmo_settings: StoredProjectGizmoSettings::default(),
             project_remembered: false,
         }
     }
 }
 
-impl PreferencesView {
+impl EditorSettingsView {
     /// Builds the view from one parsed document.
     ///
     /// `project_name` names the per-project entry to read from
     /// `gizmo.projects`. A name the file does not hold leaves
-    /// `project_gizmo_preferences` at its defaults and `project_remembered`
+    /// `project_gizmo_settings` at its defaults and `project_remembered`
     /// false.
     pub fn from_document(document: &Map<String, Value>, project_name: Option<&str>) -> Self {
         // Step 1: read the editable rows' texts and which keys are stored.
@@ -641,15 +684,16 @@ impl PreferencesView {
             let projects = lookup(document, "gizmo.projects")?.as_object()?;
             projects.get(name)
         });
-        let project_gizmo_preferences = project_entry
+        let project_gizmo_settings = project_entry
             .and_then(|entry| serde_json::from_value(entry.clone()).ok())
             .unwrap_or_default();
         Self {
             row_text_by_key,
             stored_keys,
             gizmo_icon_size: read_gizmo_icon_size(document),
+            assets_list_view: read_assets_list_view(document),
             project_name: project_name.map(str::to_string),
-            project_gizmo_preferences,
+            project_gizmo_settings,
             project_remembered: project_entry.is_some(),
         }
     }
@@ -676,7 +720,7 @@ impl PreferencesView {
 /// Returns one display text per editable row: the value `document` holds, or
 /// the row's fallback when it holds none.
 fn collect_row_texts(document: &Map<String, Value>) -> BTreeMap<String, String> {
-    PREFERENCE_FIELDS
+    EDITOR_SETTING_FIELDS
         .iter()
         .map(|field| {
             let row_text = lookup(document, field.key)
@@ -689,14 +733,14 @@ fn collect_row_texts(document: &Map<String, Value>) -> BTreeMap<String, String> 
 
 /// Returns the editable keys `document` holds a value for.
 fn collect_stored_keys(document: &Map<String, Value>) -> BTreeSet<String> {
-    PREFERENCE_FIELDS
+    EDITOR_SETTING_FIELDS
         .iter()
         .filter(|field| lookup(document, field.key).is_some())
         .map(|field| field.key.to_string())
         .collect()
 }
 
-impl PreferencesView {
+impl EditorSettingsView {
     /// Returns whether the file holds a value for `key`.
     pub fn is_stored(&self, key: &str) -> bool {
         self.stored_keys.contains(key)
@@ -718,13 +762,14 @@ impl PreferencesView {
 
 /// Returns the keymap preset the file selects.
 ///
-/// A key that is absent, blank or unknown selects the default, Blender. The
+/// A key that is absent, blank or unknown selects the default, Pill. The
 /// viewport navigation chords are resolved from the result.
 pub fn read_keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
     let Some(Value::String(preset_name)) = lookup(document, KEYMAP_PRESET_KEY) else {
         return KeymapPreset::default();
     };
     match preset_name.trim().to_ascii_lowercase().as_str() {
+        "pill" => KeymapPreset::Pill,
         "blender" => KeymapPreset::Blender,
         "unity" => KeymapPreset::Unity,
         "godot" => KeymapPreset::Godot,
@@ -742,7 +787,7 @@ pub fn read_keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
 /// [`GIZMO_SCALE_RANGE`] is clamped: a zero or negative scale would draw
 /// nothing to grab.
 pub fn read_gizmo_scale(document: &Map<String, Value>) -> f32 {
-    GIZMO_SCALE_PREFERENCE.read(document)
+    GIZMO_SCALE_EDITOR_SETTING.read(document)
 }
 
 /// Returns the gizmo handle's hit radius the file asks for, as a multiplier on
@@ -754,7 +799,7 @@ pub fn read_gizmo_scale(document: &Map<String, Value>) -> f32 {
 /// [`GIZMO_HIT_RADIUS_RANGE`] is clamped: a zero radius would make the gizmo
 /// ungrabbable.
 pub fn read_gizmo_hit_radius(document: &Map<String, Value>) -> f32 {
-    GIZMO_HIT_RADIUS_PREFERENCE.read(document)
+    GIZMO_HIT_RADIUS_EDITOR_SETTING.read(document)
 }
 
 /// Returns the component gizmo types the file hides.
@@ -781,7 +826,7 @@ pub fn read_hidden_gizmo_types(document: &Map<String, Value>) -> Vec<String> {
 /// [`GIZMO_ICON_SIZE_RANGE`] is clamped: a zero or negative size would draw
 /// nothing to click on.
 pub fn read_gizmo_icon_size(document: &Map<String, Value>) -> f32 {
-    GIZMO_ICON_SIZE_PREFERENCE.read(document)
+    GIZMO_ICON_SIZE_EDITOR_SETTING.read(document)
 }
 
 /// Returns the viewport camera's free-fly speed multiplier the file asks for.
@@ -789,7 +834,7 @@ pub fn read_gizmo_icon_size(document: &Map<String, Value>) -> f32 {
 /// A missing, blank or unparsable value keeps the default, and a value outside
 /// [`FLY_SPEED_RANGE`] is clamped.
 pub fn read_fly_speed(document: &Map<String, Value>) -> f32 {
-    FLY_SPEED_PREFERENCE.read(document)
+    FLY_SPEED_EDITOR_SETTING.read(document)
 }
 
 /// Returns the speed multipliers of a pan, a turn and a zoom the file asks for.
@@ -798,10 +843,22 @@ pub fn read_fly_speed(document: &Map<String, Value>) -> f32 {
 /// [`GESTURE_SPEED_RANGE`] is clamped.
 pub fn read_camera_speeds(document: &Map<String, Value>) -> CameraSpeeds {
     CameraSpeeds {
-        pan_speed: PAN_SPEED_PREFERENCE.read(document),
-        rotation_speed: ROTATION_SPEED_PREFERENCE.read(document),
-        zoom_speed: ZOOM_SPEED_PREFERENCE.read(document),
+        pan_speed: PAN_SPEED_EDITOR_SETTING.read(document),
+        rotation_speed: ROTATION_SPEED_EDITOR_SETTING.read(document),
+        zoom_speed: ZOOM_SPEED_EDITOR_SETTING.read(document),
     }
+}
+
+/// Returns whether Play brings the Game tab forward. A missing value, or one
+/// that is not a flag, reads as `true`.
+pub fn read_focus_game_on_play(document: &Map<String, Value>) -> bool {
+    read_boolean(document, FOCUS_GAME_ON_PLAY_KEY).unwrap_or(true)
+}
+
+/// Returns whether the Assets tab lists the open folder in rows. A missing
+/// value, or one that is not a flag, reads as `false`: the grid of tiles.
+pub fn read_assets_list_view(document: &Map<String, Value>) -> bool {
+    read_boolean(document, ASSETS_LIST_VIEW_KEY).unwrap_or(false)
 }
 
 /// Returns how long each kind of camera motion eases for.
@@ -814,16 +871,16 @@ pub fn read_camera_smoothing(document: &Map<String, Value>) -> CameraSmoothing {
     if !read_boolean(document, CAMERA_SMOOTHING_KEY).unwrap_or(true) {
         return CameraSmoothing::OFF;
     }
-    let read_seconds = |preference: NumberPreference| preference.read(document) / 1000.0;
+    let read_seconds = |editor_setting: NumberSetting| editor_setting.read(document) / 1000.0;
     CameraSmoothing {
-        pan_seconds: read_seconds(PAN_SMOOTHING_PREFERENCE),
-        flight_seconds: read_seconds(FLIGHT_SMOOTHING_PREFERENCE),
-        rotation_seconds: read_seconds(ROTATION_SMOOTHING_PREFERENCE),
-        zoom_seconds: read_seconds(ZOOM_SMOOTHING_PREFERENCE),
+        pan_seconds: read_seconds(PAN_SMOOTHING_EDITOR_SETTING),
+        flight_seconds: read_seconds(FLIGHT_SMOOTHING_EDITOR_SETTING),
+        rotation_seconds: read_seconds(ROTATION_SMOOTHING_EDITOR_SETTING),
+        zoom_seconds: read_seconds(ZOOM_SMOOTHING_EDITOR_SETTING),
     }
 }
 
-/// Formats a fly-speed multiplier as the text the preferences file stores:
+/// Formats a fly-speed multiplier as the text the editor settings file stores:
 /// rounded to the row's two decimals, without a trailing `.0`.
 pub fn format_fly_speed(fly_speed: f32) -> String {
     format!("{}", (fly_speed * 100.0).round() / 100.0)
@@ -834,7 +891,7 @@ pub fn format_fly_speed(fly_speed: f32) -> String {
 /// Each one decides how a window is built or how the frame loop runs, so
 /// a change to the file takes effect at the next start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StartupPreferences {
+pub struct StartupSettings {
     /// Whether every frame is drawn ([`CONTINUOUS_REDRAW_KEY`]).
     pub is_continuous_redraw_enabled: bool,
     /// Whether the UI is drawn on an overlay above the scene views
@@ -845,7 +902,7 @@ pub struct StartupPreferences {
     pub should_detach_views: bool,
 }
 
-impl Default for StartupPreferences {
+impl Default for StartupSettings {
     fn default() -> Self {
         Self {
             is_continuous_redraw_enabled: false,
@@ -855,7 +912,7 @@ impl Default for StartupPreferences {
     }
 }
 
-impl StartupPreferences {
+impl StartupSettings {
     /// Reads the three switches from one parsed document. A missing key, or
     /// one that is not a flag, keeps its default.
     pub fn from_document(document: &Map<String, Value>) -> Self {
@@ -871,14 +928,73 @@ impl StartupPreferences {
     }
 }
 
-/// Reads the switches the editor starts with from the preferences file in
+/// Renames a settings file left under its former name to [`EDITOR_SETTINGS_FILE`],
+/// so an editor from before the rename hands its values on.
+///
+/// Does nothing when there is no such file, or when the current file exists:
+/// the current one always wins. Call it once, before the first read. A rename
+/// that fails is logged and leaves the former file as it was, and the editor
+/// starts with the defaults.
+pub fn adopt_former_file(layout_directory: &Path) {
+    let former_file_path = layout_directory.join(FORMER_EDITOR_SETTINGS_FILE);
+    let editor_settings_path = layout_directory.join(EDITOR_SETTINGS_FILE);
+    if editor_settings_path.exists() || !former_file_path.is_file() {
+        return;
+    }
+    match std::fs::rename(&former_file_path, &editor_settings_path) {
+        Ok(()) => pill_core::info!(
+            target: telemetry_target::EDITOR,
+            from = %former_file_path.display(),
+            to = %editor_settings_path.display(),
+            "editor settings file renamed"
+        ),
+        Err(error) => pill_core::warn!(
+            target: telemetry_target::EDITOR,
+            path = %former_file_path.display(),
+            error = %error,
+            "editor settings file rename failed"
+        ),
+    }
+}
+
+/// Puts the editor settings file and the keybindings file aside, so every
+/// setting and shortcut is at its default. Returns how many files it moved.
+///
+/// Each file is renamed with [`BACKUP_FILE_SUFFIX`] added to its name, which
+/// replaces the copy an earlier reset left. A file that does not exist is
+/// skipped. A settings file still under its former name goes too, or
+/// [`adopt_former_file`] would bring its values back at the next start.
+///
+/// # Errors
+///
+/// Returns a message naming the file when a rename fails. The files before it
+/// have been moved by then.
+pub fn reset_state_files(layout_directory: &Path) -> Result<usize, String> {
+    let mut moved_file_count = 0;
+    for file_name in [
+        EDITOR_SETTINGS_FILE,
+        KEYBINDINGS_FILE,
+        FORMER_EDITOR_SETTINGS_FILE,
+    ] {
+        let file_path = layout_directory.join(file_name);
+        let backup_file_path = layout_directory.join(format!("{file_name}{BACKUP_FILE_SUFFIX}"));
+        match std::fs::rename(&file_path, &backup_file_path) {
+            Ok(()) => moved_file_count += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot put {file_name} aside: {error}")),
+        }
+    }
+    Ok(moved_file_count)
+}
+
+/// Reads the switches the editor starts with from the editor settings file in
 /// `layout_directory`.
 ///
 /// A missing file gives the defaults. So does one that does not read, which
-/// the editor reports once its preferences watch reads the same file.
-pub fn read_startup_preferences(layout_directory: &Path) -> StartupPreferences {
+/// the editor reports once its settings watch reads the same file.
+pub fn read_startup_settings(layout_directory: &Path) -> StartupSettings {
     read_document(layout_directory)
-        .map(|document| StartupPreferences::from_document(&document))
+        .map(|document| StartupSettings::from_document(&document))
         .unwrap_or_default()
 }
 
@@ -934,7 +1050,7 @@ fn format_json_value(json_value: &Value) -> String {
 /// array round-trips. When that fails, the text is quoted and parsed as a JSON
 /// string. Text that still does not parse (it holds an unescaped quote, for
 /// example) is returned as plain text.
-pub fn parse_preference_value(text: &str) -> Value {
+pub fn parse_editor_setting_value(text: &str) -> Value {
     let trimmed = text.trim();
     serde_json::from_str::<Value>(trimmed)
         .or_else(|_| serde_json::from_str::<Value>(&format!("\"{trimmed}\"")))
@@ -975,10 +1091,10 @@ pub fn set_key(
     Ok(())
 }
 
-/// Parses the `#rrggbbaa` text a colour preference stores into linear colour
+/// Parses the `#rrggbbaa` text a colour setting stores into linear colour
 /// channels. The code may start with `#` and may use either case; anything
 /// that is not eight hex digits gives `None`.
-pub fn parse_preference_color(text: &str) -> Option<[f32; 4]> {
+pub fn parse_setting_color(text: &str) -> Option<[f32; 4]> {
     let digits = text.trim().trim_start_matches('#');
     if digits.len() != 8 {
         return None;
@@ -986,9 +1102,9 @@ pub fn parse_preference_color(text: &str) -> Option<[f32; 4]> {
     crate::value_field::read_color_hex_digits(digits, &[0.0; 4])
 }
 
-/// Formats linear colour channels as the `#rrggbbaa` text a colour preference
+/// Formats linear colour channels as the `#rrggbbaa` text a colour setting
 /// stores, in lowercase, through the colour field's own formatter.
-pub fn format_preference_color(channels: &[f32; 4]) -> String {
+pub fn format_setting_color(channels: &[f32; 4]) -> String {
     format!(
         "#{}",
         crate::value_field::format_color_hex(channels, 4).to_ascii_lowercase()
@@ -1021,7 +1137,7 @@ pub fn remove_key(document: &mut Map<String, Value>, key: &str) {
 /// at its dotted key, and the file document itself is left untouched. A pair
 /// whose key cannot be written is skipped, so one bad preview cannot drop the
 /// file's values.
-pub fn merge_preference_previews(
+pub fn merge_editor_setting_previews(
     file_document: &Map<String, Value>,
     previews: &BTreeMap<String, String>,
 ) -> Map<String, Value> {
@@ -1031,33 +1147,37 @@ pub fn merge_preference_previews(
             remove_key(&mut overlaid_document, key);
             continue;
         }
-        let _ = set_key(&mut overlaid_document, key, parse_preference_value(text));
+        let _ = set_key(
+            &mut overlaid_document,
+            key,
+            parse_editor_setting_value(text),
+        );
     }
     overlaid_document
 }
 
-/// Reads the preferences document a write will modify.
+/// Reads the editor settings document a write will modify.
 ///
 /// A missing file is an empty document, so the first save creates it. A file
 /// that exists and cannot be read or parsed is an error instead. Reading it as
 /// empty would let the next save write a file holding only the keys it set,
-/// erasing every unrelated preference.
+/// erasing every unrelated setting.
 ///
 /// # Errors
 ///
 /// Returns a message naming the file when it cannot be read, is not YAML, or is
 /// not a YAML mapping.
 pub fn read_document(layout_directory: &Path) -> Result<Map<String, Value>, String> {
-    let preferences_path = layout_directory.join(PREFERENCES_FILE);
-    match crate::editor_files::read_yaml::<Value>(&preferences_path) {
+    let editor_settings_path = layout_directory.join(EDITOR_SETTINGS_FILE);
+    match crate::editor_files::read_yaml::<Value>(&editor_settings_path) {
         Ok(Some(Value::Object(document))) => Ok(document),
-        Ok(Some(_)) => Err(format!("{PREFERENCES_FILE} is not a YAML mapping")),
+        Ok(Some(_)) => Err(format!("{EDITOR_SETTINGS_FILE} is not a YAML mapping")),
         Ok(None) => Ok(Map::new()),
         Err(error) => Err(error.message()),
     }
 }
 
-/// Parses a preferences file's text into its document.
+/// Parses an editor settings file's text into its document.
 ///
 /// # Errors
 ///
@@ -1065,10 +1185,10 @@ pub fn read_document(layout_directory: &Path) -> Result<Map<String, Value>, Stri
 /// mapping.
 pub fn parse_document(text: &str) -> Result<Map<String, Value>, String> {
     let parsed_document: Value = crate::editor_files::parse_yaml(text.as_bytes())
-        .map_err(|message| format!("{PREFERENCES_FILE} is {message}"))?;
+        .map_err(|message| format!("{EDITOR_SETTINGS_FILE} is {message}"))?;
     match parsed_document {
         Value::Object(document) => Ok(document),
-        _ => Err(format!("{PREFERENCES_FILE} is not a YAML mapping")),
+        _ => Err(format!("{EDITOR_SETTINGS_FILE} is not a YAML mapping")),
     }
 }
 
@@ -1084,12 +1204,12 @@ pub fn write_document(
     layout_directory: &Path,
     document: &Map<String, Value>,
 ) -> Result<(), String> {
-    let preferences_path = layout_directory.join(PREFERENCES_FILE);
-    crate::editor_files::write_yaml(&preferences_path, &Value::Object(document.clone()))
+    let editor_settings_path = layout_directory.join(EDITOR_SETTINGS_FILE);
+    crate::editor_files::write_yaml(&editor_settings_path, &Value::Object(document.clone()))
         .map_err(|error| error.message())
 }
 
-/// Reads the preferences document, applies the edit and writes it back.
+/// Reads the editor settings document, applies the edit and writes it back.
 ///
 /// Use this when a caller updates only the keys it owns. The rest of the
 /// document is left alone. A document that cannot be read stops the edit
@@ -1120,7 +1240,7 @@ mod tests {
     /// directory, named so parallel runs do not collide.
     fn create_scratch_directory(label: &str) -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!(
-            "ecs-preferences-{label}-{}-{}",
+            "ecs-editor-settings-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1131,13 +1251,76 @@ mod tests {
         directory
     }
 
+    /// The reset leaves no settings or keybindings behind, keeps the newest of
+    /// each as a backup, and has nothing to do the second time.
+    #[test]
+    fn a_reset_puts_the_state_files_aside() {
+        let directory = create_scratch_directory("factory-reset");
+        let settings_backup_path = directory.join("editor_settings.yaml.bak");
+        std::fs::write(&settings_backup_path, "an older backup").unwrap();
+        std::fs::write(
+            directory.join(EDITOR_SETTINGS_FILE),
+            "editor:\n  fly_speed: 2.5\n",
+        )
+        .unwrap();
+        std::fs::write(directory.join(KEYBINDINGS_FILE), "preset: blender\n").unwrap();
+        std::fs::write(
+            directory.join(FORMER_EDITOR_SETTINGS_FILE),
+            "editor:\n  fly_speed: 9\n",
+        )
+        .unwrap();
+
+        assert_eq!(reset_state_files(&directory), Ok(3));
+
+        adopt_former_file(&directory);
+        assert!(!directory.join(EDITOR_SETTINGS_FILE).exists());
+        assert!(!directory.join(KEYBINDINGS_FILE).exists());
+        assert_eq!(
+            std::fs::read_to_string(&settings_backup_path).unwrap(),
+            "editor:\n  fly_speed: 2.5\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join("keybindings.yaml.bak")).unwrap(),
+            "preset: blender\n"
+        );
+        assert_eq!(reset_state_files(&directory), Ok(0));
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
     /// Every editable row's key is one the document helpers can write and read
     /// back. The table, the dotted-key path and the reader therefore agree, so
     /// a duplicated or malformed key fails here instead of becoming a row whose
     /// saved value nothing reads.
     #[test]
-    fn every_preference_field_round_trips_through_its_key() {
-        for field in &PREFERENCE_FIELDS {
+    fn a_file_under_the_former_name_is_carried_over_once() {
+        let directory = create_scratch_directory("former-name");
+        let former_file_path = directory.join(FORMER_EDITOR_SETTINGS_FILE);
+        std::fs::write(&former_file_path, "editor:\n  fly_speed: 2.5\n").unwrap();
+
+        adopt_former_file(&directory);
+
+        assert!(
+            !former_file_path.exists(),
+            "the former file was left behind"
+        );
+        let document = read_document(&directory).expect("the carried document reads");
+        assert_eq!(read_fly_speed(&document), 2.5);
+
+        // A second file under the former name must not replace the current one.
+        std::fs::write(&former_file_path, "editor:\n  fly_speed: 9\n").unwrap();
+        adopt_former_file(&directory);
+        let kept_document = read_document(&directory).expect("the current document reads");
+        assert_eq!(read_fly_speed(&kept_document), 2.5);
+        assert!(
+            former_file_path.exists(),
+            "a file that was not used is kept"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn every_editor_setting_field_round_trips_through_its_key() {
+        for field in &EDITOR_SETTING_FIELDS {
             let mut document = Map::new();
             set_key(&mut document, field.key, serde_json::json!("probe"))
                 .unwrap_or_else(|error| panic!("{} cannot be written: {error}", field.key));
@@ -1147,7 +1330,7 @@ mod tests {
                 "{} did not read back what the table wrote",
                 field.key
             );
-            let view = PreferencesView::from_document(&document, None);
+            let view = EditorSettingsView::from_document(&document, None);
             assert_eq!(
                 view.find_row_text(field.key),
                 "probe",
@@ -1163,15 +1346,15 @@ mod tests {
     fn the_startup_switches_read_flags_and_keep_their_defaults() {
         let mut document = Map::new();
         assert_eq!(
-            StartupPreferences::from_document(&document),
-            StartupPreferences::default()
+            StartupSettings::from_document(&document),
+            StartupSettings::default()
         );
         set_key(&mut document, CONTINUOUS_REDRAW_KEY, Value::Bool(true)).unwrap();
         set_key(&mut document, UI_OVERLAY_KEY, Value::String("false".into())).unwrap();
         set_key(&mut document, DETACHED_VIEWS_KEY, serde_json::json!(1)).unwrap();
         assert_eq!(
-            StartupPreferences::from_document(&document),
-            StartupPreferences {
+            StartupSettings::from_document(&document),
+            StartupSettings {
                 is_continuous_redraw_enabled: true,
                 is_ui_overlay_enabled: false,
                 should_detach_views: true,
@@ -1183,30 +1366,30 @@ mod tests {
             Value::String("sometimes".into()),
         )
         .unwrap();
-        assert!(StartupPreferences::from_document(&document).is_ui_overlay_enabled);
+        assert!(StartupSettings::from_document(&document).is_ui_overlay_enabled);
     }
 
     #[test]
-    fn a_preference_colour_round_trips_and_refuses_unusable_text() {
+    fn a_setting_colour_round_trips_and_refuses_unusable_text() {
         let grid_colour = [0.42, 0.43, 0.46, 1.0];
-        let formatted = format_preference_color(&grid_colour);
+        let formatted = format_setting_color(&grid_colour);
         assert!(formatted.starts_with('#'), "{formatted}");
         assert_eq!(formatted.len(), 9, "{formatted}");
-        let parsed = parse_preference_color(&formatted).expect("the formatted colour parses");
+        let parsed = parse_setting_color(&formatted).expect("the formatted colour parses");
         for (channel, expected) in parsed.iter().zip(grid_colour) {
             assert!((channel - expected).abs() < 0.01, "{parsed:?}");
         }
         // The alpha scales linearly and the code may be written either way up
         // and with or without the hash.
-        let half_alpha = parse_preference_color("80000080").expect("no hash parses");
+        let half_alpha = parse_setting_color("80000080").expect("no hash parses");
         assert_eq!(half_alpha[3], 128.0 / 255.0);
         assert_eq!(
-            parse_preference_color("#00000000").map(|channels| channels[3]),
+            parse_setting_color("#00000000").map(|channels| channels[3]),
             Some(0.0)
         );
-        assert_eq!(parse_preference_color("#fff"), None);
-        assert_eq!(parse_preference_color("#gggggggg"), None);
-        assert_eq!(parse_preference_color(""), None);
+        assert_eq!(parse_setting_color("#fff"), None);
+        assert_eq!(parse_setting_color("#gggggggg"), None);
+        assert_eq!(parse_setting_color(""), None);
     }
 
     #[test]
@@ -1215,8 +1398,8 @@ mod tests {
             (VIEWPORT_BACKGROUND_DEFAULT, "#636363ff"),
             (VIEWPORT_GRID_COLOUR_DEFAULT, "#c9c9c98d"),
         ] {
-            assert_eq!(format_preference_color(&default_channels), expected_text);
-            let parsed_channels = parse_preference_color(expected_text).unwrap();
+            assert_eq!(format_setting_color(&default_channels), expected_text);
+            let parsed_channels = parse_setting_color(expected_text).unwrap();
             for (default_channel, parsed_channel) in default_channels.iter().zip(parsed_channels) {
                 assert!(
                     (default_channel - parsed_channel).abs() < 1e-6,
@@ -1245,14 +1428,14 @@ mod tests {
 
     #[test]
     fn text_parses_as_bare_json_first_then_a_string() {
-        assert_eq!(parse_preference_value("0.3"), serde_json::json!(0.3));
-        assert_eq!(parse_preference_value("42"), serde_json::json!(42));
-        assert_eq!(parse_preference_value("true"), serde_json::json!(true));
+        assert_eq!(parse_editor_setting_value("0.3"), serde_json::json!(0.3));
+        assert_eq!(parse_editor_setting_value("42"), serde_json::json!(42));
+        assert_eq!(parse_editor_setting_value("true"), serde_json::json!(true));
         assert_eq!(
-            parse_preference_value("code ."),
+            parse_editor_setting_value("code ."),
             serde_json::json!("code .")
         );
-        assert_eq!(parse_preference_value(""), serde_json::json!(""));
+        assert_eq!(parse_editor_setting_value(""), serde_json::json!(""));
     }
 
     #[test]
@@ -1273,9 +1456,9 @@ mod tests {
         assert_eq!(read_gizmo_scale(&document), GIZMO_SCALE_RANGE.1);
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!("huge")).unwrap();
         assert_eq!(read_gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
-        // The Preferences tab offers the row, and its fallback text shows the
+        // The Editor Settings tab offers the row, and its fallback text shows the
         // size the default draws.
-        let row = PREFERENCE_FIELDS
+        let row = EDITOR_SETTING_FIELDS
             .iter()
             .find(|field| field.key == GIZMO_SCALE_KEY)
             .expect("the tab carries a gizmo scale row");
@@ -1332,16 +1515,16 @@ mod tests {
         assert_eq!(read_gizmo_icon_size(&document), GIZMO_ICON_SIZE_DEFAULT);
         // The view carries the parsed size beside the row's text.
         set_key(&mut document, GIZMO_ICON_SIZE_KEY, serde_json::json!(24)).unwrap();
-        let view = PreferencesView::from_document(&document, None);
+        let view = EditorSettingsView::from_document(&document, None);
         assert_eq!(view.find_row_text(GIZMO_ICON_SIZE_KEY), "24");
         assert_eq!(view.gizmo_icon_size, 24.0);
         assert_eq!(
-            PreferencesView::default().gizmo_icon_size,
+            EditorSettingsView::default().gizmo_icon_size,
             GIZMO_ICON_SIZE_DEFAULT
         );
         // A file with no icon size shows the fallback the badges draw at.
         assert_eq!(
-            PreferencesView::from_document(&Map::new(), None).find_row_text(GIZMO_ICON_SIZE_KEY),
+            EditorSettingsView::from_document(&Map::new(), None).find_row_text(GIZMO_ICON_SIZE_KEY),
             "29"
         );
     }
@@ -1351,7 +1534,7 @@ mod tests {
         let mut document = Map::new();
         assert_eq!(read_fly_speed(&document), FLY_SPEED_DEFAULT);
         assert_eq!(
-            PreferencesView::from_document(&document, None).find_row_text(FLY_SPEED_KEY),
+            EditorSettingsView::from_document(&document, None).find_row_text(FLY_SPEED_KEY),
             "3"
         );
         set_key(&mut document, FLY_SPEED_KEY, serde_json::json!(2.5)).unwrap();
@@ -1390,6 +1573,42 @@ mod tests {
     }
 
     #[test]
+    fn play_focuses_the_game_tab_until_the_setting_turns_it_off() {
+        let mut document = Map::new();
+        assert!(read_focus_game_on_play(&document));
+        set_key(&mut document, FOCUS_GAME_ON_PLAY_KEY, Value::Bool(false)).unwrap();
+        assert!(!read_focus_game_on_play(&document));
+    }
+
+    /// Every name the row offers reads back as the preset of that name, and a
+    /// file that says nothing gives the one the row shows.
+    #[test]
+    fn the_keymap_row_names_the_presets_the_reader_knows() {
+        let mut document = Map::new();
+        assert_eq!(
+            read_keymap_preset(&document).to_string(),
+            KEYMAP_PRESET_NAMES[0]
+        );
+        for preset_name in KEYMAP_PRESET_NAMES {
+            set_key(
+                &mut document,
+                KEYMAP_PRESET_KEY,
+                serde_json::json!(preset_name),
+            )
+            .unwrap();
+            assert_eq!(read_keymap_preset(&document).to_string(), *preset_name);
+        }
+    }
+
+    #[test]
+    fn the_assets_tab_shows_tiles_until_the_setting_asks_for_a_list() {
+        let mut document = Map::new();
+        assert!(!EditorSettingsView::from_document(&document, None).assets_list_view);
+        set_key(&mut document, ASSETS_LIST_VIEW_KEY, Value::Bool(true)).unwrap();
+        assert!(EditorSettingsView::from_document(&document, None).assets_list_view);
+    }
+
+    #[test]
     fn the_camera_smoothing_reads_each_time_and_the_switch() {
         let mut document = Map::new();
         assert_eq!(read_camera_smoothing(&document), CameraSmoothing::default());
@@ -1415,63 +1634,63 @@ mod tests {
     }
 
     #[test]
-    fn every_number_preference_reads_the_default_clamps_and_rejects_non_finite_text() {
-        for preference in [
-            GIZMO_HIT_RADIUS_PREFERENCE,
-            GIZMO_SCALE_PREFERENCE,
-            GIZMO_ICON_SIZE_PREFERENCE,
-            FLY_SPEED_PREFERENCE,
-            PAN_SPEED_PREFERENCE,
-            ROTATION_SPEED_PREFERENCE,
-            ZOOM_SPEED_PREFERENCE,
-            PAN_SMOOTHING_PREFERENCE,
-            FLIGHT_SMOOTHING_PREFERENCE,
-            ROTATION_SMOOTHING_PREFERENCE,
-            ZOOM_SMOOTHING_PREFERENCE,
+    fn every_number_setting_reads_the_default_clamps_and_rejects_non_finite_text() {
+        for editor_setting in [
+            GIZMO_HIT_RADIUS_EDITOR_SETTING,
+            GIZMO_SCALE_EDITOR_SETTING,
+            GIZMO_ICON_SIZE_EDITOR_SETTING,
+            FLY_SPEED_EDITOR_SETTING,
+            PAN_SPEED_EDITOR_SETTING,
+            ROTATION_SPEED_EDITOR_SETTING,
+            ZOOM_SPEED_EDITOR_SETTING,
+            PAN_SMOOTHING_EDITOR_SETTING,
+            FLIGHT_SMOOTHING_EDITOR_SETTING,
+            ROTATION_SMOOTHING_EDITOR_SETTING,
+            ZOOM_SMOOTHING_EDITOR_SETTING,
         ] {
             let mut document = Map::new();
             assert_eq!(
-                preference.read(&document),
-                preference.default,
+                editor_setting.read(&document),
+                editor_setting.default,
                 "{} without a value",
-                preference.key
+                editor_setting.key
             );
             set_key(
                 &mut document,
-                preference.key,
-                serde_json::json!(preference.range.0 as f64 - 1000.0),
+                editor_setting.key,
+                serde_json::json!(editor_setting.range.0 as f64 - 1000.0),
             )
             .unwrap();
             assert_eq!(
-                preference.read(&document),
-                preference.range.0,
+                editor_setting.read(&document),
+                editor_setting.range.0,
                 "{} below its range",
-                preference.key
+                editor_setting.key
             );
             set_key(
                 &mut document,
-                preference.key,
-                serde_json::json!(preference.range.1 as f64 + 1000.0),
+                editor_setting.key,
+                serde_json::json!(editor_setting.range.1 as f64 + 1000.0),
             )
             .unwrap();
             assert_eq!(
-                preference.read(&document),
-                preference.range.1,
+                editor_setting.read(&document),
+                editor_setting.range.1,
                 "{} above its range",
-                preference.key
+                editor_setting.key
             );
             for unusable_text in ["NaN", "inf", "1e40"] {
                 set_key(
                     &mut document,
-                    preference.key,
+                    editor_setting.key,
                     Value::String(unusable_text.to_string()),
                 )
                 .unwrap();
                 assert_eq!(
-                    preference.read(&document),
-                    preference.default,
+                    editor_setting.read(&document),
+                    editor_setting.default,
                     "{} accepted `{unusable_text}`",
-                    preference.key
+                    editor_setting.key
                 );
             }
         }
@@ -1511,7 +1730,7 @@ mod tests {
                     as f32,
             ),
         ];
-        for field in &PREFERENCE_FIELDS {
+        for field in &EDITOR_SETTING_FIELDS {
             if !matches!(field.kind, ValueKind::Number(_)) {
                 continue;
             }
@@ -1542,7 +1761,7 @@ mod tests {
         let mut previews = BTreeMap::new();
         previews.insert(GIZMO_SCALE_KEY.to_string(), "2".to_string());
         previews.insert(FLY_SPEED_KEY.to_string(), "3.5".to_string());
-        let overlaid_document = merge_preference_previews(&file_document, &previews);
+        let overlaid_document = merge_editor_setting_previews(&file_document, &previews);
         assert_eq!(
             lookup(&overlaid_document, GIZMO_SCALE_KEY),
             Some(&serde_json::json!(2))
@@ -1560,7 +1779,7 @@ mod tests {
             Some(&serde_json::json!(0.5))
         );
         assert!(lookup(&file_document, FLY_SPEED_KEY).is_none());
-        let view = PreferencesView::from_effective_and_stored_documents(
+        let view = EditorSettingsView::from_effective_and_stored_documents(
             &overlaid_document,
             &file_document,
             None,
@@ -1572,7 +1791,7 @@ mod tests {
         assert_eq!(view.find_row_text(GIZMO_SCALE_KEY), "0.5");
         assert_eq!(
             view.find_row_text(FLY_SPEED_KEY),
-            PreferencesView::from_document(&Map::new(), None).find_row_text(FLY_SPEED_KEY),
+            EditorSettingsView::from_document(&Map::new(), None).find_row_text(FLY_SPEED_KEY),
         );
     }
 
@@ -1587,7 +1806,7 @@ mod tests {
         .unwrap();
         let mut previews = BTreeMap::new();
         previews.insert(KEYMAP_PRESET_KEY.to_string(), String::new());
-        let overlaid_document = merge_preference_previews(&file_document, &previews);
+        let overlaid_document = merge_editor_setting_previews(&file_document, &previews);
         assert!(lookup(&overlaid_document, KEYMAP_PRESET_KEY).is_none());
     }
 
@@ -1596,7 +1815,7 @@ mod tests {
         let file_document = Map::new();
         let mut previews = BTreeMap::new();
         previews.insert("snapping_steps.translation".to_string(), "0.3".to_string());
-        let overlaid_document = merge_preference_previews(&file_document, &previews);
+        let overlaid_document = merge_editor_setting_previews(&file_document, &previews);
         assert_eq!(
             lookup(&overlaid_document, "snapping_steps.translation"),
             Some(&serde_json::json!(0.3))
@@ -1678,7 +1897,7 @@ mod tests {
             serde_json::json!("rotate"),
         )
         .unwrap();
-        let view = PreferencesView::from_document(&document, Some("italian_brainrot"));
+        let view = EditorSettingsView::from_document(&document, Some("italian_brainrot"));
         assert_eq!(view.find_row_text("keymap_preset"), "preset");
         assert_eq!(view.find_row_text("snapping_steps.translation"), "0.25");
         // Keys the file does not have show the row's fallback text.
@@ -1690,13 +1909,13 @@ mod tests {
         assert!(!view.is_stored("history_step_cap"));
         assert!(view.project_remembered);
         assert_eq!(
-            view.project_gizmo_preferences.mode,
+            view.project_gizmo_settings.mode,
             Some(crate::gizmo::GizmoMode::Rotate)
         );
         // A project the file never saw reads as unremembered defaults.
-        let other_project_view = PreferencesView::from_document(&document, Some("project_rs"));
+        let other_project_view = EditorSettingsView::from_document(&document, Some("project_rs"));
         assert!(!other_project_view.project_remembered);
-        assert_eq!(other_project_view.project_gizmo_preferences.mode, None);
+        assert_eq!(other_project_view.project_gizmo_settings.mode, None);
         assert_eq!(
             other_project_view.project_name.as_deref(),
             Some("project_rs")
@@ -1729,9 +1948,9 @@ mod tests {
         // every key the file held, including the ones this write never touched.
         let directory = create_scratch_directory("corrupt");
         std::fs::create_dir_all(&directory).unwrap();
-        let preferences_path = directory.join(PREFERENCES_FILE);
+        let editor_settings_path = directory.join(EDITOR_SETTINGS_FILE);
         let corrupt_text = "theme: [dark\n";
-        std::fs::write(&preferences_path, corrupt_text).unwrap();
+        std::fs::write(&editor_settings_path, corrupt_text).unwrap();
 
         let error = read_document(&directory).expect_err("an open sequence is not a document");
         assert!(
@@ -1739,14 +1958,14 @@ mod tests {
             "unexpected message: {error}"
         );
         assert_eq!(
-            std::fs::read_to_string(&preferences_path).unwrap(),
+            std::fs::read_to_string(&editor_settings_path).unwrap(),
             corrupt_text,
             "the file is left exactly as it was"
         );
 
         // A missing file is still an empty document, so the first save creates
         // it.
-        std::fs::remove_file(&preferences_path).unwrap();
+        std::fs::remove_file(&editor_settings_path).unwrap();
         assert!(read_document(&directory)
             .expect("missing reads empty")
             .is_empty());
@@ -1779,11 +1998,11 @@ mod tests {
         write_document(&directory, &second_document).expect("the second save");
         let stored_document = read_document(&directory).expect("the read");
         assert_eq!(
-            lookup(&stored_document, THEME_PREFERENCE_KEY),
+            lookup(&stored_document, THEME_KEY),
             second_document.get("theme")
         );
         assert!(!directory
-            .join(PREFERENCES_FILE)
+            .join(EDITOR_SETTINGS_FILE)
             .with_extension("tmp")
             .exists());
         let _ = std::fs::remove_dir_all(&directory);
@@ -1794,7 +2013,7 @@ mod tests {
     fn an_update_keeps_the_keys_it_does_not_own() {
         let directory = create_scratch_directory("update");
         std::fs::write(
-            directory.join(PREFERENCES_FILE),
+            directory.join(EDITOR_SETTINGS_FILE),
             "theme: dark\neditor.history_step_cap: 42\n",
         )
         .expect("the seeded document");
@@ -1818,9 +2037,9 @@ mod tests {
     #[test]
     fn an_update_refuses_a_document_it_cannot_read() {
         let directory = create_scratch_directory("update-corrupt");
-        let preferences_path = directory.join(PREFERENCES_FILE);
+        let editor_settings_path = directory.join(EDITOR_SETTINGS_FILE);
         let broken_text = "theme: [dark\n";
-        std::fs::write(&preferences_path, broken_text).expect("the broken document");
+        std::fs::write(&editor_settings_path, broken_text).expect("the broken document");
         let error = update_document(&directory, |document| {
             document.insert("gizmo".to_owned(), Value::String("written".to_owned()));
             Ok(())
@@ -1831,7 +2050,7 @@ mod tests {
             "unexpected message: {error}"
         );
         assert_eq!(
-            std::fs::read_to_string(&preferences_path).expect("the document"),
+            std::fs::read_to_string(&editor_settings_path).expect("the document"),
             broken_text,
             "the failed update rewrote the document"
         );

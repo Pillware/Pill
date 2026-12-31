@@ -136,7 +136,7 @@ impl Facts {
 /// One entry a project's settings file can name, with what it declares.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexEntry {
-    /// The entry's name: a crate name, `engine`, `host` or `editor`.
+    /// The entry's name: a crate name, `engine` or `host`.
     pub name: String,
     /// The summary of the doc comment above the declaration.
     pub description: String,
@@ -1189,7 +1189,7 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect();
-        assert_eq!(entry_names, ["host", "engine", "editor"]);
+        assert_eq!(entry_names, ["host", "engine"]);
         let engine = &index.schemas[1];
         let scene = engine
             .settings

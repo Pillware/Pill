@@ -140,7 +140,7 @@ pub fn draw_component_menu_items(
 /// the three transform tools, snapping, the two spaces, the scene grid and the
 /// G-Buffer debug channels. A row shows as active when the snapshot's settings
 /// say so. A click queues a `SetGizmoSettings` edit for a tool, a space or
-/// snapping, and a `SetPreferences` edit for the grid, which writes the grid
+/// snapping, and a `SetEditorSettings` edit for the grid, which writes the grid
 /// colour's alpha.
 #[pill_hot_fn]
 pub fn draw_scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui) {
@@ -183,7 +183,7 @@ pub fn draw_scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui
             add_menu_separator(ui);
         }
         // Step 1: the three tool rows. They come from the shared control list,
-        // so a row here and the Preferences tab's button share their active
+        // so a row here and the Editor Settings tab's button share their active
         // state and the command a click queues. Each label comes from
         // `menu_label`, which holds the menu's own wording where it differs.
         let draw_control_row =

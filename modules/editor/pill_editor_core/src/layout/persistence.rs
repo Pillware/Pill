@@ -44,7 +44,7 @@ use crate::error::LayoutPersistenceError;
 /// back with this version. Any other one - older than the oldest rule, or
 /// newer than this build - is replaced by the default layout, with one log
 /// line.
-pub const LAYOUT_SCHEMA_VERSION: u32 = 16;
+pub const LAYOUT_SCHEMA_VERSION: u32 = 17;
 
 /// The application directory inside the per-user state directory.
 const APPLICATION_DIRECTORY_NAME: &str = "RustHybridEcs";
@@ -81,8 +81,7 @@ pub fn load_or_default() -> EditorDock {
 /// document this build cannot read.
 ///
 /// An older document that [`migrate`] has a rule for is upgraded and saved
-/// before it is returned. The save goes through [`save`], so it writes the
-/// per-user layout file, whatever `layout_path` is. Any other document this
+/// back to `layout_path` before it is returned. Any other document this
 /// build cannot use - a schema it does not know, a file that cannot be read or
 /// does not parse - is replaced by the default layout, so the editor always
 /// opens. A missing file gives the default layout too, without a log line.
@@ -97,7 +96,7 @@ fn load_from_path(layout_path: &Path) -> EditorDock {
             Some(previous_schema_version) => {
                 // A document this build can upgrade in place: keep the layout
                 // the user arranged and write it back with the current version.
-                save(&dock);
+                save_or_warn(&dock, layout_path);
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     path = %layout_path.display(),
@@ -144,7 +143,7 @@ fn migrate(dock: &mut EditorDock) -> Option<u32> {
         (8, super::EditorPanel::Console, super::EditorPanel::Problems),
         (
             14,
-            super::EditorPanel::Preferences,
+            super::EditorPanel::EditorSettings,
             super::EditorPanel::ProjectSettings,
         ),
     ];
@@ -199,8 +198,12 @@ fn log_layout_reset(layout_path: &Path, reason: &str) {
 /// A failed write leaves the previous document untouched and is logged as a
 /// warning, since the caller has nothing to do about it.
 pub fn save(dock: &EditorDock) {
-    let layout_path = layout_directory().join(LAYOUT_FILE_NAME);
-    if let Err(error) = save_to_path(dock, layout_path) {
+    save_or_warn(dock, &layout_directory().join(LAYOUT_FILE_NAME));
+}
+
+/// Save `dock` at `layout_path`, logging a failed write as a warning.
+fn save_or_warn(dock: &EditorDock, layout_path: &Path) {
+    if let Err(error) = save_to_path(dock, layout_path.to_path_buf()) {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             "Cannot save dock layout: {}",
@@ -239,7 +242,7 @@ fn save_to_path(dock: &EditorDock, layout_path: PathBuf) -> Result<(), LayoutPer
 }
 
 /// The directory the editor keeps its state files in: the dock layout, the
-/// preferences (which also hold the gizmo settings), the keybindings and the
+/// editor settings (which also hold the gizmo settings), the keybindings and the
 /// recovery snapshot.
 pub fn layout_directory() -> PathBuf {
     editor_state_directory().join(APPLICATION_DIRECTORY_NAME)
@@ -469,7 +472,7 @@ mod tests {
         document
     }
 
-    /// A schema-14 document gains the project settings beside the preferences,
+    /// A schema-14 document gains the project settings beside the editor settings,
     /// and none of the panels the default layout leaves to the Window menu.
     #[test]
     fn a_schema_14_document_gains_the_project_settings_alone() {
@@ -492,17 +495,52 @@ mod tests {
         assert_eq!(
             loaded_dock
                 .state()
-                .find_tab(&EditorPanel::Preferences)
+                .find_tab(&EditorPanel::EditorSettings)
                 .map(|tab_path| tab_path.node_path()),
             loaded_dock
                 .state()
                 .find_tab(&EditorPanel::ProjectSettings)
                 .map(|tab_path| tab_path.node_path()),
-            "the project settings did not join the Preferences tab's leaf"
+            "the project settings did not join the Editor Settings tab's leaf"
         );
         for tab in PANELS_OUTSIDE_DEFAULT_LAYOUT {
             assert!(!loaded_dock.contains(tab), "the migration opened {tab:?}");
         }
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A schema-16 document names the Editor Settings tab `Preferences`. The
+    /// tab keeps its place, and so does every tab beside it.
+    #[test]
+    fn a_schema_16_document_keeps_the_editor_settings_tab_under_its_former_name() {
+        let directory = create_scratch_directory("former_tab_name");
+        let layout_path = directory.join(LAYOUT_FILE_NAME);
+        let default_dock = EditorDock::new();
+        let mut document = serde_json::to_value(default_dock.with_finite_geometry())
+            .expect("the dock serializes to a value");
+        document["schema_version"] = serde_json::Value::from(16);
+        let current_text = String::from_utf8(
+            pill_engine::asset_document::render(&document).expect("the document renders"),
+        )
+        .expect("the document is text");
+        let former_text = current_text.replace("EditorSettings", "Preferences");
+        assert_ne!(former_text, current_text, "the document names the tab");
+        std::fs::write(&layout_path, former_text).expect("the document writes");
+
+        let loaded_dock = load_from_path(&layout_path);
+
+        assert!(loaded_dock.is_current());
+        for tab in EditorPanel::ALL {
+            assert_eq!(
+                default_dock.state().find_tab(&tab),
+                loaded_dock.state().find_tab(&tab),
+                "{tab:?} moved while the document was upgraded"
+            );
+        }
+        // The upgrade writes back the file it read, not the per-user layout.
+        let upgraded_text = std::fs::read_to_string(&layout_path).expect("the layout reads");
+        assert!(upgraded_text.contains("EditorSettings"));
+        assert!(!upgraded_text.contains("Preferences"));
         std::fs::remove_dir_all(&directory).ok();
     }
 }

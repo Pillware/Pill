@@ -5,7 +5,7 @@
 //! - [`SmoothedCamera`]: one scene view's camera as two poses, the goal the
 //!   gestures move and the displayed pose that eases toward it.
 //! - [`CameraSmoothing`]: how long each kind of motion eases for, which the
-//!   preferences set.
+//!   editor settings set.
 //! - Keep the fixed point of a gesture fixed while easing: the pivot for an
 //!   orbit, a pan or a zoom, and the eye for a free-fly flight.
 //! - Report when the displayed pose reached the goal, so an idle editor stops

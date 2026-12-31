@@ -4,7 +4,7 @@
 //!
 //! - [`EditorPanel`]: the editor's built-in tabs - the scene views' and the
 //!   game viewport's placeholders, entities, systems, inspector, assets,
-//!   console, problems, statistics, preferences, project settings, the editor
+//!   console, problems, statistics, editor settings, project settings, the editor
 //!   UI debugger and the widgets gallery - with their titles and wire names.
 //! - [`EditorDock`]: the `egui_dock` state with the default layout (the
 //!   scene and game views in the center, the entity column on the left, the
@@ -25,6 +25,7 @@
 // External crates
 use egui::Rect;
 use egui_dock::{DockState, Node, NodeIndex};
+use pill_core::telemetry::telemetry_target;
 use serde::{Deserialize, Serialize};
 
 // =============================================================================
@@ -40,7 +41,7 @@ pub const SIDE_COLUMN_FRACTION: f32 = 0.22;
 pub const BOTTOM_ROW_FRACTION: f32 = 0.3;
 
 /// The fraction of the right column's height the Inspector takes in the
-/// default layout. The remaining height holds the Systems, Preferences and
+/// default layout. The remaining height holds the Systems, Editor Settings and
 /// Project Settings tabs.
 pub const INSPECTOR_HEIGHT_FRACTION: f32 = 0.4;
 
@@ -77,9 +78,9 @@ pub enum EditorPanel {
     Problems,
     /// Frame, pass and per-tab timings.
     Statistics,
-    /// The preferences file's editor-wide rows and the current project's
+    /// The editor settings file's editor-wide rows and the current project's
     /// remembered gizmo choices.
-    Preferences,
+    EditorSettings,
     /// Every setting the project and its modules declare, with where each
     /// value comes from and an edit that writes it back.
     ProjectSettings,
@@ -109,7 +110,7 @@ impl EditorPanel {
         EditorPanel::Console,
         EditorPanel::Problems,
         EditorPanel::Statistics,
-        EditorPanel::Preferences,
+        EditorPanel::EditorSettings,
         EditorPanel::ProjectSettings,
         EditorPanel::EditorUiDebugger,
         EditorPanel::WidgetsGallery,
@@ -139,7 +140,7 @@ impl EditorPanel {
             EditorPanel::Console => "Console".to_string(),
             EditorPanel::Problems => "Problems".to_string(),
             EditorPanel::Statistics => "Statistics".to_string(),
-            EditorPanel::Preferences => "Preferences".to_string(),
+            EditorPanel::EditorSettings => "Editor Settings".to_string(),
             EditorPanel::ProjectSettings => "Project Settings".to_string(),
             EditorPanel::EditorUiDebugger => "Editor UI Debugger".to_string(),
             EditorPanel::WidgetsGallery => "Widgets Gallery".to_string(),
@@ -164,7 +165,7 @@ impl EditorPanel {
             EditorPanel::Console => "console".to_string(),
             EditorPanel::Problems => "problems".to_string(),
             EditorPanel::Statistics => "statistics".to_string(),
-            EditorPanel::Preferences => "preferences".to_string(),
+            EditorPanel::EditorSettings => "editor_settings".to_string(),
             EditorPanel::ProjectSettings => "project_settings".to_string(),
             EditorPanel::EditorUiDebugger => "editor_ui_debugger".to_string(),
             EditorPanel::WidgetsGallery => "widgets_gallery".to_string(),
@@ -239,7 +240,9 @@ impl<'de> Deserialize<'de> for EditorPanel {
                 "Console" => Ok(EditorPanel::Console),
                 "Problems" => Ok(EditorPanel::Problems),
                 "Statistics" => Ok(EditorPanel::Statistics),
-                "Preferences" => Ok(EditorPanel::Preferences),
+                // `Preferences` is the tab's name in a document from before
+                // schema 17.
+                "EditorSettings" | "Preferences" => Ok(EditorPanel::EditorSettings),
                 "ProjectSettings" => Ok(EditorPanel::ProjectSettings),
                 "EditorUiDebugger" => Ok(EditorPanel::EditorUiDebugger),
                 "WidgetsGallery" => Ok(EditorPanel::WidgetsGallery),
@@ -330,13 +333,13 @@ impl EditorDock {
         // Step 4: stack the inspector above the systems list in the right
         // column. `split_below`'s fraction goes to the node already there,
         // so the inspector keeps it. The systems list takes what is left, with
-        // the preferences and the project settings tabbed beside it.
+        // the editor settings and the project settings tabbed beside it.
         let [_inspector, _systems] = tree.split_below(
             right_column,
             INSPECTOR_HEIGHT_FRACTION,
             vec![
                 EditorPanel::Systems,
-                EditorPanel::Preferences,
+                EditorPanel::EditorSettings,
                 EditorPanel::ProjectSettings,
             ],
         );
@@ -489,6 +492,47 @@ impl EditorDock {
             return false;
         };
         self.state.remove_tab(tab_path).is_some()
+    }
+
+    /// Puts the default layout back: every built-in tab returns to its default
+    /// group, and floating windows, popped-out tabs and extra scene views
+    /// close.
+    ///
+    /// The open tabs of modules stay open, docked beside the Systems tab,
+    /// because no menu row could open them again.
+    pub fn reset_to_default(&mut self) {
+        // Step 1: note the module tabs, docked or popped out.
+        let module_tabs: Vec<EditorPanel> = self
+            .state
+            .iter_all_tabs()
+            .map(|(_path, tab)| *tab)
+            .chain(self.popouts.iter().copied())
+            .filter(|tab| tab.module_slot().is_some())
+            .collect();
+        // Step 2: rebuild the dock. The panel ids stay, because they name the
+        // slots of the module tabs.
+        *self = Self {
+            panel_ids: std::mem::take(&mut self.panel_ids),
+            ..Self::new()
+        };
+        // Step 3: dock the module tabs. Appending a tab brings it to the
+        // front, so the group's own first tab is activated again after them.
+        let settings_group = self
+            .state
+            .find_tab(&EditorPanel::Systems)
+            .map(|tab_path| tab_path.node_path());
+        if let Some(leaf) = settings_group.and_then(|path| self.state.leaf_mut(path).ok()) {
+            for tab in &module_tabs {
+                leaf.append_tab(*tab);
+            }
+        }
+        activate_panel(&mut self.state, EditorPanel::Systems);
+        activate_panel(&mut self.state, EditorPanel::Scene(0));
+        pill_core::info!(
+            target: telemetry_target::EDITOR,
+            module_tabs = module_tabs.len(),
+            "default layout restored"
+        );
     }
 
     /// Rewrite every module tab's slot from the ids the document carried to
@@ -706,7 +750,7 @@ mod tests {
             vec![EditorPanel::Scene(0), EditorPanel::Game]
         );
         // The right column stacks the inspector above the systems list,
-        // with the preferences form and the project settings tabbed beside
+        // with the editor settings form and the project settings tabbed beside
         // the list.
         let right_column = center_and_right_node.right();
         assert!(
@@ -721,7 +765,7 @@ mod tests {
             collect_tabs_at(right_column.right()),
             vec![
                 EditorPanel::Systems,
-                EditorPanel::Preferences,
+                EditorPanel::EditorSettings,
                 EditorPanel::ProjectSettings
             ]
         );
@@ -794,6 +838,52 @@ mod tests {
         assert!(!tabs_beside_inspector.contains(&EditorPanel::Inspector));
     }
 
+    /// A reset gives the default groups back whatever the user did to them,
+    /// and keeps the module tabs with the ids that name them.
+    #[test]
+    fn a_reset_restores_the_default_groups_and_keeps_module_tabs() {
+        let list_groups = |dock: &EditorDock| -> Vec<Vec<EditorPanel>> {
+            dock.state()
+                .iter_leaves()
+                .map(|(_path, leaf)| leaf.tabs().to_vec())
+                .collect()
+        };
+        let mut dock = EditorDock::new();
+        let default_groups = list_groups(&dock);
+        let panel_ids = vec!["first".to_string(), "second".to_string()];
+        dock.set_panel_ids(panel_ids.clone());
+        assert!(dock.pop_out(EditorPanel::Inspector));
+        assert!(dock.close_tab(EditorPanel::Console));
+        dock.state_mut()
+            .push_to_focused_leaf(EditorPanel::Statistics);
+        let entities_path = dock
+            .state()
+            .find_tab(&EditorPanel::Entities)
+            .expect("the entity list is docked");
+        dock.state_mut().detach_tab(entities_path, Rect::ZERO);
+
+        dock.reset_to_default();
+        assert_eq!(list_groups(&dock), default_groups);
+        assert_eq!(dock.state().surfaces_count(), 1);
+        assert!(dock.popouts().is_empty());
+
+        // One module tab docked and one popped out: both come back docked.
+        for slot in [0, 1] {
+            dock.state_mut()
+                .push_to_focused_leaf(EditorPanel::Module(slot));
+        }
+        assert!(dock.pop_out(EditorPanel::Module(1)));
+        dock.reset_to_default();
+        let mut expected_groups = default_groups;
+        expected_groups
+            .iter_mut()
+            .find(|group| group.contains(&EditorPanel::Systems))
+            .expect("the systems tab has a group")
+            .extend([EditorPanel::Module(0), EditorPanel::Module(1)]);
+        assert_eq!(list_groups(&dock), expected_groups);
+        assert_eq!(dock.panel_ids(), panel_ids);
+    }
+
     #[test]
     fn a_popped_out_tab_redocks_into_the_focused_leaf() {
         let mut dock = EditorDock::new();
@@ -834,7 +924,7 @@ mod tests {
             EditorPanel::Game,
             EditorPanel::Entities,
             EditorPanel::Systems,
-            EditorPanel::Preferences,
+            EditorPanel::EditorSettings,
             EditorPanel::Inspector,
             EditorPanel::Console,
             EditorPanel::Problems,

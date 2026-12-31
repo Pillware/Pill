@@ -17,7 +17,7 @@
 //!
 //! # Design
 //!
-//! The tab draws from [`EditorUiDebugger`], the session value the View menu,
+//! The tab draws from [`EditorUiDebugger`], the session value the palette,
 //! F12 and the scripted channel flip, so every control shows the state the
 //! picker and the overlay work from. The tab has no scroll area of its own:
 //! the dock wraps every tab body in one.

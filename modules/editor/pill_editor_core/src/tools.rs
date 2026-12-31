@@ -1815,7 +1815,7 @@ pub struct SpaceChoice {
 /// The gizmo space and tool frame each tool was last switched to, for the
 /// session.
 ///
-/// The gizmo's space is a setting the preferences file keeps, so it can only
+/// The gizmo's space is a setting the editor settings file keeps, so it can only
 /// name World or Local. A tool frame is session state: this resource remembers
 /// which frame a tool was on, so choosing another tool and coming back returns
 /// to it. A tool that was never switched has no entry here.

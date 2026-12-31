@@ -54,6 +54,11 @@ pub const DEFAULT_SCENE_VIEW_COUNT: usize = 2;
 /// the dock holds more scene tabs.
 pub const SCENE_VIEWS_MAX: usize = 8;
 
+/// The width and height a popped-out tab's window opens with, in logical
+/// pixels: tall and narrow enough for the Inspector and the Assets panel, and
+/// the person resizes it from there.
+pub const POPOUT_INITIAL_SIZE: (f32, f32) = (520.0, 720.0);
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -239,12 +244,29 @@ impl Default for EditorShellInput {
 /// A popped-out window's events must not reach the main window's pass, because
 /// their coordinates belong to that window's own client area. The frontend
 /// keeps them apart, and the shell reads the tab's record when it runs that
-/// tab's pass. A tab without a record (a window the frontend has not created
-/// yet) gets a default one.
+/// tab's pass, through [`EguiPopoutInputs::read_panel_input`].
 #[derive(Clone, Debug, Default)]
 pub struct EguiPopoutInputs {
     /// Each popped-out tab's input, keyed by the tab's wire name.
     pub inputs_by_panel: std::collections::BTreeMap<String, EditorShellInput>,
+}
+
+impl EguiPopoutInputs {
+    /// The input record of the popped-out tab `panel_name`.
+    ///
+    /// The shell draws a tab once before the frontend has created its window.
+    /// Such a tab has no record, so it gets one without events, at the size the
+    /// window opens with: a pass laid out in a smaller space would squeeze the
+    /// panel's rows to nothing.
+    pub fn read_panel_input(&self, panel_name: &str) -> EditorShellInput {
+        self.inputs_by_panel
+            .get(panel_name)
+            .cloned()
+            .unwrap_or_else(|| EditorShellInput {
+                window_size: Vector2f::new(POPOUT_INITIAL_SIZE.0, POPOUT_INITIAL_SIZE.1),
+                ..EditorShellInput::default()
+            })
+    }
 }
 
 impl Resource for EguiPopoutInputs {
@@ -595,5 +617,24 @@ mod tests {
         assert!(frame.textures_delta.set.is_empty());
         assert!(frame.popout_frames[0].frame.textures_delta.set.is_empty());
         // The frame is dropped here. epaint would panic if an update were left.
+    }
+
+    /// A tab whose window does not exist yet is laid out at the size that
+    /// window opens with, and a reported window keeps its own size.
+    #[test]
+    fn a_tab_without_a_window_gets_the_opening_size() {
+        let mut popout_inputs = EguiPopoutInputs::default();
+        let reported_input = EditorShellInput {
+            window_size: Vector2f::new(300.0, 200.0),
+            ..EditorShellInput::default()
+        };
+        popout_inputs
+            .inputs_by_panel
+            .insert("console".to_string(), reported_input);
+
+        let unreported_size = popout_inputs.read_panel_input("assets").window_size;
+        assert_eq!((unreported_size.x, unreported_size.y), POPOUT_INITIAL_SIZE);
+        let reported_size = popout_inputs.read_panel_input("console").window_size;
+        assert_eq!((reported_size.x, reported_size.y), (300.0, 200.0));
     }
 }

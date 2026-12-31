@@ -12,7 +12,7 @@
 //! - Free-fly motion: [`OrbitCamera::move_in_flight`] moves the camera along its own axes
 //!   scaled by the orbit distance, [`OrbitCamera::change_view_in_flight`] turns it in place,
 //!   and [`apply_shift_boost`] and [`compute_tuned_fly_speed`] shape the speed multiplier.
-//! - [`CameraSpeeds`]: the multipliers the preferences put on a pan, a turn and
+//! - [`CameraSpeeds`]: the multipliers the editor settings put on a pan, a turn and
 //!   a zoom.
 //! - [`find_navigation_binding`]: which gesture a mouse button and the keyboard
 //!   modifiers mean under a keymap preset. The default preset pans on the
@@ -25,7 +25,7 @@
 //! The camera is plain arrays and scalars. The executable owns the pointer and
 //! the surface, so a camera's numbers are testable with no window. The chords
 //! live in this module instead of inside the event handlers, and the
-//! preferences file only names the preset it wants. A viewport's camera lives
+//! editor settings file only names the preset it wants. A viewport's camera lives
 //! beside its window, so the scene views navigate independently. A mouse press
 //! makes its viewport the active one, so a drag moves that viewport's camera.
 //! The wheel and the navigation gizmo move the camera of the viewport they are
@@ -356,9 +356,9 @@ impl CameraSpeeds {
 impl Default for CameraSpeeds {
     fn default() -> Self {
         Self {
-            pan_speed: crate::preferences::PAN_SPEED_DEFAULT,
-            rotation_speed: crate::preferences::ROTATION_SPEED_DEFAULT,
-            zoom_speed: crate::preferences::ZOOM_SPEED_DEFAULT,
+            pan_speed: crate::editor_settings::PAN_SPEED_DEFAULT,
+            rotation_speed: crate::editor_settings::ROTATION_SPEED_DEFAULT,
+            zoom_speed: crate::editor_settings::ZOOM_SPEED_DEFAULT,
         }
     }
 }
@@ -384,9 +384,9 @@ pub struct FlyAxes {
 /// The gesture a press means under `preset`, or `None` when no camera gesture
 /// claims the press.
 ///
-/// The default preset, Blender, pans with a plain middle-button drag and orbits
-/// with Shift+middle. Godot orbits with the plain drag and pans with
-/// Shift+middle. Both dolly with Ctrl+middle. Unity and Unreal orbit with Alt
+/// Pill, the default preset, and Blender pan with a plain middle-button drag and
+/// orbit with Shift+middle. Godot orbits with the plain drag and pans with
+/// Shift+middle. All three dolly with Ctrl+middle. Unity and Unreal orbit with Alt
 /// and the left button, pan with Alt and the middle button, and dolly with Alt
 /// and the right button.
 pub fn find_navigation_binding(
@@ -401,7 +401,7 @@ pub fn find_navigation_binding(
             (CameraButton::Right, true) => Some(CameraNavigation::Dolly),
             _ => None,
         },
-        KeymapPreset::Blender => find_middle_button_navigation(
+        KeymapPreset::Pill | KeymapPreset::Blender => find_middle_button_navigation(
             button,
             modifiers,
             CameraNavigation::Pan,
@@ -428,15 +428,15 @@ pub fn apply_shift_boost(fly_speed: f32, shift_held: bool) -> f32 {
 /// Returns the fly-speed multiplier after `wheel_lines` wheel lines.
 ///
 /// A positive count speeds the flight up and a negative one slows it down; the
-/// result stays inside the preference's [`crate::preferences::FLY_SPEED_RANGE`].
+/// result stays inside the editor setting's [`crate::editor_settings::FLY_SPEED_RANGE`].
 pub fn compute_tuned_fly_speed(fly_speed: f32, wheel_lines: f32) -> f32 {
     (fly_speed * FLY_SPEED_RATIO_PER_LINE.powf(wheel_lines)).clamp(
-        crate::preferences::FLY_SPEED_RANGE.0,
-        crate::preferences::FLY_SPEED_RANGE.1,
+        crate::editor_settings::FLY_SPEED_RANGE.0,
+        crate::editor_settings::FLY_SPEED_RANGE.1,
     )
 }
 
-/// The middle-button navigation Blender and Godot share: a plain drag answers
+/// The middle-button navigation Pill, Blender and Godot share: a plain drag answers
 /// `plain_navigation`, Shift+drag `shift_navigation`, and Ctrl+drag dollies.
 fn find_middle_button_navigation(
     button: CameraButton,
@@ -814,11 +814,11 @@ mod tests {
         );
         assert_eq!(
             compute_tuned_fly_speed(1.0, 1_000.0),
-            crate::preferences::FLY_SPEED_RANGE.1
+            crate::editor_settings::FLY_SPEED_RANGE.1
         );
         assert_eq!(
             compute_tuned_fly_speed(1.0, -1_000.0),
-            crate::preferences::FLY_SPEED_RANGE.0
+            crate::editor_settings::FLY_SPEED_RANGE.0
         );
     }
 }

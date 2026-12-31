@@ -8,7 +8,7 @@ to the entity the reference names:
 - the pass drew it, and the surfaces it draws on are the frame's editor views,
   never the game's own surface (`dump gizmos` names them);
 - the toolbar's Visibility popup switches the whole pass off and on;
-- hiding the type through the preferences stops it, and the list survives a
+- hiding the type through the editor settings stops it, and the list survives a
   project reload;
 - showing it again brings the drawing back.
 
@@ -48,7 +48,7 @@ from editor_step_support import (
 from editor_steps_tool_extensions import read_entities, read_primary, select_entity
 
 # The witness component's type name, matched by its suffix: the fully-qualified
-# name carries the project's module path, which the preference write needs
+# name carries the project's module path, which the editor setting write needs
 # exactly, so the dump's own answer is what the steps write back.
 WITNESS_TYPE_SUFFIX = "ShowcaseReferenceComponent"
 
@@ -225,25 +225,25 @@ def run_component_gizmo_steps(state: StepState) -> None:
     send_toolbar_cell_click(session, 0, "viewport", "the viewport popup closed")
     print_ok("the viewport popup's gizmos box switches the whole gizmo pass, and the drawing follows")
 
-    # Step 4: hiding the type through the preferences stops it. The scripted
-    # verb writes the same key the Preferences tab's switch writes, so the file
+    # Step 4: hiding the type through the editor settings stops it. The scripted
+    # verb writes the same key the Editor Settings tab's switch writes, so the file
     # itself is the record the next session starts from.
     begin = session.length()
-    session.send('edit preference gizmo.hidden_types ["{}"]'.format(witness_type))
+    session.send('edit editor_setting gizmo.hidden_types ["{}"]'.format(witness_type))
     wait_for_visibility(session, witness_type, False, "the hide applied", begin)
-    preferences_path = session.sandbox / "RustHybridEcs" / "preferences.yaml"
-    assert preferences_path.is_file(), (
-        "the preferences file is missing at {}".format(preferences_path)
+    editor_settings_path = session.sandbox / "RustHybridEcs" / "editor_settings.yaml"
+    assert editor_settings_path.is_file(), (
+        "the editor settings file is missing at {}".format(editor_settings_path)
     )
-    saved = preferences_path.read_text(encoding="utf-8")
+    saved = editor_settings_path.read_text(encoding="utf-8")
     assert witness_type in saved, (
-        "the hidden type is not in the preferences file: {}".format(saved)
+        "the hidden type is not in the editor settings file: {}".format(saved)
     )
     _, rows = read_gizmos(session)
     witness = witness_row(rows, "the hidden dump")
     assert witness.group(4) == "false", "the hidden type still reports visible"
     assert int(witness.group(5)) == 0, "a hidden type still drew"
-    print_ok("hiding the type in the preferences stops its gizmo and reaches the file")
+    print_ok("hiding the type in the editor settings stops its gizmo and reaches the file")
 
     # Step 5: a project reload re-registers the gizmo and keeps the switch, so
     # the reloaded generation still draws nothing for the hidden type.
@@ -269,7 +269,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
     # Step 6: showing it again brings the drawing back, so the switch is a
     # switch and not a one-way edit.
     begin = session.length()
-    session.send("edit preference gizmo.hidden_types []")
+    session.send("edit editor_setting gizmo.hidden_types []")
     wait_for_visibility(session, witness_type, True, "the show applied", begin)
     assert (
         drawn_count(session, "the shown dump") >= 1
