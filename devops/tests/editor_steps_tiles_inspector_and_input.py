@@ -53,6 +53,8 @@ from core.editor_log_tokens import (
     SCENE_RECT_PATTERN,
     SELECTION_CHANGED_TOKEN,
     SELECTION_DUMP_TOKEN,
+    SETTINGS_SECTION_RECT_TOKEN,
+    SETTINGS_SECTION_TOKEN,
     TOAST_LINE_PATTERN,
     TOAST_TOKEN,
     TRANSFORM_COMPONENT,
@@ -455,6 +457,33 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         "the Inspector drew the picked asset",
         begin,
     )
+    # The asset's settings are a section named after its type. A click on the
+    # header folds it, and a second click opens it again.
+    mesh_section_field = r'\s+section="pill_rendering::Mesh@"'
+    section_rect_pattern = log_layout.message_then_fields_pattern(
+        re.escape(SETTINGS_SECTION_RECT_TOKEN),
+        mesh_section_field
+        + r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)",
+    )
+    session.wait(section_rect_pattern, 60, "the asset's own settings section", begin)
+    section_x, section_y, section_width, section_height = (
+        float(coordinate) for coordinate in session.find(section_rect_pattern, begin).groups()
+    )
+    for expected_collapsed in ("true", "false"):
+        click_begin = session.length()
+        session.send(
+            f"click {section_x + section_width / 2:.0f} {section_y + section_height / 2:.0f}"
+        )
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(SETTINGS_SECTION_TOKEN),
+                mesh_section_field + rf"\s+collapsed={expected_collapsed}",
+            ),
+            30,
+            f"the asset section's click, collapsed={expected_collapsed}",
+            click_begin,
+        )
+    print_ok("an asset's settings section folds and opens")
     begin = session.length()
     session.send("dump selection")
     session.wait(

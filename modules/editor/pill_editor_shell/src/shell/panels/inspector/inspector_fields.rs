@@ -1382,8 +1382,12 @@ pub fn draw_vector_label_cell(
     }
     // Step 1: the label, in a cell that leaves room for the button.
     let inspector_metrics = style::editor_tokens().inspector;
-    let button_size = inspector_metrics.link_button_size;
-    let button_room = button_size + inspector_metrics.link_button_gap;
+    let extra_right_padding = inspector_metrics.link_button_extra_right_padding;
+    let button_size = egui::vec2(
+        inspector_metrics.link_button_size + extra_right_padding,
+        inspector_metrics.link_button_size,
+    );
+    let button_room = button_size.x + inspector_metrics.link_button_gap;
     let (cell_rect, _) = ui.allocate_exact_size(
         egui::vec2(column_width, style::editor_metrics().row_height),
         egui::Sense::hover(),
@@ -1401,14 +1405,14 @@ pub fn draw_vector_label_cell(
         caller,
         drawn_by,
     );
-    // Step 2: the button, whose icon is a closed lock while the components are
-    // linked.
+    // Step 2: the button, a toggle: while the components are linked it takes
+    // the selection's fill and its icon is a closed lock.
     let button_rect = egui::Rect::from_min_size(
         egui::pos2(
             label_response.rect.right() + inspector_metrics.link_button_gap,
-            cell_rect.center().y - button_size / 2.0,
+            cell_rect.center().y - button_size.y / 2.0,
         ),
-        egui::Vec2::splat(button_size),
+        button_size,
     );
     let mut vector_link = VectorLink::load(ui.ctx(), vector_row.link_id);
     let (lock_icon, button_tooltip) = if vector_link.modify_linked {
@@ -1421,8 +1425,12 @@ pub fn draw_vector_label_cell(
         icons::add_icon_button(
             &mut button_ui,
             icons::IconButton::new(lock_icon, "")
+                .active(vector_link.modify_linked)
                 .fixed_size(button_rect.size())
-                .icon_size(inspector_metrics.link_icon_size),
+                .icon_size(inspector_metrics.link_icon_size)
+                // The button centres its icon, so half the extra width moves
+                // it back to where the narrower button would hold it.
+                .with_icon_offset(egui::vec2(-extra_right_padding / 2.0, 0.0)),
         ),
         button_tooltip,
     );
@@ -1948,6 +1956,35 @@ mod tests {
         for expected_link in [true, false] {
             draw_and_find_buttons(true, click_events_at(button_rects[0].center()));
             assert_eq!(read_link(), expected_link);
+        }
+    }
+
+    /// The lock button stands on the selection's fill while the components are
+    /// linked, and on none while they are not.
+    #[test]
+    fn the_lock_button_is_filled_while_the_components_are_linked() {
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let inspector_metrics = style::editor_tokens().inspector;
+        let button_width =
+            inspector_metrics.link_button_size + inspector_metrics.link_button_extra_right_padding;
+        let vector_row = build_test_row("scale", true);
+        for is_linked in [false, true] {
+            let mut vector_link = VectorLink::load(&egui_context, vector_row.link_id);
+            vector_link.modify_linked = is_linked;
+            vector_link.store(&egui_context, vector_row.link_id);
+            let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+                draw_vector_row(ui, &vector_row, &mut |_, _| {});
+            });
+            frame_output.textures_delta.clear();
+            let mut has_selected_button = false;
+            visit_painted_shapes(&frame_output.shapes, |shape| {
+                if let egui::Shape::Rect(rect_shape) = shape {
+                    has_selected_button |= rect_shape.fill == style::selection()
+                        && (rect_shape.rect.width() - button_width).abs() < 0.01;
+                }
+            });
+            assert_eq!(has_selected_button, is_linked);
         }
     }
 

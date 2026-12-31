@@ -408,7 +408,8 @@ pub fn run_frame(
     // benchmark takes its UI-redraw case from this number. Drawing on the GPU
     // happens outside it, because presenting is limited by vsync.
     let ui_started_at = pill_core::platform::Instant::now();
-    let raw_input = pill_editor_core::input::build_raw_input(shell_input);
+    let held_modifiers = shell_state.egui_context.input(|input| input.modifiers);
+    let raw_input = pill_editor_core::input::build_raw_input(shell_input, held_modifiers);
     // The context is a cheap clone of a refcounted handle. The dock and the
     // asset dialog are separate fields, so they are borrowed apart: the dock's
     // layout borrow and the dialog's state borrow can then exist at the same
@@ -760,7 +761,8 @@ pub fn run_popout_passes(
             .get(&panel_name)
             .cloned()
             .unwrap_or_default();
-        let raw_input = pill_editor_core::input::build_raw_input(&shell_input);
+        let held_modifiers = egui_context.input(|input| input.modifiers);
+        let raw_input = pill_editor_core::input::build_raw_input(&shell_input, held_modifiers);
         viewer.scene_rects = vec![None; dock.scene_view_count()];
         pill_editor_shell::shell::prelude::set_pass_view(view_index);
         let egui_output = egui_context.run_ui(raw_input, |ui| {

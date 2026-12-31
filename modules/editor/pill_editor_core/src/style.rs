@@ -1454,6 +1454,9 @@ pub fn apply_theme(
             "fonts installed"
         );
     }
+    // Step 4: a label is not selectable, so a press on it reaches the row or
+    // the panel under it. A text field selects its text whatever this says.
+    egui_context.all_styles_mut(|egui_style| egui_style.interaction.selectable_labels = false);
 }
 
 /// Appends the editor's own families to `font_definitions`: Inter for the UI,
@@ -1614,6 +1617,22 @@ mod tests {
             theme.shape.window_shadow.offset
         );
         assert_eq!(visuals.window_shadow.blur, theme.shape.window_shadow.blur);
+    }
+
+    /// The installed style turns label selection off in both egui themes.
+    #[test]
+    fn labels_are_not_selectable() {
+        let _record_guard = lock_theme_record();
+        let egui_context = build_themed_context();
+        for egui_theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert!(
+                !egui_context
+                    .style_of(egui_theme)
+                    .interaction
+                    .selectable_labels,
+                "{egui_theme:?}: a label's text can be selected"
+            );
+        }
     }
 
     #[test]

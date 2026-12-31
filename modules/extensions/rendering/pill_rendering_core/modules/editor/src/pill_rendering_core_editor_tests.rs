@@ -394,7 +394,7 @@ fn registering_declares_every_icon_with_its_badge() {
     let carried_component_types = vec![DIRECTIONAL_LIGHT_TYPE.to_string(), CAMERA_TYPE.to_string()];
     assert_eq!(
         icon_registry.find_badge_icon(&carried_component_types),
-        Some(Icon::MonitorPlay)
+        Some(Icon::Camera)
     );
     assert_eq!(
         icon_registry.find_icon(MESH_RENDERER_TYPE),

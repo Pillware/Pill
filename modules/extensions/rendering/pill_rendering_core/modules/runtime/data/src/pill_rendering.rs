@@ -152,6 +152,31 @@ pub fn register(engine: &mut Engine) -> u32 {
                 <Material as pill_engine::StandaloneAsset>::metadata_type_name(),
             )],
         );
+        // A texture's settings are stored by variant name, which is also the
+        // variant's `Debug` text.
+        import_registry.declare_field_decorators(
+            <Texture as pill_engine::ImportedAsset>::metadata_type_name(),
+            &[
+                (
+                    "texture_type",
+                    pill_engine::FieldDecorator::Choices(
+                        TextureType::ALL
+                            .iter()
+                            .map(|texture_type| format!("{texture_type:?}"))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "placement",
+                    pill_engine::FieldDecorator::Choices(
+                        TexturePlacement::ALL
+                            .iter()
+                            .map(|placement| format!("{placement:?}"))
+                            .collect(),
+                    ),
+                ),
+            ],
+        );
     }
 
     // Step 3: Store the two resources the renderer's systems read, once. A
@@ -232,6 +257,33 @@ pub fn declare_crate_roots() {
 mod tests {
     use super::*;
     use pill_engine::{AssetManager, Engine, Handle, ImportRegistry, MetadataPolicy};
+
+    /// Every choice a texture's settings declare is a name its metadata file
+    /// can hold, so picking one in the editor never writes a value the import
+    /// refuses.
+    #[test]
+    fn the_declared_texture_choices_are_names_the_metadata_reads() {
+        let mut engine = Engine::new();
+        assert_eq!(register(&mut engine), 0);
+        let import_registry = engine
+            .world_mut()
+            .get_resource::<ImportRegistry>()
+            .expect("the engine holds an import registry");
+        let texture_type_name = <Texture as pill_engine::ImportedAsset>::metadata_type_name();
+        for (settings_key, expected_choice_count) in [("texture_type", 4), ("placement", 3)] {
+            let Some(pill_engine::FieldDecorator::Choices(choice_names)) =
+                import_registry.field_decorator(texture_type_name, settings_key)
+            else {
+                panic!("{settings_key} declares its choices");
+            };
+            assert_eq!(choice_names.len(), expected_choice_count, "{settings_key}");
+            for choice_name in choice_names {
+                let settings_document = serde_json::json!({ settings_key: choice_name });
+                serde_json::from_value::<TextureImportSettings>(settings_document)
+                    .unwrap_or_else(|error| panic!("{settings_key}: {choice_name}: {error}"));
+            }
+        }
+    }
 
     /// A mesh renderer's handle fields are typed asset references: reading one
     /// names the registered asset type, writing another mesh's handle goes

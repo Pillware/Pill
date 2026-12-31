@@ -1148,8 +1148,12 @@ token_group! {
         vector_own_line_indent: f32 = 12.0,
         /// The space between two slots of a vector row.
         vector_slot_gap: f32 = 4.0,
-        /// The side of the button that links a vector's components.
+        /// The height of the button that links a vector's components, and its
+        /// width before `link_button_extra_right_padding`.
         link_button_size: f32 = 18.0,
+        /// The space that button has to the right of its icon beyond the space
+        /// on the left.
+        link_button_extra_right_padding: f32 = 2.0,
         /// The side of the lock icon on that button.
         link_icon_size: f32 = 13.0,
         /// The space between the label's text and that button.

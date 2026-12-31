@@ -2239,6 +2239,16 @@ impl EditorWindow {
         if !self.keybindings_applied {
             return false;
         }
+        // A focused text field keeps the keys it types and edits with: W must
+        // not switch the tool, nor Ctrl+Z undo a scene edit, while a person
+        // writes a value. A captured game takes the keys first, so a field left
+        // focused behind it holds nothing back.
+        if self.text_field_focused
+            && !self.game_input_captured
+            && is_text_field_chord(key, modifiers)
+        {
+            return false;
+        }
         // A tool that owns an element selection hears the key before the
         // keybindings do: it can take the chord or answer with recorded
         // commands. Every other key falls through to the binding below. While
@@ -5073,17 +5083,93 @@ fn to_scene_surface_id(view_index: usize) -> SurfaceId {
 // Shell Input
 // =============================================================================
 
-/// Whether one frame's shell events carry a paste chord.
+/// Returns the engine's form of the held keyboard modifiers.
+fn to_engine_modifiers(keyboard_modifiers: KeyboardModifiers) -> EngineModifiers {
+    EngineModifiers {
+        shift: keyboard_modifiers.shift_held,
+        control: keyboard_modifiers.control_held,
+        alt: keyboard_modifiers.alt_held,
+        super_key: false,
+    }
+}
+
+/// Whether one frame's shell events carry a paste chord: V pressed while Ctrl
+/// is held without Alt.
 ///
-/// Every bound chord runs whether or not a text field has focus, and the
-/// clipboard commands have no action of their own: a focused field's own Edit
-/// handling carries the key. The chord is recognised here so the OS clipboard's
-/// text travels in the frame's input.
-fn has_paste_chord(events: &[InputEvent]) -> bool {
-    events.iter().any(|event| match event {
-        InputEvent::Key { key, state } => *key == KeyCode::KeyV && *state == ButtonState::Pressed,
-        _ => false,
-    })
+/// `held_modifiers` are the ones held before the first event. The list's own
+/// modifier changes are followed from there, so a plain V never pastes.
+fn has_paste_chord(held_modifiers: EngineModifiers, events: &[InputEvent]) -> bool {
+    let mut current_modifiers = held_modifiers;
+    for event in events {
+        match event {
+            InputEvent::ModifiersChanged { modifiers } => current_modifiers = *modifiers,
+            InputEvent::Key {
+                key: KeyCode::KeyV,
+                state: ButtonState::Pressed,
+            } if current_modifiers.control && !current_modifiers.alt => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns the OS clipboard's text when `events` carry a paste chord.
+///
+/// egui pastes only text it is handed, so the clipboard's text travels in the
+/// frame's input. An empty or unreadable clipboard pastes nothing.
+fn read_paste_text(held_modifiers: KeyboardModifiers, events: &[InputEvent]) -> Option<String> {
+    if !has_paste_chord(to_engine_modifiers(held_modifiers), events) {
+        return None;
+    }
+    crate::clipboard::read()
+        .ok()
+        .flatten()
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether a focused text field uses this chord itself, to type or to edit.
+///
+/// Without Ctrl or Alt that is every key except the function keys. With Ctrl
+/// it is the text editing chords alone, so the play and save chords keep
+/// working while a field has the focus.
+fn is_text_field_chord(key: KeyCode, modifiers: EngineModifiers) -> bool {
+    if modifiers.alt || modifiers.super_key {
+        return false;
+    }
+    if modifiers.control {
+        return matches!(
+            key,
+            KeyCode::KeyA
+                | KeyCode::KeyC
+                | KeyCode::KeyV
+                | KeyCode::KeyX
+                | KeyCode::KeyY
+                | KeyCode::KeyZ
+                | KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::ArrowUp
+                | KeyCode::ArrowDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Backspace
+                | KeyCode::Delete
+        );
+    }
+    !matches!(
+        key,
+        KeyCode::F1
+            | KeyCode::F2
+            | KeyCode::F3
+            | KeyCode::F4
+            | KeyCode::F5
+            | KeyCode::F6
+            | KeyCode::F7
+            | KeyCode::F8
+            | KeyCode::F9
+            | KeyCode::F10
+            | KeyCode::F11
+            | KeyCode::F12
+    )
 }
 
 // =============================================================================
@@ -6515,6 +6601,54 @@ fn to_native_path(target_path: &std::path::Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A press of V, the last event of a paste chord.
+    const PASTE_KEY_PRESS: InputEvent = InputEvent::Key {
+        key: KeyCode::KeyV,
+        state: ButtonState::Pressed,
+    };
+
+    /// Ctrl held alone.
+    const CONTROL_HELD: EngineModifiers = EngineModifiers {
+        shift: false,
+        control: true,
+        alt: false,
+        super_key: false,
+    };
+
+    #[test]
+    fn only_ctrl_v_is_a_paste_chord() {
+        let nothing_held = EngineModifiers::default();
+        assert!(!has_paste_chord(nothing_held, &[PASTE_KEY_PRESS]));
+        assert!(has_paste_chord(CONTROL_HELD, &[PASTE_KEY_PRESS]));
+        // Ctrl pressed or released inside the frame counts from its place in
+        // the list.
+        let control_pressed = InputEvent::ModifiersChanged {
+            modifiers: CONTROL_HELD,
+        };
+        let control_released = InputEvent::ModifiersChanged {
+            modifiers: nothing_held,
+        };
+        assert!(has_paste_chord(
+            nothing_held,
+            &[control_pressed, PASTE_KEY_PRESS, control_released.clone()]
+        ));
+        assert!(!has_paste_chord(
+            CONTROL_HELD,
+            &[control_released, PASTE_KEY_PRESS]
+        ));
+    }
+
+    #[test]
+    fn a_focused_field_keeps_typing_and_editing_keys_only() {
+        let nothing_held = EngineModifiers::default();
+        assert!(is_text_field_chord(KeyCode::KeyW, nothing_held));
+        assert!(is_text_field_chord(KeyCode::Delete, nothing_held));
+        assert!(is_text_field_chord(KeyCode::KeyZ, CONTROL_HELD));
+        assert!(!is_text_field_chord(KeyCode::KeyS, CONTROL_HELD));
+        assert!(!is_text_field_chord(KeyCode::KeyP, CONTROL_HELD));
+        assert!(!is_text_field_chord(KeyCode::F10, nothing_held));
+    }
 
     /// A reveal's path reaches the file manager with the platform's own
     /// separators: Explorer's `/select,` refuses a `/` and opens the user's

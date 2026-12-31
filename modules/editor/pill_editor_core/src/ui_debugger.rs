@@ -388,8 +388,6 @@ pub enum ElementRole {
     Switch,
     /// A vector field row.
     VectorRow,
-    /// One asset-settings heading.
-    SettingsHeading,
     /// A heading inside a section that names a group of rows, such as a run
     /// phase in the Systems tab.
     SectionHeading,
@@ -429,7 +427,6 @@ impl ElementRole {
             Self::IconButton => "icon-button",
             Self::Switch => "switch",
             Self::VectorRow => "vector-row",
-            Self::SettingsHeading => "settings-heading",
             Self::SectionHeading => "section-heading",
             Self::SettingsLevel => "settings-level",
             Self::Frame => "frame",

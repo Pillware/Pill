@@ -394,7 +394,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(ICON_DECLARED_TOKEN),
-            r'\s+type="pill_rendering::CameraComponent"\s+icon="monitor-play"\s+badge=true',
+            r'\s+type="pill_rendering::CameraComponent"\s+icon="camera"\s+badge=true',
         ),
         30,
         "the camera was declared as a viewport badge",
@@ -407,7 +407,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(ICON_RESOLVED_TOKEN),
-            r'\s+type="pill_rendering::CameraComponent"\s+icon="monitor-play"\s+declared=true',
+            r'\s+type="pill_rendering::CameraComponent"\s+icon="camera"\s+declared=true',
         ),
         30,
         "a declared type resolved to its declared icon",

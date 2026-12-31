@@ -147,26 +147,14 @@ impl EditorWindow {
             .world_mut()
             .get_resource_mut::<EditorShellInput>()
         {
-            // The modifier state is pushed first, so the bridge starts from
-            // the keys that are held rather than from nothing.
+            // The modifiers held before the first event are pushed first, so
+            // a change another window took still reaches the bridge.
             let mut events = Vec::with_capacity(self.shell_events.len() + 1);
             events.push(InputEvent::ModifiersChanged {
-                modifiers: EngineModifiers {
-                    shift: self.modifiers.shift_held,
-                    control: self.modifiers.control_held,
-                    alt: self.modifiers.alt_held,
-                    super_key: false,
-                },
+                modifiers: to_engine_modifiers(self.frame_start_modifiers),
             });
             events.append(&mut self.shell_events);
-            // A paste chord in this frame's events carries the OS clipboard's
-            // text into egui, so a focused text field pastes.
-            let paste_text = has_paste_chord(&events).then(|| {
-                crate::clipboard::read()
-                    .ok()
-                    .flatten()
-                    .filter(|text| !text.is_empty())
-            });
+            let paste_text = read_paste_text(self.frame_start_modifiers, &events);
             *shell_input = EditorShellInput {
                 window_size: pill_core::math::Vector2f::new(
                     self.size.0 as f32 / self.scale_factor,
@@ -186,7 +174,7 @@ impl EditorWindow {
                 frames_per_second: self.fps,
                 input_events: events,
                 cursor_position: self.shell_cursor,
-                paste_text: paste_text.flatten(),
+                paste_text,
                 badges: self.badges.clone(),
                 marquee,
                 gizmo_label,
@@ -201,6 +189,7 @@ impl EditorWindow {
         // are appended as that window reports them, and cleared once the frame
         // that read them has been presented, so no event is replayed.
         self.publish_popout_geometry();
+        self.frame_start_modifiers = self.modifiers;
     }
 
     /// Applies what the editor asked for since the last frame.
@@ -291,49 +280,12 @@ impl EditorWindow {
         }
     }
 
-    /// Copies the scene cameras when a play session starts and puts them back
-    /// when it stops.
-    ///
-    /// Stopping a session restores the entities and the editor's own state, but
-    /// not the views' cameras, because they belong to this executable. Without
-    /// this copy, Stop would leave the person looking from wherever the game
-    /// left the camera.
-    pub(super) fn track_play_cameras(&mut self) {
-        let run_mode = self.host.host().engine().run_mode();
-        if self.last_run_mode == Some(run_mode) {
-            return;
-        }
-        self.last_run_mode = Some(run_mode);
-        match run_mode {
-            pill_engine_core::RunMode::Playing => {
-                self.play_cameras = Some(self.cameras.clone());
-            }
-            pill_engine_core::RunMode::Editing => {
-                if let Some(cameras) = self.play_cameras.take() {
-                    self.cameras = cameras;
-                    // The restored poses have to reach the renderer, which
-                    // reads them from the surface bindings.
-                    self.camera_dirty = vec![true; self.camera_dirty.len()];
-                    info!(
-                        target: telemetry_target::EDITOR,
-                        views = self.cameras.len(),
-                        "play restored the cameras"
-                    );
-                }
-            }
-        }
-    }
-
     /// Publishes the resources the frame reads, before it runs.
     pub(super) fn publish_frame_resources(&mut self) {
         // Step 4: the frame's snapshot for the shell's data tabs, when the
         // shell loaded and registered its resources.
         self.publish_snapshot();
-        // Step 4a: the cameras follow a play session. The pose is copied before
-        // the game moves it, and a restored pose reaches the renderer on the
-        // next frame's camera publish.
-        self.track_play_cameras();
-        // Step 4b: a capture ends with the session it belonged to: Stop and
+        // Step 4a: a capture ends with the session it belonged to: Stop and
         // Pause hand the input back to the editor.
         self.track_game_capture();
         // Step 5: publish the world resources the frame draws and picks with.

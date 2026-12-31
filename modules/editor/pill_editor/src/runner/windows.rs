@@ -897,6 +897,7 @@ impl EditorWindow {
             .collect();
         let elapsed_seconds = self.started_at.elapsed().as_secs_f64();
         let frames_per_second = self.fps;
+        let frame_start_modifiers = self.frame_start_modifiers;
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(popout_inputs) = world.get_resource_mut::<EguiPopoutInputs>() else {
             return;
@@ -908,6 +909,7 @@ impl EditorWindow {
             record.focused = focused;
             record.elapsed_seconds = elapsed_seconds;
             record.frames_per_second = frames_per_second;
+            record.paste_text = read_paste_text(frame_start_modifiers, &record.input_events);
         }
     }
 
@@ -998,6 +1000,7 @@ impl EditorWindow {
             pixels_per_point,
             wants_pointer,
             wants_keyboard,
+            text_field_focused,
             cursor_icon,
             clipboard_text,
             scene_rects,
@@ -1094,6 +1097,10 @@ impl EditorWindow {
             self.claimed_pointer = wants_pointer;
             self.claimed_keyboard = wants_keyboard;
         }
+        self.text_field_focused = text_field_focused
+            || popout_frames
+                .iter()
+                .any(|popout_frame| popout_frame.frame.text_field_focused);
         self.apply_cursor_icon(cursor_icon);
         // An IME (input method editor) the shell asked for: the window takes
         // the candidate window, and the caret's rectangle places it. A text

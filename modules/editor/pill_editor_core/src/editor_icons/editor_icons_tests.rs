@@ -21,7 +21,7 @@ use super::*;
 fn build_registry() -> IconRegistry {
     let mut registry = IconRegistry::default();
     registry.declare("Mystery", Icon::Circle);
-    registry.declare_badge("CameraComponent", Icon::MonitorPlay);
+    registry.declare_badge("CameraComponent", Icon::Camera);
     registry
 }
 
@@ -55,7 +55,7 @@ fn a_short_declaration_answers_for_the_crate_qualified_name() {
     let registry = build_registry();
     assert_eq!(
         registry.find_icon("pill_rendering::CameraComponent"),
-        Some(Icon::MonitorPlay)
+        Some(Icon::Camera)
     );
     assert_eq!(registry.find_icon("pill_rendering::Camera"), None);
 }
@@ -82,7 +82,7 @@ fn the_first_declared_badge_the_entity_carries_wins() {
     // first in the entity's own component order.
     assert_eq!(
         registry.find_badge_icon(&carried_component_types),
-        Some(Icon::MonitorPlay)
+        Some(Icon::Camera)
     );
     let light_only = vec!["pill_rendering::LightComponent".to_string()];
     assert_eq!(registry.find_badge_icon(&light_only), Some(Icon::Sun));
@@ -106,7 +106,7 @@ fn a_declared_badge_beats_the_archetype_label_guess() {
     let carried_component_types = vec!["pill_rendering::CameraComponent".to_string()];
     assert_eq!(
         resolve_badge_icon(&registry, &carried_component_types, "pill_test::ModuleTest"),
-        Some(Icon::MonitorPlay)
+        Some(Icon::Camera)
     );
 }
 
@@ -163,7 +163,7 @@ fn the_display_form_names_every_declaration() {
         "{text}"
     );
     assert!(
-        text.contains("type=CameraComponent icon=monitor-play badge=true"),
+        text.contains("type=CameraComponent icon=camera badge=true"),
         "{text}"
     );
 }

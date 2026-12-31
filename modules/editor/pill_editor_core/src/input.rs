@@ -20,6 +20,11 @@
 //! This bridge replays the list as egui events. It carries the pointer
 //! position and the modifier state forward as it goes, so each event reports
 //! the state that was current at its place in the list.
+//!
+//! A key held with Ctrl is a command, not typing. The platform still reports
+//! the letter as text, so the bridge drops that text. It also adds the copy
+//! and cut events that egui's text fields wait for, because egui never reads
+//! those two chords from the key itself.
 
 // External crates
 use egui::{
@@ -49,6 +54,8 @@ use crate::boundary::EditorShellInput;
 struct EventReplayState {
     /// The modifier state the last `ModifiersChanged` event reported.
     modifiers: Modifiers,
+    /// Whether the Super key is held. egui's [`Modifiers`] has no field for it.
+    is_super_held: bool,
     /// The pointer's last known position, in logical points.
     pointer_position: Option<Pos2>,
 }
@@ -71,7 +78,14 @@ impl EventReplayState {
             InputEvent::ModifiersChanged {
                 modifiers: engine_modifiers,
             } => {
-                self.modifiers = map_modifiers(*engine_modifiers);
+                self.is_super_held = engine_modifiers.super_key;
+                let egui_modifiers = map_modifiers(*engine_modifiers);
+                // egui keeps the held modifiers itself and learns of a change
+                // only from this event. A Shift or Ctrl click reads them there.
+                if egui_modifiers != self.modifiers {
+                    self.modifiers = egui_modifiers;
+                    egui_events.push(Event::ModifiersChanged(egui_modifiers));
+                }
             }
             InputEvent::CursorMoved { position } => {
                 let logical_position = to_logical_position(*position);
@@ -123,14 +137,24 @@ impl EventReplayState {
                 key,
                 state: button_state,
             } => {
+                let is_pressed = *button_state == ButtonState::Pressed;
                 if let Some(key) = map_key(*key) {
                     egui_events.push(Event::Key {
                         key,
                         physical_key: Some(key),
-                        pressed: *button_state == ButtonState::Pressed,
+                        pressed: is_pressed,
                         repeat: false,
                         modifiers: self.modifiers,
                     });
+                }
+                // The key event stays beside these two, because the Console
+                // reads its own copy chord from the key.
+                if is_pressed && self.modifiers.command && !self.modifiers.alt {
+                    match key {
+                        KeyCode::KeyC => egui_events.push(Event::Copy),
+                        KeyCode::KeyX => egui_events.push(Event::Cut),
+                        _ => {}
+                    }
                 }
             }
             InputEvent::KeyRepeat { key } => {
@@ -144,7 +168,11 @@ impl EventReplayState {
                     });
                 }
             }
-            InputEvent::TextInput { text } => egui_events.push(Event::Text(text.clone())),
+            InputEvent::TextInput { text } => {
+                if !self.is_command_chord_held() {
+                    egui_events.push(Event::Text(text.clone()));
+                }
+            }
             InputEvent::ImePreedit { text, .. } => {
                 egui_events.push(Event::Ime(ImeEvent::Preedit {
                     text: text.clone(),
@@ -165,6 +193,19 @@ impl EventReplayState {
             | InputEvent::GamepadAxis { .. } => {}
         }
     }
+
+    /// Whether the held modifiers make a key a command, so its text is not
+    /// typing.
+    ///
+    /// Ctrl and Alt together still type: a browser reports AltGr that way, and
+    /// AltGr is how many layouts write their own letters. On macOS Alt alone
+    /// types too, because Option is that system's AltGr.
+    fn is_command_chord_held(&self) -> bool {
+        let is_alt_command = self.modifiers.alt && !cfg!(target_os = "macos");
+        self.is_super_held
+            || (self.modifiers.ctrl && !self.modifiers.alt)
+            || (is_alt_command && !self.modifiers.ctrl)
+    }
 }
 
 // =============================================================================
@@ -179,18 +220,21 @@ impl EventReplayState {
 ///
 /// A scale factor that is zero or negative falls back to one, so the divisions
 /// stay finite.
-pub fn build_raw_input(shell_input: &EditorShellInput) -> RawInput {
+///
+/// `held_modifiers` is what the egui context that takes this input already
+/// holds. A window reports a modifier only when it changes, so a key held
+/// since an earlier frame is known from there alone.
+pub fn build_raw_input(shell_input: &EditorShellInput, held_modifiers: Modifiers) -> RawInput {
     let scale_factor = if shell_input.scale_factor > 0.0 {
         shell_input.scale_factor
     } else {
         1.0
     };
     // Step 1: build the state the events are replayed against. The pointer
-    // starts where the frontend last saw it, in logical points. The modifier
-    // state starts empty, because the native frontend puts the current one
-    // first in every frame's list. The browser frontend only sends changes.
+    // starts where the frontend last saw it, in logical points.
     let mut event_replay_state = EventReplayState {
-        modifiers: Modifiers::default(),
+        modifiers: held_modifiers,
+        is_super_held: false,
         pointer_position: shell_input
             .cursor_position
             .map(|position| Pos2::new(position.x / scale_factor, position.y / scale_factor)),
@@ -403,7 +447,7 @@ mod tests {
             frames_per_second: 117.0,
             ..Default::default()
         };
-        let egui_input = build_raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input, Modifiers::default());
         assert_eq!(
             egui_input.screen_rect,
             Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)))
@@ -416,7 +460,7 @@ mod tests {
         assert!(egui_input.events.is_empty());
 
         shell_input.input_events = vec![InputEvent::CursorLeft];
-        let cursor_left_egui_input = build_raw_input(&shell_input);
+        let cursor_left_egui_input = build_raw_input(&shell_input, Modifiers::default());
         assert!(matches!(
             cursor_left_egui_input.events.as_slice(),
             [Event::PointerGone]
@@ -447,16 +491,19 @@ mod tests {
             ],
             ..Default::default()
         };
-        let egui_input = build_raw_input(&shell_input);
-        let [Event::Key {
+        let egui_input = build_raw_input(&shell_input, Modifiers::default());
+        let [Event::ModifiersChanged(_), Event::Key {
             modifiers, pressed, ..
-        }, Event::Key {
+        }, Event::ModifiersChanged(_), Event::Key {
             modifiers: released_modifiers,
             pressed: released,
             ..
         }] = egui_input.events.as_slice()
         else {
-            panic!("expected two key events, got {:?}", egui_input.events);
+            panic!(
+                "expected two changes and two keys, got {:?}",
+                egui_input.events
+            );
         };
         assert!(modifiers.ctrl);
         assert!(pressed);
@@ -479,7 +526,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let egui_input = build_raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input, Modifiers::default());
         let [Event::PointerMoved(moved_position), Event::PointerButton {
             pos: position,
             button: pointer,
@@ -504,7 +551,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(build_raw_input(&shell_input).events.is_empty());
+        assert!(build_raw_input(&shell_input, Modifiers::default())
+            .events
+            .is_empty());
     }
 
     #[test]
@@ -518,7 +567,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let egui_input = build_raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input, Modifiers::default());
         let [Event::PointerButton {
             pos: position,
             pressed,
@@ -548,7 +597,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let egui_input = build_raw_input(&shell_input);
+        let egui_input = build_raw_input(&shell_input, Modifiers::default());
         assert_eq!(
             egui_input.events,
             vec![
@@ -560,5 +609,124 @@ mod tests {
                 Event::Ime(ImeEvent::Commit("zoo".to_owned())),
             ]
         );
+    }
+
+    /// Presses `key` and reports `text` for it while `modifiers` are held, the
+    /// way a window does.
+    fn replay_typed_key(modifiers: EngineModifiers, key: KeyCode, text: &str) -> Vec<Event> {
+        let shell_input = EditorShellInput {
+            input_events: vec![
+                InputEvent::ModifiersChanged { modifiers },
+                InputEvent::Key {
+                    key,
+                    state: ButtonState::Pressed,
+                },
+                InputEvent::TextInput {
+                    text: text.to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+        build_raw_input(&shell_input, Modifiers::default()).events
+    }
+
+    /// Whether `egui_events` types anything.
+    fn has_text(egui_events: &[Event]) -> bool {
+        egui_events
+            .iter()
+            .any(|egui_event| matches!(egui_event, Event::Text(_)))
+    }
+
+    #[test]
+    fn a_ctrl_chord_copies_and_cuts_instead_of_typing() {
+        let control_held = EngineModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let copy_events = replay_typed_key(control_held, KeyCode::KeyC, "c");
+        assert!(copy_events.contains(&Event::Copy));
+        assert!(!has_text(&copy_events));
+        let cut_events = replay_typed_key(control_held, KeyCode::KeyX, "x");
+        assert!(cut_events.contains(&Event::Cut));
+        assert!(!has_text(&cut_events));
+    }
+
+    #[test]
+    fn a_plain_or_shifted_letter_still_types() {
+        let plain_events = replay_typed_key(EngineModifiers::default(), KeyCode::KeyC, "c");
+        assert!(has_text(&plain_events));
+        assert!(!plain_events.contains(&Event::Copy));
+        let shift_held = EngineModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(has_text(&replay_typed_key(shift_held, KeyCode::KeyC, "C")));
+    }
+
+    /// A browser reports AltGr as Ctrl and Alt together, and the letter it
+    /// writes must reach the field.
+    #[test]
+    fn an_alt_gr_letter_types_and_never_copies() {
+        let alt_gr_held = EngineModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let alt_gr_events = replay_typed_key(alt_gr_held, KeyCode::KeyC, "\u{107}");
+        assert!(has_text(&alt_gr_events));
+        assert!(!alt_gr_events.contains(&Event::Copy));
+    }
+
+    /// Ctrl was pressed in an earlier frame, so this frame's list never names
+    /// it.
+    #[test]
+    fn a_modifier_held_since_an_earlier_frame_still_counts() {
+        let shell_input = EditorShellInput {
+            input_events: vec![InputEvent::Key {
+                key: KeyCode::KeyC,
+                state: ButtonState::Pressed,
+            }],
+            ..Default::default()
+        };
+        let egui_input = build_raw_input(&shell_input, Modifiers::COMMAND | Modifiers::CTRL);
+        assert!(egui_input.events.contains(&Event::Copy));
+    }
+
+    /// Runs the chords through a real text field: everything is selected, cut
+    /// and reported for the clipboard.
+    #[test]
+    fn a_focused_field_selects_all_and_cuts() {
+        let egui_context = egui::Context::default();
+        let mut field_text = "metal".to_owned();
+        let field_id = egui::Id::new("field");
+        let mut copied_text = None;
+        for key in [None, Some(KeyCode::KeyA), Some(KeyCode::KeyX)] {
+            let egui_input = match key {
+                Some(key) => RawInput {
+                    events: replay_typed_key(
+                        EngineModifiers {
+                            control: true,
+                            ..Default::default()
+                        },
+                        key,
+                        "a",
+                    ),
+                    ..Default::default()
+                },
+                None => RawInput::default(),
+            };
+            let mut egui_output = egui_context.run_ui(egui_input, |ui| {
+                ui.memory_mut(|memory| memory.request_focus(field_id));
+                ui.add(egui::TextEdit::singleline(&mut field_text).id(field_id));
+            });
+            egui_output.textures_delta.clear();
+            for output_command in &egui_output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = output_command {
+                    copied_text = Some(text.clone());
+                }
+            }
+        }
+        assert_eq!(copied_text.as_deref(), Some("metal"));
+        assert_eq!(field_text, "");
     }
 }

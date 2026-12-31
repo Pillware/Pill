@@ -128,7 +128,7 @@ pub const DIRECTIONAL_LIGHT_TYPE: &str = "pill_rendering::DirectionalLightCompon
 /// entity carries, so the order here is the badge priority: the camera first,
 /// then the light.
 pub const DECLARED_ICONS: [(&str, Icon, bool); 9] = [
-    (CAMERA_TYPE, Icon::MonitorPlay, true),
+    (CAMERA_TYPE, Icon::Camera, true),
     (DIRECTIONAL_LIGHT_TYPE, Icon::Sun, true),
     (MESH_RENDERER_TYPE, Icon::Cube, false),
     ("pill_rendering::Mesh", Icon::Cube, false),

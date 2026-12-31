@@ -124,7 +124,6 @@ PLAY_TOOLBAR_RECT_TOKEN = "play toolbar rect"
 PLAY_CONTROL_TOKEN = "play control"
 PLAY_FOCUSED_GAME_PANEL_TOKEN = "play focused the game panel"
 PLAY_RESTORED_PANEL_TOKEN = "play restored the panel"
-PLAY_RESTORED_CAMERAS_TOKEN = "play restored the cameras"
 PLAY_DUMP_TOKEN = "[test] play"
 
 # The editor API: the module's registration, one line per event a callback
@@ -304,6 +303,11 @@ LAYOUT_SAVED_TOKEN = "layout saved"
 LAYOUT_LEAF_TOKEN = "egui dock leaf"
 INSPECTOR_SECTION_TOKEN = "inspector section"
 INSPECTOR_SECTION_RECT_TOKEN = "inspector section rect"
+# A section of an asset's settings: its fold state after a click, and its
+# header's rectangle. `section` is `<asset type>@<settings key>`, with no key for
+# the asset's own values.
+SETTINGS_SECTION_TOKEN = "inspector settings section"
+SETTINGS_SECTION_RECT_TOKEN = "inspector settings section rect"
 INSPECTOR_ADD_RECT_TOKEN = "inspector add rect"
 INSPECTOR_ADD_OPENED_TOKEN = "inspector add opened"
 INSPECTOR_ADD_ENTRY_TOKEN = "inspector add entry"

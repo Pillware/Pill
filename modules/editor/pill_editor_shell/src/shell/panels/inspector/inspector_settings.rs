@@ -2,14 +2,16 @@
 //!
 //! # Responsibilities
 //!
-//! - `draw_asset_settings_rows` and `draw_asset_settings_row`: draw the
-//!   selected asset's settings as a recursive walk. A container becomes a
-//!   heading over its children one level in, and a leaf becomes one label and
-//!   control pair.
-//! - `settings_row_label`, `draw_settings_heading` and `draw_settings_level`:
-//!   the leaf label, the muted heading and the one-level indent. Together they
-//!   turn `parameters.pbr_base.Color` into a `parameters` heading, a
-//!   `pbr_base` heading and a `Color` row.
+//! - `draw_asset_settings_rows`: draws the selected asset's settings the way
+//!   the Inspector draws an entity's components. The asset's own values are one
+//!   collapsible section named after its type, and each group of the document
+//!   (`textures`, `parameters`, `passes`) is a section of its own.
+//! - `draw_settings_section`: one such section's header, fold state and body.
+//! - `draw_asset_settings_row`: one value's label and control. A short array
+//!   of numbers is a vector row, a value whose type declared its choices is a
+//!   dropdown, and a container inside a section folds under its own header.
+//! - `resolve_settings_value`: reads through an enum variant's one-key object,
+//!   so `parameters.pbr_base.Color` is one `pbr_base` row.
 //! - `draw_reference_row`: one row for each reference field the asset's type
 //!   declares, drawn through the shared reference field
 //!   (`pill_editor_core::reference_field`). `collect_settings_reference_candidates`
@@ -54,6 +56,10 @@ use pill_editor_shell::shell::*;
 /// whether the asset may be written at all. Adding a field here reaches every
 /// row without touching each signature.
 pub struct SettingsWalk<'a> {
+    /// The registered type name of the asset the rows belong to: the title and
+    /// icon of its main section, and part of every section's fold key, so all
+    /// assets of one type fold alike.
+    pub asset_type_name: &'a str,
     /// The listing the pickers read.
     pub assets: &'a [AssetListing],
     /// The store's own assets (those built in code, with no file behind them)
@@ -74,6 +80,20 @@ pub struct SettingsWalk<'a> {
     pub asset_field_decorators: &'a [AssetFieldDecorator],
     /// Whether the asset belongs to a module, so nothing writes it.
     pub read_only: bool,
+}
+
+/// One collapsible section of an asset's settings.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsSection<'a> {
+    /// The document key the section draws, or an empty text for the asset's own
+    /// values.
+    pub settings_key: &'a str,
+    /// The title before it is painted as capitalized words.
+    pub title: &'a str,
+    /// The icon beside the title.
+    pub icon: icons::Icon,
+    /// The number of rows the header shows after the title, for a list.
+    pub row_count: Option<usize>,
 }
 
 /// What a list entry carries while it is dragged: the family it belongs to and
@@ -115,34 +135,177 @@ pub fn settings_row_range(
     }
 }
 
-/// Returns the label a settings row carries: the leaf of its key.
-///
-/// The headings above the row already spell the path out, and a truncated
-/// `parameters...` names nothing.
-pub fn settings_row_label(settings_key: &str) -> String {
-    settings_key
-        .rsplit_once('.')
-        .map_or(settings_key, |(_, leaf)| leaf)
-        .to_owned()
+/// Returns the names one settings row offers in a dropdown, when its type
+/// declared them.
+pub fn find_settings_row_choices<'a>(
+    asset_field_decorators: &'a [AssetFieldDecorator],
+    settings_key: &str,
+) -> Option<&'a [String]> {
+    match AssetFieldDecorator::find(asset_field_decorators, settings_key) {
+        Some(FieldDecorator::Choices(choice_names)) => Some(choice_names),
+        _ => None,
+    }
 }
 
-/// Draws a settings container's heading: its leaf name, muted, with the whole
-/// key as its tooltip.
+/// Returns the label a settings row carries: the leaf of its key, or
+/// `element 2` for the third entry of a list.
 ///
-/// The caller draws the container's children one level in, under the heading.
+/// The section above the row already names the rest of the path, and a
+/// truncated `parameters...` names nothing.
+pub fn settings_row_label(settings_key: &str) -> String {
+    let leaf = settings_key
+        .rsplit_once('.')
+        .map_or(settings_key, |(_, leaf)| leaf);
+    match leaf
+        .strip_suffix(']')
+        .and_then(|bracketed_leaf| bracketed_leaf.rsplit_once('['))
+    {
+        Some((_, element_index)) => format!("element {element_index}"),
+        None => leaf.to_owned(),
+    }
+}
+
+/// Returns the key and the value one settings row edits.
+///
+/// A document stores an enum variant that carries a value as an object with
+/// one key, the variant's name, as in `Scalar: 0.3`. Such an object is one
+/// value, so this returns the value inside it. The capital first letter tells
+/// a variant from a settings group that has one field. Anything else is
+/// returned unchanged.
+pub fn resolve_settings_value<'a>(
+    settings_key: &str,
+    settings_value: &'a JsonValue,
+) -> (String, &'a JsonValue) {
+    if let JsonValue::Object(entries) = settings_value {
+        let mut variants = entries.iter();
+        if let (Some((variant_name, variant_value)), None) = (variants.next(), variants.next()) {
+            if variant_name.starts_with(|letter: char| letter.is_ascii_uppercase())
+                && is_single_row_value(variant_value)
+            {
+                return (format!("{settings_key}.{variant_name}"), variant_value);
+            }
+        }
+    }
+    (settings_key.to_owned(), settings_value)
+}
+
+/// Returns whether `settings_value` is an array of two to four numbers, which
+/// is drawn as a vector row.
+pub fn is_number_vector(settings_value: &JsonValue) -> bool {
+    settings_value.as_array().is_some_and(|elements| {
+        (2..=4).contains(&elements.len()) && elements.iter().all(JsonValue::is_number)
+    })
+}
+
+/// Returns whether `settings_value` is drawn as one row: a scalar, a vector or
+/// a container with nothing in it.
+pub fn is_single_row_value(settings_value: &JsonValue) -> bool {
+    match settings_value {
+        JsonValue::Object(entries) => entries.is_empty(),
+        JsonValue::Array(elements) => elements.is_empty() || is_number_vector(settings_value),
+        _ => true,
+    }
+}
+
+/// Returns the text a read-only row shows for `settings_value`.
+pub fn format_settings_value(settings_value: &JsonValue) -> String {
+    match settings_value {
+        JsonValue::Null => "(none)".to_owned(),
+        JsonValue::String(text) => text.clone(),
+        JsonValue::Object(entries) if entries.is_empty() => "(empty)".to_owned(),
+        JsonValue::Array(elements) if elements.is_empty() => "(empty)".to_owned(),
+        JsonValue::Array(elements) => elements
+            .iter()
+            .map(format_settings_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    }
+}
+
+/// Draws one section of an asset's settings: the header an entity's component
+/// has, and `add_contents` below it while the section is open. A click on the
+/// header folds or opens it.
+///
+/// Returns the header's response.
 #[track_caller]
-pub fn draw_settings_heading(ui: &mut egui::Ui, settings_key: &str) {
-    let label = settings_row_label(settings_key);
-    let response = tooltip::on_hover_text(
-        ui.label(egui::RichText::new(&label).color(style::text_muted())),
-        settings_key,
+pub fn draw_settings_section(
+    ui: &mut egui::Ui,
+    settings_section: SettingsSection<'_>,
+    settings_walk: &mut SettingsWalk<'_>,
+    add_contents: &mut dyn FnMut(&mut egui::Ui, &mut SettingsWalk<'_>),
+) -> egui::Response {
+    // The `@` keeps the key apart from a component's type name, whose fold
+    // state is in the same set.
+    let section_key = format!(
+        "{}@{}",
+        settings_walk.asset_type_name, settings_section.settings_key
     );
-    record_element(
-        ElementRole::SettingsHeading,
-        Some(&label),
-        response.rect,
-        std::panic::Location::caller(),
-        HelperOrigin::new("settings_heading", file!(), line!()),
+    let is_collapsed = settings_walk
+        .inspector_session
+        .collapsed_type_names
+        .contains(&section_key);
+    let header_response = match settings_section.row_count {
+        Some(row_count) => section::draw_counted_section_header(
+            ui,
+            &section_key,
+            settings_section.title,
+            row_count,
+            Some(settings_section.icon),
+            is_collapsed,
+        ),
+        None => section::draw_section_header(
+            ui,
+            &section_key,
+            settings_section.title,
+            None,
+            Some(settings_section.icon),
+            is_collapsed,
+            0.0,
+        ),
+    }
+    .response;
+    if let Some(section_rect) = log_rect_once(
+        &mut settings_walk.inspector_session.section_rects,
+        true,
+        section_key.clone(),
+        header_response.rect,
+        false,
+    ) {
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            section = section_key.as_str(),
+            x = section_rect.min.x,
+            y = section_rect.min.y,
+            width = section_rect.width(),
+            height = section_rect.height(),
+            "inspector settings section rect"
+        );
+    }
+    if header_response.clicked() {
+        toggle_settings_section(settings_walk.inspector_session, &section_key);
+    }
+    if !is_collapsed {
+        add_contents(ui, settings_walk);
+        ui.add_space(style::editor_tokens().inspector.component_gap);
+    }
+    header_response
+}
+
+/// Folds the settings section or group `section_key` when it is open, opens it
+/// when it is folded, and logs the new state.
+pub fn toggle_settings_section(inspector_session: &mut InspectorSession, section_key: &str) {
+    let was_collapsed = inspector_session.collapsed_type_names.remove(section_key);
+    if !was_collapsed {
+        inspector_session
+            .collapsed_type_names
+            .insert(section_key.to_owned());
+    }
+    pill_core::debug!(
+        target: telemetry_target::EDITOR,
+        section = section_key,
+        collapsed = !was_collapsed,
+        "inspector settings section"
     );
 }
 
@@ -168,16 +331,20 @@ pub fn draw_settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut 
     end_container(level_container, response.response.rect);
 }
 
-/// Draws the settings document's rows: objects and arrays nest their children,
-/// and every scalar leaf edits.
+/// Draws the settings document as sections, the way an entity's components are
+/// drawn.
 ///
-/// With `settings_walk.read_only` set, each row reads its value instead of
-/// editing it and the reference rows are skipped, because the asset belongs
-/// to a module. `reference_fields` are the reference fields the asset's type
-/// declares: each gets a picker row (a list entry's picker row belongs to the
-/// list block), whether or not the document binds it yet, and the document key
-/// behind it is left out of the walk so one field has one row. A root that is
-/// not an object draws as one read-only row.
+/// The first section is named after the asset's type and holds the references
+/// and values at the top of the document. Each group of reference fields
+/// (`textures.<slot>`), each container and each reference list follows as a
+/// section of its own. A section with no rows is left out.
+///
+/// `reference_fields` are the reference fields the asset's type declares: each
+/// gets a picker row, whether or not the document binds it yet, and the
+/// document key behind it is not drawn again, so one field has one row. With
+/// `settings_walk.read_only` set, every row shows its value and edits nothing,
+/// because the asset belongs to a module. A document that is not an object
+/// draws as one read-only row.
 pub fn draw_asset_settings_rows(
     ui: &mut egui::Ui,
     asset_path: &str,
@@ -185,58 +352,172 @@ pub fn draw_asset_settings_rows(
     reference_fields: &[AssetReferenceField],
     settings_walk: &mut SettingsWalk<'_>,
 ) {
-    match settings_document {
-        JsonValue::Object(entries) => {
-            for (key, value) in entries {
-                // A key a reference field owns is drawn by that field's row.
-                // That includes a list family, whose entries arrive as
-                // `passes[0]`, `passes[1]`, ... and whose array would
-                // otherwise be walked as raw JSON, guids and all.
-                let reference_owns_key = reference_fields.iter().any(|field| {
-                    field.key == *key
-                        || field.key.starts_with(&format!("{key}."))
-                        || reference_family(field) == Some(key.as_str())
-                });
-                if reference_owns_key {
-                    continue;
-                }
+    let JsonValue::Object(entries) = settings_document else {
+        rows::draw_read_only_row(ui, "settings", &format_settings_value(settings_document));
+        return;
+    };
+    // Step 1: Sort the document into the asset's own rows and its groups. A key
+    // a reference field owns is drawn by that field's row. That includes a list
+    // family, whose entries arrive as `passes[0]`, `passes[1]`, ... and whose
+    // array would otherwise show its guids as text.
+    let is_reference_key = |settings_key: &str| {
+        reference_fields.iter().any(|field| {
+            field.key == settings_key
+                || find_reference_group(field) == Some(settings_key)
+                || reference_family(field) == Some(settings_key)
+        })
+    };
+    let (own_entries, container_entries): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .filter(|(settings_key, _)| !is_reference_key(settings_key))
+        .partition(|(settings_key, settings_value)| {
+            is_single_row_value(resolve_settings_value(settings_key, settings_value).1)
+        });
+    let own_references: Vec<&AssetReferenceField> = reference_fields
+        .iter()
+        .filter(|field| reference_family(field).is_none() && find_reference_group(field).is_none())
+        .collect();
+    let mut reference_groups: Vec<&str> = reference_fields
+        .iter()
+        .filter_map(find_reference_group)
+        .collect();
+    reference_groups.dedup();
+    // Step 2: Draw the asset's own section.
+    if !own_entries.is_empty() || !own_references.is_empty() {
+        let own_section = SettingsSection {
+            settings_key: "",
+            title: inspector::format_component_label(settings_walk.asset_type_name),
+            icon: assets_tiles::asset_type_icon(
+                settings_walk.icons_declared,
+                settings_walk.asset_type_name,
+            ),
+            row_count: None,
+        };
+        draw_settings_section(ui, own_section, settings_walk, &mut |ui, settings_walk| {
+            for own_reference in &own_references {
+                draw_reference_row(
+                    ui,
+                    asset_path,
+                    settings_document,
+                    own_reference,
+                    settings_walk,
+                );
+            }
+            for (settings_key, settings_value) in &own_entries {
                 draw_asset_settings_row(
                     ui,
                     asset_path,
                     settings_document,
-                    value,
-                    key.clone(),
+                    settings_value,
+                    (*settings_key).clone(),
                     settings_walk,
                 );
             }
-            if settings_walk.read_only {
-                return;
-            }
-            for field in reference_fields {
-                // A list entry is drawn by its family's block, which owns the
-                // row's index, its drag handle and its remove button.
-                if reference_family(field).is_some() {
-                    continue;
+        });
+    }
+    // Step 3: Draw the groups: references, then containers, then lists.
+    for group_key in reference_groups {
+        let group_fields: Vec<&AssetReferenceField> = reference_fields
+            .iter()
+            .filter(|field| find_reference_group(field) == Some(group_key))
+            .collect();
+        let group_section = SettingsSection {
+            settings_key: group_key,
+            title: group_key,
+            icon: assets_tiles::asset_type_icon(
+                settings_walk.icons_declared,
+                &group_fields[0].target_type_name,
+            ),
+            row_count: None,
+        };
+        draw_settings_section(
+            ui,
+            group_section,
+            settings_walk,
+            &mut |ui, settings_walk| {
+                for group_field in &group_fields {
+                    draw_reference_row(
+                        ui,
+                        asset_path,
+                        settings_document,
+                        group_field,
+                        settings_walk,
+                    );
                 }
-                draw_reference_row(ui, asset_path, settings_document, field, settings_walk);
-            }
-            draw_reference_list_rows(
-                ui,
-                asset_path,
-                settings_document,
-                reference_fields,
-                settings_walk,
-            );
-        }
-        other => {
-            rows::draw_read_only_row(ui, "settings", &other.to_string());
-        }
+            },
+        );
+    }
+    for (settings_key, settings_value) in container_entries {
+        let container_section = SettingsSection {
+            settings_key,
+            title: settings_key,
+            icon: icons::Icon::SlidersHorizontal,
+            row_count: settings_value.as_array().map(Vec::len),
+        };
+        draw_settings_section(
+            ui,
+            container_section,
+            settings_walk,
+            &mut |ui, settings_walk| {
+                draw_settings_children(
+                    ui,
+                    asset_path,
+                    settings_document,
+                    settings_value,
+                    settings_key,
+                    settings_walk,
+                );
+            },
+        );
+    }
+    draw_reference_list_rows(
+        ui,
+        asset_path,
+        settings_document,
+        reference_fields,
+        settings_walk,
+    );
+}
+
+/// Draws one row for each child of the container `container_value`, which the
+/// document holds at `container_key`. A value with no children draws nothing.
+pub fn draw_settings_children(
+    ui: &mut egui::Ui,
+    asset_path: &str,
+    settings_document: &JsonValue,
+    container_value: &JsonValue,
+    container_key: &str,
+    settings_walk: &mut SettingsWalk<'_>,
+) {
+    let children: Vec<(String, &JsonValue)> = match container_value {
+        JsonValue::Object(entries) => entries
+            .iter()
+            .map(|(child_name, child)| (format!("{container_key}.{child_name}"), child))
+            .collect(),
+        JsonValue::Array(elements) => elements
+            .iter()
+            .enumerate()
+            .map(|(element_index, child)| (format!("{container_key}[{element_index}]"), child))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (child_key, child) in children {
+        draw_asset_settings_row(
+            ui,
+            asset_path,
+            settings_document,
+            child,
+            child_key,
+            settings_walk,
+        );
     }
 }
 
 /// Draws each list family that the reference fields name, such as
 /// `passes[0]`, `passes[1]`, ..., as one editable list: a draggable row per
-/// entry, and the picker that appends the next one.
+/// entry, and the picker that appends the next one. The list is one section,
+/// whose header shows the number of entries. A read-only asset's list shows
+/// its entries only.
 ///
 /// A list family's entries have bracketed keys. A dotted key such as
 /// `textures.base_color` belongs to no family and draws as a plain reference
@@ -262,21 +543,29 @@ pub fn draw_reference_list_rows(
     for (family, target) in list_families {
         let list_entries = reference_entries(settings_document, &family);
         let mut row_rects: Vec<egui::Rect> = Vec::new();
-        // The block a drop reads its insertion point from: the heading, the
+        // The block a drop reads its insertion point from: the header, the
         // list's rows and the row that appends one. A release anywhere on it
         // counts, including on a picker button.
-        let list_block_rect = ui
-            .scope(|ui| {
-                ui.separator();
-                tooltip::on_hover_text(
-                    ui.label(
-                        egui::RichText::new(format!("{family} ({})", list_entries.len()))
-                            .color(style::text_muted()),
-                    ),
-                    "Drag a row to reorder the list",
-                );
+        let mut is_list_open = false;
+        let list_section = SettingsSection {
+            settings_key: &family,
+            title: &family,
+            icon: assets_tiles::asset_type_icon(settings_walk.icons_declared, &target),
+            row_count: Some(list_entries.len()),
+        };
+        let list_block = ui.scope(|ui| {
+            draw_settings_section(ui, list_section, settings_walk, &mut |ui, settings_walk| {
+                is_list_open = true;
                 for (index, entry) in list_entries.iter().enumerate() {
                     let field = list_entry_field(reference_fields, &family, index, entry, &target);
+                    if settings_walk.read_only {
+                        rows::draw_read_only_row(
+                            ui,
+                            &settings_row_label(&field.key),
+                            &reference_text(&field),
+                        );
+                        continue;
+                    }
                     row_rects.push(draw_reference_list_entry_row(
                         ui,
                         asset_path,
@@ -286,6 +575,9 @@ pub fn draw_reference_list_rows(
                         &field,
                         settings_walk,
                     ));
+                }
+                if settings_walk.read_only {
+                    return;
                 }
                 // Appending uses the picker of the entry one past the end. The
                 // inserting patch is what creates that entry.
@@ -304,14 +596,17 @@ pub fn draw_reference_list_rows(
                     settings_walk,
                 );
             })
-            .response
-            .rect;
+        });
+        if !is_list_open || settings_walk.read_only {
+            continue;
+        }
+        tooltip::on_hover_text(list_block.inner, "Drag a row to reorder the list");
         update_list_drag(
             ui,
             &family,
             &list_entries,
             &row_rects,
-            list_block_rect,
+            list_block.response.rect,
             asset_path,
             settings_document,
             settings_walk,
@@ -763,87 +1058,104 @@ pub fn remember_list_row_rect(
     );
 }
 
-/// Draws one settings row: a container becomes a heading over its children one
-/// level in, and a leaf gets the widget its JSON kind asks for. A leaf's commit
-/// carries the whole patched document.
+/// Draws one settings value: a value that fits one row gets the control its
+/// kind asks for, and a container folds under a header of its own, with its
+/// children one level in. A commit carries the whole patched document.
 ///
-/// A colour parameter is the one exception: it is claimed before the container
-/// shapes below it and drawn as a swatch. A texture slot never arrives here,
-/// because the walk leaves every key a reference field owns to that field's
-/// row.
-///
-/// What the rows below need travels in [`SettingsWalk`], so the recursion
-/// takes one shared value.
+/// A texture slot never arrives here, because the key a reference field owns is
+/// left to that field's row. What the rows need travels in [`SettingsWalk`], so
+/// the recursion takes one shared value.
 #[track_caller]
 pub fn draw_asset_settings_row(
     ui: &mut egui::Ui,
     asset_path: &str,
     settings_document: &JsonValue,
-    current_value: &JsonValue,
-    settings_key: String,
+    document_value: &JsonValue,
+    document_key: String,
     settings_walk: &mut SettingsWalk<'_>,
 ) {
-    // The colour parameter is the one array drawn as a control of its own, so
-    // it is claimed before the container shapes below take the value.
-    if !settings_walk.read_only {
-        if let Some(channels) = colour_parameter(&settings_key, current_value) {
-            draw_colour_parameter_row(
-                ui,
-                asset_path,
-                settings_document,
-                &settings_key,
-                channels,
-                settings_walk.pending_editor_commands,
-                settings_walk.overlay_regions,
-            );
-            return;
+    let label = settings_row_label(&document_key);
+    let (settings_key, current_value) = resolve_settings_value(&document_key, document_value);
+    // Step 1: A container with children folds under its own header, open until
+    // a person folds it. An entry that has a name is titled by it.
+    if !is_single_row_value(current_value) {
+        let title = current_value
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(&label);
+        let group_key = format!("{}@{settings_key}", settings_walk.asset_type_name);
+        let is_collapsed = settings_walk
+            .inspector_session
+            .collapsed_type_names
+            .contains(&group_key);
+        let group_header = section::draw_nested_section_header(
+            ui,
+            &group_key,
+            title,
+            false,
+            &[],
+            is_collapsed,
+            0.0,
+        );
+        if group_header.response.clicked() {
+            toggle_settings_section(settings_walk.inspector_session, &group_key);
         }
-    }
-    match current_value {
-        JsonValue::Object(entries) => {
-            draw_settings_heading(ui, &settings_key);
+        if !is_collapsed {
             draw_settings_level(ui, &mut |ui| {
-                for (child_key, child) in entries {
-                    draw_asset_settings_row(
-                        ui,
-                        asset_path,
-                        settings_document,
-                        child,
-                        format!("{settings_key}.{child_key}"),
-                        settings_walk,
-                    );
-                }
+                draw_settings_children(
+                    ui,
+                    asset_path,
+                    settings_document,
+                    current_value,
+                    &settings_key,
+                    settings_walk,
+                );
             });
-            return;
         }
-        JsonValue::Array(elements) => {
-            draw_settings_heading(ui, &settings_key);
-            draw_settings_level(ui, &mut |ui| {
-                for (index, child) in elements.iter().enumerate() {
-                    draw_asset_settings_row(
-                        ui,
-                        asset_path,
-                        settings_document,
-                        child,
-                        format!("{settings_key}[{index}]"),
-                        settings_walk,
-                    );
-                }
-            });
-            return;
-        }
-        _ => {}
-    }
-    // A leaf becomes the shared row, labelled with the last part of its key.
-    let label = settings_row_label(&settings_key);
-    if settings_walk.read_only {
-        rows::draw_read_only_row(ui, &label, &current_value.to_string());
         return;
     }
-    // Step 1: Draw the leaf with the shared field its value asks for. A
-    // declared range turns a number into a slider.
+    if settings_walk.read_only {
+        rows::draw_read_only_row(ui, &label, &format_settings_value(current_value));
+        return;
+    }
+    // Step 2: A colour is claimed before the vector row takes its numbers.
+    if let Some(channels) = colour_parameter(&settings_key, current_value) {
+        draw_colour_parameter_row(
+            ui,
+            asset_path,
+            settings_document,
+            &settings_key,
+            &label,
+            channels,
+            settings_walk,
+        );
+        return;
+    }
     let tooltip = settings_row_tooltip(settings_walk.asset_field_decorators, &settings_key);
+    if let (JsonValue::Array(elements), true) = (current_value, is_number_vector(current_value)) {
+        draw_settings_vector_row(
+            ui,
+            asset_path,
+            settings_document,
+            &settings_key,
+            &VectorRow {
+                label: &label,
+                tooltip: Some(tooltip),
+                component_count: elements.len(),
+                can_link_components: false,
+                link_id: egui::Id::new(("pill_editor_shell.settings_vector", &settings_key)),
+            },
+            elements,
+            settings_walk.pending_editor_commands,
+        );
+        return;
+    }
+    // Step 3: Draw the leaf with the shared field its value asks for. A
+    // declared range turns a number into a slider, and declared choices turn a
+    // text into a dropdown.
     let range = settings_row_range(settings_walk.asset_field_decorators, &settings_key);
+    let choice_names =
+        find_settings_row_choices(settings_walk.asset_field_decorators, &settings_key);
     let mut edited_value = None;
     match current_value {
         JsonValue::Bool(current) => draw_row(ui, &label, Some(tooltip), &mut |ui| {
@@ -881,15 +1193,29 @@ pub fn draw_asset_settings_row(
                 asset_path,
                 settings_key.as_str(),
             ));
+            if let Some(choice_names) = choice_names {
+                let option_labels: Vec<&str> = choice_names.iter().map(String::as_str).collect();
+                let selected_index = option_labels.iter().position(|name| name == current);
+                if let Some(picked_index) = value_field::draw_choice_field(
+                    ui,
+                    field_id,
+                    current,
+                    &option_labels,
+                    selected_index,
+                ) {
+                    edited_value = Some(JsonValue::String(choice_names[picked_index].clone()));
+                }
+                return;
+            }
             if value_field::draw_text_field(ui, field_id, &mut edited_text, None).is_some() {
                 edited_value = Some(JsonValue::String(edited_text));
             }
         }),
         other => {
-            rows::draw_read_only_row(ui, &label, &other.to_string());
+            rows::draw_read_only_row(ui, &label, &format_settings_value(other));
         }
     }
-    // Step 2: Commit a value that moved. A drag's release reports the value it
+    // Step 4: Commit a value that moved. A drag's release reports the value it
     // already wrote, which would only add an empty undo step.
     if let Some(edited_value) = edited_value.filter(|edited_value| edited_value != current_value) {
         settings_commit(
@@ -929,34 +1255,33 @@ pub fn colour_parameter(settings_key: &str, current_value: &JsonValue) -> Option
 /// holds the picker, beside the colour's hex code.
 ///
 /// A commit writes the whole array back, as one recorded settings step.
-/// `overlay_regions` receives the picker popup's rectangle.
+/// The walk's `overlay_regions` receive the picker popup's rectangle.
 pub fn draw_colour_parameter_row(
     ui: &mut egui::Ui,
     asset_path: &str,
     settings_document: &JsonValue,
     settings_key: &str,
+    label: &str,
     colour_channels: Vec<f32>,
-    pending_editor_commands: &mut PendingEditorCommands,
-    overlay_regions: &mut Vec<ShellRect>,
+    settings_walk: &mut SettingsWalk<'_>,
 ) {
     let mut edited_channels = [1.0f32; 4];
     for (channel, value) in edited_channels.iter_mut().zip(&colour_channels) {
         *channel = *value;
     }
-    let label = settings_row_label(settings_key);
     let field_id = egui::Id::new((
         "pill_editor_shell.colour_parameter",
         asset_path,
         settings_key,
     ));
     let mut picked_channels = None;
-    draw_row(ui, &label, Some(settings_key), &mut |ui| {
+    draw_row(ui, label, Some(settings_key), &mut |ui| {
         if draw_inspector_color_field(
             ui,
             field_id,
             &mut edited_channels,
             colour_channels.len(),
-            overlay_regions,
+            settings_walk.overlay_regions,
         ) {
             picked_channels = Some(edited_channels);
         }
@@ -971,7 +1296,7 @@ pub fn draw_colour_parameter_row(
             .collect();
         if let Some(channel_numbers) = channel_numbers {
             settings_commit(
-                pending_editor_commands,
+                settings_walk.pending_editor_commands,
                 asset_path,
                 settings_document,
                 settings_key,
@@ -979,6 +1304,47 @@ pub fn draw_colour_parameter_row(
             );
         }
     }
+}
+
+/// Draws a settings array of numbers as a vector row, one field per element.
+///
+/// An edit writes only the element it changed, as one recorded settings step.
+/// `elements` are the numbers the document holds at `settings_key`.
+pub fn draw_settings_vector_row(
+    ui: &mut egui::Ui,
+    asset_path: &str,
+    settings_document: &JsonValue,
+    settings_key: &str,
+    vector_row: &VectorRow<'_>,
+    elements: &[JsonValue],
+    pending_editor_commands: &mut PendingEditorCommands,
+) {
+    draw_vector_row(ui, vector_row, &mut |ui, element_index| {
+        let element_value = &elements[element_index];
+        let field_value = match element_value.as_i64() {
+            Some(integer) => FieldValue::I64(integer),
+            None => FieldValue::F64(element_value.as_f64().unwrap_or_default()),
+        };
+        let Some(edited) = draw_fixed_width_field(ui, &field_value, None, Some(element_index))
+        else {
+            return;
+        };
+        let edited_element = match edited.field_value {
+            FieldValue::I64(integer) => Some(JsonValue::from(integer)),
+            FieldValue::F64(number) => serde_json::Number::from_f64(number).map(JsonValue::Number),
+            _ => None,
+        };
+        // A drag's release reports the value it already wrote.
+        if let Some(edited_element) = edited_element.filter(|edited| edited != element_value) {
+            settings_commit(
+                pending_editor_commands,
+                asset_path,
+                settings_document,
+                &format!("{settings_key}[{element_index}]"),
+                edited_element,
+            );
+        }
+    });
 }
 
 /// Returns the path an asset from the Assets tab releases onto `response`,
@@ -1021,6 +1387,20 @@ pub fn reference_family(reference_field: &AssetReferenceField) -> Option<&str> {
         .key
         .split_once('[')
         .map(|(family, _)| family)
+}
+
+/// Returns the group a reference field's key belongs to.
+///
+/// `textures.normal` belongs to `textures`. A key with no dot, or a list
+/// entry's key, belongs to no group.
+pub fn find_reference_group(reference_field: &AssetReferenceField) -> Option<&str> {
+    if reference_family(reference_field).is_some() {
+        return None;
+    }
+    reference_field
+        .key
+        .split_once('.')
+        .map(|(group_key, _)| group_key)
 }
 
 /// Returns the text a reference row shows for its field.
@@ -1073,6 +1453,14 @@ pub fn draw_reference_row(
     let settings_key = reference_field.key.as_str();
     let label = settings_row_label(settings_key);
     let text = reference_text(reference_field);
+    if settings_walk.read_only {
+        rows::draw_read_only_row(ui, &label, &text);
+        return;
+    }
+    let type_icon = assets_tiles::asset_type_icon(
+        settings_walk.icons_declared,
+        &reference_field.target_type_name,
+    );
     let mut chosen_reference: Option<Option<String>> = None;
     draw_row(ui, &label, Some(settings_key), &mut |ui| {
         let assets = settings_walk.assets;
@@ -1094,7 +1482,7 @@ pub fn draw_reference_row(
                 field_key: settings_key,
                 displayed_value: reference_field::ReferenceValue {
                     text: &text,
-                    icon: icons::Icon::Code,
+                    icon: type_icon,
                     is_muted: false,
                     is_set: reference_field.guid.is_some(),
                     is_clearable: true,
@@ -1470,15 +1858,50 @@ mod tests {
         assert_eq!(insertion_index(&[], 10.0), 0);
     }
 
-    /// A settings row is named by its leaf, because the headings above it
-    /// spell the path out and a truncated `parameters...` names nothing.
+    /// A settings row is named by its leaf, because the section above it
+    /// names the rest of the path and a truncated `parameters...` names nothing.
     #[test]
     fn a_settings_row_is_named_by_its_leaf() {
         assert_eq!(settings_row_label("shader"), "shader");
         assert_eq!(settings_row_label("textures.base_color"), "base_color");
         assert_eq!(settings_row_label("parameters.pbr_base.Color"), "Color");
-        // An array element has no leaf of its own, so its own name stands.
-        assert_eq!(settings_row_label("passes[2]"), "passes[2]");
+        // The section above an array element already names the array.
+        assert_eq!(settings_row_label("passes[2]"), "element 2");
+    }
+
+    /// An enum variant's one-key object is read through to its value, and a
+    /// settings group with one field is not.
+    #[test]
+    fn a_variants_value_is_drawn_as_one_row() {
+        let scalar_parameter = serde_json::json!({ "Scalar": 0.3 });
+        let (settings_key, settings_value) =
+            resolve_settings_value("parameters.pbr_roughness", &scalar_parameter);
+        assert_eq!(settings_key, "parameters.pbr_roughness.Scalar");
+        assert_eq!(settings_value, &serde_json::json!(0.3));
+
+        let one_field_group = serde_json::json!({ "filter": "linear" });
+        assert_eq!(
+            resolve_settings_value("sampling", &one_field_group),
+            ("sampling".to_owned(), &one_field_group)
+        );
+    }
+
+    /// A row offers the names its type declared, and only that row does.
+    #[test]
+    fn a_settings_row_offers_the_choices_its_type_declared() {
+        let choice_names = vec!["Color".to_owned(), "Normal".to_owned()];
+        let asset_field_decorators = [AssetFieldDecorator {
+            key: "texture_type".to_owned(),
+            decorator: FieldDecorator::Choices(choice_names.clone()),
+        }];
+        assert_eq!(
+            find_settings_row_choices(&asset_field_decorators, "texture_type"),
+            Some(choice_names.as_slice())
+        );
+        assert_eq!(
+            find_settings_row_choices(&asset_field_decorators, "placement"),
+            None
+        );
     }
 
     /// A list row draws the field the snapshot expanded for its key. An entry
@@ -1595,6 +2018,7 @@ mod tests {
                             settings_document,
                             reference_fields,
                             &mut SettingsWalk {
+                                asset_type_name: "tests::Pipeline",
                                 assets: &[],
                                 engine_assets: &[],
                                 icons_declared: &declared_icon_registry,

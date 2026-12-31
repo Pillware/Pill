@@ -28,8 +28,6 @@ from core.editor_log_tokens import (
     CAMERA_FLIGHT_SPEED_SAVED_TOKEN,
     CAMERA_FLIGHT_SPEED_TOKEN,
     CAMERA_FLIGHT_STARTED_TOKEN,
-    CAMERA_PATTERN,
-    CAMERAS_TOKEN,
     NAVIGATION_CLICK_TOKEN,
     NAVIGATION_GIZMO_TOKEN,
     NAVIGATION_ITEM_PATTERN,
@@ -43,9 +41,9 @@ from core.editor_log_tokens import (
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
-    SETTLE_DUMP_LIMIT,
     logged_scene_rect,
     print_ok,
+    read_settled_camera,
     wait_for_frame_advance,
     StepState,
 )
@@ -136,28 +134,6 @@ def drag_from(session, start: tuple, dx: float, dy: float, pattern: str, label: 
     session.wait(pattern, 30, label, begin)
 
 
-def camera(session, view: int) -> dict:
-    """One scene view's camera, as `dump cameras` reports it once it stopped easing."""
-    for _ in range(SETTLE_DUMP_LIMIT):
-        dump = session.request("dump cameras", re.escape(CAMERAS_TOKEN), 30, "the camera dump")
-        matches = [
-            match for match in re.finditer(CAMERA_PATTERN, dump) if int(match.group(1)) == view
-        ]
-        assert matches, "the camera dump carried no view {}: {}".format(view, dump[-500:])
-        match = matches[-1]
-        if match.group(10) == "true":
-            return {
-                "yaw": float(match.group(2)),
-                "pitch": float(match.group(3)),
-                "distance": float(match.group(4)),
-                "orthographic": match.group(5) == "true",
-                "height": float(match.group(6)),
-                "pivot": (float(match.group(7)), float(match.group(8)), float(match.group(9))),
-            }
-        wait_for_frame_advance(session, "a frame of view {}'s camera easing".format(view))
-    raise AssertionError("view {}'s camera never settled: {}".format(view, dump[-500:]))
-
-
 def figure_centre(session) -> tuple:
     """The centre of the figure's circle, from the logged gizmo rectangle."""
     pattern = message_pattern(
@@ -187,7 +163,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     front_view(session)
 
     # Step 2: the figure reported its parts, which is what the clicks aim at.
-    camera(session, 0)
+    read_settled_camera(session, 0)
     for part in ("x", "-x", "y", "-y", "z", "-z", "projection", "zoom", "pan"):
         item_rect(session, 0, part)
     print_ok("the navigation figure reported its six axes and its three controls")
@@ -208,7 +184,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         "the snap finished",
         begin,
     )
-    snapped = camera(session, 0)
+    snapped = read_settled_camera(session, 0)
     assert snapped["orthographic"], "the snap left the view in perspective: {}".format(snapped)
     assert abs(snapped["yaw"] - LOOKING_DOWN_X) < ANGLE_TOLERANCE, (
         "the view does not look down X: {}".format(snapped)
@@ -228,7 +204,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         message_pattern(NAVIGATION_CLICK_TOKEN, r'\s+view=0\s+request="orbit'),
         "the orbit reached the camera",
     )
-    orbited = camera(session, 0)
+    orbited = read_settled_camera(session, 0)
     assert orbited["orthographic"], (
         "the orbit left the orthographic projection: {}".format(orbited)
     )
@@ -247,7 +223,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         "the toggle switched to perspective",
         begin,
     )
-    assert not camera(session, 0)["orthographic"], "the toggle did not reach the camera"
+    assert not read_settled_camera(session, 0)["orthographic"], "the toggle did not reach the camera"
     begin = session.length()
     click_part(session, 0, "projection", "toggle projection", "the projection row's request again")
     session.wait(
@@ -260,7 +236,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
 
     # Step 6: the zoom row zooms while it is dragged: dragging the mouse up
     # scales down what the orthographic view covers.
-    before = camera(session, 0)
+    before = read_settled_camera(session, 0)
     assert before["orthographic"], (
         "the projection toggles left the view in perspective: {}".format(before)
     )
@@ -272,7 +248,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         message_pattern(NAVIGATION_ZOOM_TOKEN, r"\s+view=0\s+orthographic=true"),
         "the zoom row's request",
     )
-    after = camera(session, 0)
+    after = read_settled_camera(session, 0)
     assert after["height"] < before["height"], (
         "dragging the zoom row up did not shrink the covered height: {} then {}".format(
             before, after
@@ -281,7 +257,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     print_ok("the zoom row scaled down the orthographic view when dragged up")
 
     # Step 7: the pan row pans while it is dragged, which moves the pivot.
-    before = camera(session, 0)
+    before = read_settled_camera(session, 0)
     drag_from(
         session,
         item_centre(session, 0, "pan"),
@@ -290,7 +266,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         message_pattern(NAVIGATION_CLICK_TOKEN, r'\s+view=0\s+request="pan'),
         "the pan row's request",
     )
-    after = camera(session, 0)
+    after = read_settled_camera(session, 0)
     moved = sum(abs(left - right) for left, right in zip(before["pivot"], after["pivot"]))
     assert moved > 1e-4, "the pan row moved no pivot: {} then {}".format(before, after)
     print_ok("the pan row slid the view")
@@ -310,7 +286,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     # Away from the centre chip, which belongs to the UI.
     press_x = scene_rect[0] + scene_rect[2] * 0.3
     press_y = scene_rect[1] + scene_rect[3] * 0.35
-    before = camera(session, 0)
+    before = read_settled_camera(session, 0)
     begin = session.length()
     session.send("camera fly press {:.0f} {:.0f}".format(press_x, press_y))
     session.wait(
@@ -321,7 +297,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     )
     session.send("camera fly release")
     wait_for_frame_advance(session, "the still click released")
-    assert camera(session, 0) == before, "a still RMB press flew the camera"
+    assert read_settled_camera(session, 0) == before, "a still RMB press flew the camera"
     print_ok("a still RMB press stays a click and does not fly")
 
     moved_x = press_x + DRAG_POINTS
@@ -334,7 +310,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
         "the flight started",
         begin,
     )
-    after = camera(session, 0)
+    after = read_settled_camera(session, 0)
     assert abs(after["yaw"] - before["yaw"]) > ANGLE_TOLERANCE, (
         "holding RMB and moving turned no yaw: {} then {}".format(before, after)
     )
@@ -355,7 +331,7 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     wait_for_frame_advance(session, "a second frame of forward flight")
     session.send("camera fly keys 0 0 0")
     wait_for_frame_advance(session, "a frame with the flight keys released")
-    after = camera(session, 0)
+    after = read_settled_camera(session, 0)
     flown = sum(
         abs(left - right) for left, right in zip(pivot_before, after["pivot"])
     )

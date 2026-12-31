@@ -120,7 +120,7 @@ pub fn pick_component_icon(type_name: &str) -> Icon {
     } else if lowered_type_name.contains("light") {
         Icon::Power
     } else if lowered_type_name.contains("camera") {
-        Icon::MonitorPlay
+        Icon::Camera
     } else if lowered_type_name.contains("audio") || lowered_type_name.contains("sound") {
         Icon::Play
     } else if lowered_type_name.contains("script")
@@ -150,7 +150,7 @@ pub fn pick_component_icon(type_name: &str) -> Icon {
 /// (`editor_icons::resolve_badge_icon`).
 pub fn pick_badge_icon(archetype_label: &str) -> Option<Icon> {
     if archetype_label.contains("Camera") {
-        Some(Icon::MonitorPlay)
+        Some(Icon::Camera)
     } else if archetype_label.contains("DirectionalLight") {
         Some(Icon::Sun)
     } else if archetype_label.contains("Light") {
@@ -3039,7 +3039,7 @@ mod tests {
             Icon::Sun
         );
         assert_eq!(pick_component_icon("x::PointLightComponent"), Icon::Power);
-        assert_eq!(pick_component_icon("x::CameraComponent"), Icon::MonitorPlay);
+        assert_eq!(pick_component_icon("x::CameraComponent"), Icon::Camera);
         assert_eq!(pick_component_icon("x::AudioSource"), Icon::Play);
         assert_eq!(pick_component_icon("x::HealthBehaviour"), Icon::Code);
         assert_eq!(pick_component_icon("x::SomeScript"), Icon::Code);
@@ -3052,10 +3052,7 @@ mod tests {
 
     #[test]
     fn a_light_badge_is_the_sun_only_for_a_directional_light() {
-        assert_eq!(
-            pick_badge_icon("Transform, Camera"),
-            Some(Icon::MonitorPlay)
-        );
+        assert_eq!(pick_badge_icon("Transform, Camera"), Some(Icon::Camera));
         assert_eq!(
             pick_badge_icon("Transform, DirectionalLightComponent"),
             Some(Icon::Sun)

@@ -200,11 +200,13 @@ pub enum Icon {
     LockSimple,
     /// An open padlock: a vector whose components are edited one by one.
     LockSimpleOpen,
+    /// A photo camera: a camera component.
+    Camera,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 62] = [
+    pub const ALL: [Icon; 63] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -267,6 +269,7 @@ impl Icon {
         Icon::AppWindow,
         Icon::LockSimple,
         Icon::LockSimpleOpen,
+        Icon::Camera,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -335,6 +338,7 @@ impl Icon {
             Icon::AppWindow => 0xe5da,
             Icon::LockSimple => 0xe308,
             Icon::LockSimpleOpen => 0xe30a,
+            Icon::Camera => 0xe10e,
         }
     }
 
@@ -403,6 +407,7 @@ impl Icon {
             Icon::AppWindow => "app-window",
             Icon::LockSimple => "lock-simple",
             Icon::LockSimpleOpen => "lock-simple-open",
+            Icon::Camera => "camera",
         }
     }
 
@@ -1203,6 +1208,7 @@ mod tests {
             (Icon::AppWindow, "app-window", 0xe5da),
             (Icon::LockSimple, "lock-simple", 0xe308),
             (Icon::LockSimpleOpen, "lock-simple-open", 0xe30a),
+            (Icon::Camera, "camera", 0xe10e),
         ] {
             assert_eq!(icon.name(), name);
             assert_eq!(icon.codepoint(), codepoint);

@@ -136,30 +136,16 @@ fn load_from_path(layout_path: &Path) -> EditorDock {
 /// Each entry in `TAB_ADDITIONS` names the newest schema that still lacks a
 /// tab, the tab the new one is placed beside, and the tab itself. A document
 /// several versions old gets every missing tab in one pass, in tab-strip
-/// order, and no tab the user arranged moves.
+/// order, and no tab the user arranged moves. A tab the default layout leaves
+/// to the Window menu has no entry, so an upgrade never opens it.
 fn migrate(dock: &mut EditorDock) -> Option<u32> {
-    const TAB_ADDITIONS: [(u32, super::EditorPanel, super::EditorPanel); 6] = [
+    const TAB_ADDITIONS: [(u32, super::EditorPanel, super::EditorPanel); 3] = [
         (7, super::EditorPanel::Assets, super::EditorPanel::Console),
         (8, super::EditorPanel::Console, super::EditorPanel::Problems),
-        (
-            9,
-            super::EditorPanel::Problems,
-            super::EditorPanel::Statistics,
-        ),
         (
             14,
             super::EditorPanel::Preferences,
             super::EditorPanel::ProjectSettings,
-        ),
-        (
-            14,
-            super::EditorPanel::Statistics,
-            super::EditorPanel::EditorUiDebugger,
-        ),
-        (
-            15,
-            super::EditorPanel::EditorUiDebugger,
-            super::EditorPanel::WidgetsGallery,
         ),
     ];
     let previous_schema_version = dock.schema_version();
@@ -300,6 +286,7 @@ fn editor_state_directory() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::dock::PANELS_OUTSIDE_DEFAULT_LAYOUT;
     use crate::layout::EditorPanel;
 
     /// A dock-layout document saved by `egui_dock` 0.17, whose node model
@@ -358,13 +345,13 @@ mod tests {
         let dock = load_from_path(&layout_path);
 
         assert!(dock.is_current());
-        // The default layout holds one scene view and no widgets gallery;
+        // The default layout holds one scene view and no developer panel;
         // Window > New Scene View adds the other views, so only the first is
         // expected here.
         for tab in EditorPanel::ALL
             .into_iter()
             .filter(|tab| tab.scene_view_index().unwrap_or(0) == 0)
-            .filter(|tab| *tab != EditorPanel::WidgetsGallery)
+            .filter(|tab| !PANELS_OUTSIDE_DEFAULT_LAYOUT.contains(tab))
         {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
@@ -439,79 +426,16 @@ mod tests {
         let dock = load_from_path(&layout_path);
 
         assert!(dock.is_current());
-        // The default layout holds one scene view and no widgets gallery;
+        // The default layout holds one scene view and no developer panel;
         // Window > New Scene View adds the other views, so only the first is
         // expected here.
         for tab in EditorPanel::ALL
             .into_iter()
             .filter(|tab| tab.scene_view_index().unwrap_or(0) == 0)
-            .filter(|tab| *tab != EditorPanel::WidgetsGallery)
+            .filter(|tab| !PANELS_OUTSIDE_DEFAULT_LAYOUT.contains(tab))
         {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// Removes the editor UI debugger tab from a serialized dock document, the
-    /// way a schema-14 document lacks it.
-    fn strip_debugger_panel(dock: &EditorDock) -> serde_json::Value {
-        fn strip_panel(document_part: &mut serde_json::Value) {
-            match document_part {
-                serde_json::Value::Array(nodes) => {
-                    for node in nodes {
-                        strip_panel(node);
-                    }
-                }
-                serde_json::Value::Object(fields) => {
-                    if let Some(serde_json::Value::Array(tabs)) = fields.get_mut("tabs") {
-                        tabs.retain(|tab| tab.as_str() != Some("EditorUiDebugger"));
-                    }
-                    for field in fields.values_mut() {
-                        strip_panel(field);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut document = serde_json::to_value(dock.with_finite_geometry())
-            .expect("the dock serializes to a value");
-        strip_panel(&mut document);
-        document
-    }
-
-    /// A schema-14 document has no editor UI debugger tab: the migration adds
-    /// it beside the Statistics tab and writes the document back current.
-    #[test]
-    fn a_schema_14_document_gains_the_editor_ui_debugger_beside_statistics() {
-        let directory = create_scratch_directory("debugger_tab");
-        let layout_path = directory.join(LAYOUT_FILE_NAME);
-        let mut document = strip_debugger_panel(&EditorDock::new());
-        document["schema_version"] = serde_json::Value::from(14);
-        std::fs::write(
-            &layout_path,
-            pill_engine::asset_document::render(&document).expect("the document renders"),
-        )
-        .expect("the document writes");
-
-        assert!(
-            load_from_path(&layout_path).is_current(),
-            "the migrated document is this build's"
-        );
-        assert!(
-            load_from_path(&layout_path).contains(EditorPanel::EditorUiDebugger),
-            "the migration did not add the editor UI debugger tab"
-        );
-        assert_eq!(
-            load_from_path(&layout_path)
-                .state()
-                .find_tab(&EditorPanel::Statistics)
-                .map(|tab_path| tab_path.node_path()),
-            load_from_path(&layout_path)
-                .state()
-                .find_tab(&EditorPanel::EditorUiDebugger)
-                .map(|tab_path| tab_path.node_path()),
-            "the debugger tab did not join the Statistics tab's leaf"
-        );
         std::fs::remove_dir_all(&directory).ok();
     }
 
@@ -545,50 +469,13 @@ mod tests {
         document
     }
 
-    /// A schema-15 document has no widgets gallery tab: the migration adds it
-    /// beside the editor UI debugger and writes the document back current.
+    /// A schema-14 document gains the project settings beside the preferences,
+    /// and none of the panels the default layout leaves to the Window menu.
     #[test]
-    fn a_schema_15_document_gains_the_widgets_gallery_beside_the_ui_debugger() {
-        let directory = create_scratch_directory("gallery_tab");
+    fn a_schema_14_document_gains_the_project_settings_alone() {
+        let directory = create_scratch_directory("project_settings_tab");
         let layout_path = directory.join(LAYOUT_FILE_NAME);
-        let mut document = strip_tabs(&EditorDock::new(), &["WidgetsGallery"]);
-        document["schema_version"] = serde_json::Value::from(15);
-        std::fs::write(
-            &layout_path,
-            pill_engine::asset_document::render(&document).expect("the document renders"),
-        )
-        .expect("the document writes");
-
-        let loaded_dock = load_from_path(&layout_path);
-        assert!(
-            loaded_dock.is_current(),
-            "the migrated document is this build's"
-        );
-        assert!(
-            loaded_dock.contains(EditorPanel::WidgetsGallery),
-            "the migration did not add the widgets gallery tab"
-        );
-        assert_eq!(
-            loaded_dock
-                .state()
-                .find_tab(&EditorPanel::EditorUiDebugger)
-                .map(|tab_path| tab_path.node_path()),
-            loaded_dock
-                .state()
-                .find_tab(&EditorPanel::WidgetsGallery)
-                .map(|tab_path| tab_path.node_path()),
-            "the gallery tab did not join the editor UI debugger's leaf"
-        );
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A schema-14 document lacks both the editor UI debugger and the widgets
-    /// gallery: one migration pass adds both, each beside the tab it names.
-    #[test]
-    fn a_schema_14_document_gains_the_debugger_and_the_gallery_in_one_pass() {
-        let directory = create_scratch_directory("debugger_and_gallery");
-        let layout_path = directory.join(LAYOUT_FILE_NAME);
-        let mut document = strip_tabs(&EditorDock::new(), &["EditorUiDebugger", "WidgetsGallery"]);
+        let mut document = strip_tabs(&EditorDock::new(), &["ProjectSettings"]);
         document["schema_version"] = serde_json::Value::from(14);
         std::fs::write(
             &layout_path,
@@ -601,19 +488,21 @@ mod tests {
             loaded_dock.is_current(),
             "the migrated document is this build's"
         );
-        assert!(loaded_dock.contains(EditorPanel::EditorUiDebugger));
-        assert!(loaded_dock.contains(EditorPanel::WidgetsGallery));
+        assert!(loaded_dock.contains(EditorPanel::ProjectSettings));
         assert_eq!(
             loaded_dock
                 .state()
-                .find_tab(&EditorPanel::Statistics)
+                .find_tab(&EditorPanel::Preferences)
                 .map(|tab_path| tab_path.node_path()),
             loaded_dock
                 .state()
-                .find_tab(&EditorPanel::WidgetsGallery)
+                .find_tab(&EditorPanel::ProjectSettings)
                 .map(|tab_path| tab_path.node_path()),
-            "the gallery tab did not join the Statistics tab's leaf"
+            "the project settings did not join the Preferences tab's leaf"
         );
+        for tab in PANELS_OUTSIDE_DEFAULT_LAYOUT {
+            assert!(!loaded_dock.contains(tab), "the migration opened {tab:?}");
+        }
         std::fs::remove_dir_all(&directory).ok();
     }
 }

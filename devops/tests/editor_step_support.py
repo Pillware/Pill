@@ -13,6 +13,8 @@ import yaml
 
 from core import log_layout
 from core.editor_log_tokens import (
+    CAMERA_PATTERN,
+    CAMERAS_TOKEN,
     CONSOLE_DUMP_PATTERN,
     EDITOR_THEME_DUMP_TOKEN,
     EGUI_ROWS_TOKEN,
@@ -718,6 +720,28 @@ SETTLE_DUMP_LIMIT = 200
 def wait_for_frame_advance(session: EditorSession, label: str) -> int:
     """Waits until the shell's frame counter advances past its current value."""
     return wait_for_frames_past(session, shell_frame(session), 60, label)
+
+
+def read_settled_camera(session: EditorSession, view: int) -> dict:
+    """One scene view's camera, as `dump cameras` reports it once it stopped easing."""
+    for _ in range(SETTLE_DUMP_LIMIT):
+        dump = session.request("dump cameras", re.escape(CAMERAS_TOKEN), 30, "the camera dump")
+        matches = [
+            match for match in re.finditer(CAMERA_PATTERN, dump) if int(match.group(1)) == view
+        ]
+        assert matches, "the camera dump carried no view {}: {}".format(view, dump[-500:])
+        match = matches[-1]
+        if match.group(10) == "true":
+            return {
+                "yaw": float(match.group(2)),
+                "pitch": float(match.group(3)),
+                "distance": float(match.group(4)),
+                "orthographic": match.group(5) == "true",
+                "height": float(match.group(6)),
+                "pivot": (float(match.group(7)), float(match.group(8)), float(match.group(9))),
+            }
+        wait_for_frame_advance(session, "a frame of view {}'s camera easing".format(view))
+    raise AssertionError("view {}'s camera never settled: {}".format(view, dump[-500:]))
 
 
 class StepState:

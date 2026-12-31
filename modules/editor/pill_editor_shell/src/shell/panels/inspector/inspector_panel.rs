@@ -261,14 +261,25 @@ pub fn draw_asset_inspector(
                 .italics(),
         );
     }
-    ui.separator();
-    match asset_detail.import_settings_document.as_ref() {
+    // A document with no keys and no reference fields has nothing to draw.
+    let has_settings = |settings: &&JsonValue| {
+        !asset_detail.references.is_empty()
+            || settings
+                .as_object()
+                .is_none_or(|entries| !entries.is_empty())
+    };
+    match asset_detail
+        .import_settings_document
+        .as_ref()
+        .filter(has_settings)
+    {
         Some(settings) => draw_asset_settings_rows(
             ui,
             &asset_detail.key(),
             settings,
             &asset_detail.references,
             &mut SettingsWalk {
+                asset_type_name: asset_detail.listing_row.kind.text(),
                 assets: &editor_snapshot.assets,
                 engine_assets: &editor_snapshot.engine_assets,
                 icons_declared: &editor_snapshot.icons,
@@ -946,6 +957,55 @@ mod tests {
                 .all(|(_, rect)| tab_rect.contains_rect(*rect)),
             "the asset state paints inside the tab"
         );
+    }
+
+    /// An asset's document is drawn as sections: one named after the asset's
+    /// type, then one per group. A parameter is one row under its own name,
+    /// whether the asset can be edited or not.
+    #[test]
+    fn an_assets_settings_are_drawn_as_sections() {
+        let (_, mut editor_snapshot) = inspector_subject_fixture();
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let mut editor_selection = EditorSelection::default();
+        editor_selection.select_asset("textures/rock.png".to_string());
+        for read_only in [false, true] {
+            let asset_detail = editor_snapshot
+                .asset_detail
+                .as_mut()
+                .expect("the fixture has an asset");
+            asset_detail.listing_row.kind =
+                pill_editor_core::editor_state::AssetKind::Type("tests::Paint".to_string());
+            asset_detail.listing_row.read_only = read_only;
+            asset_detail.import_settings_document = Some(serde_json::json!({
+                "parameters": { "gloss": { "Scalar": 0.3 } },
+                "offset": [1.0, 2.0],
+                "textures": {},
+            }));
+            asset_detail.references = vec![AssetReferenceField {
+                key: "textures.base".to_string(),
+                target_type_name: "tests::Texture".to_string(),
+                guid: None,
+                nested: false,
+                label: None,
+            }];
+            let (painted_texts, _) =
+                draw_inspector_in_tab(&egui_context, &editor_snapshot, &editor_selection);
+            for expected_text in ["Paint", "Textures", "Parameters", "Offset", "Base", "Gloss"] {
+                assert!(
+                    painted_texts
+                        .iter()
+                        .any(|(text, _)| text.as_str() == expected_text),
+                    "read_only={read_only}: {expected_text} is drawn: {painted_texts:?}"
+                );
+            }
+            assert!(
+                !painted_texts
+                    .iter()
+                    .any(|(text, _)| text.as_str() == "Scalar"),
+                "read_only={read_only}: the variant's name is not a row: {painted_texts:?}"
+            );
+        }
     }
 
     /// An asset the snapshot does not list says so instead of leaving the tab

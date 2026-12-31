@@ -72,20 +72,14 @@ pub(super) struct EditorWindow {
     pub(super) popouts: std::collections::BTreeMap<String, PopoutWindow>,
     /// The editor's cameras, one per scene viewport. Navigation moves only the
     /// active viewport's camera, and a scene ray always projects through the
-    /// camera of the view it was cast in.
+    /// camera of the view it was cast in. A play session does not touch them:
+    /// a view moved while the game runs stays there after Stop.
     pub(super) cameras: Vec<SmoothedCamera>,
     /// The smooth view in progress per scene view, with the moment it started.
     /// A navigation axis click eases the camera into that axis's orthographic
     /// view over [`pill_editor_core::navigation::SMOOTH_VIEW_SECONDS`] instead
     /// of jumping there at once.
     pub(super) camera_snaps: Vec<Option<(pill_editor_core::navigation::CameraSnap, Instant)>>,
-    /// The scene cameras as Play found them. A session may move a view,
-    /// because the Game tab has its own camera but a person can still orbit a
-    /// scene one. Stop puts these back, so the edit view returns where it was.
-    pub(super) play_cameras: Option<Vec<SmoothedCamera>>,
-    /// The run mode the last frame saw, so entering and leaving a session is
-    /// noticed exactly once.
-    pub(super) last_run_mode: Option<pill_engine_core::RunMode>,
     /// Whether the game child window holds the keyboard and mouse: a left
     /// press in its window while a session plays starts it, and the release
     /// command, Stop, Pause, focus loss or a reload ends it.
@@ -116,6 +110,10 @@ pub(super) struct EditorWindow {
     pub(super) frame_delta_seconds: f32,
     /// The keyboard modifiers held, as last reported by a modifiers event.
     pub(super) modifiers: KeyboardModifiers,
+    /// The modifiers that were held when the last frame took its events, so
+    /// the state the next frame's list starts from. A chord pressed and
+    /// released within one frame is read correctly only from there.
+    pub(super) frame_start_modifiers: KeyboardModifiers,
     /// The keymap preset the preferences name. It decides which mouse chords
     /// the viewport navigation uses.
     pub(super) keymap: KeymapPreset,
@@ -354,6 +352,10 @@ pub(super) struct EditorWindow {
     pub(super) claimed_pointer: bool,
     /// Whether egui claimed the keyboard in the last frame.
     pub(super) claimed_keyboard: bool,
+    /// Whether a text field of the main window or a popped-out one held the
+    /// focus in the last frame. Shortcuts that would type or edit text then
+    /// stand down.
+    pub(super) text_field_focused: bool,
     /// The cursor egui asked for in the last frame. A change is logged once
     /// rather than every frame, which is how a suite sees a splitter's widened
     /// grab band ask for its resize cursor.
@@ -960,8 +962,6 @@ impl EditorWindow {
             popouts: std::collections::BTreeMap::new(),
             cameras,
             camera_snaps,
-            play_cameras: None,
-            last_run_mode: None,
             game_input_captured: false,
             last_paused: false,
             applied_game_cursor: pill_engine_core::CursorRequest {
@@ -977,6 +977,7 @@ impl EditorWindow {
             flight_keys: FlightKeys::default(),
             frame_delta_seconds: 0.0,
             modifiers: KeyboardModifiers::default(),
+            frame_start_modifiers: KeyboardModifiers::default(),
             keymap: KeymapPreset::default(),
             camera_dirty: vec![true; DEFAULT_SCENE_VIEW_COUNT],
             egui_renderer,
@@ -1072,6 +1073,7 @@ impl EditorWindow {
             started_at: Instant::now(),
             claimed_pointer: false,
             claimed_keyboard: false,
+            text_field_focused: false,
             last_cursor: egui::CursorIcon::Default,
             test_channel: TestChannel::from_environment(),
             scripted_drag: None,

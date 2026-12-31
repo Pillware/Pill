@@ -477,11 +477,7 @@ mod tests {
                     "pill_rendering::CameraComponent",
                 ])
             ),
-            vec![
-                icons::Icon::Sun,
-                icons::Icon::Cube,
-                icons::Icon::MonitorPlay
-            ]
+            vec![icons::Icon::Sun, icons::Icon::Cube, icons::Icon::Camera]
         );
         assert!(entity_row_icons(&snapshot, &entry_with_component_types(&[])).is_empty());
     }
@@ -512,7 +508,7 @@ mod tests {
         snapshot.icons.declare("demo::Mystery", icons::Icon::Sun);
         snapshot
             .icons
-            .declare("pill_rendering::CameraComponent", icons::Icon::MonitorPlay);
+            .declare("pill_rendering::CameraComponent", icons::Icon::Camera);
         let short_entity = Entity::from_raw(1, 0);
         let long_entity = Entity::from_raw(2, 0);
         snapshot.entities = vec![
@@ -593,7 +589,7 @@ mod tests {
                 .filter(|(_, rect)| rect.center().y >= fill.min.y && rect.center().y <= fill.max.y)
                 .cloned()
                 .collect();
-            let icon_rects: Vec<egui::Rect> = [icons::Icon::Sun, icons::Icon::MonitorPlay]
+            let icon_rects: Vec<egui::Rect> = [icons::Icon::Sun, icons::Icon::Camera]
                 .iter()
                 .map(|icon| {
                     let (_, line_glyph) = icon.duotone_glyphs();

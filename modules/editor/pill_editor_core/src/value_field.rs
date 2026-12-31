@@ -499,6 +499,7 @@ pub fn draw_read_only_field_in_state(
     text_ui.add(
         egui::Label::new(egui::RichText::new(text).color(crate::style::text_muted()))
             .truncate()
+            .selectable(true)
             .show_tooltip_when_elided(false),
     );
     crate::tooltip::on_hover_text(field_response, text)

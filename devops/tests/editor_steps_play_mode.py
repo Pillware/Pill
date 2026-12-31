@@ -9,6 +9,7 @@ import re
 
 from core import log_layout
 from core.editor_log_tokens import (
+    CAMERA_GESTURE_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     GAME_INPUT_CAPTURED_TOKEN,
     GAME_INPUT_RELEASED_TOKEN,
@@ -35,6 +36,7 @@ from editor_step_support import (
     entity_count,
     occurrence_count,
     print_ok,
+    read_settled_camera,
     wait_applied,
     wait_for_entity_count,
 )
@@ -318,6 +320,23 @@ def run_play_mode_steps(state: StepState) -> None:
         "play mode: Pause releases the game input, a paused session refuses it and Resume leaves it released"
     )
 
+    # The scene cameras are the editor's own, so a view moved during the
+    # session keeps its place after Stop. The first orbit names the view the
+    # gestures reach, and the second shows that a gesture moves it.
+    gesture_pattern = log_layout.message_then_fields_pattern(
+        re.escape(CAMERA_GESTURE_TOKEN), r'\s+view=(\d+)\s+navigation="orbit"'
+    )
+    camera_poses = []
+    for _ in range(2):
+        begin = session.length()
+        session.send("camera orbit 30 10")
+        session.wait(gesture_pattern, 30, "the orbit during the session", begin)
+        moved_view = int(session.find(gesture_pattern, begin).group(1))
+        camera_poses.append(read_settled_camera(session, moved_view))
+    assert camera_poses[0] != camera_poses[1], (
+        "the orbit did not move view {}: {}".format(moved_view, camera_poses)
+    )
+
     # A capture still held when Stop arrives is released by the Stop.
     begin = session.length()
     session.send("command editor.game_input_capture")
@@ -331,7 +350,7 @@ def run_play_mode_steps(state: StepState) -> None:
     )
 
     # Step 5: Stop. The engine puts the edit world back, the shell reports the
-    # mode, restores the tab and puts the cameras back.
+    # mode and restores the tab.
     begin = session.length()
     session.send("command editor.stop")
     session.wait(
@@ -371,6 +390,13 @@ def run_play_mode_steps(state: StepState) -> None:
     assert 'cursor="free"' in dump, "Stop left the cursor confined: {}".format(dump)
     wait_for_entity_count(session, entities_before, "the edit world's entities")
     print_ok("play mode: Stop restores the world, the epoch and the tab")
+    camera_after_stop = read_settled_camera(session, moved_view)
+    assert camera_after_stop == camera_poses[1], (
+        "Stop moved view {}: {} then {}".format(moved_view, camera_poses[1], camera_after_stop)
+    )
+    # The opposite orbit, so the steps after this area find the view they expect.
+    session.send("camera orbit -60 -20")
+    print_ok("play mode: Stop leaves the scene cameras where the session moved them")
 
     # Step 5b: the script the session held stopped and was destroyed by the
     # restore, which is what releases what it took from the runtime.

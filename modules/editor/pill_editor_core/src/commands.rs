@@ -984,8 +984,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Godot, "f1")
             .bind(Unreal, "f1"),
         // The editor UI debugger's toggle: a development tool, behind the
-        // simulation group's rule. F12 binds it in every preset, and a bound
-        // chord runs whether or not a text field has focus.
+        // simulation group's rule. F12 binds it in every preset, and a
+        // function key runs its command even while a text field has focus.
         CommandSpec::new("editor.ui_debugger_toggle", "Editor UI Debugger")
             .with_menu_path(&["View", "Editor UI Debugger"])
             .separator()

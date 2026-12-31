@@ -302,6 +302,9 @@ pub struct EditorShellFrame {
     /// Whether egui wants the keyboard: when true, key presses should go to
     /// the UI.
     pub wants_keyboard: bool,
+    /// Whether a text field holds the focus. The editor's shortcuts then leave
+    /// typing and text editing keys to it.
+    pub text_field_focused: bool,
     /// The cursor icon egui asked for.
     pub cursor_icon: CursorIcon,
     /// Text egui asked to copy to the clipboard.
@@ -397,6 +400,7 @@ impl Default for EditorShellFrame {
             pixels_per_point: 1.0,
             wants_pointer: false,
             wants_keyboard: false,
+            text_field_focused: false,
             cursor_icon: CursorIcon::Default,
             clipboard_text: None,
             scene_rects: Vec::new(),
@@ -451,6 +455,7 @@ pub fn build_shell_frame(egui_context: &Context, egui_output: FullOutput) -> Edi
     };
     let wants_pointer = egui_context.egui_wants_pointer_input();
     let wants_keyboard = egui_context.egui_wants_keyboard_input();
+    let text_field_focused = egui_context.text_edit_focused();
     let platform_output = egui_output.platform_output;
     let mut clipboard_text = None;
     for command in &platform_output.commands {
@@ -464,6 +469,7 @@ pub fn build_shell_frame(egui_context: &Context, egui_output: FullOutput) -> Edi
         pixels_per_point,
         wants_pointer,
         wants_keyboard,
+        text_field_focused,
         cursor_icon: platform_output.cursor_icon,
         clipboard_text,
         // The shell fills in the scene rectangles after its dock pass runs.

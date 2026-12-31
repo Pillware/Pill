@@ -309,12 +309,7 @@ impl EditorWindow {
             return None;
         };
         let key = pill_input::winit_events::key_code(code)?;
-        let held_modifiers = EngineModifiers {
-            shift: self.modifiers.shift_held,
-            control: self.modifiers.control_held,
-            alt: self.modifiers.alt_held,
-            super_key: false,
-        };
+        let held_modifiers = to_engine_modifiers(self.modifiers);
         let was_captured = self.game_input_captured;
         let ran_command = self.run_bound_command(key, held_modifiers);
         (was_captured && ran_command).then_some(key)

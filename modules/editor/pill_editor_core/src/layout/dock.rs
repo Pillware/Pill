@@ -294,9 +294,9 @@ impl EditorDock {
     /// A dock with the default layout: one scene viewport and the game
     /// viewport tabbed together in the center (Window > New Scene View adds
     /// more scene views), the entity list as the left column, the
-    /// inspector above the system list on the right, and the assets, console,
-    /// problems, statistics and editor UI debugger tabs as a bottom row across
-    /// the window.
+    /// inspector above the system list on the right, and the assets, console
+    /// and problems tabs as a bottom row across the window. The statistics,
+    /// editor UI debugger and widgets gallery tabs open from the Window menu.
     pub fn new() -> Self {
         let mut dock_state = DockState::new(vec![EditorPanel::Scene(0), EditorPanel::Game]);
         let tree = dock_state.main_surface_mut();
@@ -310,8 +310,6 @@ impl EditorDock {
                 EditorPanel::Assets,
                 EditorPanel::Console,
                 EditorPanel::Problems,
-                EditorPanel::Statistics,
-                EditorPanel::EditorUiDebugger,
             ],
         );
         // Step 2: split the entity column off the upper node. For
@@ -605,6 +603,14 @@ pub fn ensure_focus_and_collect_unfocused_front_tabs(
         .collect()
 }
 
+/// The panels the default layout leaves to the Window menu.
+#[cfg(test)]
+pub(super) const PANELS_OUTSIDE_DEFAULT_LAYOUT: [EditorPanel; 3] = [
+    EditorPanel::Statistics,
+    EditorPanel::EditorUiDebugger,
+    EditorPanel::WidgetsGallery,
+];
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -622,7 +628,7 @@ mod tests {
         for tab in EditorPanel::ALL
             .into_iter()
             .filter(|tab| tab.scene_view_index().unwrap_or(0) == 0)
-            .filter(|tab| *tab != EditorPanel::WidgetsGallery)
+            .filter(|tab| !PANELS_OUTSIDE_DEFAULT_LAYOUT.contains(tab))
         {
             assert!(
                 dock.contains(tab),
@@ -631,18 +637,16 @@ mod tests {
         }
     }
 
-    /// The widgets gallery is a Window menu tab only: the default layout does
-    /// not dock it, and the Window menu's name reaches it.
+    /// The developer panels are Window menu tabs only: the default layout docks
+    /// none of them, and the Window menu's name reaches each.
     #[test]
-    fn the_widgets_gallery_is_a_window_menu_tab_outside_the_default_layout() {
+    fn the_developer_panels_are_outside_the_default_layout() {
         let dock = EditorDock::new();
-        assert!(!dock.contains(EditorPanel::WidgetsGallery));
-        assert_eq!(
-            EditorPanel::from_wire_name("widgets_gallery"),
-            Some(EditorPanel::WidgetsGallery)
-        );
-        assert_eq!(EditorPanel::WidgetsGallery.title(), "Widgets Gallery");
-        assert!(EditorPanel::ALL.contains(&EditorPanel::WidgetsGallery));
+        for tab in PANELS_OUTSIDE_DEFAULT_LAYOUT {
+            assert!(!dock.contains(tab), "{tab:?} is in the default layout");
+            assert_eq!(EditorPanel::from_wire_name(&tab.wire_name()), Some(tab));
+            assert!(EditorPanel::ALL.contains(&tab));
+        }
     }
 
     #[test]
@@ -677,9 +681,7 @@ mod tests {
             vec![
                 EditorPanel::Assets,
                 EditorPanel::Console,
-                EditorPanel::Problems,
-                EditorPanel::Statistics,
-                EditorPanel::EditorUiDebugger
+                EditorPanel::Problems
             ]
         );
         // The node above splits into the entity column and the rest.
@@ -749,13 +751,13 @@ mod tests {
             serde_json::to_string(&dock.with_finite_geometry()).expect("serialize the dock");
         let restored_dock: EditorDock =
             serde_json::from_str(&dock_json).expect("deserialize the dock");
-        // The default layout holds one scene view and no widgets gallery;
+        // The default layout holds one scene view and no developer panel;
         // Window > New Scene View adds the other views, so only the first is
         // expected here.
         for tab in EditorPanel::ALL
             .into_iter()
             .filter(|tab| tab.scene_view_index().unwrap_or(0) == 0)
-            .filter(|tab| *tab != EditorPanel::WidgetsGallery)
+            .filter(|tab| !PANELS_OUTSIDE_DEFAULT_LAYOUT.contains(tab))
         {
             assert!(restored_dock.contains(tab));
         }
@@ -809,11 +811,11 @@ mod tests {
     #[test]
     fn closing_a_tab_removes_it_and_its_empty_group() {
         let mut dock = EditorDock::new();
-        assert!(dock.close_tab(EditorPanel::Statistics));
-        assert!(!dock.contains(EditorPanel::Statistics));
+        assert!(dock.close_tab(EditorPanel::Console));
+        assert!(!dock.contains(EditorPanel::Console));
         // A tab the dock no longer holds, and one popped out into its own
         // window, are refused.
-        assert!(!dock.close_tab(EditorPanel::Statistics));
+        assert!(!dock.close_tab(EditorPanel::Console));
         assert!(dock.pop_out(EditorPanel::Inspector));
         assert!(!dock.close_tab(EditorPanel::Inspector));
         assert_eq!(dock.popouts(), [EditorPanel::Inspector]);
@@ -836,8 +838,6 @@ mod tests {
             EditorPanel::Inspector,
             EditorPanel::Console,
             EditorPanel::Problems,
-            EditorPanel::Statistics,
-            EditorPanel::EditorUiDebugger,
             EditorPanel::ProjectSettings,
         ] {
             assert!(dock.pop_out(tab), "{tab:?} could not be popped out");
