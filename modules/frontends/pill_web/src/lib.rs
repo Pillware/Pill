@@ -293,7 +293,7 @@ where
     // project. The download runs on the browser's event loop, so the page
     // keeps painting while it waits.
     pill_core::platform::futures::spawn(async move {
-        let pack_bytes = match fetch_asset_pack(url).await {
+        let pack_bytes = match pill_core::platform::http::get(url).await {
             Ok(pack_bytes) => pack_bytes,
             Err(message) => {
                 error!(target: telemetry_target::ENGINE, error = %message, "asset pack download failed");
@@ -313,45 +313,6 @@ where
             Err(error) => report_failure("project setup", &error),
         }
     });
-}
-
-/// Download the asset pack at `url`, relative to the page.
-///
-/// The whole file arrives as one buffer. A pack is a single file with an index
-/// at the front, so nothing can be read from it before the whole file is
-/// parsed.
-///
-/// # Errors
-///
-/// Returns a description of the failure:
-///
-/// - the page has no window
-/// - the fetch throws, or answers with something that is not a response
-/// - the server answers with an error status
-/// - the body cannot be read
-async fn fetch_asset_pack(url: &str) -> Result<Vec<u8>, String> {
-    // Step 1: Send the request and turn a missing window, a failed fetch or a
-    // bad status into an error message.
-    let window = web_sys::window().ok_or_else(|| "the page has no window".to_owned())?;
-    let raw_response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
-        .await
-        .map_err(|error| format!("{url}: {error:?}"))?;
-    let response: web_sys::Response = raw_response
-        .dyn_into()
-        .map_err(|_| format!("{url}: the fetch did not answer with a response"))?;
-    if !response.ok() {
-        return Err(format!("{url}: HTTP {}", response.status()));
-    }
-
-    // Step 2: Read the whole body as one buffer.
-    let array_buffer = wasm_bindgen_futures::JsFuture::from(
-        response
-            .array_buffer()
-            .map_err(|error| format!("{url}: {error:?}"))?,
-    )
-    .await
-    .map_err(|error| format!("{url}: {error:?}"))?;
-    Ok(js_sys::Uint8Array::new(&array_buffer).to_vec())
 }
 
 /// The page's canvas element with id `canvas_id`.

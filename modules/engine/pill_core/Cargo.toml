@@ -110,13 +110,14 @@ rustix = { version = "1", features = [
     "time",
 ] }
 
-# The web platform layer: browser clock, console logging and event loop.
+# The web platform layer: browser clock, console logging, event loop and fetch.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 web-time = "1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["console"] }
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["console", "Response", "Window"] }
 
 [dev-dependencies]
 log = "0.4"

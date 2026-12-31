@@ -1,8 +1,5 @@
 //! One glTF model under an HDR sky, to check materials and lighting by eye (see the README).
-//! # Responsibilities: load `PILL_GLTF` and `PILL_SKY`, light them, orbit with the mouse
-
-// Standard library
-use std::path::{Path, PathBuf};
+//! # Responsibilities: load the model and the sky (files natively, URLs on the web), light them, orbit with the mouse
 
 // External crates
 use glam::{EulerRot, Quat, Vec3};
@@ -19,9 +16,6 @@ use pill_rendering::{
 };
 
 extern crate self as gltf_viewer_rust;
-
-const DEFAULT_MODEL: &str = "gltf/DamagedHelmet.glb";
-const DEFAULT_SKY: &str = "hdri/studio_small_08_1k.hdr";
 
 /// Travel direction, colour and intensity of each light: a key from the upper left, a cool
 /// rim from behind, and a weak one from straight above.
@@ -53,21 +47,10 @@ struct Orbit {
 
 impl Resource for Orbit {}
 
-/// Starts loading the model and the sky on a load thread. Reloads run [`register`].
+/// Starts loading the model and the sky. Reloads run [`register`].
 #[pill_project(register = register)]
 pub fn init(engine: &mut Engine) -> u32 {
-    engine.world_mut().spawn_load(
-        "gltf_viewer",
-        |_progress| {
-            read_files().map_err(|error| {
-                format!("{error} (run devops/benchmarks/projects/gltf_viewer/fetch_assets.py)")
-            })
-        },
-        |world, files: &mut Option<Files>| match files.take() {
-            Some(files) => build_scene(world, files).map(|()| true),
-            None => Ok(true),
-        },
-    );
+    source::start_load(engine.world_mut());
     0
 }
 
@@ -82,12 +65,104 @@ struct Files {
     panorama: Texture,
 }
 
-fn read_files() -> Result<Option<Files>, String> {
-    let scene = pill_assets::gltf_scene::load(&asset_path("PILL_GLTF", DEFAULT_MODEL))?;
-    let loader = AssetLoader::Path(asset_path("PILL_SKY", DEFAULT_SKY));
+/// Native: the files `PILL_GLTF` and `PILL_SKY` name, or the defaults under `<repo>/local/assets`.
+#[cfg(not(target_arch = "wasm32"))]
+mod source {
+    // Standard library
+    use std::path::{Path, PathBuf};
+
+    // External crates
+    use pill_engine::{AssetLoader, World};
+
+    // Internal modules
+    use super::{apply_files, files, Files};
+
+    const DEFAULT_MODEL: &str = "gltf/DamagedHelmet.glb";
+    const DEFAULT_SKY: &str = "hdri/studio_small_08_1k.hdr";
+
+    /// Reads and decodes the files on a load thread.
+    pub(super) fn start_load(world: &mut World) {
+        world.spawn_load(
+            "gltf_viewer",
+            |_progress| {
+                read_files().map_err(|error| {
+                    format!("{error} (run devops/benchmarks/projects/gltf_viewer/fetch_assets.py)")
+                })
+            },
+            apply_files,
+        );
+    }
+
+    fn read_files() -> Result<Option<Files>, String> {
+        let scene = pill_assets::gltf_scene::load(&asset_path("PILL_GLTF", DEFAULT_MODEL))?;
+        files(
+            scene,
+            AssetLoader::Path(asset_path("PILL_SKY", DEFAULT_SKY)),
+        )
+    }
+
+    /// The file the environment variable names, or `default` under `<repo>/local/assets`.
+    fn asset_path(variable: &str, default: &str) -> PathBuf {
+        if let Some(path) = std::env::var_os(variable) {
+            return path.into();
+        }
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(file!())
+            .ancestors()
+            .nth(7)
+            .expect(
+                "this file lives in devops/benchmarks/projects/gltf_viewer/gltf_viewer_rust/src",
+            )
+            .join("local/assets")
+            .join(default)
+    }
+}
+
+/// The web: the files at two URLs, whose hosts send `access-control-allow-origin: *`.
+#[cfg(target_arch = "wasm32")]
+mod source {
+    // External crates
+    use pill_core::platform::http;
+    use pill_engine::{AssetLoader, World};
+
+    // Internal modules
+    use super::{apply_files, files, Files};
+
+    const MODEL_URL: &str = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/DamagedHelmet/glTF-Binary/DamagedHelmet.glb";
+    const SKY_URL: &str =
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/studio_small_08_1k.hdr";
+
+    /// Downloads the files on the browser's event loop, then decodes them on a load job.
+    pub(super) fn start_load(world: &mut World) {
+        world.spawn_load_after(
+            "gltf_viewer",
+            async { Ok((http::get(MODEL_URL).await?, http::get(SKY_URL).await?)) },
+            |(model, sky), _progress| parse_files(&model, sky),
+            apply_files,
+        );
+    }
+
+    fn parse_files(model: &[u8], sky: Vec<u8>) -> Result<Option<Files>, String> {
+        let scene = pill_assets::gltf_scene::parse(model, |uri| {
+            Err(format!(
+                "{uri} is a separate file; the web build reads a .glb or embedded data"
+            ))
+        })?;
+        files(scene, AssetLoader::Bytes(sky.into_boxed_slice()))
+    }
+}
+
+fn files(scene: Scene, sky: AssetLoader) -> Result<Option<Files>, String> {
     let panorama =
-        Texture::new("sky", TextureType::Equirect, loader).map_err(|error| error.to_string())?;
+        Texture::new("sky", TextureType::Equirect, sky).map_err(|error| error.to_string())?;
     Ok(Some(Files { scene, panorama }))
+}
+
+fn apply_files(world: &mut World, files: &mut Option<Files>) -> Result<bool, String> {
+    match files.take() {
+        Some(files) => build_scene(world, files).map(|()| true),
+        None => Ok(true),
+    }
 }
 
 fn build_scene(world: &mut World, files: Files) -> Result<(), String> {
@@ -230,18 +305,4 @@ fn assets(world: &mut World) -> Result<&mut AssetManager, String> {
     world
         .get_resource_mut::<AssetManager>()
         .ok_or_else(|| "the engine AssetManager resource is missing".to_string())
-}
-
-/// The file the environment variable names, or `default` under `<repo>/local/assets`.
-fn asset_path(variable: &str, default: &str) -> PathBuf {
-    if let Some(path) = std::env::var_os(variable) {
-        return path.into();
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(file!())
-        .ancestors()
-        .nth(7)
-        .expect("this file lives in devops/benchmarks/projects/gltf_viewer/gltf_viewer_rust/src")
-        .join("local/assets")
-        .join(default)
 }

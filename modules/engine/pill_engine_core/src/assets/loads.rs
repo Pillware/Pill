@@ -1,10 +1,11 @@
 //! Off-frame loads: `work` decodes on the engine's job pool without the world, `apply` moves it in.
-//! # Responsibilities: spawn loads, slice `apply` within [`APPLY_BUDGET`] per frame, load state
+//! # Responsibilities: spawn loads (also after a future), slice `apply` within [`APPLY_BUDGET`] per frame, load state
 
 // Standard library
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 // External crates
@@ -23,14 +24,14 @@ pub const APPLY_BUDGET: Duration = Duration::from_millis(2);
 /// so keeping them all would grow with every save of a session.
 const FINISHED_KEPT: usize = 64;
 
-/// A load started by [`World::spawn_load`].
+/// A load started by [`World::spawn_load`] or [`World::spawn_load_after`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LoadId(u64);
 
 /// Where a load is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadState {
-    /// `work` is running; the value is the fraction it reported, 0 to 1.
+    /// `work` is running or waiting for its input; the value is the fraction it reported, 0 to 1.
     Pending(f32),
     /// `work` is done and `apply` is moving its result into the world.
     Applying,
@@ -70,7 +71,7 @@ impl Resource for Loads {
 }
 
 impl Loads {
-    /// Whether any load is still running `work` or `apply`. A reload of the library that started
+    /// Whether any load is still waiting for its input or running `work` or `apply`. A reload of the library that started
     /// them waits while this is true, since the closures are that library's code.
     pub fn in_flight(&self) -> bool {
         !self.active.is_empty()
@@ -86,7 +87,7 @@ impl Loads {
     fn state(&self, id: LoadId) -> Option<LoadState> {
         if let Some(load) = self.active.iter().find(|load| load.id == id) {
             return Some(match load.work {
-                Work::Running(_) => LoadState::Pending(load.progress.get()),
+                Work::Waiting(_) | Work::Running(_) => LoadState::Pending(load.progress.get()),
                 Work::Done(_) => LoadState::Applying,
             });
         }
@@ -107,9 +108,14 @@ struct ActiveLoad {
 }
 
 enum Work {
+    /// The future of [`World::spawn_load_after`] has not given its value yet.
+    Waiting(Arc<Mutex<Option<Run>>>),
     Running(Job<Box<dyn ApplySlice>>),
     Done(Box<dyn ApplySlice>),
 }
+
+/// `work` bound to its input, ready for the job pool.
+type Run = Box<dyn FnOnce() -> Box<dyn ApplySlice> + Send>;
 
 /// `apply` bound to the result of `work`.
 trait ApplySlice: Send + Sync {
@@ -144,14 +150,6 @@ impl World {
         W: FnOnce(&Progress) -> Result<T, String> + Send + 'static,
         A: FnMut(&mut World, &mut T) -> Result<bool, String> + Send + Sync + 'static,
     {
-        if self.get_resource::<Loads>().is_none() {
-            self.insert_resource(Loads::default());
-        }
-        let loads = self
-            .get_resource_mut::<Loads>()
-            .expect("Loads was inserted above");
-        let id = LoadId(loads.next_id);
-        loads.next_id += 1;
         let progress = Progress::default();
         let thread_progress = progress.clone();
         let run = move || -> Box<dyn ApplySlice> {
@@ -160,7 +158,51 @@ impl World {
                 apply,
             })
         };
-        let work = Work::Running(jobs::spawn("load", run));
+        self.push_load(name, progress, Work::Running(jobs::spawn("load", run)))
+    }
+
+    /// [`Self::spawn_load`] whose `work` takes the value `future` gives, such as downloaded bytes;
+    /// an error from `future` fails the load. On native `future` runs to its end before this returns.
+    pub fn spawn_load_after<V, T, F, W, A>(
+        &mut self,
+        name: &str,
+        future: F,
+        work: W,
+        apply: A,
+    ) -> LoadId
+    where
+        V: Send + 'static,
+        T: Send + Sync + 'static,
+        F: Future<Output = Result<V, String>> + 'static,
+        W: FnOnce(V, &Progress) -> Result<T, String> + Send + 'static,
+        A: FnMut(&mut World, &mut T) -> Result<bool, String> + Send + Sync + 'static,
+    {
+        let progress = Progress::default();
+        let thread_progress = progress.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let future_slot = Arc::clone(&slot);
+        pill_core::platform::futures::spawn(async move {
+            let value = future.await;
+            let run: Run = Box::new(move || -> Box<dyn ApplySlice> {
+                Box::new(Applying {
+                    result: value.and_then(|value| work(value, &thread_progress)),
+                    apply,
+                })
+            });
+            *future_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+        });
+        self.push_load(name, progress, Work::Waiting(slot))
+    }
+
+    fn push_load(&mut self, name: &str, progress: Progress, work: Work) -> LoadId {
+        if self.get_resource::<Loads>().is_none() {
+            self.insert_resource(Loads::default());
+        }
+        let loads = self
+            .get_resource_mut::<Loads>()
+            .expect("Loads was inserted above");
+        let id = LoadId(loads.next_id);
+        loads.next_id += 1;
         loads.active.push(ActiveLoad {
             id,
             name: name.to_owned(),
@@ -177,7 +219,7 @@ impl World {
         self.get_resource::<Loads>()?.state(id)
     }
 
-    /// Whether any load is still running `work` or `apply`.
+    /// Whether any load is still waiting for its input or running `work` or `apply`.
     pub fn loads_in_flight(&self) -> bool {
         self.get_resource::<Loads>().is_some_and(Loads::in_flight)
     }
@@ -236,9 +278,13 @@ impl World {
     }
 }
 
-/// Moves one load forward: takes in its `work` once that is done, then runs
-/// `apply` slices until the deadline. Returns the outcome once it has one.
+/// Moves one load forward: starts `work` once its input lands, takes it in once done, then
+/// runs `apply` slices until the deadline. Returns the outcome once it has one.
 fn advance(load: &mut ActiveLoad, world: &mut World, deadline: Instant) -> Option<LoadState> {
+    if let Work::Waiting(slot) = &load.work {
+        let run = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        load.work = Work::Running(jobs::spawn("load", run));
+    }
     if let Work::Running(job) = &mut load.work {
         match job.try_take()? {
             Ok(applying) => load.work = Work::Done(applying),
@@ -330,6 +376,43 @@ mod tests {
             run_until_done(&mut world, id),
             LoadState::Failed(_)
         ));
+    }
+
+    #[test]
+    fn spawn_load_after_ready_future_work_gets_its_value_ready() {
+        let mut world = World::new();
+        let id = world.spawn_load_after(
+            "fetched",
+            async { Ok(vec![1_u32, 2, 3]) },
+            |numbers, _| Ok(numbers.iter().sum::<u32>()),
+            |world, sum: &mut u32| {
+                world.insert_resource(Sum(*sum));
+                Ok(true)
+            },
+        );
+        assert_eq!(run_until_done(&mut world, id), LoadState::Ready);
+        assert_eq!(world.get_resource::<Sum>().map(|sum| sum.0), Some(6));
+    }
+
+    #[test]
+    fn spawn_load_after_failed_future_failed_work_never_runs() {
+        let mut world = World::new();
+        let work_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work_ran_inside = Arc::clone(&work_ran);
+        let id = world.spawn_load_after(
+            "missing",
+            async { Err::<(), _>("HTTP 404".to_owned()) },
+            move |(), _| {
+                work_ran_inside.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            |_, _: &mut ()| Ok(true),
+        );
+        assert_eq!(
+            run_until_done(&mut world, id),
+            LoadState::Failed("HTTP 404".to_owned())
+        );
+        assert!(!work_ran.load(Ordering::Relaxed));
     }
 
     #[test]

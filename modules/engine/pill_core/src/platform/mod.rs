@@ -34,6 +34,8 @@ pub mod ansi;
 pub mod clock;
 /// Running futures: block on native, spawn on the web.
 pub mod futures;
+/// Downloading a file: the browser's `fetch` on the web.
+pub mod http;
 /// Where log output goes: terminal and file on native, the console on the web.
 pub mod log_output;
 /// Terminal styling: colored and bold on native, plain on the web.
