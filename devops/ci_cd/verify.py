@@ -97,6 +97,8 @@ PYTHON = sys.executable
 # The host has no feature of its own any more: it pins `pill_engine/development`
 # in its manifest, and the `PILL_*` switches decide at startup which watchers run.
 DEVELOPMENT_FEATURES = "pill_engine/development"
+# Features no workspace member turns on (only projects outside the workspace use them).
+OPT_IN_FEATURES = "pill_rendering/gltf"
 # The default test lane must compile without `development`, so the shipping
 # code paths (`cfg(not(feature = "development"))` in the engine) are built and
 # tested. Cargo unifies features across one invocation, so every member that
@@ -120,6 +122,8 @@ DEFAULT_LANE = [
     # development lane only.
     "--exclude",
     "pill_development_host",
+    "--features",
+    OPT_IN_FEATURES,
 ]
 
 # The unit-test steps run through nextest when it is installed, and through
@@ -211,7 +215,7 @@ STEPS: List[Step] = [
     Step(
         "clippy",
         "Clippy (default posture, every target)",
-        [["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]],
+        [["cargo", "clippy", "--all-targets", "--features", OPT_IN_FEATURES, "--", "-D", "warnings"]],
         quick=True,
     ),
     # The posture checks below run clippy rather than `cargo check` so they can
