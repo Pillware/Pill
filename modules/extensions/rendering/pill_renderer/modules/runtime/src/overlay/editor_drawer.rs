@@ -60,9 +60,12 @@ use crate::Instance;
 const OUTLINE_WIDTH: f32 = 2.0;
 /// Format of the outline mask.
 const OUTLINE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
-/// The corner order of a point quad, as `point_quad` returns its six corners:
-/// top-left, top-right, bottom-right, top-left, bottom-right, bottom-left.
-const ICON_QUAD_CORNER_INDICES: [usize; 6] = [0, 1, 2, 0, 2, 3];
+/// Which entry of a texture coordinate list each corner of a point quad takes.
+///
+/// The list runs top-left, top-right, bottom-right, bottom-left. `point_quad`
+/// returns its corners from the bottom up, because clip space's y points up:
+/// bottom-left, bottom-right, top-right, bottom-left, top-right, top-left.
+const ICON_QUAD_CORNER_INDICES: [usize; 6] = [3, 2, 1, 3, 1, 0];
 /// How far past the icon's own size its quad reaches, in pixels, so the sheet's
 /// edge texels are not clipped by the sampling.
 const ICON_FEATHER: f32 = 0.5;
@@ -873,16 +876,19 @@ mod tests {
         let (tested, dimmed) = icon_vertices(&icons, &projection, (100.0, 100.0));
         assert_eq!(tested.len(), 6, "one quad is two triangles");
         assert_eq!(dimmed.len(), 6, "the covered copy is queued as well");
-        assert_eq!(
-            tested[0].uv,
-            [0.25, 0.5],
-            "the first corner samples the cell's left edge at its top"
-        );
-        assert_eq!(
-            tested[2].uv,
-            [0.5, 0.75],
-            "the far corner samples the cell's right edge at its bottom"
-        );
+        // Clip space's y points up and the sheet's points down, so an upright
+        // icon samples the cell's top edge at its highest corners.
+        for vertex in &tested {
+            let [clip_x, clip_y, ..] = vertex.clip_position;
+            let expected_uv = [
+                if clip_x < 0.0 { 0.25 } else { 0.5 },
+                if clip_y > 0.0 { 0.5 } else { 0.75 },
+            ];
+            assert_eq!(
+                vertex.uv, expected_uv,
+                "the corner at ({clip_x}, {clip_y}) samples the wrong edge of the cell"
+            );
+        }
         assert_eq!(
             tested[0].style_parameters[0], 1.0,
             "the brightness it carried"
