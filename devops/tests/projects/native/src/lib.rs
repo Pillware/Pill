@@ -51,8 +51,13 @@ use pill_rendering::{
 use pill_spline::Spline;
 
 mod follow_target;
+/// This project's own rendering pipeline.
+pub mod game_pipeline;
+mod inset_pass;
 mod layout_witness;
+mod nearest_balls;
 mod physics;
+mod raycast_pass;
 /// The scene's tuning constants. Public because hot patches compile separately
 /// and import the same settings.
 pub mod settings;
@@ -250,6 +255,16 @@ pub fn init(engine: &mut Engine) -> u32 {
         .get_resource_mut::<RenderingManager>()
         .expect("the renderer data crate registers its manager")
         .set_pipeline(rendering_chain);
+    // Set once: `#[pipeline]` has every reload build it again with the new code.
+    if std::env::var_os(game_pipeline::GAME_PIPELINE_VARIABLE).is_some() {
+        let world = engine.world_mut();
+        if let Err(reason) =
+            pill_renderer_api::pipeline::set_pipeline(world, game_pipeline::game_pipeline)
+        {
+            error!(target: "project", "the game pipeline is refused: {reason}");
+            return 1;
+        }
+    }
     // The append-pass fixture, for the surfaces an editor's scene views draw:
     // the pass runs after the rendering chain has finished, which is what lets it read the
     // depth the rendering chain wrote. A run that loads no renderer cannot cook its

@@ -573,6 +573,19 @@ def _reload_rebinds(session: EditorSession) -> None:
         "the reloaded registrations",
         start,
     )
+    # As at startup, the executable binds the reloaded requests at its frame
+    # boundary, a frame after the crate logs them; the count is awaited, then
+    # checked to be exact, so a doubled registration still fails.
+    def every_event_rebound(_text: str):
+        rebound = len(EXECUTABLE_REGISTERED.findall(session.read_since(start)))
+        return rebound if rebound >= CALLBACK_COUNT else None
+
+    session.wait_until(
+        every_event_rebound,
+        60,
+        "the executable never rebound all {} callbacks".format(CALLBACK_COUNT),
+        label="the executable's rebinds",
+    )
     restart = session.read_since(start)
     rebinds = len(EXECUTABLE_REGISTERED.findall(restart))
     assert rebinds == CALLBACK_COUNT, (

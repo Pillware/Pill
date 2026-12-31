@@ -74,12 +74,13 @@ pub use pill_editor_core::reference_field;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::section;
 pub use pill_editor_core::session::{
-    log_rect_once, EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession,
-    MenubarSlot, NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
-    PanelWindowSession, PanelWindowState, RevealFlash, RevealSession, RevealTarget,
-    StatisticsSession, Toast, ToastSession, ViewportToolbarPopup, ViewportToolbarSession,
-    WidgetsGallerySession, PANEL_BUDGET_MICROSECONDS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS,
-    REVEAL_REPAINT_MILLISECONDS, SLOW_PANEL_FRAME_COUNT, TOASTS_MAX, TOAST_HEIGHT_ESTIMATE,
+    log_rect_once, panel_budget_frames, EditorShellState, InspectorSession, LoggedRects,
+    LoggedTexts, MenubarSession, MenubarSlot, NavigationSession, PaletteState, PanelBudget,
+    PanelTiming, PanelWindowAnswer, PanelWindowSession, PanelWindowState, RevealFlash,
+    RevealSession, RevealTarget, StatisticsSession, Toast, ToastSession, ViewportToolbarPopup,
+    ViewportToolbarSession, WidgetsGallerySession, PANEL_BUDGET_MICROSECONDS, PANEL_WINDOWS_MAX,
+    REVEAL_FLASH_SECONDS, REVEAL_REPAINT_MILLISECONDS, SLOW_PANEL_FRAME_COUNT, TOASTS_MAX,
+    TOAST_HEIGHT_ESTIMATE,
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;

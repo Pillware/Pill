@@ -82,6 +82,9 @@ const UI_PRODUCER_NONE: u8 = 2;
 /// it again.
 static REPORTED_POST_PROCESSING: Mutex<Option<String>> = Mutex::new(None);
 
+/// Whether the log already says that no pass of the selected pipeline file exists.
+static MISSING_PASSES_REPORTED: AtomicBool = AtomicBool::new(false);
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -186,6 +189,27 @@ impl<'a> FrameInput<'a> {
 /// carries that value as an [`AssetKey`].
 pub fn frame_asset_key<T: pill_engine::Asset>(asset_handle: Handle<T>) -> AssetKey {
     AssetKey(asset_key(asset_handle))
+}
+
+/// The selected pipeline file, unless every pass it lists is missing, as in a project that names
+/// the engine's passes by guid: those are code. The default pipeline then draws.
+pub fn drawable_files(
+    assets: &AssetManager,
+    selected: Option<Handle<RenderingPipeline>>,
+) -> Option<Handle<RenderingPipeline>> {
+    let files = selected.and_then(|handle| assets.get(handle));
+    let all_missing = files.is_some_and(|files| {
+        let mut passes = files.passes.iter();
+        !files.passes.is_empty() && passes.all(|entry| assets.get(entry.pass).is_none())
+    });
+    if all_missing && !MISSING_PASSES_REPORTED.load(Ordering::Relaxed) {
+        warn!(
+            target: telemetry_target::RENDERING,
+            "no pass of the selected pipeline file exists; the default pipeline draws instead"
+        );
+    }
+    MISSING_PASSES_REPORTED.store(all_missing, Ordering::Relaxed);
+    selected.filter(|_| !all_missing)
 }
 
 /// Returns the rendering chain this frame should run, taken from the pipeline the
@@ -367,20 +391,12 @@ pub fn rendering_chain_sky(
     }
 }
 
-/// Returns the scene's post-processing materials, each matched to a running
-/// fullscreen pass by the shader both name.
-///
-/// The material is the value and the pass is the structure, so a material only
-/// counts when a pass actually runs its shader: its bind groups are built from
-/// that shader's layout and fit no other pipeline. A material that names no
-/// loaded shader, one no running pass uses, and a second material for a shader
-/// the profile already supplied are each reported once and left out. A material
-/// that leaves a declared slot unset is still drawn, because an unset slot packs
-/// as zero, and the report says so.
+/// The scene's post-processing materials, one per shader. `files` are the passes of the selected
+/// pipeline file: a material none of them draws with is reported once and left out.
 fn resolve_post_processing(
     assets: &AssetManager,
     profile: Option<Handle<PostProcessProfile>>,
-    passes: &[ResolvedPass],
+    files: Option<&[ResolvedPass]>,
 ) -> Vec<PostProcessMaterial> {
     let Some(profile_handle) = profile else {
         report_post_processing_warnings(Vec::new());
@@ -433,9 +449,10 @@ fn resolve_post_processing(
                 material.name
             )),
         }
-        if !passes.iter().any(|pass| {
+        let draws_with_it = |pass: &ResolvedPass| {
             pass.settings.kind == PassKind::Fullscreen && pass.shader == Some(shader_key)
-        }) {
+        };
+        if files.is_some_and(|files| !files.iter().any(draws_with_it)) {
             warnings.push(format!(
                 "post-processing material `{}` names no running pass's shader; nothing draws with it",
                 material.name
@@ -759,8 +776,8 @@ pub fn update_frame(
     // the shader both name. Resolved every frame like the sky: a scene can swap
     // its profile between any two frames, and nothing about the rendering chain moves
     // when it does.
-    frame.post_processing =
-        resolve_post_processing(assets, frame_input.post_processing, &frame.passes);
+    let files = frame_input.pipeline.map(|_| &frame.passes[..]);
+    frame.post_processing = resolve_post_processing(assets, frame_input.post_processing, files);
     frame.fog = frame_input.fog;
     frame.background = frame_input.background;
 

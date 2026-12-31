@@ -62,7 +62,7 @@ pub fn draw_menu_bar(
         .show(ui, |ui| {
             // Step 1: Log the strip's rectangle when it moved.
             let bar_rect = ui.max_rect();
-            let mut open_menu: Option<menubar::Menu> = None;
+            let mut open_menu: Option<(menubar::Menu, bool)> = None;
             if menubar_session
                 .slot_rects
                 .remember_exact(MenubarSlot::Bar, bar_rect)
@@ -119,15 +119,18 @@ pub fn draw_menu_bar(
                         ui.add_space(menu_bar_metrics.title_gap);
                     }
                     // The menu and its submenus are drawn with the editor's
-                    // menu style.
+                    // menu style. The popup reports whether this frame is
+                    // egui's hidden sizing pass, which lays the rows out but
+                    // takes no clicks.
                     let (title_response, opened) =
                         egui::containers::menu::MenuButton::new(menu.title())
                             .config(style::build_editor_menu_configuration())
                             .ui(ui, |ui| {
                                 draw_menu_body(ui, *menu, menubar_session, viewer);
+                                ui.is_sizing_pass()
                             });
-                    if opened.is_some() {
-                        open_menu = Some(*menu);
+                    if let Some(popup) = opened {
+                        open_menu = Some((*menu, popup.inner));
                     }
                     if menubar_session
                         .slot_rects
@@ -151,17 +154,23 @@ pub fn draw_menu_bar(
             draw_play_band(ui, menubar_session, viewer);
             draw_play_toolbar(ui, menubar_session, viewer);
             // Step 4: Remember which menu is open, and log a change once.
-            if let Some(menu) = open_menu {
-                if menubar_session.open_menu != Some(menu) {
-                    menubar_session.open_menu = Some(menu);
-                    pill_core::debug!(
-                        target: telemetry_target::EDITOR,
-                        menu = menu.name(),
-                        "menu opened"
-                    );
+            // A popup's first frame is a sizing pass whose rows answer no
+            // click, and egui hit-tests a click against the previous frame,
+            // so the open is logged from the first frame drawn for real: a
+            // click sent after the line reaches rows that take it.
+            match open_menu {
+                Some((_, true)) => {}
+                Some((menu, false)) => {
+                    if menubar_session.open_menu != Some(menu) {
+                        menubar_session.open_menu = Some(menu);
+                        pill_core::debug!(
+                            target: telemetry_target::EDITOR,
+                            menu = menu.name(),
+                            "menu opened"
+                        );
+                    }
                 }
-            } else {
-                menubar_session.open_menu = None;
+                None => menubar_session.open_menu = None,
             }
         });
 }

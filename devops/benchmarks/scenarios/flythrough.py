@@ -86,8 +86,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
 # Current package
 from core import frame_timeline, runner  # noqa: E402
 from core.host_logs import (  # noqa: E402
+    FIRST_FRAME_TOKEN,
     HOT_RELOAD_FINISHED_PATTERN,
+    LOAD_READY_PATTERN,
     STARTUP_TOKEN,
+    UPLOADS_DRAINED_TOKEN,
     parse_hot_reload_blocks,
 )
 from core.host_runs import (  # noqa: E402
@@ -137,7 +140,6 @@ SLOW_FRAME_MS = 1.0
 GPU_PASS_METRIC_PREFIX = "renderer.gpu_pass_ms{pass="
 GPU_TOTAL_METRIC = "renderer.gpu_ms"
 # The window is shown with the first frame; its line names the frame's prepare.
-FIRST_FRAME_TOKEN = "First frame presented"
 FIRST_FRAME_PREPARE_PATTERN = re.compile(r"First frame: .*prepare_micros=(\d+)")
 # The reload case's edit: a trailing comment in the project's `src/lib.rs`,
 # toggled between two forms, so any project can be edited the same way.
@@ -152,9 +154,7 @@ BUDGET_ENVIRONMENT_VARIABLE = "PILL_MAIN_THREAD_BUDGET_MS"
 DEFAULT_BUDGET_MS = 16.7
 OVER_BUDGET_PATTERN = re.compile(r"main thread over budget.*?ms=([0-9.]+).*?frame=(\d+)")
 WINDOW_SHOWN_PATTERN = re.compile(r"[Ww]indow shown")
-UPLOADS_DRAINED_TOKEN = "Uploads drained"
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
-LOAD_READY_PATTERN = re.compile(r"Load `[^`]+` ready")
 # A reload's window for over-budget lines runs this long past its report.
 RELOAD_BUDGET_TAIL_SECONDS = 0.5
 # A reload can queue more, each with its own report (a data crate edit

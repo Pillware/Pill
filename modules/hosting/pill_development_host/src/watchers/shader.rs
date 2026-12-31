@@ -171,7 +171,7 @@ impl ShaderWatcher {
         }
     }
 
-    /// Takes every shader cooked since the last call, without waiting for more.
+    /// Every shader cooked since the last call, without waiting.
     pub(crate) fn drain(&self) -> Vec<CookedShader> {
         self.cooked_shaders.try_iter().collect()
     }

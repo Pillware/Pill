@@ -160,8 +160,8 @@ pub use assets::import_registry::{
 pub use assets::loading::{import_scene_document, load_scene_asset, scene_database};
 pub use assets::loads::{LoadId, LoadState, Loads, Progress};
 pub use assets::metadata::{
-    AssetImport, AssetImportError, ImportOutcome, ImportedAsset, MetadataPolicy, MetadataSource,
-    PendingReimport, ReimportOutcome, ReimportStart,
+    decode_file, AssetImport, AssetImportError, ImportOutcome, ImportedAsset, MetadataPolicy,
+    MetadataSource, PendingReimport, ReimportOutcome, ReimportStart,
 };
 pub use assets::reference::AssetReference;
 pub use assets::standalone::{render_standalone, StandaloneAsset};
@@ -284,8 +284,8 @@ pub use tracing;
 pub use pill_engine_macros::{
     asset, component, gizmo_override, pill_hot, pill_hot_fn, pill_hot_resolver, pill_mirror_fn,
     pill_mirror_impl, pill_mirror_method, pill_mirror_object, pill_mirror_resource, pill_module,
-    pill_project, pill_value_type, resource, script, system, PillAsset, PillComponent, PillLayout,
-    PillMirror, PillResource, PillSettings,
+    pill_project, pill_value_type, pipeline, resource, script, system, PillAsset, PillComponent,
+    PillLayout, PillMirror, PillResource, PillSettings,
 };
 
 // World container and its entity-builder and error types.

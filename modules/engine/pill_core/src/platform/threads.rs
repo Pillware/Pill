@@ -1,5 +1,5 @@
 //! The background job pool's threads: low priority on native, none on the web and the device.
-//! # Responsibilities: pick the target's job runner; each exposes `submit` and `thread_count`.
+//! # Responsibilities: pick the target's job runner; each exposes `start`, `submit` and `thread_count`.
 
 /// The target's job runner, chosen here once so neither file carries a target check.
 #[cfg_attr(
@@ -12,4 +12,4 @@
 )]
 mod runner;
 
-pub(crate) use runner::{submit, thread_count};
+pub(crate) use runner::{start, submit, thread_count};

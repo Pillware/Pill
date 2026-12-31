@@ -1651,7 +1651,7 @@ pub(crate) fn running_under_dioxus_cli() -> bool {
 /// `std::fs::canonicalize` returns `\\?\C:\...` on Windows; dx canonicalizes
 /// its own executable with `dunce` (which strips the prefix), and the two
 /// strings must be byte-identical or cargo's metadata hash will not agree.
-fn canonicalize_plain(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_plain(path: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(path).ok()?;
     let canonical_text = canonical.to_string_lossy();
     let plain_text = canonical_text
@@ -1932,6 +1932,23 @@ fn manifest_string_value(manifest_text: &str, section: &str, key: &str) -> Optio
         .get(key)?
         .as_str()
         .map(str::to_string)
+}
+
+#[cfg(feature = "rendering")]
+impl ProjectModuleConfig {
+    /// The source directories of the extension crates the project links but none of `modules` is.
+    pub(crate) fn linked_sources(
+        &self,
+        workspace_root: &Path,
+        modules: &[ExtensionConfig],
+    ) -> Vec<(String, String)> {
+        let manifest = self.manifest_path.as_deref().map(Path::new);
+        let Some(directory) = manifest.and_then(Path::parent) else {
+            return Vec::new();
+        };
+        let names: Vec<&str> = modules.iter().map(|module| module.name.as_str()).collect();
+        linked_crate_source_directories(workspace_root, &directory.to_string_lossy(), &names)
+    }
 }
 
 /// Whether the project manifest declares a direct dependency on `crate_name`.
@@ -2466,6 +2483,33 @@ serde = { version = "1", features = ["derive"] }
                 output_subdirectory: "target/debug".to_string(),
             },
         }
+    }
+
+    #[cfg(feature = "rendering")]
+    #[test]
+    fn a_projects_linked_sources_are_the_extension_crates_no_module_loads() {
+        let scratch = ScratchDirectory::new("linked_sources");
+        for path in ["extensions/passes", "extensions/audio", "engine/core"] {
+            scratch.write(&format!("modules/{path}/src/lib.rs"), "");
+        }
+        let manifest = r#"
+[dependencies]
+passes = { path = "../modules/extensions/passes" }
+audio = { path = "../modules/extensions/audio" }
+core = { path = "../modules/engine/core" }
+"#;
+        scratch.write("game/Cargo.toml", manifest);
+        let modules = [ExtensionConfig::workspace_member(
+            &ExtensionCrateLocation::conventional("audio"),
+        )];
+        let mut project = native_config(Some("../game/Cargo.toml"));
+
+        let linked = project.linked_sources(&scratch.path().join("modules"), &modules);
+
+        let expected = ("passes".to_owned(), "extensions/passes/src".to_owned());
+        assert_eq!(linked, [expected]);
+        project.manifest_path = None;
+        assert!(project.linked_sources(scratch.path(), &modules).is_empty());
     }
 
     /// A managed `ProjectModuleConfig`; it carries no Rust manifest path.

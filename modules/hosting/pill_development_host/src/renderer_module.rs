@@ -374,6 +374,10 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend().metrics()
     }
 
+    fn is_loading(&self) -> bool {
+        self.module_backend().is_loading()
+    }
+
     fn render_graph_json(&self) -> Option<String> {
         self.module_backend().render_graph_json()
     }

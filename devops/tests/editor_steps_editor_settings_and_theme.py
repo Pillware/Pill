@@ -38,6 +38,7 @@ from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     print_ok,
     StepState,
+    ROWS_HEARTBEAT_TIMEOUT_SECONDS,
     assert_theme,
     dump_theme,
     occurrence_count,
@@ -58,7 +59,7 @@ def run_editor_settings_and_theme_steps(state: StepState) -> None:
     wait_for_entity_count(session, state.count_before + 1, "the undo restored the entity")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), r'[^\n]*detail="(?!-)[^"]+"'),
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the selection came back with the restore",
         state.begin,
     )

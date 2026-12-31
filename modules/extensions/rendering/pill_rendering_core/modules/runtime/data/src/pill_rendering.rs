@@ -58,6 +58,7 @@ pub use pill_renderer_api::frame::{
 pub use pill_renderer_api::gizmos::{
     GizmoContext, GizmoDraw, GizmoFrame, GizmoRegistry, GizmoSelection, GizmoVisibility, GizmoWhen,
 };
+use pill_renderer_api::pipeline::ActivePipeline;
 
 pub use pill_renderer_api::{
     DisplayFrame, DisplayOutput, DisplayOutputSlot, IndirectLighting, PixelByteOrder,
@@ -179,11 +180,8 @@ pub fn register(engine: &mut Engine) -> u32 {
         );
     }
 
-    // Step 3: Store the two resources the renderer's systems read, once. A
-    // reload keeps the existing values, so `insert_resource` only runs the
-    // first time. Both types declare themselves, and the entry point declares
-    // them before this function runs, so their drop functions never point at an
-    // unmapped image.
+    // Step 3: Store the resources the renderer's systems read, once: a reload keeps the values,
+    // and each type is declared before this runs, so its drop never points at an unmapped image.
     if engine.world().get_resource::<RenderFrame>().is_none() {
         engine.world_mut().insert_resource(RenderFrame::default());
     }
@@ -191,6 +189,11 @@ pub fn register(engine: &mut Engine) -> u32 {
     // inserted here so a project that never sets one still finds the resource.
     if engine.world().get_resource::<RenderingManager>().is_none() {
         engine.world_mut().insert_resource(RenderingManager::new());
+    }
+    if engine.world().get_resource::<ActivePipeline>().is_none() {
+        engine
+            .world_mut()
+            .insert_resource(ActivePipeline::default());
     }
 
     // Step 4: Declare this crate's own assets - the default material the rendering chain

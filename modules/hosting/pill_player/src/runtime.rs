@@ -895,6 +895,8 @@ pub fn setup_with_asset_database(
     // Step 1: Create the engine with its debug and picking resources, then
     // apply the log levels the bundle was built with, before anything logs on
     // the project's behalf.
+    let engine_settings = crate::settings::baked_engine_settings(project.settings);
+    engine_settings.start_thread_pools();
     let mut runtime = Runtime::new();
     // Debug drawing is only on when something can draw it. A build with no
     // renderer linked would record every drawing call and never drain it, so a
@@ -911,7 +913,7 @@ pub fn setup_with_asset_database(
         .set_frame_breakdown(project.frame_breakdown);
     // The `engine` values no module owns: the slice size has to be set
     // before the first frame, and GPU profiling before the renderer attaches.
-    runtime.set_engine_settings(crate::settings::baked_engine_settings(project.settings));
+    runtime.set_engine_settings(engine_settings);
 
     let logging_settings_applied = project
         .logging

@@ -55,6 +55,11 @@ DESCRIPTION
                                      proving the project's embedded copy and the
                                      module's own copy coexist as distinct types.
 
+      Session C (project = devops/tests/projects/native with its own pipeline)
+       10. game_pipeline_reload    - the pipeline the project set once in `init`
+                                     is built again from the edited builder after
+                                     the project reloads.
+
     Every file the suite touches (project_settings.yaml files, module/project
     sources) is
     backed up at startup and restored afterwards, so a normal developer
@@ -112,6 +117,7 @@ SPLINE_COMPONENT_RS = MODULES_ROOT / "extensions" / "pill_spline" / "modules" / 
 # `#[pill(shared)]` and the project registers it from its own copy, so that
 # column is the project's to keep (see `peer_component_names`).
 PILL_TEST_RS = MODULES_ROOT / "extensions" / "pill_test" / "modules" / "runtime" / "src" / "pill_test.rs"
+NATIVE_GAME_PIPELINE_RS = NATIVE_PROJECT_SRC / "game_pipeline.rs"
 
 # Session settings: only the extension list lives in a file now; the
 # project itself is selected by PROJECT_PATH per session.
@@ -228,9 +234,10 @@ def last_probe_midpoint(output: str) -> Tuple[float, float]:
 HOST_POSTURE = HOST_DEV_RENDERING
 
 
-def launch_host(project_path: str):
+def launch_host(project_path: str, session_environment: Optional[dict] = None):
     """Launches the standalone host exe with PROJECT_PATH pinned to the session project."""
     environment = os.environ.copy()
+    environment.update(session_environment or {})
     environment["PROJECT_PATH"] = project_path
     # The suite measures the reload transaction, so the patch fast path stays
     # out of the host it drives: an edited body rebuilds and reloads instead of
@@ -238,6 +245,7 @@ def launch_host(project_path: str):
     # complete`, "crates rebuilt by cargo"). `test_hot_patch_coverage.py` is
     # where the patch route is asserted.
     environment["PILL__HOST__FUNCTION_HOT_PATCHING"] = "0"
+    environment[SCENE_CHECK_VARIABLE] = "1"
     return launch_process([str(HOST_EXE)], MODULES_ROOT, environment)
 
 # The scenario model and runner are shared: `core/scenario.py`.
@@ -785,6 +793,41 @@ def session_runner() -> ScenarioRunner:
     )
 
 
+# The native project draws with its own pipeline while this variable is set.
+GAME_PIPELINE_ENVIRONMENT = {"PILL_NATIVE_GAME_PIPELINE": "1"}
+GAME_PIPELINE_REBUILT_TOKEN = "the chosen pipeline is built again with the reloaded code"
+GAME_PIPELINE_REFUSED_TOKEN = "the rebuilt pipeline is refused"
+
+SESSION_C_SCENARIOS = [
+    Scenario(
+        name="game_pipeline_reload",
+        phases=[
+            ScenarioPhase(
+                edits=[
+                    (
+                        NATIVE_GAME_PIPELINE_RS,
+                        [('Pipeline::new("native")', 'Pipeline::new("native reloaded")')],
+                    )
+                ],
+                wait_token=GAME_PIPELINE_REBUILT_TOKEN,
+                required_tokens=[
+                    RELOAD_PROJECT_TOKEN,
+                    GAME_PIPELINE_REBUILT_TOKEN,
+                    "native reloaded",
+                ],
+                forbidden_tokens=[
+                    PANIC_TOKEN,
+                    ACCESS_VIOLATION_TOKEN,
+                    GAME_PIPELINE_REFUSED_TOKEN,
+                ],
+                alive_tokens=[(COUNTER_TICK_TOKEN, COUNTER_TICK_TIMEOUT)],
+            )
+        ],
+        restore_after=[NATIVE_GAME_PIPELINE_RS],
+    ),
+]
+
+
 def session_a_scenarios(_monitor: OutputMonitor) -> Sequence[Scenario]:
     """Session A's scenarios; nothing in them depends on the running host."""
     return SESSION_A_SCENARIOS
@@ -860,6 +903,7 @@ def run_session(
     project_path: str,
     settings_content: str,
     build_scenarios: Callable[[OutputMonitor], Optional[Sequence[Scenario]]],
+    session_environment: Optional[dict] = None,
 ) -> bool:
     """Writes the session's project settings, launches the host, and runs its scenarios.
 
@@ -875,7 +919,7 @@ def run_session(
     write_project_settings(project_root, settings_content)
 
     print("\n  [TEST] Launching standalone host...")
-    process, monitor = launch_host(project_path)
+    process, monitor = launch_host(project_path, session_environment)
     session_passed = True
 
     try:
@@ -947,6 +991,8 @@ def run_session(
             # one-time entry point must still have run exactly once.
             if not validate_project_init_ran_once(monitor.output_since(0)):
                 session_passed = False
+            if not verify_scene_check(monitor.output_since(0)):
+                session_passed = False
 
         if session_passed:
             # I3: verify a clean restart on the same (fully built) project.
@@ -999,6 +1045,7 @@ def main() -> None:
         project_settings_yaml(NATIVE_PROJECT_ROOT),
         project_settings_yaml(NATIVE_PROJECT_ROOT),
         NATIVE_PROJECT_LIB_RS,
+        NATIVE_GAME_PIPELINE_RS,
         SPLINE_LIB_RS,
     ):
         BACKUP.capture(path)
@@ -1031,6 +1078,20 @@ def main() -> None:
                         NATIVE_PROJECT_PATH,
                         SESSION_B_SETTINGS,
                         session_b_scenarios,
+                    ),
+                )
+            )
+        if results[-1][1]:
+            results.append(
+                (
+                    "C ({} with its own pipeline)".format(NATIVE_PROJECT_ROOT.name),
+                    run_session(
+                        "C",
+                        NATIVE_PROJECT_ROOT,
+                        NATIVE_PROJECT_PATH,
+                        SESSION_B_SETTINGS,
+                        lambda _monitor: SESSION_C_SCENARIOS,
+                        GAME_PIPELINE_ENVIRONMENT,
                     ),
                 )
             )

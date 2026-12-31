@@ -37,6 +37,9 @@ pub mod camera;
 /// The key a draw queue sorts by, and the slot identity it packs.
 pub mod draw_order;
 
+/// The pipeline the engine draws with when a game sets none.
+pub mod default_pipeline;
+
 /// The 5 by 7 bitmap font debug labels are drawn in, shared by every renderer.
 pub mod debug_font;
 
@@ -51,6 +54,12 @@ pub mod picking;
 
 /// Projecting debug geometry to the screen, and clipping it at the near side.
 pub mod projection;
+
+/// The engine's passes, one per file.
+pub mod passes;
+
+/// The engine's ways of reading the World, one per file.
+pub mod queries;
 
 /// Where each role sits in the camera bind group, and what a shader reads when
 /// no layer fills it.

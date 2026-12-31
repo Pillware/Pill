@@ -34,9 +34,9 @@
 //!   the reveal, the UI debugger, the last run mode and the tab before Play:
 //!   the shell owns them, and they survive a reload only so a redraw
 //!   continues where it was.
-//! - **measurements** - `frame_index`, `statistics_session`, `panel_budget`:
-//!   the shell writes them around each pass; the Statistics tab and the log
-//!   read them.
+//! - **measurements** - `frame_index`, `rows_heartbeat_logged`,
+//!   `statistics_session`, `panel_budget`: the shell writes them around each
+//!   pass; the Statistics tab and the log read them.
 //! - **requests** - `requests` (a pass's asks for the executable, drained onto
 //!   the frame) and `pending_panel_window` (the scripted channel's ask for a
 //!   panel window, cleared only when that panel draws). `console_filters` and
@@ -96,6 +96,28 @@ pub const REVEAL_FLASH_SECONDS: f32 = 1.2;
 /// How often a panel asks for another frame while a reveal flashes, in
 /// milliseconds: often enough for the fade to read as smooth.
 pub const REVEAL_REPAINT_MILLISECONDS: u64 = 16;
+
+/// The variable a test sets to shorten [`SLOW_PANEL_FRAME_COUNT`] for its run.
+///
+/// The egui suite runs on a software renderer at one or two frames a second,
+/// where 120 frames is a minute of waiting; it proves the warning and the
+/// badge over a shorter run, and the unit tests below prove the 120-frame
+/// default. A value that is not a positive whole number is ignored.
+pub const PANEL_BUDGET_FRAMES_ENV: &str = "PILL_TEST_PANEL_BUDGET_FRAMES";
+
+/// How many frames in a row a panel must overshoot before the editor says so:
+/// [`SLOW_PANEL_FRAME_COUNT`], unless [`PANEL_BUDGET_FRAMES_ENV`] shortens it.
+/// The variable is read once per process.
+pub fn panel_budget_frames() -> u32 {
+    static BUDGET_FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUDGET_FRAMES.get_or_init(|| {
+        std::env::var(PANEL_BUDGET_FRAMES_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|frames| *frames > 0)
+            .unwrap_or(SLOW_PANEL_FRAME_COUNT)
+    })
+}
 
 // =============================================================================
 // Types
@@ -168,6 +190,25 @@ impl RevealSession {
     }
 }
 
+/// The values one rows heartbeat line reports, apart from its frame number.
+///
+/// The shell compares each frame's values with the ones it last logged and
+/// logs the line again when they differ, so the log follows a selection, a
+/// pause or a component count on the frame it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowsHeartbeatValues {
+    /// How many entities the snapshot lists.
+    pub entities: usize,
+    /// How many systems the snapshot lists.
+    pub systems: usize,
+    /// Whether the engine's systems are paused.
+    pub paused: bool,
+    /// The entity the Inspector's detail describes, if one is selected.
+    pub detail_entity: Option<Entity>,
+    /// How many components the detail entity carries; 0 with no detail.
+    pub detail_components: usize,
+}
+
 /// The egui shell's session: the reload handle, the pass scratch, the
 /// measurements and the two requests the shell and the executable exchange.
 ///
@@ -184,6 +225,9 @@ pub struct EditorShellState {
     /// How many frames the shell has started; the shell's periodic log lines
     /// are timed by it.
     pub frame_index: u64,
+    /// The values the rows heartbeat last logged, `None` before its first
+    /// line. A frame whose values differ logs the line again.
+    pub rows_heartbeat_logged: Option<RowsHeartbeatValues>,
     /// The theme generation this session last installed, as the executable
     /// publishes it on the snapshot. The shell installs the merged theme
     /// whenever this number moves, so a reloaded shell starts with the theme
@@ -801,6 +845,12 @@ impl PanelBudget {
     /// sits just over budget every frame is slow, and a panel that is fast
     /// again resets the count, so only a sustained overshoot warns.
     pub fn record(&mut self, slot: u16, elapsed_microseconds: f32) -> bool {
+        self.record_against(slot, elapsed_microseconds, panel_budget_frames())
+    }
+
+    /// [`Self::record`] against an explicit run length, so a test can prove
+    /// the rule without reading the process environment.
+    fn record_against(&mut self, slot: u16, elapsed_microseconds: f32, budget_frames: u32) -> bool {
         // Step 1: find the panel's entry, adding one on its first timed pass.
         let index = match self
             .panel_timings
@@ -831,7 +881,7 @@ impl PanelBudget {
         } else {
             panel_timing.slow_frame_count = 0;
         }
-        if panel_timing.slow_frame_count >= SLOW_PANEL_FRAME_COUNT && !panel_timing.warned {
+        if panel_timing.slow_frame_count >= budget_frames && !panel_timing.warned {
             panel_timing.warned = true;
             return true;
         }
@@ -1382,6 +1432,7 @@ impl EditorShellState {
             egui_context,
             dock: crate::layout::load_or_default(),
             frame_index: 0,
+            rows_heartbeat_logged: None,
             // The record already holds whatever the executable resolved, and
             // the install above put it in this context: the shell is current
             // until the next generation arrives.
@@ -1448,6 +1499,38 @@ fn smooth_sample(current_mean: f64, sample_value: f64, weight: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel warns once it overshoots [`SLOW_PANEL_FRAME_COUNT`] passes in a
+    /// row, and only once: one pass short of the run says nothing, and the
+    /// passes after the warning do not repeat it.
+    #[test]
+    fn a_sustained_overshoot_warns_once_at_the_default_run() {
+        let mut budget = PanelBudget::default();
+        let slow = PANEL_BUDGET_MICROSECONDS * 2.0;
+        for _ in 1..SLOW_PANEL_FRAME_COUNT {
+            assert!(!budget.record_against(3, slow, SLOW_PANEL_FRAME_COUNT));
+        }
+        assert!(!budget.is_slow(3), "one pass short of the run is not slow");
+        assert!(budget.record_against(3, slow, SLOW_PANEL_FRAME_COUNT));
+        assert!(budget.is_slow(3));
+        assert!(!budget.record_against(3, slow, SLOW_PANEL_FRAME_COUNT));
+    }
+
+    /// A fast pass restarts the run, so scattered slow frames (a reload, a
+    /// texture upload) never add up to a warning.
+    #[test]
+    fn a_fast_pass_restarts_the_overshoot_run() {
+        let mut budget = PanelBudget::default();
+        let slow = PANEL_BUDGET_MICROSECONDS * 2.0;
+        for _ in 1..SLOW_PANEL_FRAME_COUNT {
+            budget.record_against(4, slow, SLOW_PANEL_FRAME_COUNT);
+        }
+        assert!(!budget.record_against(4, PANEL_BUDGET_MICROSECONDS * 0.5, SLOW_PANEL_FRAME_COUNT));
+        for _ in 1..SLOW_PANEL_FRAME_COUNT {
+            assert!(!budget.record_against(4, slow, SLOW_PANEL_FRAME_COUNT));
+        }
+        assert!(!budget.is_slow(4));
+    }
 
     /// A tile is asked for once, and a refusal stops the asking - until a new
     /// renderer generation draws the previews, which asks for every tile again.

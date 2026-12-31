@@ -22,6 +22,12 @@ pub(crate) struct ChangeLog<T> {
     last_reported_value: Option<T>,
 }
 
+impl<T> Default for ChangeLog<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> ChangeLog<T> {
     /// An empty log: the next value is reported.
     pub(crate) const fn new() -> Self {
@@ -43,16 +49,6 @@ impl<T> ChangeLog<T> {
         }
         self.last_reported_value = Some(incoming_value);
         true
-    }
-
-    /// Forgets the stored value, so the next one is reported again.
-    pub(crate) fn reset(&mut self) {
-        self.last_reported_value = None;
-    }
-
-    /// Whether a value has been recorded since the last [`Self::reset`].
-    pub(crate) fn has_recorded_value(&self) -> bool {
-        self.last_reported_value.is_some()
     }
 }
 
@@ -77,19 +73,6 @@ mod tests {
             log.last_reported_value,
             Some(2),
             "the new value is remembered"
-        );
-    }
-
-    #[test]
-    fn a_reset_value_makes_the_next_one_change_again() {
-        let mut log: ChangeLog<bool> = ChangeLog::new();
-        assert!(log.record_if_changed(true));
-        assert!(log.has_recorded_value());
-        log.reset();
-        assert!(!log.has_recorded_value());
-        assert!(
-            log.record_if_changed(true),
-            "the value after a reset is reported"
         );
     }
 }

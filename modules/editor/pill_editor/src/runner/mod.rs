@@ -140,6 +140,7 @@ use editor_window::{
 // Each module below owns one concern. The window's state itself stays in this
 // file.
 mod assets_pipeline;
+mod close_request;
 mod editor_window;
 mod element_tools;
 mod frame;
@@ -255,10 +256,13 @@ const GIZMO_DASH_FRACTION: f32 = 0.05;
 /// the listing at once instead of waiting for this cadence.
 const ASSET_REFRESH_FRAME_COUNT: u64 = 120;
 
-/// Frames between checks of whether the recovery document's key changed, so
-/// the document is written at most once in that many frames instead of every
-/// frame.
-const RECOVERY_AUTOSAVE_FRAME_COUNT: u64 = 120;
+/// Time between checks of whether the recovery document's key changed, so the
+/// document is written at most once in that span instead of every frame.
+///
+/// It is measured in time, not frames: 120 frames is two seconds at 60 FPS but
+/// over a minute on a software renderer, and a change must reach the file
+/// within the same span on either.
+const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Frames between unconditional re-reads of the editor's state files - the
 /// theme's layers poll on it, and the watchers in
@@ -567,10 +571,12 @@ impl ApplicationHandler for EditorApplication {
             return;
         }
         match EditorWindow::open(event_loop, self.log_buffer.clone()) {
-            Ok(window) => {
+            Ok(Some(window)) => {
                 window.window.request_redraw();
                 self.editor_window = Some(window);
             }
+            // The person closed the window while the project was starting.
+            Ok(None) => event_loop.exit(),
             Err(error) => {
                 pill_core::error!(
                     target: telemetry_target::EDITOR,
@@ -2131,15 +2137,17 @@ impl EditorWindow {
 
     /// Write the recovery document when the key built from the arrangement and
     /// the selection changed. The key is compared on a slow cadence, so a
-    /// change reaches the file within [`RECOVERY_AUTOSAVE_FRAME_COUNT`] frames.
+    /// change reaches the file within [`RECOVERY_AUTOSAVE_INTERVAL`].
     fn autosave_recovery(&mut self) {
-        if !(self
-            .frame_index
-            .is_multiple_of(RECOVERY_AUTOSAVE_FRAME_COUNT)
-            || self.last_recovery_key.is_none())
-        {
+        // The first check runs at once, so the document exists from the first
+        // frames; later ones wait out the interval since the previous check.
+        let check_is_due = self
+            .last_recovery_check
+            .is_none_or(|checked_at| checked_at.elapsed() >= RECOVERY_AUTOSAVE_INTERVAL);
+        if !(check_is_due || self.last_recovery_key.is_none()) {
             return;
         }
+        self.last_recovery_check = Some(Instant::now());
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             return;
@@ -3192,7 +3200,18 @@ impl EditorWindow {
                     self.apply_camera_gesture(view, CameraNavigation::Orbit, delta_x, delta_y)
                 }
                 SceneCameraRequest::Pan { delta_x, delta_y } => {
-                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y)
+                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y);
+                    // The request is queued one frame before it is applied here,
+                    // so this line is what says the goal's pivot has moved.
+                    let pivot = self.cameras[view].goal().pivot;
+                    debug!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        pivot_x = pivot[0],
+                        pivot_y = pivot[1],
+                        pivot_z = pivot[2],
+                        "navigation pan"
+                    );
                 }
                 SceneCameraRequest::Zoom { lines } => {
                     self.cameras[view]

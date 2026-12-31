@@ -53,7 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.projects import NATIVE_PROJECT_PATH, NATIVE_PROJECT_ROOT  # noqa: E402
 from core.suite_common import (  # noqa: E402
-    HOST_DEV,
+    HOST_DEV_RENDERING,
     MODULES_ROOT,
     add_common_suite_arguments,
     ensure_host_lock,
@@ -158,7 +158,7 @@ def launch(overrides: dict):
     }
     environment["PROJECT_PATH"] = NATIVE_PROJECT_PATH
     environment.update(overrides)
-    return launch_process(host_command(HOST_DEV), MODULES_ROOT, environment)
+    return launch_process(host_command(HOST_DEV_RENDERING), MODULES_ROOT, environment)
 
 
 def wait_until_running(monitor, scale: float) -> bool:
@@ -371,7 +371,7 @@ def main() -> int:
     print("  Project: {}".format(PROJECT_ROOT))
 
     ensure_host_lock()
-    if not prepare_host(HOST_DEV, arguments):
+    if not prepare_host(HOST_DEV_RENDERING, arguments):
         return 1
 
     failures = 0

@@ -23,6 +23,7 @@ use std::rc::Rc;
 // Current crate
 use super::*;
 
+use super::close_request::CloseRequestWatch;
 use super::splash_window::{
     SplashWindow, CLOSING_SPLASH_DELAY_SECONDS, STARTUP_SPLASH_DELAY_SECONDS,
 };
@@ -205,10 +206,9 @@ pub(super) struct EditorWindow {
     /// Whether the drag guides were drawn last frame. The log line appears
     /// when this changes, not every frame.
     pub(super) gizmo_guides_drawn: Option<bool>,
-    /// The last logged gizmo anchor header (mode, space, frame name, x, y and
-    /// the scale the handles were built at). The log line appears when it
+    /// The last logged gizmo anchor header. The log line appears when it
     /// changes, and on the heartbeat.
-    pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32, u32)>,
+    pub(super) gizmo_logged: Option<GizmoAnchorSignature>,
     /// The last logged gizmo drag label: its text and the rounded point it
     /// hangs above. A changed label logs once.
     pub(super) gizmo_label_logged: Option<(String, i32, i32)>,
@@ -236,6 +236,8 @@ pub(super) struct EditorWindow {
     /// The state the last recovery write captured, so an unchanged editor
     /// does not rewrite the document every frame.
     pub(super) last_recovery_key: Option<String>,
+    /// When the recovery key was last compared, for the autosave's cadence.
+    pub(super) last_recovery_check: Option<Instant>,
     /// Whether the main window currently takes IME input.
     pub(super) ime_allowed: bool,
     /// The caret rectangle the IME candidate window follows, in logical
@@ -510,6 +512,22 @@ pub(super) enum ScriptedDragStage {
 /// the selection holds it. The rows are logged again only when this changes.
 pub(super) type ElementLogSignature = (usize, Vec<(u64, i32, i32, bool)>);
 
+/// What the gizmo anchor log last reported: the entity, the mode, the space,
+/// the tool frame's name, the anchor's pixels, the bits of the scale the handles
+/// were built at and whether snapping is on. The
+/// line is logged again when any of these changes, so a toggle shows on its
+/// own frame instead of at the heartbeat.
+pub(super) type GizmoAnchorSignature = (
+    Entity,
+    GizmoMode,
+    GizmoSpace,
+    Option<String>,
+    i32,
+    i32,
+    u32,
+    bool,
+);
+
 /// A marquee drag in progress: where the press in empty space went down, where
 /// the pointer is now, and whether it has moved far enough to be a drag.
 ///
@@ -613,6 +631,9 @@ impl FlightKeys {
 impl EditorWindow {
     /// Creates the window, the editor's device, the host and the views.
     ///
+    /// Returns `None` when the person closed the window while the host was
+    /// starting: the running build is stopped, and there is no editor to run.
+    ///
     /// # Errors
     ///
     /// Returns [`EditorError::WindowCreation`] when the main window cannot be
@@ -623,7 +644,7 @@ impl EditorWindow {
     pub(super) fn open(
         event_loop: &ActiveEventLoop,
         log_buffer: pill_core::telemetry::capture::LogBuffer,
-    ) -> Result<EditorWindow, EditorError> {
+    ) -> Result<Option<EditorWindow>, EditorError> {
         // Step 1: the main window. A minimum size keeps an accidental drag of
         // the window's own edge from squeezing the dock unusable.
         //
@@ -787,23 +808,53 @@ impl EditorWindow {
             // window while the modules build, and a splash sized for the old
             // window would leave the new area empty.
             let window_for_tick = Arc::clone(&window);
+            // The event loop is not running, so a click on the window's close
+            // button is noticed here rather than as a winit event.
+            let close_request_watch = Rc::new(CloseRequestWatch::new(Arc::clone(&window)));
+            let close_request_watch_in_tick = Rc::clone(&close_request_watch);
+            let mut is_stopping = false;
             let drawn_frame_count = std::rc::Rc::new(std::cell::Cell::new(0_u32));
             let drawn_frame_count_in_tick = std::rc::Rc::clone(&drawn_frame_count);
             let tick = Box::new(move || {
                 super::window_messages::pump_window_messages();
+                if is_stopping {
+                    return;
+                }
+                // The window goes at once; the host's start then fails on the
+                // stopped build and returns.
+                if close_request_watch_in_tick.is_close_requested() {
+                    is_stopping = true;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        "window closed during the start; stopping the build"
+                    );
+                    window_for_tick.set_visible(false);
+                    pill_development_host::stop_builds_for_exit();
+                    return;
+                }
                 let inner_size = window_for_tick.inner_size();
                 let mut splash = splash_for_tick.borrow_mut();
                 splash.resize((inner_size.width.max(1), inner_size.height.max(1)));
                 splash.draw();
                 drawn_frame_count_in_tick.set(drawn_frame_count_in_tick.get() + 1);
             });
-            let host = pill_development_host::setup_rendering_with_tick(
+            let host_start = pill_development_host::setup_rendering_with_tick(
                 host_configuration,
                 primary_window,
                 primary_size.0,
                 primary_size.1,
                 tick,
-            )?;
+            );
+            // A stopped start usually fails on the cancelled build, and that
+            // failure is not worth reporting. One closed after its last build
+            // still returns a host, which is released here.
+            if close_request_watch.is_close_requested() {
+                window.set_visible(false);
+                drop(host_start);
+                info!(target: telemetry_target::EDITOR, "start cancelled");
+                return Ok(None);
+            }
+            let host = host_start?;
             let splash = Rc::into_inner(splash)
                 .expect("the splash tick is dropped with the start")
                 .into_inner();
@@ -1006,6 +1057,7 @@ impl EditorWindow {
             systems_cache: pill_editor_core::editor_state::SystemsCache::default(),
             recovery_document: pill_editor_core::layout::read_recovery(),
             last_recovery_key: None,
+            last_recovery_check: None,
             ime_allowed: false,
             ime_rect: None,
             asset_detail: None,
@@ -1095,9 +1147,10 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             width = size.0,
             height = size.1,
+            scale_factor,
             "window created"
         );
-        Ok(editor)
+        Ok(Some(editor))
     }
 
     /// Ends the session, drawing the closing splash while the host releases

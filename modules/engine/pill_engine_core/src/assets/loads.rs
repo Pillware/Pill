@@ -76,6 +76,13 @@ impl Loads {
         !self.active.is_empty()
     }
 
+    /// Whether a load's `work` is done and the next frame has more of it to `apply`.
+    pub fn applying(&self) -> bool {
+        self.active
+            .iter()
+            .any(|load| matches!(load.work, Work::Done(_)))
+    }
+
     fn state(&self, id: LoadId) -> Option<LoadState> {
         if let Some(load) = self.active.iter().find(|load| load.id == id) {
             return Some(match load.work {
@@ -170,6 +177,16 @@ impl World {
         self.get_resource::<Loads>()?.state(id)
     }
 
+    /// Whether any load is still running `work` or `apply`.
+    pub fn loads_in_flight(&self) -> bool {
+        self.get_resource::<Loads>().is_some_and(Loads::in_flight)
+    }
+
+    /// Whether a load's `work` is done and the next frame has more of it to `apply`.
+    pub fn loads_applying(&self) -> bool {
+        self.get_resource::<Loads>().is_some_and(Loads::applying)
+    }
+
     /// Takes finished `work` and runs `apply` slices until all loads are done or [`APPLY_BUDGET`]
     /// is spent. Called once per frame, before the systems.
     pub(crate) fn apply_loads(&mut self) {
@@ -194,13 +211,13 @@ impl World {
             let milliseconds = load.started_at.elapsed().as_secs_f64() * 1000.0;
             match &state {
                 LoadState::Failed(reason) => pill_core::error!(
-                    target: telemetry_target::RESOURCES,
+                    target: telemetry_target::ENGINE,
                     ms = milliseconds,
                     "Load `{}` failed: {reason}",
                     load.name
                 ),
                 _ => pill_core::info!(
-                    target: telemetry_target::RESOURCES,
+                    target: telemetry_target::ENGINE,
                     ms = milliseconds,
                     "Load `{}` ready",
                     load.name

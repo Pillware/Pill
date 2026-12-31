@@ -66,6 +66,8 @@ pill_assets = { path = "../../../../../assets/pill_assets" }
 ray_tracing = ["dep:ash", "wgpu/spirv"]
 
 [dev-dependencies]
+# Saves the pictures of a failed comparison; `pill_rendering` already links it.
+png = "0.18"
 # Runs the async device setup of the ray tracing proof to completion.
 pollster = "0.4"
 

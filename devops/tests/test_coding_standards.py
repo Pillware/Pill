@@ -355,6 +355,11 @@ COLOUR_LITERAL_ALLOWLIST = (
         "the brand mark's coverage alpha",
     ),
     (
+        "pill_editor_core/src/splash/pill_spinner.rs",
+        "Color32::TRANSPARENT",
+        "the outer side of the mark's smooth edge",
+    ),
+    (
         "pill_editor_core/src/inspector.rs",
         "Color32::from_rgb",
         "the axis colours shared with the gizmo",
@@ -503,6 +508,16 @@ STYLE_LITERAL_ALLOWLIST = (
         "pill_editor_core/src/splash/pill_spinner.rs",
         "const SPARK_",
         "a spark's proportions, shares of the mark's box",
+    ),
+    (
+        "pill_editor_core/src/splash/pill_spinner.rs",
+        "const EDGE_FADE_PIXELS",
+        "the mark's edge smoothing, one physical pixel at any scale",
+    ),
+    (
+        "pill_editor_core/src/splash/pill_spinner.rs",
+        "const CORNER_REACH_LIMIT",
+        "a limit in the outline offset maths",
     ),
     (
         "shell/module_panels/demo_panel.rs",

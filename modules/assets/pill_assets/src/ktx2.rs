@@ -10,6 +10,8 @@
 //! - Recognise a KTX2 file by its identifier and read its size.
 //! - Transcode its base level to RGBA8.
 
+//! # Responsibilities: detect KTX2 bytes, read their size, transcode them to RGBA8.
+
 /// The first bytes of every KTX2 file.
 pub const KTX2_MAGIC: [u8; 12] = [
     0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',

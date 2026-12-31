@@ -29,6 +29,8 @@ EDITOR_WINDOW_CREATED_TOKEN = "window created"
 # line carries the posture (`loading` or `closing`) and the bar's section count.
 SPLASH_SHOWN_TOKEN = "splash shown"
 SPLASH_HIDDEN_TOKEN = "splash hidden"
+# Logged when closing the window ended the start instead of the splash.
+START_CANCELLED_TOKEN = "start cancelled"
 # The splash message line, once per change of the words under the bar. The
 # startup batch's crate count is logged in tenths of the batch, so a cold build
 # writes a handful of lines instead of one per crate.
@@ -490,6 +492,7 @@ NAVIGATION_SNAP_STARTED_TOKEN = "navigation snap started"
 NAVIGATION_SNAP_FINISHED_TOKEN = "navigation snap finished"
 NAVIGATION_PROJECTION_TOKEN = "navigation projection"
 NAVIGATION_ZOOM_TOKEN = "navigation zoom"
+NAVIGATION_PAN_TOKEN = "navigation pan"
 CAMERAS_TOKEN = "[test] cameras"
 CAMERA_TOKEN = "[test] camera"
 GIZMOS_STATE_TOKEN = "gizmos"

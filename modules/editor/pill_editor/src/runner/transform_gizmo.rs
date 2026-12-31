@@ -237,13 +237,18 @@ impl EditorWindow {
         // Step 4: log the anchor on a change or on the periodic cadence. It
         // tells a developer, and the suite, where the handles are.
         if let Some((x, y)) = screen_anchor {
+            // Every field the line reports that a command can change is in the
+            // key, snapping too: a toggle then logs on its own frame instead of
+            // waiting for the heartbeat, minutes away under a software renderer.
             let anchor_key = (
+                entity,
                 gizmo_settings.mode,
                 gizmo_settings.space,
                 frame_name.clone(),
                 x as i32,
                 y as i32,
                 self.gizmo_scale.to_bits(),
+                gizmo_settings.is_snapping(gizmo_settings.mode),
             );
             if self.gizmo_logged.as_ref() != Some(&anchor_key)
                 || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAME_COUNT)

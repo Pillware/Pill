@@ -42,6 +42,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 # Standalone-runnable: `devops/` holds `core`, and the suites sit beside it.
@@ -74,7 +75,7 @@ PASS_LABEL = "dwdw.render_pass"
 # A pass of the rendering chain the renderer installs for itself. Seeing one on
 # the same line as the project's pass would mean the file's rendering chain
 # never replaced it.
-DEFAULT_RENDERING_CHAIN_LABEL = "pill.pbr.pass."
+DEFAULT_RENDERING_CHAIN_LABEL = "OpaquePass"
 
 RENDERING_CHAIN_TOKEN = "rendering chain:"
 ENTRY_PATTERN = re.compile(r"(?P<label>[^\s()]+)\((?P<draws>\d+)\)")
@@ -91,6 +92,7 @@ DISCARD_SHADER = "shaders/gbuffer_discard_fragment.hlsl"
 
 # The host builds the project DLL on its first run; a cold one is slow.
 RENDERING_CHAIN_TIMEOUT_SECONDS = 240
+DRAWS_TIMEOUT_SECONDS = 30
 
 
 # =============================================================================
@@ -101,6 +103,15 @@ RENDERING_CHAIN_TIMEOUT_SECONDS = 240
 def rendering_chain_lines(text: str) -> list:
     """Every `rendering chain:` line in `text`, newest last."""
     return [line for line in text.splitlines() if RENDERING_CHAIN_TOKEN in line]
+
+
+def project_pass_drew(text: str) -> bool:
+    """True once a rendering chain line hands the project's pass a draw."""
+    return any(
+        label == PASS_LABEL and draws > 0
+        for line in rendering_chain_lines(text)
+        for label, draws in entries(line)
+    )
 
 
 def append_lines(text: str) -> list:
@@ -250,10 +261,14 @@ def main() -> int:
             print("  [FAIL] the renderer logged no rendering chain; the last output was:")
             print(monitor.output_since(0)[-1500:])
             return 1
-        # The rendering chain line is printed once per change and a later
-        # reload can log it again; give the frame loop a moment to settle
-        # before reading.
-        monitor.wait_for(PASS_LABEL, 30 * scale)
+        # Meshes and textures upload as jobs, so the first frames hand the
+        # pass no draws; the line is logged again once they land.
+        deadline = time.monotonic() + DRAWS_TIMEOUT_SECONDS * scale
+        while monitor.process_alive() and time.monotonic() < deadline:
+            if project_pass_drew(monitor.output_since(0)):
+                break
+            # Poll the log: the draws land when the upload jobs finish.
+            time.sleep(0.1)
 
         for ok, description in check(monitor.output_since(0)):
             print("  [{}] {}".format("OK" if ok else "FAIL", description))

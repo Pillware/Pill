@@ -69,6 +69,8 @@ from core.editor_log_tokens import (
     SCENE_TITLE_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
     SHOWCASE_COMPONENT,
+    SPLASH_SHOWN_TOKEN,
+    START_CANCELLED_TOKEN,
     SYSTEMS_DUMP_TOKEN,
     SYSTEM_ROW_PATTERN,
     TOAST_TOKEN,
@@ -79,21 +81,23 @@ from core.editor_log_tokens import (
 
 from editor_step_support import print_ok
 
-# The clipboard helpers bind Win32 and refuse to import elsewhere; the
-# clipboard checks below run only where they exist.
+# The clipboard and window helpers bind Win32 and refuse to import elsewhere;
+# the checks that use them run only where they exist.
 if sys.platform == "win32":
-    from core import win_clipboard
+    from core import win_clipboard, win_windows
 else:
     win_clipboard = None
+    win_windows = None
 
 
 def run_lifecycle_steps(session: EditorSession, binary: Path, project: str) -> None:
-    """Runs the five step areas that follow the main session, in order."""
+    """Runs the six step areas that follow the main session, in order."""
     step_11_layout_survives_restart(session, binary, project)
     step_11b_recovery_after_unclean_exit(binary, project)
     step_12_redraw_cadence(binary, project)
     step_13_no_overlay_posture(binary, project)
     step_14_module_panels(session, binary, project)
+    step_15_close_during_start(binary, project)
 
 
 AREAS = (
@@ -134,6 +138,13 @@ AREAS = (
         order=17,
         run=lambda context: step_14_module_panels(
             context.session, context.binary, context.project
+        ),
+    ),
+    StepArea(
+        name="close_during_start",
+        order=17.2,
+        run=lambda context: step_15_close_during_start(
+            context.binary, context.project
         ),
     ),
 )
@@ -247,6 +258,15 @@ def step_11_layout_survives_restart(
                 log_layout.message_then_fields_pattern(re.escape(CLIPBOARD_PASTED_TOKEN), r'\s+kind="entity"'),
                 60,
                 "the pasted entity",
+                begin,
+            )
+            # The paste line is logged when the spawn is queued; the entity
+            # exists once the next frame applies it, which its history push
+            # follows. A dump before that still lists the old count.
+            restart.wait(
+                log_layout.message_then_fields_pattern(re.escape(HISTORY_PUSH_TOKEN), r'\s+label="paste entity"'),
+                60,
+                "the pasted entity was applied",
                 begin,
             )
             pasted = len(
@@ -574,8 +594,10 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     panels = EditorSession(
         "egui", "panels", project=project, test_seconds=240, binary=binary
     )
+    # The budget's run is shortened to ten frames: the default 120 is a
+    # minute on a software renderer, and the core's unit tests prove it.
     panels.start(
-        extra_env={"PILL_TEST_PANEL_SLOW": "1"},
+        extra_env={"PILL_TEST_PANEL_SLOW": "1", "PILL_TEST_PANEL_BUDGET_FRAMES": "10"},
         editor_settings={"editor.continuous_redraw": True},
     )
     try:
@@ -597,7 +619,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         )
         slot = row.group(1)
         # Docking it draws it every frame, which is what the slow body needs to
-        # cross the 120-frame budget.
+        # cross the shortened budget.
         begin = panels.length()
         panels.send("panel module:{}".format(slot))
         panels.wait(
@@ -610,10 +632,14 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             log_layout.message_then_fields_pattern(re.escape(PANEL_ROW_TOKEN), r"\s+slot={}\s+.*?slow=true").format(slot),
             dump,
         ), "the panel's budget badge never armed: {}".format(dump[-800:])
-        assert re.search(
+        # The toast is drawn from the over-budget notice on a later frame than
+        # the warning line, so it is waited for, not read once.
+        panels.wait(
             log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="warning"\s+seq=\d+\s+text="Panel .* over its frame budget'),
-            panels.text(),
-        ), "the over-budget panel queued no toast"
+            60,
+            "the over-budget panel's toast",
+            begin,
+        )
         print_ok("a slow module panel armed its badge and queued a toast")
         # The module unloads: its marker is dropped, and its panel reads so.
         begin = panels.length()
@@ -1104,3 +1130,31 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     finally:
         # A failed step must not leave a compile error behind for the next run.
         session.edit_source(shell_source, shell_text)
+
+
+# Closes the window while the splash shows and checks that the editor leaves.
+def step_15_close_during_start(binary: Path, project: str) -> None:
+    """The window's close request ends the editor while the project starts.
+
+    The start blocks the event loop, so the request is handled by the splash
+    itself. The message is the one the title bar's button, Alt+F4 and the
+    taskbar all end in. Windows only: elsewhere the request waits for the start.
+    """
+    if sys.platform != "win32":
+        print_ok("closing during the start is handled on Windows only")
+        return
+    starting = EditorSession(
+        "egui", "close_during_start", project=project, test_seconds=120, binary=binary
+    )
+    starting.start()
+    try:
+        starting.wait(re.escape(SPLASH_SHOWN_TOKEN), 60, "the starting splash")
+        assert win_windows.close_process_windows(starting.process.pid) > 0, (
+            "the starting editor showed no window to close"
+        )
+        exit_code = starting.wait_exit(30)
+        assert exit_code == 0, "the closed start exited with {}".format(exit_code)
+        starting.wait(re.escape(START_CANCELLED_TOKEN), 10, "the cancelled start")
+        print_ok("closing the window during the start stopped the editor")
+    finally:
+        starting.close()

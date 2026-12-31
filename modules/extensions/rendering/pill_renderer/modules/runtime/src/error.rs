@@ -211,6 +211,17 @@ pub(crate) fn try_run_gpu_work_capturing_errors<T>(
     }
 }
 
+/// Runs `create`, turning what wgpu refuses into an error that names the object.
+pub(crate) fn created<T>(
+    device: &wgpu::Device,
+    label: &str,
+    create: impl FnOnce() -> T,
+) -> Result<T> {
+    try_run_gpu_work_capturing_errors(device, create).map_err(|detail| RendererError::Other {
+        detail: format!("{label}: {detail}"),
+    })
+}
+
 // =============================================================================
 // Tests
 // =============================================================================

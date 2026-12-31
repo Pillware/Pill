@@ -24,14 +24,12 @@
 
 // Standard library
 use std::collections::BTreeMap;
-use std::ops::Range;
 
 // External crates
 use pill_core::math::Matrix4f;
 use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::editor::icons::{IconQuad, IconShape};
 use pill_renderer_api::HiddenLook;
-use pill_rendering_core::scene::SceneData;
 use pill_ui_frame::UiTexture;
 
 // Current crate
@@ -41,13 +39,13 @@ use super::{
 };
 use crate::assets::MeshVertex;
 use crate::components::RenderViewport;
-use crate::drawers::mesh_drawer::draw_mesh_runs;
-use crate::frame::RenderFrame;
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
+use crate::gpu::mesh_runs::draw_mesh_runs;
 use crate::gpu::sampler::clamp_sampler;
 use crate::gpu::stream_buffer::StreamBuffer;
 use crate::gpu::texture::{create_texture_with_view, upload_rgba8_texture};
 use crate::gpu::uniform_buffer::create_uniform_buffer;
+use crate::resources::RendererMeshHandle;
 use crate::resources::Vertex;
 use crate::wgsl::camera_shader_source;
 use crate::Instance;
@@ -135,7 +133,7 @@ pub(crate) struct EditorDrawInputs<'a, 'b> {
     pub overlay_targets: &'a OverlayTargets,
     /// The surface's frame as the overlay sees it.
     pub overlay_frame: &'a OverlayFrame<'b>,
-    pub outlined_slots: &'a [u32],
+    pub outlined: &'a [(RendererMeshHandle, u32)],
     /// The scene grid's finest level floor, when the surface draws one.
     pub grid_cell_size: Option<f32>,
     /// The scene grid's line colour, in linear channels; its alpha scales the
@@ -309,7 +307,7 @@ impl EditorDrawer {
             attributes: attributes![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
         };
         // A mesh position, from the mesh's own vertex buffer, and the
-        // instance's model rows from the rendering chain's instance buffer.
+        // instance's model rows from the outlined meshes' buffer.
         let mesh_position_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -535,13 +533,12 @@ impl EditorDrawer {
         let overlay_targets = inputs.overlay_targets;
         let overlay_frame = inputs.overlay_frame;
         let render_frame = overlay_frame.frame;
-        let outlined_slots = inputs.outlined_slots;
         let grid_cell_size = inputs.grid_cell_size;
         let grid_colour = inputs.grid_colour;
         let grid_line_width = inputs.grid_line_width;
-        let draws_outline = !outlined_slots.is_empty();
+        let draws_outline = !inputs.outlined.is_empty();
         if draws_outline {
-            self.record_outline_mask(encoder, overlay_targets, overlay_frame, outlined_slots);
+            self.record_outline_mask(encoder, overlay_targets, overlay_frame, inputs.outlined);
             let outline_parameters = OutlineParameters {
                 color: render_frame.outlines.color,
                 width_and_padding: [OUTLINE_WIDTH, 0.0, 0.0, 0.0],
@@ -674,7 +671,7 @@ impl EditorDrawer {
         encoder: &mut wgpu::CommandEncoder,
         overlay_targets: &OverlayTargets,
         overlay_frame: &OverlayFrame,
-        outlined_slots: &[u32],
+        outlined: &[(RendererMeshHandle, u32)],
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay_outline_mask"),
@@ -699,33 +696,11 @@ impl EditorDrawer {
         draw_mesh_runs(
             &mut pass,
             overlay_frame.storage,
-            overlay_frame.render_queue.iter().flat_map(|item| {
-                slots_within(outlined_slots, &item.instances)
-                    .iter()
-                    .map(|&slot| (item.mesh, slot..slot + 1))
-            }),
+            outlined
+                .iter()
+                .map(|&(mesh, instance)| (mesh, instance..instance + 1)),
         );
     }
-}
-
-/// The scene slots of the outlined entities that are drawn, sorted.
-pub(super) fn outlined_slots(render_frame: &RenderFrame, scene: &SceneData) -> Vec<u32> {
-    let mut slots: Vec<u32> = render_frame
-        .outlines
-        .entities
-        .iter()
-        .filter_map(|entity| scene.slot_of(*entity))
-        .collect();
-    slots.sort_unstable();
-    slots.dedup();
-    slots
-}
-
-/// The part of a sorted slot list that falls inside `instances`.
-fn slots_within<'a>(sorted_slots: &'a [u32], instances: &Range<u32>) -> &'a [u32] {
-    let start = sorted_slots.partition_point(|slot| *slot < instances.start);
-    let end = sorted_slots.partition_point(|slot| *slot < instances.end);
-    &sorted_slots[start..end]
 }
 
 /// Turns one surface's icon quads into vertices, in two lists: the depth-tested
@@ -818,15 +793,6 @@ fn record_icon_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn outlined_slots_split_by_the_run_that_draws_them() {
-        let slots = [2, 5, 6, 40];
-
-        assert_eq!(slots_within(&slots, &(0..6)), [2, 5]);
-        assert_eq!(slots_within(&slots, &(6..40)), [6]);
-        assert!(slots_within(&slots, &(10..40)).is_empty());
-    }
 
     /// Two surfaces that draw the same icon counts each log them once: neither
     /// surface's line makes the other log again every frame.

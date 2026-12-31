@@ -4797,6 +4797,42 @@ pub fn gizmo_override(attribute: TokenStream, item: TokenStream) -> TokenStream 
     .into()
 }
 
+/// Declares a pipeline builder, `fn(&AssetManager) -> Pipeline`. Once passed to `set_pipeline`,
+/// every reload of its code builds the pipeline again. Takes no arguments.
+#[proc_macro_attribute]
+pub fn pipeline(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    if !attribute.is_empty() {
+        let span = proc_macro2::TokenStream::from(attribute).span();
+        return syn::Error::new(span, "`#[pipeline]` takes no arguments")
+            .to_compile_error()
+            .into();
+    }
+    let item_fn = parse_macro_input!(item as ItemFn);
+    let fn_ident = &item_fn.sig.ident;
+    let publish_fn = format_ident!("__pill_publish_pipeline_{}", fn_ident);
+    quote! {
+        #item_fn
+
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        fn #publish_fn(world: &mut ::pill_engine::World) {
+            ::pill_renderer_api::pipeline::publish_pipeline(world, #fn_ident);
+        }
+
+        ::pill_engine::submit! {
+            ::pill_engine::declarations::PillResourceDescriptor {
+                type_name: ::core::concat!(
+                    ::core::module_path!(),
+                    "::",
+                    ::core::stringify!(#fn_ident)
+                ),
+                register: #publish_fn,
+            }
+        }
+    }
+    .into()
+}
+
 // =============================================================================
 // #[pill_project]
 // =============================================================================

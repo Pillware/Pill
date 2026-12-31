@@ -111,7 +111,7 @@ def settle_token_for_test_project_path(path: Path) -> str:
     line - so the module token is the one that arrives first, and it is the one
     that means the module is back.
     """
-    if path == NATIVE_PROJECT_LIB_RS:
+    if path.parent == NATIVE_PROJECT_LIB_RS.parent:
         return RELOAD_PROJECT_TOKEN
     return RELOAD_MODULE_TOKEN
 

@@ -25,6 +25,10 @@
 //! crisp at any scale, lets it take the theme's colour, and keeps the animation
 //! a pure function of time - no clock, no frame counter.
 //!
+//! epaint smooths the edges of its own shapes but not of a mesh it is handed,
+//! so each half carries its own smooth edge: a band one physical pixel wide,
+//! centred on the outline, that fades from the mark's colour to transparent.
+//!
 //! The pose composes the way the mock-up's CSS nests its layers: each half
 //! drifts and grows inside a squash, which happens inside a spin. The keyframes
 //! are `(fraction of the cycle, value, easing to the next keyframe)` triples, so
@@ -64,6 +68,13 @@ const CURVE_STEP_COUNT: usize = 14;
 
 /// How many rays the hollow half's wall is built from.
 const RING_SEGMENT_COUNT: usize = 96;
+
+/// How wide the fading band along each outline is, in physical pixels.
+const EDGE_FADE_PIXELS: f32 = 1.0;
+
+/// How far a sharp corner of an offset outline may reach, as a multiple of the
+/// offset, so a pointed corner does not grow a spike.
+const CORNER_REACH_LIMIT: f32 = 2.0;
 
 /// The pill's axis, in degrees: the halves drift along it, the squash happens
 /// along and across it, and the whole mark spins around the centre. Up and to
@@ -647,71 +658,152 @@ fn draw_mark(painter: &Painter, centre: Pos2, size: f32, frame: &PillFrame) {
         SOLID_SCALE_ORIGIN,
     );
 
+    // One physical pixel in points, whatever the display's scale is.
+    let fade_width = EDGE_FADE_PIXELS / painter.pixels_per_point();
     let hollow_outer_points = place_outline(hollow_transform, &flatten_contour(&HOLLOW_OUTER));
     let hollow_inner_points = place_outline(hollow_transform, &flatten_contour(&HOLLOW_INNER));
     painter.add(Shape::Mesh(Arc::new(build_ring_mesh(
         &hollow_outer_points,
         &hollow_inner_points,
         style::text(),
+        fade_width,
     ))));
 
     let solid_points = place_outline(solid_transform, &flatten_contour(&SOLID));
     painter.add(Shape::Mesh(Arc::new(build_fan_mesh(
         &solid_points,
         style::text(),
+        fade_width,
     ))));
 }
 
-/// A mesh for the hollow half: a wall between the outer outline and its hole.
+/// A mesh for the hollow half: a wall between the outer outline and its hole,
+/// with a fading band `fade_width` points wide along both.
 ///
 /// epaint fills a path as a fan, which is only right for a convex outline, and
 /// this one has a hole in it - so the wall is emitted as triangles, one quad
 /// per ray through both outlines.
-fn build_ring_mesh(outer_points: &[Pos2], inner_points: &[Pos2], colour: Color32) -> Mesh {
+fn build_ring_mesh(
+    outer_points: &[Pos2],
+    inner_points: &[Pos2],
+    colour: Color32,
+    fade_width: f32,
+) -> Mesh {
+    // Step 1: both outlines sampled along the same rays, so each point of one
+    // has a partner on the other.
     let middle = compute_outline_middle(outer_points);
-    let outer_outline: Vec<[f32; 2]> = outer_points
-        .iter()
-        .map(|point| [point.x, point.y])
-        .collect();
-    let inner_outline: Vec<[f32; 2]> = inner_points
-        .iter()
-        .map(|point| [point.x, point.y])
-        .collect();
-    let origin = [middle.x, middle.y];
+    let sample_along_rays = |outline_points: &[Pos2]| -> Vec<Pos2> {
+        let outline: Vec<[f32; 2]> = outline_points
+            .iter()
+            .map(|point| [point.x, point.y])
+            .collect();
+        (0..RING_SEGMENT_COUNT)
+            .map(|step| {
+                let degrees = 360.0 * step as f32 / RING_SEGMENT_COUNT as f32;
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                let reach = measure_reach(&outline, [middle.x, middle.y], degrees);
+                middle + Vec2::new(cos, sin) * reach
+            })
+            .collect()
+    };
+    let outer_outline = sample_along_rays(outer_points);
+    let hole_outline = sample_along_rays(inner_points);
+
+    // Step 2: the opaque wall, drawn half a band short of each outline, and a
+    // band over each outline that fades away from the wall.
+    let half_fade = fade_width * 0.5;
+    let outer_opaque = build_offset_outline(&outer_outline, -half_fade);
+    let outer_transparent = build_offset_outline(&outer_outline, half_fade);
+    let hole_opaque = build_offset_outline(&hole_outline, half_fade);
+    let hole_transparent = build_offset_outline(&hole_outline, -half_fade);
     let mut mesh = Mesh::default();
-    for step in 0..=RING_SEGMENT_COUNT {
-        let degrees = 360.0 * step as f32 / RING_SEGMENT_COUNT as f32;
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let direction = Vec2::new(cos, sin);
-        let outer_reach = measure_reach(&outer_outline, origin, degrees);
-        let inner_reach = measure_reach(&inner_outline, origin, degrees);
-        mesh.colored_vertex(middle + direction * outer_reach, colour);
-        mesh.colored_vertex(middle + direction * inner_reach, colour);
-    }
-    for segment_index in 0..RING_SEGMENT_COUNT {
-        let outer_index = (segment_index * 2) as u32;
-        let inner_index = (segment_index * 2 + 1) as u32;
-        let next_outer_index = (segment_index * 2 + 2) as u32;
-        let next_inner_index = (segment_index * 2 + 3) as u32;
-        mesh.add_triangle(outer_index, next_outer_index, next_inner_index);
-        mesh.add_triangle(outer_index, next_inner_index, inner_index);
-    }
+    add_band(&mut mesh, (&outer_opaque, colour), (&hole_opaque, colour));
+    add_band(
+        &mut mesh,
+        (&outer_opaque, colour),
+        (&outer_transparent, Color32::TRANSPARENT),
+    );
+    add_band(
+        &mut mesh,
+        (&hole_opaque, colour),
+        (&hole_transparent, Color32::TRANSPARENT),
+    );
     mesh
 }
 
-/// A mesh for the solid half: a fan of triangles from its middle point. The
-/// seat curves in only slightly, so the fan never leaves the outline.
-fn build_fan_mesh(points: &[Pos2], colour: Color32) -> Mesh {
+/// A mesh for the solid half: a fan of triangles from its middle point, with a
+/// fading band `fade_width` points wide along its outline. The seat curves in
+/// only slightly, so the fan never leaves the outline.
+fn build_fan_mesh(points: &[Pos2], colour: Color32, fade_width: f32) -> Mesh {
+    let half_fade = fade_width * 0.5;
+    let opaque_outline = build_offset_outline(points, -half_fade);
+    let transparent_outline = build_offset_outline(points, half_fade);
     let mut mesh = Mesh::default();
     mesh.colored_vertex(compute_outline_middle(points), colour);
-    for point in points {
+    for point in &opaque_outline {
         mesh.colored_vertex(*point, colour);
     }
     for point_index in 0..points.len() {
         let next_point_index = (point_index + 1) % points.len();
         mesh.add_triangle(0, point_index as u32 + 1, next_point_index as u32 + 1);
     }
+    add_band(
+        &mut mesh,
+        (&opaque_outline, colour),
+        (&transparent_outline, Color32::TRANSPARENT),
+    );
     mesh
+}
+
+/// Adds the closed band between two outlines with the same number of points,
+/// each in its own colour; the colours blend across the band.
+fn add_band(mesh: &mut Mesh, first_side: (&[Pos2], Color32), second_side: (&[Pos2], Color32)) {
+    let (first_outline, first_colour) = first_side;
+    let (second_outline, second_colour) = second_side;
+    debug_assert_eq!(first_outline.len(), second_outline.len());
+    let first_vertex_index = mesh.vertices.len() as u32;
+    for (first_point, second_point) in first_outline.iter().zip(second_outline) {
+        mesh.colored_vertex(*first_point, first_colour);
+        mesh.colored_vertex(*second_point, second_colour);
+    }
+    let point_count = first_outline.len() as u32;
+    for point_index in 0..point_count {
+        let pair_index = first_vertex_index + point_index * 2;
+        let next_pair_index = first_vertex_index + (point_index + 1) % point_count * 2;
+        mesh.add_triangle(pair_index, next_pair_index, next_pair_index + 1);
+        mesh.add_triangle(pair_index, next_pair_index + 1, pair_index + 1);
+    }
+}
+
+/// Builds a closed outline with every edge moved `distance` points outwards,
+/// or inwards when `distance` is negative. The points may run either way round.
+fn build_offset_outline(points: &[Pos2], distance: f32) -> Vec<Pos2> {
+    let point_count = points.len();
+    let doubled_area: f32 = (0..point_count)
+        .map(|index| {
+            let point = points[index];
+            let next_point = points[(index + 1) % point_count];
+            point.x * next_point.y - next_point.x * point.y
+        })
+        .sum();
+    let outward_sign = doubled_area.signum();
+    // The unit vector that points out of the outline from the edge after
+    // `index`.
+    let compute_edge_normal = |index: usize| -> Vec2 {
+        let edge = points[(index + 1) % point_count] - points[index];
+        Vec2::new(edge.y, -edge.x).normalized() * outward_sign
+    };
+    (0..point_count)
+        .map(|index| {
+            let previous_normal = compute_edge_normal((index + point_count - 1) % point_count);
+            let corner_normal = (previous_normal + compute_edge_normal(index)).normalized();
+            // A corner moves further than its edges do, so the edges stay
+            // parallel to where they were.
+            let corner_cosine = corner_normal.dot(previous_normal);
+            let corner_reach = 1.0 / corner_cosine.max(1.0 / CORNER_REACH_LIMIT);
+            points[index] + corner_normal * distance * corner_reach
+        })
+        .collect()
 }
 
 /// Paints the sparks: short dashes thrown out from the seam on the click.
@@ -867,6 +959,53 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(peak > 1.0, "the curve overshoots: {peak}");
         assert!((ease(overshoot, 1.0) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn an_outline_moves_outwards_whichever_way_its_points_run() {
+        let mut square = vec![
+            Pos2::new(0.0, 0.0),
+            Pos2::new(10.0, 0.0),
+            Pos2::new(10.0, 10.0),
+            Pos2::new(0.0, 10.0),
+        ];
+        assert!((build_offset_outline(&square, 1.0)[0] - Pos2::new(-1.0, -1.0)).length() < 1e-4);
+        assert!((build_offset_outline(&square, -1.0)[2] - Pos2::new(9.0, 9.0)).length() < 1e-4);
+        square.reverse();
+        assert!((build_offset_outline(&square, 1.0)[3] - Pos2::new(-1.0, -1.0)).length() < 1e-4);
+    }
+
+    /// Each half fades to transparent just outside its outline, which is what
+    /// keeps its edges smooth.
+    #[test]
+    fn both_halves_fade_out_along_their_outlines() {
+        let to_points = |contour: &Contour| -> Vec<Pos2> {
+            flatten_contour(contour)
+                .iter()
+                .map(|point| Pos2::new(point[0] * 80.0, point[1] * 80.0))
+                .collect()
+        };
+        let solid_points = to_points(&SOLID);
+        let solid_mesh = build_fan_mesh(&solid_points, style::text(), 1.0);
+        let hollow_mesh = build_ring_mesh(
+            &to_points(&HOLLOW_OUTER),
+            &to_points(&HOLLOW_INNER),
+            style::text(),
+            1.0,
+        );
+        for (mesh, expected_transparent_count) in [
+            (&solid_mesh, solid_points.len()),
+            (&hollow_mesh, RING_SEGMENT_COUNT * 2),
+        ] {
+            let transparent_count = mesh
+                .vertices
+                .iter()
+                .filter(|vertex| vertex.color == Color32::TRANSPARENT)
+                .count();
+            assert_eq!(transparent_count, expected_transparent_count);
+            assert!(mesh.is_valid(), "every triangle names a vertex it holds");
+            assert!(mesh.vertices.iter().all(|vertex| vertex.pos.is_finite()));
+        }
     }
 
     #[test]

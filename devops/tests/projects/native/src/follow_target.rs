@@ -89,7 +89,8 @@ pub(crate) fn follow_target_system(
             continue;
         };
         let weight = follow.weight.clamp(0.0, 1.0);
-        for (axis, target_axis) in target_translation.iter().enumerate() {
+        // In the balls' plane only: closing the depth too puts the camera inside its target.
+        for (axis, target_axis) in target_translation.iter().enumerate().take(2) {
             transform.translation[axis] += (target_axis - transform.translation[axis]) * weight;
         }
     }
