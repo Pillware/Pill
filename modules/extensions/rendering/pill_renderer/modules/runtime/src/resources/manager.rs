@@ -305,7 +305,7 @@ impl RenderingResourcesManager {
         for uploaded in self.upload_jobs.take_uploaded() {
             match uploaded {
                 Uploaded::Mesh(mesh) => uploaded_meshes.push(mesh),
-                Uploaded::Texture(texture) => uploaded_textures.push(texture),
+                Uploaded::Texture(texture) => uploaded_textures.push(*texture),
             }
         }
         let landed = !self.changed_asset_keys.is_empty()

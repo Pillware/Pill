@@ -51,9 +51,9 @@ pub(crate) struct MeshJob {
     pub(crate) traces_rays: bool,
 }
 
-/// What one [`UploadJob`] built.
+/// What one [`UploadJob`] built. The texture is boxed: its web GPU objects make it the larger variant.
 pub(crate) enum Uploaded {
-    Texture(UploadedTexture),
+    Texture(Box<UploadedTexture>),
     Mesh(UploadedMesh),
 }
 
@@ -240,7 +240,7 @@ fn run_caught(
     let label = JobLabel::of(&job);
     catch_unwind(AssertUnwindSafe(|| match job {
         UploadJob::Texture(job) => {
-            Uploaded::Texture(upload_texture(device, uploader, gpu_work, job))
+            Uploaded::Texture(Box::new(upload_texture(device, uploader, gpu_work, job)))
         }
         UploadJob::Mesh(job) => {
             let _gpu_work = gpu_work
@@ -280,13 +280,13 @@ impl JobLabel {
 
     fn failed(self, error: String) -> Uploaded {
         if self.is_texture {
-            Uploaded::Texture(UploadedTexture {
+            Uploaded::Texture(Box::new(UploadedTexture {
                 key: self.key,
                 version: self.version,
                 name: self.name,
                 bytes: 0,
                 objects: Err(error),
-            })
+            }))
         } else {
             Uploaded::Mesh(UploadedMesh {
                 key: self.key,
@@ -411,7 +411,7 @@ mod tests {
 
     fn texture_result(uploaded: Uploaded) -> UploadedTexture {
         match uploaded {
-            Uploaded::Texture(texture) => texture,
+            Uploaded::Texture(texture) => *texture,
             Uploaded::Mesh(_) => panic!("a texture job came back as a mesh"),
         }
     }

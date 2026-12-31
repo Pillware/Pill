@@ -31,6 +31,8 @@ wgpu = { version = "31", default-features = false, features = [
     "vulkan",
     "wgsl",
     "webgpu",
+    # wgpu's web types are single-threaded; the passes and upload jobs need them `Send`.
+    "fragile-send-sync-non-atomic-wasm",
 ] }
 # Raw Vulkan for the acceleration structures wgpu keeps private; same version
 # as wgpu-hal 31, so the `ash::Device` type matches.
