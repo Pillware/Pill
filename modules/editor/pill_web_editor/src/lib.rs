@@ -836,7 +836,7 @@ fn queue_gizmo_tool(
     engine: &mut pill_engine_core::Engine,
     mode: Option<GizmoMode>,
     space: Option<GizmoSpace>,
-    snap_grid: Option<bool>,
+    snap_translation_and_scale: Option<bool>,
     snap_angle: Option<bool>,
 ) {
     if let Some(pending_commands) = engine
@@ -846,7 +846,7 @@ fn queue_gizmo_tool(
         pending_commands.push(vec![EditorCommand::SetGizmoSettings {
             mode,
             space,
-            snap_grid,
+            snap_translation_and_scale,
             snap_angle,
         }]);
     }

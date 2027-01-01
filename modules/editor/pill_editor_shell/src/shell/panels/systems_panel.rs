@@ -92,6 +92,7 @@ pub fn systems_panel(
                         ui,
                         &snapshot.systems,
                         &systems_by_phase,
+                        system_section,
                         pending,
                         sections,
                     );
@@ -139,10 +140,15 @@ pub fn draw_systems_summary(ui: &mut egui::Ui, systems: &[SystemSummary]) {
 
 /// Draws one open section's body: each phase's heading and, under it, one row
 /// per system. `systems_by_phase` holds indices into `systems`.
+///
+/// The Project section's own phase has no heading when it comes first, because
+/// it would repeat the section's title. After pre-project systems it keeps the
+/// heading, or its systems would read as pre-project ones.
 pub fn draw_section_systems(
     ui: &mut egui::Ui,
     systems: &[SystemSummary],
     systems_by_phase: &[(pill_engine::RunPhase, Vec<usize>)],
+    system_section: systems::SystemSection,
     pending: &mut PendingEditorCommands,
     sections: &mut section::SectionSession,
 ) {
@@ -153,8 +159,13 @@ pub fn draw_section_systems(
         ui.add_space(body_padding);
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() - body_padding).max(0.0));
-            for (phase, system_indices) in systems_by_phase {
-                section::draw_section_heading(ui, systems::build_phase_heading(*phase));
+            for (phase_index, (phase, system_indices)) in systems_by_phase.iter().enumerate() {
+                let repeats_section_title = phase_index == 0
+                    && system_section == systems::SystemSection::Project
+                    && *phase == pill_engine::RunPhase::Project;
+                if !repeats_section_title {
+                    section::draw_section_heading(ui, systems::build_phase_heading(*phase));
+                }
                 for &system_index in system_indices {
                     draw_system_row(ui, &systems[system_index], pending, sections);
                 }
@@ -527,6 +538,51 @@ mod tests {
                 .count(),
             1,
             "only the Engine section has a post-project system"
+        );
+    }
+
+    /// The Project phase draws no heading at the top of the Project section,
+    /// and keeps it below pre-project systems and in the Engine section.
+    #[test]
+    fn the_project_section_does_not_repeat_its_title() {
+        let count_project_headings = |owner: Option<SystemOwner>, phases: &[RunPhase]| {
+            let mut engine = Engine::new();
+            engine.set_ecs_diagnostics_interval(None);
+            if let Some(owner) = owner {
+                engine.begin_module_registration(owner);
+            }
+            for phase in phases {
+                engine.register_system_with_options(
+                    format!("probe_{phase:?}"),
+                    SystemOptions::new(*phase, 0),
+                    || {},
+                );
+            }
+            if owner.is_some() {
+                engine.end_module_registration();
+            }
+            let egui_context = egui::Context::default();
+            style::apply_current_theme(&egui_context);
+            draw_panel_pass(
+                &egui_context,
+                &EditorSnapshot::capture_engine_tiers(&engine, 0),
+                &mut PendingEditorCommands::default(),
+                &mut section::SectionSession::default(),
+                Vec::new(),
+            )
+            .iter()
+            .filter(|(text, _)| text == "PROJECT")
+            .count()
+        };
+
+        assert_eq!(count_project_headings(None, &[RunPhase::Project]), 0);
+        assert_eq!(
+            count_project_headings(None, &[RunPhase::PreProject, RunPhase::Project]),
+            1
+        );
+        assert_eq!(
+            count_project_headings(Some(SystemOwner::ENGINE), &[RunPhase::Project]),
+            1
         );
     }
 

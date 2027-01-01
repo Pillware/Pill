@@ -6,8 +6,6 @@
 //!
 //! - Apply those controls, and answer a system toggle with the inverse that
 //!   switches the system back.
-//! - Remember the space each tool was last on, so selecting a tool again puts
-//!   the gizmo back on it.
 //!
 //! # Design
 //!
@@ -86,7 +84,7 @@ pub(super) fn apply(
         EditorCommand::SetGizmoSettings {
             mode,
             space,
-            snap_grid,
+            snap_translation_and_scale,
             snap_angle,
         } => {
             let world = engine.world_mut();
@@ -94,7 +92,6 @@ pub(super) fn apply(
             // Step 1: write the settings this row names. A field the command
             // leaves as `None` keeps its current value, so a row that changes
             // one setting leaves the others alone.
-            let mut chosen_space_and_frame = None;
             if let Some(gizmo_state) = world.get_resource_mut::<crate::gizmo::GizmoState>() {
                 if let Some(mode) = mode {
                     gizmo_state.settings.mode = *mode;
@@ -105,8 +102,8 @@ pub(super) fn apply(
                     // it clears any tool frame the cycle had reached.
                     gizmo_state.tool_frame = None;
                 }
-                if let Some(snap_grid) = snap_grid {
-                    gizmo_state.settings.snap_grid = *snap_grid;
+                if let Some(snap_translation_and_scale) = snap_translation_and_scale {
+                    gizmo_state.settings.snap_translation_and_scale = *snap_translation_and_scale;
                 }
                 if let Some(snap_angle) = snap_angle {
                     gizmo_state.settings.snap_angle = *snap_angle;
@@ -115,23 +112,12 @@ pub(super) fn apply(
                 return Err(format!("{command:?}: the gizmo state could not be claimed"));
             }
             // Step 2: a built-in tool's row *is* a gizmo mode, so the
-            // registry's active tool follows the mode the row set. Selecting
-            // a tool that has a remembered space also puts the gizmo back on
-            // it. `None` (a space or snapping row) says nothing about the tool
-            // and leaves it alone.
+            // registry's active tool follows the mode the row set. `None` (a
+            // space or snapping row) says nothing about the tool and leaves it
+            // alone.
             if let Some(mode) = mode {
                 let tool_name = BuiltinTool::from(*mode).name();
                 let _ = crate::tools::activate_tool(world, Some(tool_name));
-            }
-            // Step 3: the choice is stored under the tool that is active now,
-            // so choosing another tool and coming back restores it.
-            if let Some(gizmo_state) = world.get_resource::<crate::gizmo::GizmoState>() {
-                chosen_space_and_frame = Some((gizmo_state.settings.space, gizmo_state.tool_frame));
-            }
-            if let Some((chosen_space, chosen_frame)) = chosen_space_and_frame {
-                if space.is_some() || mode.is_some() {
-                    remember_active_space(world, chosen_space, chosen_frame);
-                }
             }
             Ok(CommandOutcome::plain())
         }
@@ -173,7 +159,6 @@ pub(super) fn apply(
                     "gizmo space"
                 );
             }
-            remember_active_space(world, space, tool_frame);
             Ok(CommandOutcome::plain())
         }
 
@@ -325,26 +310,4 @@ fn push_play_refusal_notice(world: &mut pill_engine::World, reason: &str) {
         return;
     };
     notices.push(Notification::failure("Play refused").with_detail(reason));
-}
-
-/// Records the gizmo's space under the name of the active tool.
-///
-/// The space row, the menu rows and the space chord all reach this function
-/// through the commands they queue, so the tool that was active when the space
-/// was chosen is the one that keeps it.
-fn remember_active_space(
-    world: &mut pill_engine::World,
-    space: crate::gizmo::GizmoSpace,
-    tool_frame: Option<u8>,
-) {
-    let active_tool_name = crate::tools::tool_registry_mut(world)
-        .active_tool_name()
-        .map(str::to_string);
-    let Some(tool) = active_tool_name else {
-        return;
-    };
-    crate::commands::ensure_resource::<crate::tools::ToolSpaceChoices>(world);
-    if let Some(choices) = world.get_resource_mut::<crate::tools::ToolSpaceChoices>() {
-        choices.remember(&tool, space, tool_frame);
-    }
 }

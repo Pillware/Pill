@@ -30,6 +30,7 @@ from core.editor_log_tokens import (
     STARTUP_BATCH_CRATES_TOKEN,
     SPLITTER_PROBE_OFFSETS,
     SPLITTER_PROBE_TIMEOUT,
+    SYSTEM_FRAME_REMOVED_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -66,6 +67,14 @@ def run_startup_and_hover_steps(state: StepState) -> None:
         "created at {}".format(splash_shown, splash_hidden, window_created)
     )
     print_ok("the startup splash was shown and hidden")
+    session.wait_for_match(
+        log_layout.message_then_fields_pattern(
+            re.escape(SYSTEM_FRAME_REMOVED_TOKEN),
+            r"\s+fills_screen=false\s+moved=false\s+resized=false",
+        ),
+        60,
+        "the system frame went and left the window in place",
+    )
 
     # While the startup batch runs, the host precalculates the crates it will
     # compile and the splash names both the settled count and the total in
@@ -82,7 +91,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     splash_message = session.wait_for_match(
         log_layout.message_then_fields_pattern(
             re.escape(SPLASH_MESSAGE_TOKEN),
-            r"\s+text=building \d+ modules - \d+ / {} crates".format(crate_total),
+            r"\s+text=Building \d+ modules - \d+ / {} crates".format(crate_total),
         ),
         120,
         "the splash names the batch's crate counts",

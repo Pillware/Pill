@@ -34,7 +34,6 @@
 //! this crate one identity for it.
 
 // Standard library
-use std::collections::BTreeMap;
 use std::fmt;
 
 // External crates
@@ -47,8 +46,8 @@ use crate::editor_state::{
     EditorCommand, EditorSelection, ElementRef, ElementSelection, SelectionClick,
 };
 use crate::gizmo::{
-    style_handle_color, ElementHandleMap, ElementHandleTarget, GizmoSpace, GizmoState,
-    HandleStates, HANDLE_HIT_PADDING_PIXELS,
+    style_handle_color, ElementHandleMap, ElementHandleTarget, GizmoState, HandleStates,
+    HANDLE_HIT_PADDING_PIXELS,
 };
 
 // =============================================================================
@@ -1796,61 +1795,6 @@ impl fmt::Display for ToolRegistry {
 }
 
 // =============================================================================
-// The space each tool remembers
-// =============================================================================
-
-/// The shared name [`ToolSpaceChoices`] registers under, so every artifact
-/// that compiles this crate finds one set of choices.
-pub const SPACE_CHOICES_RESOURCE_NAME: &str = "pill_editor_core::ToolSpaceChoices";
-
-/// The gizmo space one tool was last on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpaceChoice {
-    /// The space setting that was in force.
-    pub space: GizmoSpace,
-    /// The tool frame it was in, when that was one of the tool's own frames.
-    pub tool_frame: Option<u8>,
-}
-
-/// The gizmo space and tool frame each tool was last switched to, for the
-/// session.
-///
-/// The gizmo's space is a setting the editor settings file keeps, so it can only
-/// name World or Local. A tool frame is session state: this resource remembers
-/// which frame a tool was on, so choosing another tool and coming back returns
-/// to it. A tool that was never switched has no entry here.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolSpaceChoices {
-    choices_by_tool: BTreeMap<String, SpaceChoice>,
-}
-
-impl ToolSpaceChoices {
-    /// What `tool_name` was last on, or `None` when it was never switched.
-    pub fn find_choice(&self, tool_name: &str) -> Option<SpaceChoice> {
-        self.choices_by_tool.get(tool_name).copied()
-    }
-
-    /// Records that `tool_name` is now on `space`, in `tool_frame` when that is
-    /// one of the tool's frames.
-    pub fn remember(&mut self, tool_name: &str, space: GizmoSpace, tool_frame: Option<u8>) {
-        self.choices_by_tool
-            .insert(tool_name.to_string(), SpaceChoice { space, tool_frame });
-    }
-}
-
-impl pill_engine::Resource for ToolSpaceChoices {
-    /// Infrastructure, not game state: Play leaves this value alone and Stop
-    /// does not restore it.
-    fn play_state() -> pill_engine::resource::PlayState {
-        pill_engine::resource::PlayState::Keep
-    }
-
-    fn shared_name() -> Option<&'static str> {
-        Some(SPACE_CHOICES_RESOURCE_NAME)
-    }
-}
-
-// =============================================================================
 // World access
 // =============================================================================
 
@@ -1867,8 +1811,8 @@ pub fn tool_registry_mut(world: &mut World) -> &mut ToolRegistry {
 /// The frames the active tool offers for what the gizmo draws on: the element
 /// selection's own entity, or the primary entity when no element is selected.
 ///
-/// The space row, the snapshot and the per-tool memory all read the frames
-/// here, so one index names the same frame in each of them.
+/// The space row and the snapshot both read the frames here, so one index
+/// names the same frame in each of them.
 pub fn collect_selection_frames(world: &World) -> Vec<CoordinateFrame> {
     let Some(registry) = world.get_resource::<ToolRegistry>() else {
         return Vec::new();
@@ -1916,33 +1860,22 @@ pub fn find_element_selection_subject(world: &World) -> Option<(Entity, String, 
     Some((entity, elements.kind().to_string(), element_ids))
 }
 
-/// Makes `tool_name` the active tool, or clears the active tool with `None`,
-/// and puts the gizmo back on the space that tool was last on.
+/// Makes `tool_name` the active tool, or clears the active tool with `None`.
 ///
-/// Choosing a tool is not a space change on its own: a tool nobody switched
-/// leaves the gizmo where it is. A tool that was on a frame comes back on it
-/// while it still offers that frame, so switching between two tools with their
-/// own frames keeps each one's frame.
+/// World or Local is one setting for every tool, so choosing a tool leaves it
+/// alone. A tool frame belongs to the tool that offers it, so a change of tool
+/// clears it and the gizmo draws in the shared space again.
 ///
 /// # Errors
 ///
 /// Returns the registry's refusal when no tool has that name, and changes
 /// nothing then.
 pub fn activate_tool(world: &mut World, tool_name: Option<&str>) -> Result<(), String> {
-    // Step 1: make the tool active, or refuse a name nobody registered.
-    tool_registry_mut(world).set_active(tool_name)?;
-    // Step 2: read the frames the new tool offers for the current selection.
-    let offered_frames = collect_selection_frames(world);
-    // Step 3: make sure the gizmo state and the per-tool memory exist.
-    crate::commands::ensure_resource::<GizmoState>(world);
-    crate::commands::ensure_resource::<ToolSpaceChoices>(world);
-    // Step 4: put the gizmo back on the space this tool was last on.
-    let space_choices = world
-        .get_resource::<ToolSpaceChoices>()
-        .cloned()
-        .unwrap_or_default();
-    if let Some(state) = world.get_resource_mut::<GizmoState>() {
-        crate::gizmo::restore_tool_space(state, &space_choices, tool_name, offered_frames.len());
+    let registry = tool_registry_mut(world);
+    let previous_tool_name = registry.active_tool_name().map(str::to_string);
+    registry.set_active(tool_name)?;
+    if previous_tool_name.as_deref() != tool_name {
+        crate::commands::ensure_resource::<GizmoState>(world).tool_frame = None;
     }
     Ok(())
 }
@@ -2619,36 +2552,34 @@ mod tests {
         assert_eq!(frames[0].name, "probe frame");
     }
 
-    /// A space choice belongs to the tool it was made under: another tool's
-    /// choice leaves it alone, and choosing again replaces it.
+    /// Every tool shares one World or Local setting, and a tool's own frame ends
+    /// with the tool.
     #[test]
-    fn space_choices_remember_each_tool() {
-        let mut space_choices = ToolSpaceChoices::default();
-        assert!(space_choices.find_choice("fixture").is_none());
-        space_choices.remember("fixture", GizmoSpace::Local, Some(1));
-        space_choices.remember("other", GizmoSpace::Local, None);
+    fn choosing_a_tool_keeps_the_shared_space() {
+        use crate::gizmo::GizmoSpace;
+
+        let mut world = World::default();
+        let activate_and_read_space = |world: &mut World, tool_name| {
+            activate_tool(world, tool_name).expect("a built-in or no tool");
+            let gizmo_state = crate::commands::ensure_resource::<GizmoState>(world);
+            (gizmo_state.settings.space, gizmo_state.tool_frame)
+        };
+        activate_and_read_space(&mut world, Some("translate"));
+        let local_frame_state = crate::commands::ensure_resource::<GizmoState>(&mut world);
+        local_frame_state.settings.space = GizmoSpace::Local;
+        local_frame_state.tool_frame = Some(0);
+
         assert_eq!(
-            space_choices.find_choice("fixture"),
-            Some(SpaceChoice {
-                space: GizmoSpace::Local,
-                tool_frame: Some(1),
-            })
+            activate_and_read_space(&mut world, Some("translate")),
+            (GizmoSpace::Local, Some(0)),
+            "choosing the active tool again keeps its frame"
         );
-        assert_eq!(
-            space_choices.find_choice("other"),
-            Some(SpaceChoice {
-                space: GizmoSpace::Local,
-                tool_frame: None,
-            })
-        );
-        space_choices.remember("fixture", GizmoSpace::World, None);
-        assert_eq!(
-            space_choices.find_choice("fixture"),
-            Some(SpaceChoice {
-                space: GizmoSpace::World,
-                tool_frame: None,
-            })
-        );
+        for tool_name in [Some("rotate"), Some("scale"), None, Some("translate")] {
+            assert_eq!(
+                activate_and_read_space(&mut world, tool_name),
+                (GizmoSpace::Local, None)
+            );
+        }
     }
 
     /// A marker resource. While it is in the world, the probe's press hook

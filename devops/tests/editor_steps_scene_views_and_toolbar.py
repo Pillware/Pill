@@ -417,9 +417,11 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
         begin,
     )
     for cell_name, expected_anchor, step_label in (
-        ("snap_grid", "snapped=true", "the grid snap turned on"),
-        ("snap_grid", "snapped=false", "the grid snap turned off"),
+        ("snap_translation_and_scale", "snapped=true", "the translation and scale snap turned on"),
+        ("snap_translation_and_scale", "snapped=false", "the translation and scale snap turned off"),
         ("space", 'space="local"', "the toolbar switched the space to local"),
+        ("scale", r'mode="scale"\s+space="local"', "scale kept the local space"),
+        ("translate", r'mode="translate"\s+space="local"', "translate kept the local space"),
         ("space", 'space="world"', "the toolbar switched the space back"),
     ):
         begin = session.length()
@@ -430,10 +432,10 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
             step_label,
             begin,
         )
-    print_ok("the toolbar cells switch the tool, its space and its grid snapping")
+    print_ok("the toolbar cells switch the tool, its space and its snapping")
 
     # The angle snap is its own flag: on the rotate tool it turns snapping on
-    # and off without touching the grid flag.
+    # and off without touching the translation and scale flag.
     begin = session.length()
     send_toolbar_cell_click(session, 0, "rotate", "the toolbar switched to rotate")
     session.wait(

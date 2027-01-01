@@ -321,6 +321,12 @@ pub(super) struct EditorWindow {
     /// window reports reaches them once, on the frame that draws at it, so a
     /// burst of size events costs one reconfiguration.
     pub(super) applied_size: Option<(u32, u32)>,
+    /// Whether the window still wears the system's title bar and borders, as it
+    /// does until the editor's first frame is presented.
+    pub(super) has_system_frame: bool,
+    /// How many frames still run behind the splash before the editor presents
+    /// its first one.
+    pub(super) settling_frame_count: u32,
     /// The border-band resize the pointer is driving, while the button is held.
     pub(super) resize_drag: Option<pill_editor_core::window_resize::ResizeDrag>,
     /// Where the left button went down, in the client area's physical pixels.
@@ -424,6 +430,13 @@ pub(super) struct EditorWindow {
     /// again after an unload without the module running.
     pub(super) panel_requests: Vec<PanelRequest>,
 }
+
+/// How many frames the editor runs behind the splash before it presents one.
+///
+/// The first pass measures the dock and the text it centres, and the second
+/// draws with those sizes while the renderer fills the scene windows, which the
+/// first one placed. The frame after them has every part in its place.
+pub(super) const SETTLING_FRAME_COUNT: u32 = 2;
 
 /// How many font families a theme file may name, in
 /// [`ThemeFonts`](pill_editor_core::kit::style::ThemeFonts) order.
@@ -631,8 +644,9 @@ impl FlightKeys {
 impl EditorWindow {
     /// Creates the window, the editor's device, the host and the views.
     ///
-    /// Returns `None` when the person closed the window while the host was
-    /// starting: the running build is stopped, and there is no editor to run.
+    /// Returns `None` when the person closed the window, or pressed Ctrl+C in
+    /// the terminal, while the host was starting: the running build is stopped,
+    /// and there is no editor to run.
     ///
     /// # Errors
     ///
@@ -651,8 +665,8 @@ impl EditorWindow {
         // The window starts with the system frame. While the splash is up
         // nothing else draws a title strip, and a load that builds modules can
         // take a minute, so the minimize and close buttons stay where the
-        // person expects them. Step 4d gives the frame up as soon as the shell
-        // is up: from then on the shell draws the title strip, its buttons and
+        // person expects them. The first frame of the editor takes the system
+        // frame away: from then on the shell draws the title strip, its buttons and
         // the edges a drag resizes from, and the window is frameless.
         let window_attributes = Window::default_attributes()
             .with_title(pill_editor_core::brand::PILL_EDITOR_WINDOW_TITLE)
@@ -685,14 +699,34 @@ impl EditorWindow {
         // The icons a platform takes only from a window that exists: the
         // Dock's on macOS, the toplevel's on a native Wayland session.
         window_icon::install_platform_icon(&window);
+        // The initial size is the editor's, which takes over the system frame's
+        // space. During the splash the frame has to fit in it as well.
+        let frameless_size = INITIAL_WINDOW_SIZE.to_physical::<u32>(window.scale_factor());
+        let framed_content_size = window.inner_size();
+        let (_, framed_visible_size) = system_frame::measure_visible_rectangle(&window);
+        let fit_in_frame = |length: u32, visible_length: u32, content_length: u32| {
+            length.saturating_sub(visible_length.saturating_sub(content_length))
+        };
+        let _ = window.request_inner_size(PhysicalSize::new(
+            fit_in_frame(
+                frameless_size.width,
+                framed_visible_size.width,
+                framed_content_size.width,
+            ),
+            fit_in_frame(
+                frameless_size.height,
+                framed_visible_size.height,
+                framed_content_size.height,
+            ),
+        ));
         let initial_size = window.inner_size();
-        let size = (initial_size.width.max(1), initial_size.height.max(1));
-        let scale_factor = window.scale_factor() as f32;
+        let splash_size = (initial_size.width.max(1), initial_size.height.max(1));
+        let splash_scale_factor = window.scale_factor() as f32;
         // Step 1b: the window's own frame, where the platform draws one. On
         // Windows the desktop compositor rounds the corners and draws the
         // one-pixel border, in the theme's line colour; elsewhere this does
         // nothing. It runs again whenever the theme resolves to something new,
-        // and again when step 4d takes the system frame away.
+        // and again when the system frame is removed.
         window_frame::apply(
             &window,
             window_frame::to_border_color(&pill_editor_core::style::palette()),
@@ -749,7 +783,7 @@ impl EditorWindow {
             &adapter,
             &device,
             Arc::clone(&window),
-            size,
+            splash_size,
         );
         if let Some(overlay) = &overlay {
             info!(
@@ -775,7 +809,7 @@ impl EditorWindow {
             .ok();
         let (primary_window, primary_size) = match &game_surface {
             Some(game) => (Arc::clone(&game.window), game.size()),
-            None => (Arc::clone(&window), size),
+            None => (Arc::clone(&window), splash_size),
         };
         // Step 4b: the host: the project, its extensions and the egui shell
         // module, with the renderer attached to the primary window.
@@ -793,8 +827,8 @@ impl EditorWindow {
             // call, so the splash owns the overlay and the egui renderer until
             // the host returns them for the editor's own frame.
             let splash = Rc::new(RefCell::new(SplashWindow::new(
-                size,
-                scale_factor,
+                splash_size,
+                splash_scale_factor,
                 overlay,
                 device.clone(),
                 queue.clone(),
@@ -812,6 +846,10 @@ impl EditorWindow {
             // button is noticed here rather than as a winit event.
             let close_request_watch = Rc::new(CloseRequestWatch::new(Arc::clone(&window)));
             let close_request_watch_in_tick = Rc::clone(&close_request_watch);
+            let is_start_cancelled = |close_request_watch: &CloseRequestWatch| {
+                close_request_watch.is_close_requested()
+                    || super::terminal_interrupt::is_requested()
+            };
             let mut is_stopping = false;
             let drawn_frame_count = std::rc::Rc::new(std::cell::Cell::new(0_u32));
             let drawn_frame_count_in_tick = std::rc::Rc::clone(&drawn_frame_count);
@@ -822,11 +860,11 @@ impl EditorWindow {
                 }
                 // The window goes at once; the host's start then fails on the
                 // stopped build and returns.
-                if close_request_watch_in_tick.is_close_requested() {
+                if is_start_cancelled(&close_request_watch_in_tick) {
                     is_stopping = true;
                     info!(
                         target: telemetry_target::EDITOR,
-                        "window closed during the start; stopping the build"
+                        "asked to leave during the start; stopping the build"
                     );
                     window_for_tick.set_visible(false);
                     pill_development_host::stop_builds_for_exit();
@@ -846,9 +884,9 @@ impl EditorWindow {
                 tick,
             );
             // A stopped start usually fails on the cancelled build, and that
-            // failure is not worth reporting. One closed after its last build
-            // still returns a host, which is released here.
-            if close_request_watch.is_close_requested() {
+            // failure is not worth reporting. One cancelled after its last
+            // build still returns a host, which is released here.
+            if is_start_cancelled(&close_request_watch) {
                 window.set_visible(false);
                 drop(host_start);
                 info!(target: telemetry_target::EDITOR, "start cancelled");
@@ -870,23 +908,13 @@ impl EditorWindow {
             }
             (host, overlay, egui_renderer)
         };
-        // Step 4d: the shell is up, so the window gives the loading posture's
-        // system frame back. From here the shell draws the title strip, its
-        // buttons and the edges a drag resizes from, which is the look every
-        // frame of the editor after this one has. The compositor's corners and
-        // border are re-applied because they were set on a framed window.
-        window.set_decorations(false);
-        // The frame's pixels sat outside the client area, so on Windows a
-        // window that was 1280x800 of content opens as 1296x839 of it once the
-        // frame goes. Ask for the opening size again: the shell then gets
-        // exactly the client area the window was created with, and the window
-        // shrinks by the frame it just lost instead of the content jumping
-        // larger.
-        let _ = window.request_inner_size(INITIAL_WINDOW_SIZE);
-        window_frame::apply(
-            &window,
-            window_frame::to_border_color(&pill_editor_core::style::palette()),
-        );
+        // Step 4d: the editor opens at the size the window has now. The person
+        // may have resized or maximized it, or moved it to another display,
+        // while the modules built. The system frame stays until the first frame
+        // of the editor is ready to fill its place too.
+        let (_, visible_size) = system_frame::measure_visible_rectangle(&window);
+        let size = (visible_size.width.max(1), visible_size.height.max(1));
+        let scale_factor = window.scale_factor() as f32;
         info!(
             target: telemetry_target::EDITOR,
             detached = game_surface.as_ref().is_some_and(|game| game.detached),
@@ -1087,7 +1115,11 @@ impl EditorWindow {
             occluded: false,
             overlay_placement: None,
             size,
-            applied_size: Some(size),
+            // The surfaces opened at the size the window had before the splash,
+            // so the first frame gives them the current one.
+            applied_size: None,
+            has_system_frame: true,
+            settling_frame_count: SETTLING_FRAME_COUNT,
             resize_drag: None,
             press_pointer: None,
             left_button_down: false,

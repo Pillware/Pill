@@ -28,6 +28,7 @@ from core.editor_log_tokens import (
     CLIPBOARD_PASTED_TOKEN,
     DOCK_DUMP_PATTERN,
     DOCK_LEAF_PATTERN,
+    EDITOR_INTERRUPTED_TOKEN,
     EDITOR_SHELL_LOADED_TOKEN,
     EGUI_PANEL_UNDOCKED_TOKEN,
     ENTITIES_DUMP_TOKEN,
@@ -91,13 +92,14 @@ else:
 
 
 def run_lifecycle_steps(session: EditorSession, binary: Path, project: str) -> None:
-    """Runs the six step areas that follow the main session, in order."""
+    """Runs the seven step areas that follow the main session, in order."""
     step_11_layout_survives_restart(session, binary, project)
     step_11b_recovery_after_unclean_exit(binary, project)
     step_12_redraw_cadence(binary, project)
     step_13_no_overlay_posture(binary, project)
     step_14_module_panels(session, binary, project)
     step_15_close_during_start(binary, project)
+    step_16_terminal_interrupt(binary, project)
 
 
 AREAS = (
@@ -144,6 +146,13 @@ AREAS = (
         name="close_during_start",
         order=17.2,
         run=lambda context: step_15_close_during_start(
+            context.binary, context.project
+        ),
+    ),
+    StepArea(
+        name="terminal_interrupt",
+        order=17.3,
+        run=lambda context: step_16_terminal_interrupt(
             context.binary, context.project
         ),
     ),
@@ -421,7 +430,16 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
             print_ok("the layout reset put the default dock back")
             # The factory reset puts both settings files aside, and nothing
             # the running editor holds writes the settings file again.
+            begin = survivor.length()
             survivor.write_keybindings({"preset": "blender"})
+            # A reset in the same frame would put the file aside unread, and the
+            # editor would have no shortcut change to report.
+            survivor.wait(
+                log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=blender"),
+                30,
+                "the Blender shortcuts applied before the reset",
+                begin,
+            )
             begin = survivor.length()
             survivor.send("command editor.reset_factory_settings")
             survivor.wait(
@@ -1158,3 +1176,24 @@ def step_15_close_during_start(binary: Path, project: str) -> None:
         print_ok("closing the window during the start stopped the editor")
     finally:
         starting.close()
+
+
+# Interrupts a running editor from its terminal and checks that it quits.
+def step_16_terminal_interrupt(binary: Path, project: str) -> None:
+    """An interrupt takes the ordinary quit: layout saved, exit code 0."""
+    interrupted = EditorSession(
+        "egui", "terminal_interrupt", project=project, test_seconds=120, binary=binary
+    )
+    interrupted.start(own_process_group=True)
+    try:
+        interrupted.wait(
+            re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "the interrupted session's window"
+        )
+        interrupted.interrupt()
+        exit_code = interrupted.wait_exit(30)
+        assert exit_code == 0, "the interrupted editor exited with {}".format(exit_code)
+        interrupted.wait(re.escape(EDITOR_INTERRUPTED_TOKEN), 10, "the interrupt")
+        interrupted.wait(re.escape(LAYOUT_SAVED_TOKEN), 10, "the saved layout")
+        print_ok("the terminal's interrupt quit the editor cleanly")
+    finally:
+        interrupted.close()

@@ -95,9 +95,18 @@ impl EditorWindow {
     /// only the fallback posture sizes the primary from the main window. The
     /// overlay is a surface of its own and always follows the main window; its
     /// own `resize` ignores a size it already carries.
+    ///
+    /// While the window still wears the system frame, the frame is laid out at
+    /// the size the content has once that frame is gone. The surfaces keep
+    /// their size while the editor settles behind the splash, because resizing
+    /// the overlay would clear the splash off it.
     pub(super) fn apply_window_size(&mut self) {
+        if self.has_system_frame {
+            let (_, visible_size) = system_frame::measure_visible_rectangle(&self.window);
+            self.size = (visible_size.width.max(1), visible_size.height.max(1));
+        }
         let size = self.size;
-        if self.applied_size == Some(size) {
+        if self.is_settling_behind_splash() || self.applied_size == Some(size) {
             return;
         }
         self.applied_size = Some(size);
@@ -107,6 +116,14 @@ impl EditorWindow {
         if let Some(overlay) = &mut self.overlay {
             overlay.resize(&self.device, size);
         }
+    }
+
+    /// Whether this frame runs behind the splash instead of being presented.
+    ///
+    /// Only the composition overlay allows it: it covers the scene and game
+    /// windows, so the splash stays in front while they are placed and filled.
+    pub(super) fn is_settling_behind_splash(&self) -> bool {
+        self.settling_frame_count > 0 && self.overlay_is_composition()
     }
 
     /// Starts a resize the pointer drives, for the band the shell reported.
@@ -1130,10 +1147,18 @@ impl EditorWindow {
         if self.overlay.is_none() {
             self.retry_overlay();
         }
+        let is_settling = self.is_settling_behind_splash();
         let Some(overlay) = &mut self.overlay else {
             return;
         };
-        if let Err(error) = overlay.render(
+        if is_settling {
+            crate::overlay::apply_texture_changes(
+                &self.device,
+                &self.queue,
+                &mut self.egui_renderer,
+                textures,
+            );
+        } else if let Err(error) = overlay.render(
             &self.device,
             &self.queue,
             &mut self.egui_renderer,

@@ -433,15 +433,7 @@ impl OverlaySurface {
         // before the swapchain check below, because the renderer has to take
         // them even when no frame comes back: dropping a delta unapplied fails
         // epaint's debug assertion.
-        for (texture_id, deltas) in &textures.set {
-            for image_delta in deltas {
-                renderer.update_texture(device, queue, *texture_id, image_delta);
-            }
-        }
-        for texture_id in &textures.free {
-            renderer.free_texture(texture_id);
-        }
-        textures.clear();
+        apply_texture_changes(device, queue, renderer, textures);
         // Step 2: acquire the frame. A suboptimal one can still be drawn. An
         // occluded window draws nothing, and any other status is returned as an
         // error, which the caller logs before it skips the UI for this frame.
@@ -512,6 +504,27 @@ impl OverlaySurface {
         self.frame_count += 1;
         Ok(true)
     }
+}
+
+/// Gives the renderer the texture changes of one egui frame.
+///
+/// Every frame's changes must be applied, including those of a frame that is
+/// never presented: later frames draw with the same textures.
+pub fn apply_texture_changes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut egui_wgpu::Renderer,
+    mut textures: TexturesDelta,
+) {
+    for (texture_id, deltas) in &textures.set {
+        for image_delta in deltas {
+            renderer.update_texture(device, queue, *texture_id, image_delta);
+        }
+    }
+    for texture_id in &textures.free {
+        renderer.free_texture(texture_id);
+    }
+    textures.clear();
 }
 
 // =============================================================================

@@ -507,8 +507,8 @@ pub struct PaletteState {
 /// The popup one scene view's viewport toolbar has open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewportToolbarPopup {
-    /// The grid snapping step popup.
-    GridSnapSteps,
+    /// The translation and scale snapping step popup.
+    TranslationAndScaleSnapSteps,
     /// The angle snapping step popup.
     AngleSnapSteps,
     /// The editor tool's picker, when the selection offers several component

@@ -694,7 +694,7 @@ impl EditorWindow {
             remembered = editor_settings_view.project_remembered,
             mode = ?editor_settings_view.project_gizmo_settings.mode,
             space = ?editor_settings_view.project_gizmo_settings.space,
-            snap_grid = ?editor_settings_view.project_gizmo_settings.snap_grid,
+            snap_translation_and_scale = ?editor_settings_view.project_gizmo_settings.snap_translation_and_scale,
             snap_angle = ?editor_settings_view.project_gizmo_settings.snap_angle,
             "[test] editor settings project"
         );
@@ -2734,7 +2734,7 @@ impl EditorWindow {
         &mut self,
         mode: Option<GizmoMode>,
         space: Option<GizmoSpace>,
-        snap_grid: Option<bool>,
+        snap_translation_and_scale: Option<bool>,
         snap_angle: Option<bool>,
     ) {
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -2742,7 +2742,7 @@ impl EditorWindow {
             pending.push(vec![EditorCommand::SetGizmoSettings {
                 mode,
                 space,
-                snap_grid,
+                snap_translation_and_scale,
                 snap_angle,
             }]);
         }
@@ -3496,7 +3496,7 @@ impl EditorWindow {
                     vec![EditorCommand::SetGizmoSettings {
                         mode: Some(mode),
                         space: None,
-                        snap_grid: None,
+                        snap_translation_and_scale: None,
                         snap_angle: None,
                     }],
                     format!("tool {}", tools::BuiltinTool::from(mode).name()),

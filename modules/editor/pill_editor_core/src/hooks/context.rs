@@ -261,7 +261,7 @@ impl<'a> HookContext<'a> {
         &mut self,
         mode: Option<GizmoMode>,
         space: Option<GizmoSpace>,
-        snap_grid: Option<bool>,
+        snap_translation_and_scale: Option<bool>,
         snap_angle: Option<bool>,
     ) {
         if self.field_edit_cause == FieldEditCause::HistoryRestored {
@@ -271,7 +271,7 @@ impl<'a> HookContext<'a> {
         self.queue.push_control(EditorCommand::SetGizmoSettings {
             mode,
             space,
-            snap_grid,
+            snap_translation_and_scale,
             snap_angle,
         });
     }

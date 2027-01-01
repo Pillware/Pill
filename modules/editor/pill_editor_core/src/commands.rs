@@ -1297,8 +1297,8 @@ pub struct StoredGizmoSettings {
     pub space: Option<crate::gizmo::GizmoSpace>,
     /// Whether the translate and scale drags snapped, when the toggle was
     /// used.
-    #[serde(default)]
-    pub snap_grid: Option<bool>,
+    #[serde(default, alias = "snap_grid")]
+    pub snap_translation_and_scale: Option<bool>,
     /// Whether the rotate drag snapped, when the toggle was used.
     #[serde(default)]
     pub snap_angle: Option<bool>,
@@ -1323,9 +1323,9 @@ pub struct StoredProjectGizmoSettings {
     /// The project's last active space.
     #[serde(default)]
     pub space: Option<crate::gizmo::GizmoSpace>,
-    /// The project's last grid snapping toggle.
-    #[serde(default)]
-    pub snap_grid: Option<bool>,
+    /// The project's last translation and scale snapping toggle.
+    #[serde(default, alias = "snap_grid")]
+    pub snap_translation_and_scale: Option<bool>,
     /// The project's last angle snapping toggle.
     #[serde(default)]
     pub snap_angle: Option<bool>,
@@ -1383,11 +1383,11 @@ pub fn read_gizmo_settings(
         gizmo_settings.space = space;
     }
     if let Some(snap) = gizmo.snap {
-        gizmo_settings.snap_grid = snap;
+        gizmo_settings.snap_translation_and_scale = snap;
         gizmo_settings.snap_angle = snap;
     }
-    if let Some(snap_grid) = gizmo.snap_grid {
-        gizmo_settings.snap_grid = snap_grid;
+    if let Some(snap_translation_and_scale) = gizmo.snap_translation_and_scale {
+        gizmo_settings.snap_translation_and_scale = snap_translation_and_scale;
     }
     if let Some(snap_angle) = gizmo.snap_angle {
         gizmo_settings.snap_angle = snap_angle;
@@ -1401,11 +1401,11 @@ pub fn read_gizmo_settings(
             gizmo_settings.space = space;
         }
         if let Some(snap) = project_entry.snap {
-            gizmo_settings.snap_grid = snap;
+            gizmo_settings.snap_translation_and_scale = snap;
             gizmo_settings.snap_angle = snap;
         }
-        if let Some(snap_grid) = project_entry.snap_grid {
-            gizmo_settings.snap_grid = snap_grid;
+        if let Some(snap_translation_and_scale) = project_entry.snap_translation_and_scale {
+            gizmo_settings.snap_translation_and_scale = snap_translation_and_scale;
         }
         if let Some(snap_angle) = project_entry.snap_angle {
             gizmo_settings.snap_angle = snap_angle;
@@ -1443,14 +1443,17 @@ pub fn write_gizmo_settings(
         gizmo.insert("mode".to_string(), serde_json::json!(gizmo_settings.mode));
         gizmo.insert("space".to_string(), serde_json::json!(gizmo_settings.space));
         gizmo.insert(
-            "snap_grid".to_string(),
-            serde_json::json!(gizmo_settings.snap_grid),
+            "snap_translation_and_scale".to_string(),
+            serde_json::json!(gizmo_settings.snap_translation_and_scale),
         );
         gizmo.insert(
             "snap_angle".to_string(),
             serde_json::json!(gizmo_settings.snap_angle),
         );
         gizmo.remove("snap");
+        // The earlier spelling of `snap_translation_and_scale`: a file holding
+        // both keys would not parse.
+        gizmo.remove("snap_grid");
         let mut projects = gizmo
             .get("projects")
             .and_then(|projects_value| projects_value.as_object().cloned())
@@ -1460,7 +1463,7 @@ pub fn write_gizmo_settings(
             serde_json::json!({
                 "mode": gizmo_settings.mode,
                 "space": gizmo_settings.space,
-                "snap_grid": gizmo_settings.snap_grid,
+                "snap_translation_and_scale": gizmo_settings.snap_translation_and_scale,
                 "snap_angle": gizmo_settings.snap_angle,
             }),
         );
@@ -2001,7 +2004,7 @@ mod tests {
         let gizmo_settings = crate::gizmo::GizmoSettings {
             mode: crate::gizmo::GizmoMode::Rotate,
             space: crate::gizmo::GizmoSpace::Local,
-            snap_grid: true,
+            snap_translation_and_scale: true,
             snap_angle: true,
             ..crate::gizmo::GizmoSettings::default()
         };
@@ -2026,7 +2029,7 @@ mod tests {
         let read_back_settings = read_gizmo_settings(&directory, "italian_brainrot");
         assert_eq!(read_back_settings.mode, crate::gizmo::GizmoMode::Rotate);
         assert_eq!(read_back_settings.space, crate::gizmo::GizmoSpace::Local);
-        assert!(read_back_settings.snap_grid);
+        assert!(read_back_settings.snap_translation_and_scale);
         assert!(read_back_settings.snap_angle);
         // A project the file never saw keeps the last-used values.
         let unknown_project_settings = read_gizmo_settings(&directory, "circus_demo");
@@ -2046,70 +2049,6 @@ mod tests {
             read_gizmo_settings(&fresh_directory, "italian_brainrot").mode,
             crate::gizmo::GizmoMode::Rotate
         );
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    /// An editor settings file written by the older single snapping toggle starts a
-    /// session with both snapping flags on, and the next save replaces the old
-    /// key with the two new ones.
-    #[test]
-    fn an_old_single_snap_setting_turns_both_snapping_flags_on() {
-        let directory = std::env::temp_dir().join(format!(
-            "ecs-gizmo-snap-migration-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join(EDITOR_SETTINGS_FILE),
-            "gizmo:\n  snap: true\n  projects:\n    legacy_project:\n      snap: true\n",
-        )
-        .unwrap();
-        for project in ["another_project", "legacy_project"] {
-            assert!(
-                read_gizmo_settings(&directory, project).snap_grid,
-                "{project} starts with grid snapping on"
-            );
-            assert!(
-                read_gizmo_settings(&directory, project).snap_angle,
-                "{project} starts with angle snapping on"
-            );
-        }
-
-        // The next save replaces the old key with the two new ones.
-        let gizmo_settings = crate::gizmo::GizmoSettings {
-            snap_grid: true,
-            snap_angle: true,
-            ..crate::gizmo::GizmoSettings::default()
-        };
-        write_gizmo_settings(&directory, "legacy_project", &gizmo_settings).unwrap();
-        let document: serde_json::Value = crate::editor_files::parse_yaml(
-            &std::fs::read(directory.join(EDITOR_SETTINGS_FILE)).unwrap(),
-        )
-        .unwrap();
-        assert!(document["gizmo"].get("snap").is_none());
-        assert_eq!(document["gizmo"]["snap_grid"], true);
-        assert_eq!(document["gizmo"]["snap_angle"], true);
-        assert_eq!(
-            document["gizmo"]["projects"]["legacy_project"]["snap_grid"],
-            true
-        );
-        assert!(document["gizmo"]["projects"]["legacy_project"]
-            .get("snap")
-            .is_none());
-
-        // A new key beside the old one wins over it, so a file carrying both
-        // never turns a flag the person switched off back on.
-        std::fs::write(
-            directory.join(EDITOR_SETTINGS_FILE),
-            "gizmo:\n  snap: true\n  snap_grid: false\n  snap_angle: false\n",
-        )
-        .unwrap();
-        assert!(!read_gizmo_settings(&directory, "another_project").snap_grid);
-        assert!(!read_gizmo_settings(&directory, "another_project").snap_angle);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

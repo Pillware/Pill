@@ -1148,6 +1148,7 @@ fn declared_build_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::HostConfig;
 
     /// A project directory holding the given settings text.
     fn project_with(text: &str) -> crate::scratch::ScratchDirectory {
@@ -1369,8 +1370,8 @@ modules:
     }
 
     /// Checks that the repository's projects all follow one shape. Every
-    /// settings file has to resolve without a diagnostic, and a project that
-    /// enables a renderer has to enable the data crate it draws with.
+    /// settings file has to resolve without a diagnostic, and the modules it
+    /// enables have to give the host a renderer choice it accepts, or none.
     #[test]
     fn every_project_in_the_repository_resolves() {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -1414,24 +1415,28 @@ modules:
                 settings.resolved().diagnostics()
             );
 
-            for name in &settings.enabled_modules {
-                let Some(extension_location) =
-                    crate::config::find_extension_crate(&extensions_root, name)
-                else {
-                    continue;
-                };
-                let Some(data_crate) = crate::generated_members::declared_pill_tag(
-                    &extension_location.directory_under(&extensions_root),
-                    crate::config::RENDERER_DATA_TAG,
-                ) else {
-                    continue;
-                };
-                assert!(
-                    settings.enabled_modules.contains(&data_crate),
-                    "`{}` enables `{name}` without its data crate `{data_crate}`",
+            // The host's own two steps: a listed renderer brings its data
+            // crate, and the modules then name at most one renderer.
+            let renderer_setting = settings.requested_renderer();
+            HostConfig::effective_enabled_modules(
+                renderer_setting,
+                &settings.enabled_modules,
+                &settings.disabled_modules,
+                &extensions_root,
+            )
+            .and_then(|enabled_module_names| {
+                HostConfig::resolve_renderer(
+                    renderer_setting,
+                    &enabled_module_names,
+                    &extensions_root,
+                )
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the host refuses the modules of `{}`: {error}",
                     settings_file.display()
-                );
-            }
+                )
+            });
         }
     }
 

@@ -24,11 +24,15 @@ from core.paths import executable_name
 # applied, a shortcut ran (or had no action yet), and a scripted line the editor
 # refused.
 EDITOR_WINDOW_CREATED_TOKEN = "window created"
+EDITOR_INTERRUPTED_TOKEN = "interrupted from the terminal"
 # The start-up and quit splash: drawn while the host builds and loads the
 # project, and again while it releases the modules on the way out. The first
 # line carries the posture (`loading` or `closing`) and the bar's section count.
 SPLASH_SHOWN_TOKEN = "splash shown"
 SPLASH_HIDDEN_TOKEN = "splash hidden"
+# The system title bar went away with the first editor frame. `moved` and `resized`
+# say whether the window's visible edges changed with it.
+SYSTEM_FRAME_REMOVED_TOKEN = "system frame removed"
 # Logged when closing the window ended the start instead of the splash.
 START_CANCELLED_TOKEN = "start cancelled"
 # The splash message line, once per change of the words under the bar. The

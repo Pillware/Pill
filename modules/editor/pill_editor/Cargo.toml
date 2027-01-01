@@ -66,6 +66,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -78,6 +79,10 @@ windows = { version = "0.62", features = [
 ] }
 # `#[implement]`'s generated code names `windows_core` directly.
 windows-core = "0.62"
+
+# The signal Ctrl+C sends on Linux and macOS.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Only the Linux build adds the GL backend.
 [target.'cfg(target_os = "linux")'.dependencies]

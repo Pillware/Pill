@@ -256,7 +256,7 @@ impl GizmoControl {
                 EditorCommand::SetGizmoSettings {
                     mode: None,
                     space: None,
-                    snap_grid: Some(should_snap),
+                    snap_translation_and_scale: Some(should_snap),
                     snap_angle: Some(should_snap),
                 }
             }
@@ -293,7 +293,7 @@ pub fn build_mode_command(mode: GizmoMode) -> EditorCommand {
     EditorCommand::SetGizmoSettings {
         mode: Some(mode),
         space: None,
-        snap_grid: None,
+        snap_translation_and_scale: None,
         snap_angle: None,
     }
 }
@@ -304,7 +304,7 @@ pub fn build_space_command(space: GizmoSpace) -> EditorCommand {
     EditorCommand::SetGizmoSettings {
         mode: None,
         space: Some(space),
-        snap_grid: None,
+        snap_translation_and_scale: None,
         snap_angle: None,
     }
 }
@@ -354,7 +354,7 @@ mod tests {
             gizmo_settings: GizmoSettings {
                 mode: GizmoMode::Scale,
                 space: GizmoSpace::Local,
-                snap_grid: true,
+                snap_translation_and_scale: true,
                 snap_angle: true,
                 ..GizmoSettings::default()
             },
@@ -393,7 +393,7 @@ mod tests {
             EditorCommand::SetGizmoSettings {
                 mode: Some(GizmoMode::Rotate),
                 space: None,
-                snap_grid: None,
+                snap_translation_and_scale: None,
                 snap_angle: None,
             }
         );
@@ -407,7 +407,7 @@ mod tests {
             EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
-                snap_grid: Some(true),
+                snap_translation_and_scale: Some(true),
                 snap_angle: Some(true),
             }
         );
@@ -426,7 +426,7 @@ mod tests {
         let flipped_controls_state = GizmoControlsState {
             gizmo_settings: GizmoSettings {
                 space: GizmoSpace::Local,
-                snap_grid: true,
+                snap_translation_and_scale: true,
                 snap_angle: true,
                 ..controls_state.gizmo_settings
             },
@@ -443,7 +443,7 @@ mod tests {
             EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
-                snap_grid: Some(false),
+                snap_translation_and_scale: Some(false),
                 snap_angle: Some(false),
             }
         );
@@ -487,7 +487,7 @@ mod tests {
                 EditorCommand::SetGizmoSettings {
                     mode: None,
                     space: Some(space_row.space),
-                    snap_grid: None,
+                    snap_translation_and_scale: None,
                     snap_angle: None,
                 }
             );
@@ -497,7 +497,7 @@ mod tests {
             EditorCommand::SetGizmoSettings {
                 mode: Some(GizmoMode::Rotate),
                 space: None,
-                snap_grid: None,
+                snap_translation_and_scale: None,
                 snap_angle: None,
             }
         );

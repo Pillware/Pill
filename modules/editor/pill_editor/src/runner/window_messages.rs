@@ -80,13 +80,12 @@ mod platform {
 // Tests
 // =============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     /// A message posted to the thread stays queued until the pump takes it
     /// out.
-    #[cfg(windows)]
     #[test]
     fn the_pump_takes_the_threads_queued_messages() {
         use windows::Win32::Foundation::{LPARAM, WPARAM};

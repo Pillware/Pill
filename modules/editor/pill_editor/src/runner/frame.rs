@@ -336,10 +336,39 @@ impl EditorWindow {
 
     /// Draws this frame's output: the shell frame through the overlay (or the
     /// fallback UI while no shell module is loaded), and each popped-out
-    /// window. No later phase draws.
+    /// window. No later phase draws. The first frame presented also ends the
+    /// window's system frame, which the shell's own title strip replaces; the
+    /// frames that settle behind the splash come before it.
     pub(super) fn present_frame(&mut self, event_loop: &ActiveEventLoop) {
         // Step 8: draw this frame's output.
+        let is_settling = self.is_settling_behind_splash();
         self.present_ui(event_loop);
+        if is_settling {
+            self.settling_frame_count -= 1;
+            // The next frame is drawn at once: the splash is still showing, and
+            // the overlay has not taken the editor's size yet.
+            self.demand.window_resized = true;
+            return;
+        }
+        if self.has_system_frame {
+            self.remove_system_frame();
+        }
+    }
+
+    /// Takes the system frame off the window, now that the shell's title strip
+    /// is drawn. A minimized window keeps it until it is restored, because it
+    /// has no edges on the screen to keep.
+    fn remove_system_frame(&mut self) {
+        if self.window.is_minimized() == Some(true) {
+            return;
+        }
+        self.has_system_frame = false;
+        system_frame::remove(&self.window);
+        // The compositor's corners and border were set on a framed window.
+        window_frame::apply(
+            &self.window,
+            window_frame::to_border_color(&pill_editor_core::style::palette()),
+        );
     }
 
     /// Runs the scripted channel and the quit deadline, then decides the next

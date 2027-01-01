@@ -339,7 +339,7 @@ impl EditorWindow {
             pending.push(vec![EditorCommand::SetGizmoSettings {
                 mode: Some(mode),
                 space: None,
-                snap_grid: None,
+                snap_translation_and_scale: None,
                 snap_angle: None,
             }]);
         }
@@ -765,7 +765,7 @@ impl EditorWindow {
                     return;
                 };
                 let mut delta = distance_along_axis - start_measurement;
-                if gizmo_settings.snap_grid {
+                if gizmo_settings.snap_translation_and_scale {
                     delta = gizmo::snap_to_step(delta, gizmo_settings.translate_step);
                 }
                 // The displacement is along the handle's axis, not one world
@@ -798,7 +798,7 @@ impl EditorWindow {
                 let scale_factor = 1.0
                     + (distance_along_axis - start_measurement) / reference_handle_length.max(1e-4);
                 let mut axis_scale = original.scale[axis] * scale_factor;
-                if gizmo_settings.snap_grid {
+                if gizmo_settings.snap_translation_and_scale {
                     axis_scale = gizmo::snap_to_step(axis_scale, gizmo_settings.scale_step);
                 }
                 // A zero or negative scale would make the mesh degenerate, so
@@ -836,7 +836,7 @@ impl EditorWindow {
                     gizmo::plane_coordinates(gizmo_origin, basis[first], basis[second], point);
                 let (mut delta_first, mut delta_second) =
                     (along_first - start_first, along_second - start_second);
-                if gizmo_settings.snap_grid {
+                if gizmo_settings.snap_translation_and_scale {
                     delta_first = gizmo::snap_to_step(delta_first, gizmo_settings.translate_step);
                     delta_second = gizmo::snap_to_step(delta_second, gizmo_settings.translate_step);
                 }
@@ -907,7 +907,7 @@ impl EditorWindow {
         let measured_factor = 1.0
             + (view_plane_offset - drag.start_measurement) / drag.reference_handle_length.max(1e-4);
         let gizmo_settings = self.gizmo_settings();
-        let snapped_factor = if gizmo_settings.snap_grid {
+        let snapped_factor = if gizmo_settings.snap_translation_and_scale {
             gizmo::snap_to_step(measured_factor, gizmo_settings.scale_step)
         } else {
             measured_factor
@@ -971,7 +971,7 @@ impl EditorWindow {
                     return;
                 };
                 let mut axis_delta = translate_along - drag.start_measurement;
-                if gizmo_settings.snap_grid {
+                if gizmo_settings.snap_translation_and_scale {
                     axis_delta = gizmo::snap_to_step(axis_delta, gizmo_settings.translate_step);
                 }
                 (
@@ -998,7 +998,7 @@ impl EditorWindow {
                     + (scale_along - drag.start_measurement) / reference_handle_length.max(1e-4);
                 // Snapping rounds the factor, not each element's own scale, so
                 // every element grows by the same amount.
-                let snapped_factor = if gizmo_settings.snap_grid {
+                let snapped_factor = if gizmo_settings.snap_translation_and_scale {
                     gizmo::snap_to_step(measured_factor, gizmo_settings.scale_step)
                 } else {
                     measured_factor
@@ -1024,7 +1024,7 @@ impl EditorWindow {
                     gizmo::plane_coordinates(origin, basis[first], basis[second], point);
                 let (mut delta_first, mut delta_second) =
                     (along_first - start_first, along_second - start_second);
-                if gizmo_settings.snap_grid {
+                if gizmo_settings.snap_translation_and_scale {
                     delta_first = gizmo::snap_to_step(delta_first, gizmo_settings.translate_step);
                     delta_second = gizmo::snap_to_step(delta_second, gizmo_settings.translate_step);
                 }

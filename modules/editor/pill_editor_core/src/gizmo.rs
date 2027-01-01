@@ -130,20 +130,20 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         },
     },
     ResourceField {
-        name: "settings.snap_grid",
-        label: "Grid snapping",
-        read: |settings| FieldValue::Bool(settings.snap_grid),
+        name: "settings.snap_translation_and_scale",
+        label: "Translation and scale snapping",
+        read: |settings| FieldValue::Bool(settings.snap_translation_and_scale),
         write: |settings, field_value| {
-            let previous_snap_grid = settings.snap_grid;
-            settings.snap_grid = match field_value {
+            let previous_snap_translation_and_scale = settings.snap_translation_and_scale;
+            settings.snap_translation_and_scale = match field_value {
                 FieldValue::Bool(value) => *value,
                 other => {
                     return Err(format!(
-                        "`settings.snap_grid` expects a Bool, got {other:?}"
+                        "`settings.snap_translation_and_scale` expects a Bool, got {other:?}"
                     ))
                 }
             };
-            Ok(FieldValue::Bool(previous_snap_grid))
+            Ok(FieldValue::Bool(previous_snap_translation_and_scale))
         },
     },
     ResourceField {
@@ -376,7 +376,7 @@ pub struct GizmoSettings {
     pub space: GizmoSpace,
     /// Whether the translate and scale drags snap, each to its own step.
     #[serde(default)]
-    pub snap_grid: bool,
+    pub snap_translation_and_scale: bool,
     /// Whether the rotate drag snaps to the angle step.
     #[serde(default)]
     pub snap_angle: bool,
@@ -416,7 +416,7 @@ impl Default for GizmoSettings {
         Self {
             mode: default_mode(),
             space: default_space(),
-            snap_grid: false,
+            snap_translation_and_scale: false,
             snap_angle: false,
             translate_step: default_translate_step(),
             rotate_step_degrees: default_rotate_step(),
@@ -426,11 +426,11 @@ impl Default for GizmoSettings {
 }
 
 impl GizmoSettings {
-    /// Returns whether a drag in `mode` snaps: the grid flag for the translate
+    /// Returns whether a drag in `mode` snaps: the shared flag for the translate
     /// and scale tools, the angle flag for the rotate tool.
     pub fn is_snapping(&self, mode: GizmoMode) -> bool {
         match mode {
-            GizmoMode::Translate | GizmoMode::Scale => self.snap_grid,
+            GizmoMode::Translate | GizmoMode::Scale => self.snap_translation_and_scale,
             GizmoMode::Rotate => self.snap_angle,
         }
     }
@@ -1541,34 +1541,6 @@ pub fn next_space(
     }
 }
 
-/// Puts the gizmo back on the space `tool_name` was last on, and answers
-/// whether that changed the state.
-///
-/// A tool that was never switched keeps the space that is in force: choosing a
-/// tool is not a space change on its own. A remembered frame the arriving tool
-/// no longer offers for this selection falls back to the remembered space, so
-/// a tool whose frame list shrank cannot leave the gizmo in a frame it cannot
-/// name.
-pub fn restore_tool_space(
-    gizmo_state: &mut GizmoState,
-    space_choices: &crate::tools::ToolSpaceChoices,
-    tool_name: Option<&str>,
-    frame_count: usize,
-) -> bool {
-    let Some(space_choice) = tool_name.and_then(|tool_name| space_choices.find_choice(tool_name))
-    else {
-        return false;
-    };
-    let tool_frame = space_choice
-        .tool_frame
-        .filter(|frame_index| (*frame_index as usize) < frame_count);
-    let changed =
-        gizmo_state.settings.space != space_choice.space || gizmo_state.tool_frame != tool_frame;
-    gizmo_state.settings.space = space_choice.space;
-    gizmo_state.tool_frame = tool_frame;
-    changed
-}
-
 // =============================================================================
 // Plane drags, scale handles and guides
 // =============================================================================
@@ -2656,53 +2628,6 @@ mod tests {
                 (GizmoSpace::World, None),
             ]
         );
-    }
-
-    /// Choosing another tool puts the gizmo back where that tool left it, and a
-    /// frame the tool no longer offers is dropped.
-    #[test]
-    fn choosing_a_tool_returns_to_its_own_space() {
-        let mut space_choices = crate::tools::ToolSpaceChoices::default();
-        space_choices.remember("fixture", GizmoSpace::Local, Some(1));
-        space_choices.remember("spline", GizmoSpace::World, None);
-        let mut gizmo_state = GizmoState::default();
-        gizmo_state.settings.space = GizmoSpace::Local;
-        gizmo_state.tool_frame = Some(0);
-
-        assert!(restore_tool_space(
-            &mut gizmo_state,
-            &space_choices,
-            Some("fixture"),
-            2
-        ));
-        assert_eq!(gizmo_state.settings.space, GizmoSpace::Local);
-        assert_eq!(gizmo_state.tool_frame, Some(1));
-
-        assert!(restore_tool_space(
-            &mut gizmo_state,
-            &space_choices,
-            Some("spline"),
-            2
-        ));
-        assert_eq!(gizmo_state.settings.space, GizmoSpace::World);
-        assert_eq!(gizmo_state.tool_frame, None);
-
-        // A tool nobody switched leaves the state as it is, and a remembered
-        // frame past the tool's current list falls back to its space.
-        assert!(!restore_tool_space(
-            &mut gizmo_state,
-            &space_choices,
-            Some("unknown"),
-            2
-        ));
-        assert!(restore_tool_space(
-            &mut gizmo_state,
-            &space_choices,
-            Some("fixture"),
-            0
-        ));
-        assert_eq!(gizmo_state.settings.space, GizmoSpace::Local);
-        assert_eq!(gizmo_state.tool_frame, None);
     }
 
     /// The elements a set of points turns into: one per id, in report order.

@@ -2686,6 +2686,7 @@ name = "pill_editor"
 version = "0.1.0"
 dependencies = [
  "egui-wgpu",
+ "libc",
  "miette",
  "objc2 0.5.2",
  "objc2-app-kit",

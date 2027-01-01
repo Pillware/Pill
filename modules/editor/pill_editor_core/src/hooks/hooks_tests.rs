@@ -851,7 +851,7 @@ fn the_tool_event_fires_when_a_command_switches_the_tool() {
         vec![EditorCommand::SetGizmoSettings {
             mode: Some(crate::gizmo::GizmoMode::Rotate),
             space: None,
-            snap_grid: None,
+            snap_translation_and_scale: None,
             snap_angle: None,
         }],
     );
@@ -1009,7 +1009,7 @@ fn record_editor_state(hook_context: &mut HookContext<'_>, _edit: &ComponentEdit
         .push((
             format!("{:?}", gizmo_settings.mode),
             format!("{:?}", gizmo_settings.space),
-            gizmo_settings.snap_grid,
+            gizmo_settings.snap_translation_and_scale,
             hook_context.active_tool_name(),
             viewport.active_view_index,
             viewport.pointer_position_in_view,
@@ -1036,7 +1036,7 @@ fn a_hook_reads_the_editor_state() {
         if let Some(state) = world.get_resource_mut::<crate::gizmo::GizmoState>() {
             state.settings.mode = crate::gizmo::GizmoMode::Rotate;
             state.settings.space = crate::gizmo::GizmoSpace::Local;
-            state.settings.snap_grid = true;
+            state.settings.snap_translation_and_scale = true;
             state.settings.snap_angle = true;
         }
         let mut selection = EditorSelection::default();
@@ -1232,7 +1232,7 @@ fn a_queued_gizmo_change_records_no_step() {
     let applied_gizmo_settings = gizmo_settings(&engine);
     assert_eq!(applied_gizmo_settings.mode, crate::gizmo::GizmoMode::Rotate);
     assert!(
-        applied_gizmo_settings.snap_grid,
+        applied_gizmo_settings.snap_translation_and_scale,
         "both settings the builder named applied"
     );
     assert!(
@@ -1262,12 +1262,12 @@ fn a_gizmo_command_naming_one_snapping_flag_leaves_the_other_alone() {
         vec![EditorCommand::SetGizmoSettings {
             mode: None,
             space: None,
-            snap_grid: Some(true),
+            snap_translation_and_scale: Some(true),
             snap_angle: None,
         }],
     );
     assert!(
-        gizmo_settings(&engine).snap_grid,
+        gizmo_settings(&engine).snap_translation_and_scale,
         "the flag the command named changed"
     );
     assert!(
@@ -1279,13 +1279,13 @@ fn a_gizmo_command_naming_one_snapping_flag_leaves_the_other_alone() {
         vec![EditorCommand::SetGizmoSettings {
             mode: None,
             space: None,
-            snap_grid: None,
+            snap_translation_and_scale: None,
             snap_angle: Some(true),
         }],
     );
     assert!(
-        gizmo_settings(&engine).snap_grid,
-        "the grid flag survived the angle edit"
+        gizmo_settings(&engine).snap_translation_and_scale,
+        "the translation and scale flag survived the angle edit"
     );
     assert!(gizmo_settings(&engine).snap_angle, "the angle flag applied");
 }
@@ -1427,7 +1427,7 @@ fn every_builder_queues_the_editors_own_command() {
         vec![crate::editor_state::EditorCommand::SetGizmoSettings {
             mode: Some(crate::gizmo::GizmoMode::Rotate),
             space: None,
-            snap_grid: Some(true),
+            snap_translation_and_scale: Some(true),
             snap_angle: Some(true),
         }],
         "a gizmo change is a control, not an edit"

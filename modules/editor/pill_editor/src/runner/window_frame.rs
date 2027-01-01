@@ -8,8 +8,8 @@
 //!
 //! # Design
 //!
-//! The window starts with a system title bar while the splash shows; once the
-//! shell is up it has none (`set_decorations(false)`), so nothing draws its
+//! The window starts with a system title bar while the splash shows; from the
+//! editor's first frame on it has none (`system_frame`), so nothing draws its
 //! frame unless this does. Windows 11's compositor draws both parts of the
 //! frame. The corner preference rounds the window, including the composition
 //! overlay above it, and the border colour paints the one-pixel line along its

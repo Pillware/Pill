@@ -48,7 +48,7 @@ use pill_editor_shell::shell::*;
 
 /// The chevron cells, each drawn as the right half of a combo button whose
 /// left half is the toggle cell before it.
-pub const COMBO_ARROW_CELLS: [&str; 2] = ["snap_grid_steps", "snap_angle_steps"];
+pub const COMBO_ARROW_CELLS: [&str; 2] = ["snap_translation_and_scale_steps", "snap_angle_steps"];
 
 /// The chevron cell that opens the component tool picker.
 pub const TOOL_PICKER_CELL: &str = "editor_tool_picker";
@@ -191,7 +191,10 @@ pub fn build_left_pill_layout<'a>(
     let mut pill_cell_names: Vec<Vec<&'a str>> = vec![
         vec!["translate", "rotate", "scale"],
         vec!["space"],
-        vec!["snap_grid", "snap_grid_steps"],
+        vec![
+            "snap_translation_and_scale",
+            "snap_translation_and_scale_steps",
+        ],
         vec!["snap_angle", "snap_angle_steps"],
     ];
     if show_tool_toggle {
@@ -321,14 +324,14 @@ pub fn describe_toolbar_cell(
             .label(toolbox_state)
             .to_owned(),
         "space" => format!(
-            "Transform space: {} (click to switch)",
+            "Transform space: {}",
             gizmo_controls::GizmoControl::Space.label(toolbox_state)
         ),
-        "snap_grid" => format!(
-            "Grid snapping for move and scale: {}",
-            describe_switch(toolbox_state.gizmo_settings.snap_grid)
+        "snap_translation_and_scale" => format!(
+            "Translation and scale snapping: {}",
+            describe_switch(toolbox_state.gizmo_settings.snap_translation_and_scale)
         ),
-        "snap_grid_steps" => "Grid snapping steps".to_owned(),
+        "snap_translation_and_scale_steps" => "Translation and scale snapping steps".to_owned(),
         "snap_angle" => format!(
             "Angle snapping for rotate: {}",
             describe_switch(toolbox_state.gizmo_settings.snap_angle)
@@ -598,11 +601,11 @@ pub fn draw_viewport_toolbar(
         // Each snapping toggle and its step chevron draw as one combo button
         // over their two joined cells. The chevron cell itself draws nothing.
         let snapping_combo = match cell.name {
-            "snap_grid" => Some((
-                "snap_grid_steps",
+            "snap_translation_and_scale" => Some((
+                "snap_translation_and_scale_steps",
                 icons::Icon::Magnet,
-                gizmo.snap_grid,
-                ViewportToolbarPopup::GridSnapSteps,
+                gizmo.snap_translation_and_scale,
+                ViewportToolbarPopup::TranslationAndScaleSnapSteps,
             )),
             "snap_angle" => Some((
                 "snap_angle_steps",
@@ -648,14 +651,15 @@ pub fn draw_viewport_toolbar(
                 &arrow_tooltip,
             );
             if combo_response.main_response.clicked() {
-                let is_grid_toggle = cell.name == "snap_grid";
+                let is_translation_and_scale_toggle = cell.name == "snap_translation_and_scale";
                 viewer
                     .pending_editor_commands
                     .push(vec![EditorCommand::SetGizmoSettings {
                         mode: None,
                         space: None,
-                        snap_grid: is_grid_toggle.then_some(!is_snap_on),
-                        snap_angle: (!is_grid_toggle).then_some(!is_snap_on),
+                        snap_translation_and_scale: is_translation_and_scale_toggle
+                            .then_some(!is_snap_on),
+                        snap_angle: (!is_translation_and_scale_toggle).then_some(!is_snap_on),
                     }]);
                 log_toolbar_click(view, cell.name);
             }
@@ -797,7 +801,9 @@ pub fn draw_viewport_toolbar(
     // opened it.
     if let Some(open_popup) = viewer.viewport_toolbar.get_popup(view) {
         let anchor = match open_popup {
-            ViewportToolbarPopup::GridSnapSteps => find_pill_rect(&left_pills, "snap_grid_steps"),
+            ViewportToolbarPopup::TranslationAndScaleSnapSteps => {
+                find_pill_rect(&left_pills, "snap_translation_and_scale_steps")
+            }
             ViewportToolbarPopup::AngleSnapSteps => find_pill_rect(&left_pills, "snap_angle_steps"),
             ViewportToolbarPopup::ToolPicker => find_pill_rect(&left_pills, TOOL_PICKER_CELL),
             ViewportToolbarPopup::Viewport => find_pill_rect(&right_pills, "viewport"),
@@ -839,7 +845,7 @@ pub fn draw_toolbar_popup(
     let snapshot = viewer.snapshot;
     let mut editor_setting_writes: Vec<(String, String)> = Vec::new();
     let floating_popup = match popup {
-        ViewportToolbarPopup::GridSnapSteps => {
+        ViewportToolbarPopup::TranslationAndScaleSnapSteps => {
             let translate_text = snapshot
                 .editor_settings
                 .find_row_text("snapping_steps.translation");
@@ -1337,9 +1343,15 @@ mod tests {
     #[test]
     fn a_snapping_tooltip_names_its_state() {
         let mut toolbox_state = gizmo_controls::GizmoControlsState::default();
-        assert!(describe_toolbar_cell("snap_grid", &toolbox_state, None).ends_with(": off"));
-        toolbox_state.gizmo_settings.snap_grid = true;
-        assert!(describe_toolbar_cell("snap_grid", &toolbox_state, None).ends_with(": on"));
+        assert!(
+            describe_toolbar_cell("snap_translation_and_scale", &toolbox_state, None)
+                .ends_with(": off")
+        );
+        toolbox_state.gizmo_settings.snap_translation_and_scale = true;
+        assert!(
+            describe_toolbar_cell("snap_translation_and_scale", &toolbox_state, None)
+                .ends_with(": on")
+        );
         assert!(describe_toolbar_cell("snap_angle", &toolbox_state, None).ends_with(": off"));
     }
 
@@ -1357,15 +1369,15 @@ mod tests {
                 &snapshot,
                 &mut session,
                 &mut pending,
-                "snap_grid"
+                "snap_translation_and_scale"
             ),
             vec![EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
-                snap_grid: Some(true),
+                snap_translation_and_scale: Some(true),
                 snap_angle: None,
             }],
-            "the grid toggle turns only the grid flag"
+            "the toggle turns only its own flag"
         );
         assert_eq!(
             run_left_cell_click(
@@ -1378,7 +1390,7 @@ mod tests {
             vec![EditorCommand::SetGizmoSettings {
                 mode: None,
                 space: None,
-                snap_grid: None,
+                snap_translation_and_scale: None,
                 snap_angle: Some(true),
             }],
             "the angle toggle turns only the angle flag"
@@ -1394,7 +1406,10 @@ mod tests {
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let left_pills = build_left_pills_for(&snapshot);
         for (toggle_name, arrow_name) in [
-            ("snap_grid", "snap_grid_steps"),
+            (
+                "snap_translation_and_scale",
+                "snap_translation_and_scale_steps",
+            ),
             ("snap_angle", "snap_angle_steps"),
         ] {
             let toggle_rect = find_cell_rect(&left_pills, toggle_name).expect("the toggle drew");
@@ -1406,9 +1421,10 @@ mod tests {
             );
         }
         let space_rect = find_cell_rect(&left_pills, "space").expect("the space cell drew");
-        let snap_grid_rect = find_cell_rect(&left_pills, "snap_grid").expect("the toggle drew");
+        let snap_translation_and_scale_rect =
+            find_cell_rect(&left_pills, "snap_translation_and_scale").expect("the toggle drew");
         assert_eq!(
-            snap_grid_rect.left() - space_rect.right(),
+            snap_translation_and_scale_rect.left() - space_rect.right(),
             toolbar_metrics.pill_gap
         );
     }
@@ -1471,7 +1487,7 @@ mod tests {
             vec![EditorCommand::SetGizmoSettings {
                 mode: Some(GizmoMode::Rotate),
                 space: None,
-                snap_grid: None,
+                snap_translation_and_scale: None,
                 snap_angle: None,
             }],
             "leaving goes back to the last built-in tool"

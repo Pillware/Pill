@@ -1011,7 +1011,7 @@ impl HostConfig {
     /// [`ConfigError::RendererDataTagMissing`] when the renderer
     /// names no data crate, and [`ConfigError::MultipleRenderers`] when the
     /// project enables two.
-    fn resolve_renderer(
+    pub(crate) fn resolve_renderer(
         setting: Option<&str>,
         enabled_modules: &[String],
         extensions_root: &Path,
@@ -1093,7 +1093,7 @@ impl HostConfig {
     ///
     /// Returns [`ConfigError::RendererDataCrateDisabled`] when a listed module
     /// draws with a crate the project turns off.
-    fn effective_enabled_modules(
+    pub(crate) fn effective_enabled_modules(
         renderer_setting: Option<&str>,
         enabled_modules: &[String],
         disabled_modules: &[String],

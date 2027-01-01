@@ -29,12 +29,15 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List
 
 from . import project_settings
 from .command_steps import CommandStep, print_steps
 from .paths import MODULES_ROOT, REPOSITORY_ROOT
 from .projects import resolve_project_root
+
+# What a run that Ctrl+C ended returns, the code shells use for it.
+INTERRUPTED_EXIT_CODE = 130
 
 # The frontend crates a run starts.
 PROJECT_PACKAGE = "pill_standalone"
@@ -136,6 +139,28 @@ def build_host_command(project_root: Path, flags) -> list:
     return command
 
 
+# Runs the host and leaves Ctrl+C to it, because the terminal sends the key to
+# every process it started and the host needs time to shut down.
+def run_until_exit(command: List[str], environment: Dict[str, str]) -> int:
+    """Runs `command` in `modules/` and returns its exit code.
+
+    Ctrl+C does not end the wait: the host answers the first one, and a second
+    one ends a host that is stuck. A run the key ended returns
+    `INTERRUPTED_EXIT_CODE` unless the host left cleanly.
+    """
+    host_process = subprocess.Popen(command, cwd=str(MODULES_ROOT), env=environment)
+    was_interrupted = False
+    while True:
+        try:
+            exit_code = host_process.wait()
+            break
+        except KeyboardInterrupt:
+            was_interrupted = True
+    if was_interrupted and exit_code != 0:
+        return INTERRUPTED_EXIT_CODE
+    return exit_code
+
+
 def main(argv=None) -> int:
     """Runs the project the command line names; returns the process exit code."""
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -169,11 +194,7 @@ def main(argv=None) -> int:
     print("$ " + describe_command(command, environment), flush=True)
     launch_environment = dict(os.environ)
     launch_environment.update(environment)
-    return subprocess.call(
-        [str(part) for part in command],
-        cwd=str(MODULES_ROOT),
-        env=launch_environment,
-    )
+    return run_until_exit([str(part) for part in command], launch_environment)
 
 
 if __name__ == "__main__":

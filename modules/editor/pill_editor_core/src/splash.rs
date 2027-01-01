@@ -171,19 +171,19 @@ pub fn build_message(progress: &SplashProgress) -> String {
         return match (posture, progress.batch_module_count) {
             (SplashPosture::Loading, Some(module_count)) => match progress.compile_progress {
                 Some(compile_progress) if compile_progress.total_crate_count > 0 => format!(
-                    "building {module_count} modules - {} / {} crates",
+                    "Building {module_count} modules - {} / {} crates",
                     compile_progress.settled_crate_count, compile_progress.total_crate_count
                 ),
-                _ => format!("building {module_count} modules"),
+                _ => format!("Building {module_count} modules"),
             },
-            (SplashPosture::Loading, None) => "starting the editor".to_owned(),
-            (SplashPosture::Closing, _) => "closing the editor".to_owned(),
+            (SplashPosture::Loading, None) => "Starting the editor".to_owned(),
+            (SplashPosture::Closing, _) => "Closing the editor".to_owned(),
         };
     };
     let verb = match (posture, progress.step) {
-        (SplashPosture::Closing, _) => "unloading",
-        (SplashPosture::Loading, SplashStep::Building) => "building",
-        (SplashPosture::Loading, SplashStep::Loading) => "loading",
+        (SplashPosture::Closing, _) => "Unloading",
+        (SplashPosture::Loading, SplashStep::Building) => "Building",
+        (SplashPosture::Loading, SplashStep::Loading) => "Loading",
     };
     format!("{} {} module", verb, module.name)
 }
@@ -420,20 +420,20 @@ mod tests {
             ],
             Some(1),
         );
-        assert_eq!(build_message(&progress), "building pill_renderer module");
+        assert_eq!(build_message(&progress), "Building pill_renderer module");
         progress.step = SplashStep::Loading;
-        assert_eq!(build_message(&progress), "loading pill_renderer module");
+        assert_eq!(build_message(&progress), "Loading pill_renderer module");
         progress.posture = SplashPosture::Closing;
-        assert_eq!(build_message(&progress), "unloading pill_renderer module");
+        assert_eq!(build_message(&progress), "Unloading pill_renderer module");
         progress.active_module_index = None;
-        assert_eq!(build_message(&progress), "closing the editor");
+        assert_eq!(build_message(&progress), "Closing the editor");
     }
 
     #[test]
     fn a_start_with_no_plan_says_the_editor_is_starting() {
         assert_eq!(
             build_message(&SplashProgress::starting()),
-            "starting the editor"
+            "Starting the editor"
         );
         assert!(SplashProgress::starting().modules.is_empty());
     }
@@ -447,9 +447,9 @@ mod tests {
             None,
         );
         progress.batch_module_count = Some(5);
-        assert_eq!(build_message(&progress), "building 5 modules");
+        assert_eq!(build_message(&progress), "Building 5 modules");
         progress.batch_module_count = None;
-        assert_eq!(build_message(&progress), "starting the editor");
+        assert_eq!(build_message(&progress), "Starting the editor");
     }
 
     /// Once the host has precalculated the batch's crates, the line names both
@@ -467,7 +467,7 @@ mod tests {
         });
         assert_eq!(
             build_message(&progress),
-            "building 5 modules - 12 / 53 crates"
+            "Building 5 modules - 12 / 53 crates"
         );
     }
 
@@ -603,7 +603,7 @@ mod tests {
                 _ => None,
             })
             .expect("the splash paints its message");
-        assert_eq!(painted_message.2, "building pill_renderer module");
+        assert_eq!(painted_message.2, "Building pill_renderer module");
         assert!(
             painted_message.1.x > 0.0 && painted_message.1.y > 0.0,
             "the line has real size"

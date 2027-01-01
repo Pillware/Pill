@@ -149,6 +149,8 @@ mod game_capture;
 mod macos_child_window;
 mod scripted_channel;
 mod splash_window;
+mod system_frame;
+mod terminal_interrupt;
 mod tool_fixture;
 mod transform_gizmo;
 mod window_frame;
@@ -537,6 +539,7 @@ pub fn run(log_buffer: pill_core::telemetry::capture::LogBuffer) -> Result<(), E
     // Step 2: the event loop and the application that owns the windows.
     let event_loop =
         EventLoop::new().map_err(|source| EditorError::EventLoopCreation { source })?;
+    terminal_interrupt::watch();
     let mut application = EditorApplication {
         editor_window: None,
         log_buffer,
@@ -944,6 +947,15 @@ impl ApplicationHandler for EditorApplication {
     /// The timed wake keeps an idle editor's Console tab and notices current
     /// without drawing frames the display never sees.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if terminal_interrupt::is_requested() {
+            if let Some(editor) = &mut self.editor_window {
+                info!(
+                    target: telemetry_target::EDITOR,
+                    "interrupted from the terminal; quitting"
+                );
+                editor.request_quit();
+            }
+        }
         if self
             .editor_window
             .as_ref()
@@ -1005,10 +1017,16 @@ impl WakeTimer {
     }
 
     /// What the loop should do until the next event.
+    ///
+    /// With nothing scheduled it still wakes every [`IDLE_POLL_INTERVAL`]: a
+    /// minimised window may never be given the redraw it asked for, and the
+    /// loop must still notice a terminal interrupt.
+    ///
+    /// [`IDLE_POLL_INTERVAL`]: pill_editor_core::cadence::IDLE_POLL_INTERVAL
     fn control_flow(&self) -> ControlFlow {
         match self.deadline {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
-            None => ControlFlow::Wait,
+            None => ControlFlow::wait_duration(pill_editor_core::cadence::IDLE_POLL_INTERVAL),
         }
     }
 }
@@ -2347,14 +2365,9 @@ impl EditorWindow {
                 return;
             }
         };
-        // Step 2: reset the gizmo. Making a tool active applies the space
-        // remembered for it, so the remembered spaces go first and the settings
-        // are written last.
+        // Step 2: reset the gizmo and its tool.
         let gizmo_settings = GizmoSettings::default();
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(space_choices) = world.get_resource_mut::<tools::ToolSpaceChoices>() {
-            *space_choices = tools::ToolSpaceChoices::default();
-        }
         let tool_name = tools::BuiltinTool::from(gizmo_settings.mode).name();
         if let Err(message) = tools::activate_tool(world, Some(tool_name)) {
             warn!(
@@ -3485,7 +3498,7 @@ impl EditorWindow {
                 project = project_key.as_str(),
                 mode = ?gizmo_settings.mode,
                 snap = gizmo_settings.is_snapping(gizmo_settings.mode),
-                snap_grid = gizmo_settings.snap_grid,
+                snap_translation_and_scale = gizmo_settings.snap_translation_and_scale,
                 snap_angle = gizmo_settings.snap_angle,
                 "gizmo settings written"
             ),

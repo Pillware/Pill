@@ -164,9 +164,9 @@ pub fn draw_editor_settings_panel(
                                 .map_or(UNSET_LABEL, gizmo_space_label),
                         ),
                         (
-                            "remembered grid snap",
+                            "remembered translation/scale snap",
                             remembered_gizmo
-                                .snap_grid
+                                .snap_translation_and_scale
                                 .map_or(UNSET_LABEL, switch_state_label),
                         ),
                         (
@@ -189,7 +189,7 @@ pub fn draw_editor_settings_panel(
                 for (label, value_text) in [
                     ("active mode", gizmo_mode_label(active_gizmo.mode)),
                     ("active space", gizmo_space_label(active_gizmo.space)),
-                    ("active grid snap", switch_state_label(active_gizmo.snap_grid)),
+                    ("active translation/scale snap", switch_state_label(active_gizmo.snap_translation_and_scale)),
                     (
                         "active angle snap",
                         switch_state_label(active_gizmo.snap_angle),

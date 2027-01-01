@@ -22,6 +22,7 @@ from core.editor_log_tokens import (
     EDITOR_WINDOW_CREATED_TOKEN,
     EGUI_ROWS_TOKEN,
     SCENE_SURFACE_RESIZED_TOKEN,
+    SYSTEM_FRAME_REMOVED_TOKEN,
     WINDOW_RESIZE_ENDED_TOKEN,
     WINDOW_RESIZE_STARTED_TOKEN,
 )
@@ -172,6 +173,9 @@ def run_window_and_resize_steps(context: "StepContext") -> None:
     try:
         session.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "resize startup")
         session.wait(re.escape(EGUI_ROWS_TOKEN), 180, "the shell's rows heartbeat")
+        # The border bands follow the frameless window, and the shell draws its
+        # first frames while the system frame is still on.
+        session.wait(re.escape(SYSTEM_FRAME_REMOVED_TOKEN), 60, "the system frame is gone")
         _drive_resize_steps(session)
     finally:
         session.close()

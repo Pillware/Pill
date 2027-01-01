@@ -37,6 +37,7 @@ USAGE
 import codecs
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -335,6 +336,7 @@ class EditorSession:
         scripted: bool = True,
         preflight: Optional[Callable[[], Optional[str]]] = None,
         editor_settings: Optional[Dict[str, object]] = None,
+        own_process_group: bool = False,
     ) -> None:
         """Locks the host, clears strays, and launches the editor.
 
@@ -345,6 +347,10 @@ class EditorSession:
         `editor_settings` holds dotted setting keys merged into the session's
         editor settings file before the launch (`merge_editor_settings`), such as
         `{"editor.continuous_redraw": True}`, the switch most suites start with.
+
+        `own_process_group` starts the editor in a group of its own, so
+        `interrupt` reaches it and not the suite. Only Windows needs it:
+        elsewhere a signal names one process.
 
         `preflight` runs under the host lock, after the strays are cleared and
         immediately before the launch, so a check that reads the tree cannot be
@@ -412,8 +418,26 @@ class EditorSession:
             env=environment,
             stdout=log,
             stderr=subprocess.STDOUT,
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP
+                if own_process_group and sys.platform == "win32"
+                else 0
+            ),
         )
         log.close()
+
+    def interrupt(self) -> None:
+        """Interrupts the editor the way its terminal does.
+
+        On Windows this is Ctrl+Break, to an editor started in its own group:
+        the editor answers it like Ctrl+C, which the system cannot send to a
+        single group.
+        """
+        assert self._process is not None, "the session has not started"
+        if sys.platform == "win32":
+            self._process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            self._process.send_signal(signal.SIGINT)
 
     def close(self) -> None:
         """Restores edited sources, kills the editor, releases the lock."""

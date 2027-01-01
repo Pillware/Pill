@@ -177,9 +177,9 @@ pub enum EditorCommand {
         mode: Option<crate::gizmo::GizmoMode>,
         /// The space to select.
         space: Option<crate::gizmo::GizmoSpace>,
-        /// The grid snapping toggle's new state, which the translate and
+        /// The translation and scale snapping toggle's new state, which the translate and
         /// scale tools follow.
-        snap_grid: Option<bool>,
+        snap_translation_and_scale: Option<bool>,
         /// The angle snapping toggle's new state, which the rotate tool
         /// follows.
         snap_angle: Option<bool>,
