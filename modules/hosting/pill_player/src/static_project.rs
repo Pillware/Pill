@@ -333,6 +333,8 @@ pub struct StaticLogging {
     pub timestamp: Option<&'static str>,
     /// The `source_location:` key, when the settings set one.
     pub source_location: Option<bool>,
+    /// Whether the `force_all_logs:` key asks for every line.
+    pub force_all_logs: bool,
     /// The `targets:` map, as `(target, level)` pairs sorted by target. The
     /// bundle generator writes them in that order.
     pub targets: &'static [(&'static str, &'static str)],
@@ -344,6 +346,7 @@ impl StaticLogging {
         level: None,
         timestamp: None,
         source_location: None,
+        force_all_logs: false,
         targets: &[],
     };
 
@@ -359,6 +362,7 @@ impl StaticLogging {
             self.level,
             self.timestamp,
             self.source_location,
+            self.force_all_logs,
             self.targets,
         )
     }

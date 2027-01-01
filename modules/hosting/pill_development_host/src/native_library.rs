@@ -53,7 +53,7 @@ use libloading::{Library, Symbol};
 use pill_core::error::{LibraryError, ModuleError};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, info, warn};
+use pill_core::{debug, warn};
 use pill_engine::component_registry::{
     PillFieldAccessorDescriptor, PillMethodDescriptor, PillValueTypeDescriptor,
 };
@@ -551,7 +551,7 @@ impl NativeLibrary {
             module_name,
             load_started_at.elapsed().as_secs_f64() * 1000.0,
         );
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = module_name,
             abi_version = %native_library
@@ -2073,7 +2073,7 @@ fn remove_staging_directory(staging_directory: &Path, pid: u32, reason: &str) {
     match std::fs::remove_dir_all(staging_directory) {
         Ok(()) => {
             if pid != std::process::id() {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     "Cleaned up temporary files from process {pid} ({reason})"
                 );
@@ -2089,7 +2089,7 @@ fn remove_staging_directory(staging_directory: &Path, pid: u32, reason: &str) {
             } else {
                 // The removal can fail simply because another live host still
                 // holds the files. That is why it is logged as a note here.
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     "Temporary directory {} left in place (possibly still in use): {error}",
                     staging_directory.display()

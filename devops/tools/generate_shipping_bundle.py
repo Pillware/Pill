@@ -368,10 +368,10 @@ def project_settings_of(settings) -> ProjectSettings:
 def load_logging(settings: ProjectSettings):
     settings = project_settings_of(settings)
     """Loads `host.logging` as
-    (level, timestamp, source_location, [(target, level), ...]).
+    (level, timestamp, source_location, force_all_logs, [(target, level), ...]).
 
     `level`, `timestamp` and `source_location` are None when the section does
-    not set them.
+    not set them, and `force_all_logs` is False.
 
     Validated here exactly as the development host validates it, so the
     generated bundle only ever carries settings the runtime can read. Raises
@@ -381,7 +381,13 @@ def load_logging(settings: ProjectSettings):
     section = settings.section("host").get("logging") or {}
     if not isinstance(section, dict):
         raise ValueError(f"{settings_path}: `host.logging:` must be a mapping")
-    unknown = set(section) - {"level", "timestamp", "source_location", "targets"}
+    unknown = set(section) - {
+        "level",
+        "timestamp",
+        "source_location",
+        "force_all_logs",
+        "targets",
+    }
     if unknown:
         raise ValueError(f"{settings_path}: `logging:` has unknown keys {sorted(unknown)}")
     level = section.get("level")
@@ -400,6 +406,14 @@ def load_logging(settings: ProjectSettings):
             f"{settings_path}: `logging:` has source_location `{source_location}`; "
             "use true or false"
         )
+    force_all_logs = section.get("force_all_logs")
+    if force_all_logs is None:
+        force_all_logs = False
+    elif not isinstance(force_all_logs, bool):
+        raise ValueError(
+            f"{settings_path}: `logging:` has force_all_logs `{force_all_logs}`; "
+            "use true or false"
+        )
     targets = []
     for target, target_level in (section.get("targets") or {}).items():
         target = str(target)
@@ -408,7 +422,7 @@ def load_logging(settings: ProjectSettings):
         targets.append((target, check_log_level(settings_path, f"target `{target}`", target_level)))
     # The host reads the targets into a sorted map; the bundle keeps that order.
     targets.sort()
-    return level, timestamp, source_location, targets
+    return level, timestamp, source_location, force_all_logs, targets
 
 
 def load_debug_draw(settings: ProjectSettings) -> bool:
@@ -925,8 +939,14 @@ def write_shader_requests(
 
 def build_logging_literal(logging) -> str:
     """Renders the `StaticLogging` expression for the loaded `logging:` section."""
-    level, timestamp, source_location, targets = logging
-    if level is None and timestamp is None and source_location is None and not targets:
+    level, timestamp, source_location, force_all_logs, targets = logging
+    if (
+        level is None
+        and timestamp is None
+        and source_location is None
+        and not force_all_logs
+        and not targets
+    ):
         return "StaticLogging::NONE"
     level_text = "None" if level is None else f'Some("{level}")'
     timestamp_text = "None" if timestamp is None else f'Some("{timestamp}")'
@@ -934,7 +954,8 @@ def build_logging_literal(logging) -> str:
     pairs = ", ".join(f'("{target}", "{target_level}")' for target, target_level in targets)
     return (
         f"StaticLogging {{ level: {level_text}, timestamp: {timestamp_text}, "
-        f"source_location: {location_text}, targets: &[{pairs}] }}"
+        f"source_location: {location_text}, force_all_logs: "
+        f"{'true' if force_all_logs else 'false'}, targets: &[{pairs}] }}"
     )
 
 
@@ -1350,7 +1371,7 @@ def build_library_source(
     csharp_configuration: str = DEFAULT_CSHARP_CONFIGURATION,
     renderer=None,
     packs_assets: bool = False,
-    logging=(None, None, None, []),
+    logging=(None, None, None, False, []),
     debug_draw: bool = False,
     frame_breakdown: bool = False,
     startup_scene: str = "",

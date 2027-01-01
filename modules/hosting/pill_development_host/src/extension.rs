@@ -714,7 +714,7 @@ mod slot {
                 crate::reload::end_preparing_image();
             }
             crate::startup_progress::mark_unloading(self.extension_config.name.as_str());
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = %self.extension_config.name,
                 generations = self.retired_libraries.len() + 1,

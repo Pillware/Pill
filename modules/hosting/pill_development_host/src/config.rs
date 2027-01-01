@@ -2650,6 +2650,11 @@ core = { path = "../modules/engine/core" }
             .logging()
             .clone();
         assert_eq!(located.source_location, Some(true));
+        let forced = read("host:\n  logging:\n    force_all_logs: true\n")
+            .logging()
+            .clone();
+        assert!(forced.force_all_logs);
+        assert!(!warning_level_settings.force_all_logs);
         let error = read_error("host:\n  logging:\n    timestamp: unix\n");
         assert!(error.to_string().contains("unix"), "{error}");
 

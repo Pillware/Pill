@@ -9,8 +9,6 @@ version: "0.1.0"
 description: "Bistro Exterior ride for the flythrough benchmark."
 
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
 

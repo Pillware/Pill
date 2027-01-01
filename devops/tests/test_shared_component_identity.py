@@ -95,20 +95,20 @@ UNSHARED_ATTRIBUTE = "#[component(persistable, gizmo = crate::gizmo::draw_spline
 # The project must load `pill_spline` as a module *and* link it directly, which
 # is exactly the arrangement that produces two `TypeId`s. `devops/tests/projects/native`
 # does both, so this suite drives it rather than the test project.
+#
+# The session shows every log: the `declared shared identity` line the suite
+# asserts on is logged at debug under `engine::ecs`.
 TEST_PROJECT_SETTINGS = """\
 name: "Shared Identity Test"
 build_binary_name: "SharedIdentityTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
 host:
   logging:
-    targets:
-      engine::ecs: debug
+    force_all_logs: true
 """
 
 # Emitted once per interval by the engine's diagnostics system, which a project

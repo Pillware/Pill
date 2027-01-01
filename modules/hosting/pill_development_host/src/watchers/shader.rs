@@ -44,7 +44,7 @@ use std::sync::mpsc::{channel, Receiver};
 // External crates
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, info, warn};
+use pill_core::{debug, warn};
 
 // Current crate
 use super::shared::{is_relevant_event, spawn_settled_watcher, WatcherLabels};
@@ -302,7 +302,7 @@ fn cook_shader_tree_for_changed_outputs(
             wgsl: wgsl_text,
         });
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         edited = edited_paths.len(),
         recooked = cook_report.rebuilt_outputs.len(),

@@ -35,8 +35,8 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // External crates
 use pill_core::error::{CSharpError, EngineMessage};
-use pill_core::info;
 use pill_core::telemetry::telemetry_target;
+use pill_core::{debug, info};
 use pill_engine::archetype::{Blittability, FieldPlan, LayoutField};
 use pill_engine::component_registry::ComponentFieldDescriptor;
 use pill_engine::{ComponentId, Engine, World};
@@ -425,7 +425,7 @@ pub(super) fn register_component_manifest(
         // `#[derive(PillComponent)]` produces, so a C# component shows named,
         // editable fields instead of none. Registering the component again on
         // an assembly swap replaces the layout.
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             component = %component.full_name,
             fields = %format_field_layout_line(&field_layout),

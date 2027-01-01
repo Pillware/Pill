@@ -65,6 +65,11 @@ use crate::platform::styling::TERMINAL_ANSI;
 /// Target of the simple developer logging macros (`log!`, `dev_warn!`, `dev_error!`).
 pub const DEV_LOG_TARGET: &str = "engine::dev";
 
+/// The start every engine target shares. A filter directive matches by prefix,
+/// so one directive on it sets the level of every target that has none of its
+/// own.
+const ENGINE_TARGET_PREFIX: &str = "engine::";
+
 /// The fixed `tracing` targets that logging calls name.
 ///
 /// A logging call names one of these constants. The strings never change, so a
@@ -190,23 +195,27 @@ impl LoggingConfig {
 
     /// The default configuration for a game host.
     ///
-    /// Engine logs are `INFO`, except resource loading, which is off. The
+    /// Host lifecycle (`engine::engine`) and hot reload lines are `INFO`, and
+    /// every other engine target is reduced to warnings. A target outside the
+    /// engine, such as the project's own crate, keeps the `INFO` baseline. The
     /// developer lane is `DEBUG`; the macros that write to it only emit when
     /// the `dev-logs` feature is on. `wgpu` and `naga` are reduced to
     /// warnings.
     pub fn default_engine() -> Self {
         use tracing::level_filters::LevelFilter;
         Self::new()
+            .with_directive(ENGINE_TARGET_PREFIX, LevelFilter::WARN)
             .with_directive(DEV_LOG_TARGET, LevelFilter::DEBUG)
             .with_directive(telemetry_target::ENGINE, LevelFilter::INFO)
             .with_directive(telemetry_target::HOT_RELOAD, LevelFilter::INFO)
-            .with_directive(telemetry_target::LINK, LevelFilter::INFO)
-            .with_directive(telemetry_target::INPUT, LevelFilter::INFO)
-            .with_directive(telemetry_target::ECS, LevelFilter::INFO)
-            .with_directive(telemetry_target::RENDERING, LevelFilter::INFO)
-            .with_directive(telemetry_target::RESOURCES, LevelFilter::OFF)
             .with_directive("wgpu", LevelFilter::WARN)
             .with_directive("naga", LevelFilter::WARN)
+    }
+
+    /// Every target at `trace`, with no override: nothing is filtered out.
+    pub fn unfiltered() -> Self {
+        use tracing::level_filters::LevelFilter;
+        Self::new().with_baseline(LevelFilter::TRACE)
     }
 
     /// Build a [`Targets`] filter from this configuration.
@@ -1131,14 +1140,47 @@ fn reload_filter<S>(
 mod tests {
     use super::*;
 
-    /// The default engine configuration builds a strict, usable filter.
+    /// By default only the host lifecycle, hot reload and targets outside the
+    /// engine log at `info`; every other engine target logs warnings.
     #[test]
-    fn default_engine_config_builds_a_strict_filter() {
+    fn default_engine_config_shows_host_hot_reload_and_project_lines() {
         let filter = LoggingConfig::default_engine().build_targets();
-        let rendered = format!("{filter}");
-        assert!(rendered.contains("engine::dev"));
-        assert!(rendered.contains("engine::rendering"));
-        assert!(rendered.contains("wgpu"));
+        for shown_target in [
+            telemetry_target::ENGINE,
+            telemetry_target::HOT_RELOAD,
+            "my_game::player",
+        ] {
+            assert!(
+                filter.would_enable(shown_target, &Level::INFO),
+                "{shown_target}"
+            );
+            assert!(
+                !filter.would_enable(shown_target, &Level::DEBUG),
+                "{shown_target}"
+            );
+        }
+        for quiet_target in [
+            telemetry_target::LINK,
+            telemetry_target::INPUT,
+            telemetry_target::ECS,
+            telemetry_target::SYSTEM,
+            telemetry_target::RENDERING,
+            telemetry_target::UI,
+            telemetry_target::RESOURCES,
+            telemetry_target::EDITOR,
+            telemetry_target::CSHARP,
+            "wgpu",
+        ] {
+            assert!(
+                filter.would_enable(quiet_target, &Level::WARN),
+                "{quiet_target}"
+            );
+            assert!(
+                !filter.would_enable(quiet_target, &Level::INFO),
+                "{quiet_target}"
+            );
+        }
+        assert!(filter.would_enable(DEV_LOG_TARGET, &Level::DEBUG));
     }
 
     /// An empty configuration keeps its baseline level for every target.
@@ -1150,6 +1192,22 @@ mod tests {
             .build_targets();
         assert!(filter.would_enable("any::target", &Level::WARN));
         assert!(!filter.would_enable("any::target", &Level::INFO));
+    }
+
+    /// An unfiltered configuration shows every level on every target, the
+    /// engine's quiet ones and the dependencies included.
+    #[test]
+    fn the_unfiltered_config_enables_trace_on_every_target() {
+        let filter = LoggingConfig::unfiltered().build_targets();
+        for target in [
+            telemetry_target::ENGINE,
+            telemetry_target::RENDERING,
+            telemetry_target::EDITOR,
+            "wgpu",
+            "my_game::player",
+        ] {
+            assert!(filter.would_enable(target, &Level::TRACE), "{target}");
+        }
     }
 
     /// The terminal formatter renders level, target, and message text.

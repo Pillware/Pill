@@ -112,18 +112,22 @@ MANAGED_PROJECT_PROBE_CS = MANAGED_PROJECT_BRIDGE_PROBE_CS
 # asserts `pill_spline`'s component mirror.
 #
 # `pill_renderer` draws the probe cube C# moves, so the scene check has a retained scene to compare.
+#
+# The session shows every log, so the scenarios read the bridge's lines at any
+# level and under any target.
 CSHARP_SETTINGS = """\
 name: "C# Bridge Test"
 build_binary_name: "CSharpBridgeTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
   pill_test:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 # The C# half of the bridge assertions.

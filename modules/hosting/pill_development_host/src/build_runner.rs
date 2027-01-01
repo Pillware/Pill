@@ -1928,7 +1928,7 @@ pub(crate) fn build_csharp_compiler(workspace_root: &Path) -> Result<PathBuf, Bu
         );
         return Ok(output_path);
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         "building the in-process C# compiler"
     );
@@ -2798,7 +2798,7 @@ pub(crate) fn build_extension_batch(
         .iter()
         .map(|member| (member.name, member.build_command))
         .collect();
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         modules = package_count,
         "building every module in one cargo invocation"
@@ -2808,7 +2808,7 @@ pub(crate) fn build_extension_batch(
     // into an explained wait instead of a suspected hang.
     let artifact_directory = workspace_root.join(crate::config::module_build_artifact_directory());
     if !artifact_directory.exists() {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             directory = %artifact_directory.display(),
             "cold module build tree: the startup batch compiles every module from scratch"

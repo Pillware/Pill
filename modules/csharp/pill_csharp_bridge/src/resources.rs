@@ -41,7 +41,7 @@ use std::sync::{OnceLock, RwLock};
 // External crates
 use pill_core::error::{CSharpError, EngineMessage};
 use pill_core::telemetry::telemetry_target;
-use pill_core::{error, info, warn};
+use pill_core::{debug, error, info, warn};
 use pill_engine::archetype::{FieldPlan, LayoutField};
 use pill_engine::component_registry::{ComponentFieldDescriptor, FieldDecorator};
 use pill_engine::{Engine, ResourceId, World};
@@ -596,7 +596,7 @@ fn register_declared_resource(
                 message: error.to_plain_message(),
             })?;
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         resource = %resource.full_name,
         size = resource.size,

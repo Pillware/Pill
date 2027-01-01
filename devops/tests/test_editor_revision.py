@@ -56,17 +56,19 @@ MODULE_LIB_RS = MODULES_ROOT / "extensions" / "pill_spline" / "modules" / "runti
 
 # The host reads extensions from the project settings file, so the test
 # backs up and installs its own minimal list, exactly like the auto-reload
-# suite does.
+# suite does. The session shows every log, so the suite reads the host's lines
+# whatever their level and target.
 TEST_PROJECT_SETTINGS = """\
 name: "Editor Revision Test"
 build_binary_name: "EditorRevisionTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 PROBE_PREFIX = "midpoint ("

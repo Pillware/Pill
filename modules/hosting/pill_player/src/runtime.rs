@@ -915,12 +915,14 @@ pub fn setup_with_asset_database(
     // before the first frame, and GPU profiling before the renderer attaches.
     runtime.set_engine_settings(engine_settings);
 
+    let module_names: Vec<&str> = project.modules.iter().map(|module| module.name).collect();
     let logging_settings_applied = project
         .logging
         .settings()
         .map_err(|error| format!("invalid logging settings in the bundle: {error}"))
         .and_then(|logging_settings| {
-            crate::apply_logging_settings(&logging_settings).map_err(|error| error.to_string())
+            crate::apply_logging_settings(&logging_settings, &module_names, project.name)
+                .map_err(|error| error.to_string())
         });
     if let Err(error) = logging_settings_applied {
         pill_core::warn!(

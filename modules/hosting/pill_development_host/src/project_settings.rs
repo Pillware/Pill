@@ -208,6 +208,13 @@ pub(crate) const HOST_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::new
         ),
         SettingSpec::new(
             "logging",
+            "force_all_logs",
+            SettingDefault::Bool(false),
+            "Whether every log is shown, whatever its level and target. Overrides \
+             `level:` and `targets:`.",
+        ),
+        SettingSpec::new(
+            "logging",
             "targets",
             SettingDefault::EmptyTable,
             "A log level per target.",
@@ -680,6 +687,9 @@ impl ProjectSettings {
             source_location: self
                 .resolved
                 .boolean("host", "logging.source_location", false),
+            force_all_logs: self
+                .resolved
+                .boolean("host", "logging.force_all_logs", false),
             targets,
         }
     }
@@ -895,6 +905,8 @@ pub(crate) struct LoggingValues {
     pub(crate) timestamp: Option<String>,
     /// Whether each line ends with its source location.
     pub(crate) source_location: bool,
+    /// Whether every log is shown, whatever its level.
+    pub(crate) force_all_logs: bool,
     /// A level per target.
     pub(crate) targets: BTreeMap<String, String>,
 }
@@ -926,6 +938,7 @@ impl LoggingValues {
             self.level.as_deref(),
             self.timestamp.as_deref(),
             Some(self.source_location).filter(|enabled| *enabled),
+            self.force_all_logs,
             &target_levels,
         )
         .map_err(invalid_logging_settings)

@@ -36,7 +36,7 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 
 // External crates
-use pill_core::info;
+use pill_core::debug;
 use pill_core::telemetry::{log_block, telemetry_target};
 
 // =============================================================================
@@ -180,7 +180,7 @@ impl LiveProgress {
 /// `project_name` is the project's display name. An earlier plan is replaced,
 /// and its build count starts again from zero.
 pub(crate) fn publish_plan(project_name: &str, planned_builds: Vec<PlannedBuild>) {
-    info!(target: telemetry_target::HOT_RELOAD, "{}", render_plan(project_name, &planned_builds));
+    debug!(target: telemetry_target::HOT_RELOAD, "{}", render_plan(project_name, &planned_builds));
     let mut progress = lock();
     progress.modules = planned_builds
         .into_iter()
@@ -253,7 +253,7 @@ pub(crate) fn mark_building(module: &str) -> bool {
     let Some((build_number, build_total)) = build_position else {
         return false;
     };
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         step = build_number,
         steps = build_total,
@@ -313,7 +313,7 @@ pub(crate) fn report_batch_crate_total(total: usize) {
         }
         progress.batch_crates = Some(StartupBatchCrates { total, settled: 0 });
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         total,
         settled = 0,
@@ -350,7 +350,7 @@ pub(crate) fn finish_batch_building() {
         progress.batch_crates.take()
     };
     if let Some(batch_crates) = finished_crates {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             total = batch_crates.total,
             settled = batch_crates.settled,

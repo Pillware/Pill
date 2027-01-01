@@ -34,10 +34,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 // External crates
-use pill_core::info;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::telemetry::{log_block_colored, Colorize};
+use pill_core::{debug, info};
 use serde_json::Value;
 
 // =============================================================================
@@ -1406,7 +1406,7 @@ pub(crate) fn print_startup_report() {
         // reload report reads. Clear it here so the first reload does not list
         // every crate the startup built.
         collector.pending_cargo_crates.clear();
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "{}",
             render_startup_report(collector)

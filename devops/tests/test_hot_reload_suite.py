@@ -122,22 +122,21 @@ NATIVE_GAME_PIPELINE_RS = NATIVE_PROJECT_SRC / "game_pipeline.rs"
 # Session settings: only the extension list lives in a file now; the
 # project itself is selected by PROJECT_PATH per session.
 #
-# The rendering pair is listed because this project's `init` imports a probe
-# shader whose vertex stage is a file of the renderer module's own `res`; a run
-# without the renderer leaves the project unable to initialize. A renderer
-# module also means a window, which this suite needs only for the project's own
-# rendering chain to load.
+# The renderer is listed because this project's `init` imports a probe shader
+# whose vertex stage is a file of the renderer module's own `res`; a run without
+# the renderer leaves the project unable to initialize. The renderer also brings
+# the rendering data crate it names, and a renderer module means a window, which
+# this suite needs only for the project's own rendering chain to load.
 #
-# `engine::hot_reload` runs at debug so the scenarios can read the layer's own
-# statement of what it dropped (`FORGOTTEN_DROP_TOKEN`). The drop is otherwise
-# invisible whenever the scene re-seeds the witness it removed, and a count
-# cannot tell those two apart.
+# Both sessions show every log, so the scenarios read the host's lines whatever
+# their level and target. One of them is the reload layer's own statement of
+# what it dropped (`FORGOTTEN_DROP_TOKEN`): the drop is otherwise invisible
+# whenever the scene re-seeds the witness it removed, and a count cannot tell
+# those two apart.
 SESSION_A_SETTINGS = """\
 name: "Suite Session A"
 build_binary_name: "SuiteSessionA"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
@@ -146,22 +145,22 @@ modules:
     enabled: true
 host:
   logging:
-    targets:
-      engine::hot_reload: debug
+    force_all_logs: true
 """
 
 SESSION_B_SETTINGS = """\
 name: "Suite Session B"
 build_binary_name: "SuiteSessionB"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
   pill_test:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 # --- Suite-specific output tokens --------------------------------------------

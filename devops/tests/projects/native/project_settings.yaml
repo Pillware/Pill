@@ -3,11 +3,10 @@ build_binary_name: "NativeTestProject"
 
 # One project carries every anchor the mutation-heavy native suites need: the
 # ball/spline scene, the module list, the rendering chain, the embedded sound and
-# the migration witnesses (`src/lib.rs`). The rendering pair is listed so the
-# editor suites can open it; a headless run loads only the data crate.
+# the migration witnesses (`src/lib.rs`). The renderer is listed so the editor
+# suites can open it, and the rendering data crate it names comes with it; a
+# headless run loads that crate alone.
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
@@ -19,7 +18,7 @@ modules:
       label: fixture
 
 host:
-  # The suites and benchmarks wait for lines the host and the editor log at debug.
+  # The suites and benchmarks wait for lines the host and the editor log at
+  # debug, from the host and from the modules alike, so the run shows every log.
   logging:
-    targets:
-      engine::hot_reload: debug
+    force_all_logs: true

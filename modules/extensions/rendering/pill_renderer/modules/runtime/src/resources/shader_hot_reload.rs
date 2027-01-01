@@ -149,7 +149,7 @@ pub unsafe extern "C" fn pill_render_data_shader_changed(
         path: source.to_string_lossy().into_owned().into(),
     };
     file_edited(world, edited);
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::HOT_RELOAD,
         path,
         shaders = %changed_shader_asset_names.join(", "),

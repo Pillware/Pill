@@ -146,6 +146,14 @@ HOST_EXE = executable_name("pill_standalone")
 # pins incidental text, say why at the assertion that uses it.
 # =============================================================================
 
+# The suites wait for `info` lines on every engine target, and a project that
+# sets no level of its own shows most of them only as warnings. The level
+# reaches each host a suite starts, and the bundle a shipping or web build bakes.
+# A project or session that sets `host.logging.force_all_logs: true` shows every
+# line whatever this level is, which is what the test projects and suites set.
+LOG_LEVEL_VARIABLE = "PILL__HOST__LOGGING__LEVEL"
+os.environ.setdefault(LOG_LEVEL_VARIABLE, "info")
+
 STARTUP_TOKEN = "Entering project loop"
 MODULE_LOADED_TOKEN = "module DLL loaded successfully"
 ANALYTICS_REPORT_TOKEN = "BUILD / LINK / HOT-RELOAD ANALYTICS"
