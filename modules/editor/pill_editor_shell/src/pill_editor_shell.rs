@@ -125,7 +125,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     // paused. The engine registers it before this function runs, on every
     // generation.
     // Note: the egui editor's end-to-end suite looks for this exact line.
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         "pill_editor_shell loaded"
     );

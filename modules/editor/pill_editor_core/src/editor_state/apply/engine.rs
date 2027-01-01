@@ -260,7 +260,7 @@ pub(super) fn apply(
             // taken above is put straight back.
             match engine.enter_play() {
                 Ok(()) => {
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         mode = "playing",
                         "play toggled"
@@ -289,7 +289,7 @@ pub(super) fn apply(
             // The engine put the world back; the editor puts its own document
             // state back in the same command, so the next frame sees one state.
             crate::play_session::EditorPlaySession::restore(engine.world_mut());
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 mode = "editing",
                 "play toggled"

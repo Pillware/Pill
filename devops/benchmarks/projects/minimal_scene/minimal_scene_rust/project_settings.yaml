@@ -24,3 +24,10 @@ modules:
   # reloads the module and then cascades into a project reload.
   pill_spline:
     enabled: true
+
+host:
+  # The suites and benchmarks wait for lines the host and the editor log at debug.
+  logging:
+    targets:
+      engine::editor: debug
+      engine::hot_reload: debug

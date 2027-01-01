@@ -348,7 +348,7 @@ fn choose_display_backend() {
         // it does not, so removing it must happen before the event loop is
         // created.
         std::env::remove_var("WAYLAND_DISPLAY");
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             variable = WAYLAND_ENVIRONMENT_VARIABLE,
             "running on x11: wayland cannot place or nest the scene views"
@@ -949,7 +949,7 @@ impl ApplicationHandler for EditorApplication {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if terminal_interrupt::is_requested() {
             if let Some(editor) = &mut self.editor_window {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     "interrupted from the terminal; quitting"
                 );
@@ -1901,7 +1901,7 @@ impl EditorWindow {
         self.icon_sheet_built = true;
         self.icon_sheet = pill_editor_core::icon_sheet::rasterize();
         match self.icon_sheet.as_ref() {
-            Some(sheet) => pill_core::info!(
+            Some(sheet) => pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 width = sheet.width(),
                 height = sheet.height(),
@@ -2145,7 +2145,7 @@ impl EditorWindow {
         if let Some(resource) = world.get_resource_mut::<EditorSelection>() {
             *resource = selection;
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             surfaces = surface_count,
             entities = restored_entity_count,
@@ -2382,7 +2382,7 @@ impl EditorWindow {
         }
         self.last_written_gizmo_settings = Some(gizmo_settings);
         // Step 3: say what happened, and what still waits for a restart.
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             files = moved_file_count,
             "factory settings restored"
@@ -2525,7 +2525,7 @@ impl EditorWindow {
                 continue;
             };
             registry.register(&registration.command_owner, registration.commands);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 owner = registration.command_owner.as_str(),
                 commands = command_count,
@@ -2544,7 +2544,7 @@ impl EditorWindow {
                 continue;
             };
             draws.register(&request, liveness_marker);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 command = request.command_id,
                 slot = request.slot.name(),
@@ -2560,7 +2560,7 @@ impl EditorWindow {
         if let Some(draws) = world.get_resource_mut::<CommandDraws>() {
             let dropped_count = draws.remove_unloaded_registrations();
             if dropped_count > 0 {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     dropped = dropped_count,
                     "command draw dropped"
@@ -2577,7 +2577,7 @@ impl EditorWindow {
             .collect();
         for owner in dropped_owners {
             registry.forget(&owner);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 owner = owner.as_str(),
                 "command owner dropped"
@@ -2640,7 +2640,7 @@ impl EditorWindow {
                     None => continue,
                 }
             };
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 id = request.id,
                 slot,
@@ -2825,7 +2825,7 @@ impl EditorWindow {
                     liveness_marker,
                 );
             }
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 source = request.callback_source(),
                 event = request.event().wire_name(),
@@ -2874,7 +2874,7 @@ impl EditorWindow {
             if let Some(inbox) = world.get_resource_mut::<CommandInbox>() {
                 let dropped_count = inbox.age();
                 if dropped_count > 0 {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         dropped = dropped_count,
                         "command invocation dropped"
@@ -3765,7 +3765,7 @@ impl EditorWindow {
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
             let trim_outcome = history.set_limits(step_cap, memory_megabytes * 1024 * 1024);
             if file_changed {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     step_cap,
                     memory_mb = memory_megabytes,
@@ -3773,7 +3773,7 @@ impl EditorWindow {
                 );
             }
             if trim_outcome.dropped_step_count > 0 {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     dropped = trim_outcome.dropped_step_count,
                     reason = ?trim_outcome.trim_reason,
@@ -3993,7 +3993,7 @@ impl EditorWindow {
             &self.theme,
         ));
         window_frame::apply(&self.window, border);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             layers = %format_layer_names(&self.theme_layers),
             generation = self.theme_generation,
@@ -4120,7 +4120,7 @@ impl EditorWindow {
                 .collect();
             (problems, preset, overrides, conflicts)
         };
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             preset = %preset,
             overrides,
@@ -4302,7 +4302,7 @@ impl EditorWindow {
         if title == self.scene_title {
             return;
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             title = title.as_str(),
             "scene title"
@@ -4389,7 +4389,7 @@ impl EditorWindow {
         if notices.is_empty() {
             return;
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             count = notices.len(),
             "notices drained"
@@ -4407,7 +4407,7 @@ impl EditorWindow {
                     // One line per parsed problem (bounded), so the log says
                     // what the panel holds and where each row would jump to.
                     for row in problem_rows.iter().take(10) {
-                        info!(
+                        debug!(
                             target: telemetry_target::EDITOR,
                             module = row.reporter_name.as_str(),
                             file = row.problem.file_path.as_deref().unwrap_or(""),
@@ -4427,7 +4427,7 @@ impl EditorWindow {
                     // Dropping the marker makes both read "not loaded" until
                     // the new generation's requests arrive this same frame.
                     if self.module_markers.remove(module).is_some() {
-                        info!(
+                        debug!(
                             target: telemetry_target::EDITOR,
                             module = module.as_str(),
                             "panel source reloaded"
@@ -4654,7 +4654,7 @@ impl EditorWindow {
             self.apply_window_controls(&requests.window_controls);
         }
         if quit_requested {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 "quit requested"
             );
@@ -4752,7 +4752,7 @@ impl EditorWindow {
             state.dock.set_panel_ids(panel_ids);
             let surface_count = state.dock.state().surfaces_count();
             pill_editor_core::layout::save(&state.dock);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 surfaces = surface_count,
                 "layout saved"
@@ -4915,14 +4915,14 @@ impl SceneView {
                     Some(build_camera_binding(camera, vertical_fov)),
                 );
                 if rebound {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         surface = self.surface_id.0,
                         popped = self.popped,
                         "scene view rebound"
                     );
                 } else {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         surface = self.surface_id.0,
                         detached = self.window.detached,

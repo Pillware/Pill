@@ -127,7 +127,7 @@ fn read_from_path(document_path: &Path) -> Option<RecoveryDocument> {
     match crate::editor_files::read_yaml::<RecoveryDocument>(document_path) {
         Ok(Some(document)) if document.is_current() => Some(document),
         Ok(Some(document)) => {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 version = document.version,
                 "recovery document ignored"
@@ -138,7 +138,7 @@ fn read_from_path(document_path: &Path) -> Option<RecoveryDocument> {
         Ok(None) => None,
         Err(error) => {
             let reason = error.message();
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 reason = reason.as_str(),
                 "recovery document ignored"
@@ -157,7 +157,7 @@ pub fn remove() {
         return;
     }
     match crate::editor_files::remove(&document_path) {
-        Ok(()) => pill_core::info!(
+        Ok(()) => pill_core::debug!(
             target: telemetry_target::EDITOR,
             "recovery document removed"
         ),

@@ -105,13 +105,17 @@ modules:
     enabled: true
   pill_spline:
     enabled: true
+host:
+  logging:
+    targets:
+      engine::ecs: debug
 """
 
 # Emitted once per interval by the engine's diagnostics system, which a project
 # opts into (nothing is registered by default).
 ECS_REPORT_TOKEN = "ECS state"
 SHARED_IDENTITY_HEADING = "shared identity"
-# Emitted once per registration by `World::register_component_inner` when the
+# Emitted at debug, once per registration, by `World::register_component_inner` when the
 # type declares a shared identity. This is the frames-free form of the report's
 # `shared identity` section, and the suite's decisive observation: without the
 # declaration the line is not printed at all.

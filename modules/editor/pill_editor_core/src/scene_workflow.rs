@@ -164,7 +164,7 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
         session.dirty = false;
     }
     reset_document_state(world);
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         path,
         guid = %guid,
@@ -287,7 +287,7 @@ pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<Op
         session.open_scene = Some(saved_scene.clone());
         session.dirty = false;
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         path = saved_scene.path.as_str(),
         guid = %saved_scene.guid,

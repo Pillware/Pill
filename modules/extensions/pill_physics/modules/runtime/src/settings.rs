@@ -147,7 +147,7 @@ impl pill_engine::ModuleSettings for PhysicsManager {
         let debug_draw = settings.debug_draw;
         self.set_interpolation(interpolate);
         self.set_debug_draw(debug_draw);
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::ECS,
             gravity_x = gravity[0],
             gravity_y = gravity[1],

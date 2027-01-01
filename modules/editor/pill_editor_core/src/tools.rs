@@ -1165,7 +1165,7 @@ impl ToolRegistry {
                 .map(|extension| extension.name.as_str())
                 .collect::<Vec<&str>>()
                 .join(",");
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 base = extension_record.base_tool_name.as_str(),
                 chord = chord.as_str(),

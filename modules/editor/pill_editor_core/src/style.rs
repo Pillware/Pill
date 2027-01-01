@@ -1403,7 +1403,7 @@ pub fn apply_theme(
             .iter()
             .find(|layer_source| layer_source.layer == ThemeLayer::User)
             .map_or("none", ThemeLayerSource::path_text);
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             layers = %format_layer_names(layers),
             user = %user_layer_path,
@@ -1426,7 +1426,7 @@ pub fn apply_theme(
         &mut font_signature,
     );
     if fonts_installed {
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             signature = %font_signature,
             "fonts installed"

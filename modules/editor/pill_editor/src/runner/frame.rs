@@ -380,7 +380,7 @@ impl EditorWindow {
         self.write_pending_render_graph_dump();
         if let Some(seconds) = self.test_seconds {
             if self.started_at.elapsed().as_secs_f64() >= seconds {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     "test deadline reached; quitting"
                 );

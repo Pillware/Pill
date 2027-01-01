@@ -46,10 +46,13 @@ pub(super) fn remove(window: &Window) {
         let _ = window.request_inner_size(visible_size);
     }
     let content_size = window.inner_size();
+    // Read before the event: winit logs inside this call, and an event logged
+    // while another one is built lets that one pass the level filter.
+    let was_moved = window.inner_position().ok() != visible_position;
     debug!(
         target: telemetry_target::EDITOR,
         fills_screen,
-        moved = window.inner_position().ok() != visible_position,
+        moved = was_moved,
         resized = content_size != visible_size,
         width = content_size.width,
         height = content_size.height,

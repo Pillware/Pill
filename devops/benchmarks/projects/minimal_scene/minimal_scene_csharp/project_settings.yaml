@@ -15,3 +15,10 @@ modules:
     enabled: true
   pill_renderer:
     enabled: true
+
+host:
+  # The suites and benchmarks wait for lines the host and the editor log at debug.
+  logging:
+    targets:
+      engine::editor: debug
+      engine::hot_reload: debug

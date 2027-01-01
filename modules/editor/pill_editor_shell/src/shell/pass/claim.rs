@@ -71,7 +71,7 @@ pub fn claim_shell_context(
         return None;
     }
     let context_claim = session.claim_contexts();
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         entries = context_claim.main_entry_count,
         windows = session.popout_contexts.len(),

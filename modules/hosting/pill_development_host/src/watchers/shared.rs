@@ -38,7 +38,7 @@ use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use pill_core::error::WatcherError;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::{debug, info, warn};
 
 // =============================================================================
 // Constants
@@ -416,7 +416,7 @@ pub(crate) fn spawn_source_watcher(
         });
     }
 
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         module = module_name,
         // The configured form, relative to the workspace: shorter than the

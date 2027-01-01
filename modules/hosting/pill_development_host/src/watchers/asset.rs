@@ -36,8 +36,8 @@ use std::sync::mpsc::{channel, Receiver};
 
 // External crates
 use notify::event::{EventKind, ModifyKind, RenameMode};
+use pill_core::debug;
 use pill_core::error::WatcherError;
-use pill_core::info;
 use pill_core::telemetry::telemetry_target;
 
 // Current crate
@@ -106,7 +106,7 @@ impl AssetWatcher {
         // Step 1: Create the queue that the worker fills and the main thread
         // drains.
         let (change_sender, change_receiver) = channel::<AssetChange>();
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             directory = %asset_directory.display(),
             "[assets] watching the project's assets for edits"

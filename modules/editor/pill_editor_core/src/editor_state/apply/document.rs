@@ -77,7 +77,7 @@ pub(super) fn apply(
             }
             crate::editor_settings::write_document(&layout_directory, &editor_settings_document)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 keys = written_key_count,
                 "editor settings saved"
@@ -97,7 +97,7 @@ pub(super) fn apply(
                     .map_err(|message| format!("{command:?}: {message}"))?;
             crate::project_settings::write_setting(project_directory, write_path, value, *local)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 setting = write_path.as_str(),
                 local = *local,
@@ -134,7 +134,7 @@ pub(super) fn apply(
                 .map_err(|message| format!("{command:?}: {message}"))?;
                 texts.push((*is_local, previous_file_text));
             }
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 setting = write_path.as_str(),
                 local = local.map(|local| if local { "local" } else { "project" }),
@@ -162,7 +162,7 @@ pub(super) fn apply(
                 crate::project_settings_file::add_target(text, frontend, name)
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 frontend = frontend.as_str(),
                 target = name.as_str(),
@@ -192,7 +192,7 @@ pub(super) fn apply(
                 crate::project_settings_file::rename_target(text, frontend, from, to)
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 frontend = frontend.as_str(),
                 from = from.as_str(),
@@ -222,7 +222,7 @@ pub(super) fn apply(
                 crate::project_settings_file::delete_target(text, frontend, name)
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 frontend = frontend.as_str(),
                 target = name.as_str(),
@@ -265,7 +265,7 @@ pub(super) fn apply(
                 }
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 frontend = frontend.as_str(),
                 target = name.as_str(),
@@ -287,7 +287,7 @@ pub(super) fn apply(
                 crate::project_settings::restore_file(project_directory, *local, text)
                     .map_err(|message| format!("{command:?}: {message}"))?;
             }
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 files = texts.len(),
                 "project settings restored"
@@ -297,7 +297,7 @@ pub(super) fn apply(
 
         EditorCommand::SceneNew => {
             let removed_entity_count = crate::scene_workflow::start_new_scene(engine);
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entities = removed_entity_count,
                 "scene new"

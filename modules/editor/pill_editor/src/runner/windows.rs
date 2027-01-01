@@ -1198,7 +1198,7 @@ impl EditorWindow {
         }
         if !self.reported_fallback {
             self.reported_fallback = true;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 module = SHELL_MODULE_NAME,
                 problems = self.notices.problems.len(),
@@ -1304,7 +1304,7 @@ impl EditorWindow {
             self.size,
         ) {
             Ok(overlay) => {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     "composition overlay created"
                 );
@@ -1329,7 +1329,7 @@ impl EditorWindow {
         let retry_outcome = self.host.host_mut().retry_extension(SHELL_MODULE_NAME);
         match retry_outcome {
             Ok(()) => {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     module = SHELL_MODULE_NAME,
                     "safe mode retry requested"

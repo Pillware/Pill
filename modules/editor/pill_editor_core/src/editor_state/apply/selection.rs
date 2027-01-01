@@ -67,7 +67,7 @@ pub(super) fn apply(
                 if world.is_entity_valid(*entity) {
                     existing_entities.push(*entity);
                 } else {
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         entity = %entity,
                         "selection command dropped; the entity no longer exists"

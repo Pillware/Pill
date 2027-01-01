@@ -33,7 +33,7 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::utils::format_error_chain;
 use pill_core::warn;
-use pill_core::{error, info};
+use pill_core::{debug, error, info};
 // Coloured log blocks for the patch reports and the generation listing.
 use pill_core::telemetry::{log_block_colored, Colorize};
 use pill_engine::Engine;
@@ -4049,7 +4049,7 @@ fn apply_declared_module_settings(engine: &mut Engine, project_directory: &Path)
     }
     for registration in registrations {
         match (registration.apply)(engine.world_mut(), &resolution) {
-            Some(SettingsOutcome::Applied) => info!(
+            Some(SettingsOutcome::Applied) => debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = registration.module,
                 "[settings] applied a module's declared settings"

@@ -528,7 +528,7 @@ impl EditorDock {
         }
         activate_panel(&mut self.state, EditorPanel::Systems);
         activate_panel(&mut self.state, EditorPanel::Scene(0));
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             module_tabs = module_tabs.len(),
             "default layout restored"

@@ -94,7 +94,7 @@ pub fn request_preview_snapshots(
         let asset_label = asset_label(&request.asset);
         match snapshot_for(&request.asset, &request.id, background, assets) {
             Some(snapshot) => {
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     id = request.id,
                     asset = asset_label,

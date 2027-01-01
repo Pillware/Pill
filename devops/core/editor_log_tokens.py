@@ -35,10 +35,6 @@ SPLASH_HIDDEN_TOKEN = "splash hidden"
 SYSTEM_FRAME_REMOVED_TOKEN = "system frame removed"
 # Logged when closing the window ended the start instead of the splash.
 START_CANCELLED_TOKEN = "start cancelled"
-# The splash message line, once per change of the words under the bar. The
-# startup batch's crate count is logged in tenths of the batch, so a cold build
-# writes a handful of lines instead of one per crate.
-SPLASH_MESSAGE_TOKEN = "splash message"
 # The startup batch's crate plan: the total the host precalculated, and on the
 # finish line how many crates cargo had reported.
 STARTUP_BATCH_CRATES_TOKEN = "startup batch crates"

@@ -17,3 +17,9 @@ modules:
     fixture:
       gain: 1.5
       label: fixture
+
+host:
+  # The suites and benchmarks wait for lines the host and the editor log at debug.
+  logging:
+    targets:
+      engine::hot_reload: debug

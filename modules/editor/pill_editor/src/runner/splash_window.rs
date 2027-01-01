@@ -44,15 +44,6 @@ pub(super) const STARTUP_SPLASH_DELAY_SECONDS: f32 = 0.0;
 /// before the release starts.
 pub(super) const CLOSING_SPLASH_DELAY_SECONDS: f32 = 0.0;
 
-/// How many steps a startup batch's crate count is logged in.
-///
-/// The words under the bar show how many crates cargo has settled, so they
-/// change with every crate of a cold batch. That would log one line per crate,
-/// which is noise nobody reads, so the count is bucketed into tenths to keep
-/// only a few lines for a long build. The bar itself still fills crate by
-/// crate, because it is drawn from the progress snapshot every frame.
-const CRATE_PROGRESS_LOG_STEP_COUNT: usize = 10;
-
 // =============================================================================
 // Types
 // =============================================================================
@@ -86,8 +77,6 @@ pub(super) struct SplashWindow {
     /// Whether a frame has been presented and reported, so the shown line is
     /// logged once.
     first_frame_reported: bool,
-    /// The message key the splash last logged, so each key writes one line.
-    last_reported_message_key: Option<String>,
 }
 
 impl SplashWindow {
@@ -132,7 +121,6 @@ impl SplashWindow {
             show_after_seconds,
             made_for_quit,
             first_frame_reported: false,
-            last_reported_message_key: None,
         }
     }
 
@@ -216,24 +204,11 @@ impl SplashWindow {
         // Step 4: report that the splash is up, once.
         if !self.first_frame_reported {
             self.first_frame_reported = true;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 posture = format_posture_name(progress.posture),
                 modules = progress.modules.len(),
                 "splash shown"
-            );
-        }
-        // Step 5: the line under the bar, once per message key. It is what the
-        // splash tells the person it is doing, and the proof that the module
-        // being built or loaded reached it.
-        let splash_message = pill_editor_core::splash::build_message(&progress);
-        let message_key = build_splash_message_log_key(&progress, &splash_message);
-        if self.last_reported_message_key.as_deref() != Some(message_key.as_str()) {
-            self.last_reported_message_key = Some(message_key);
-            info!(
-                target: telemetry_target::EDITOR,
-                text = %splash_message,
-                "splash message"
             );
         }
     }
@@ -249,33 +224,6 @@ fn format_posture_name(posture: pill_editor_core::splash::SplashPosture) -> &'st
         pill_editor_core::splash::SplashPosture::Loading => "loading",
         pill_editor_core::splash::SplashPosture::Closing => "closing",
     }
-}
-
-/// The key a splash message is logged under: its text, except that a startup
-/// batch's crate count is bucketed into [`CRATE_PROGRESS_LOG_STEP_COUNT`]
-/// steps.
-///
-/// Only the log line is keyed. The words under the bar come from
-/// [`pill_editor_core::splash::build_message`] and the bar is drawn from the
-/// progress snapshot on every frame, so both still move as each crate settles.
-fn build_splash_message_log_key(
-    progress: &pill_editor_core::splash::SplashProgress,
-    splash_message: &str,
-) -> String {
-    let is_compiling_batch =
-        progress.active_module().is_none() && progress.batch_module_count.is_some();
-    let Some(compile_progress) = progress.compile_progress else {
-        return splash_message.to_owned();
-    };
-    if !is_compiling_batch || compile_progress.total_crate_count == 0 {
-        return splash_message.to_owned();
-    }
-    let settled_crate_count = compile_progress
-        .settled_crate_count
-        .min(compile_progress.total_crate_count);
-    let crate_step =
-        settled_crate_count * CRATE_PROGRESS_LOG_STEP_COUNT / compile_progress.total_crate_count;
-    format!("batch crate step {crate_step} of {CRATE_PROGRESS_LOG_STEP_COUNT}")
 }
 
 /// Builds the splash's data from the host's published progress, the posture
@@ -403,73 +351,6 @@ mod tests {
             build_bar_section_state(Host::Released, true),
             Section::Pending,
             "a released module empties its section"
-        );
-    }
-
-    /// The splash progress while a startup batch compiles `total_crates`
-    /// crates, with `settled_crates` of them reported by cargo so far.
-    fn new_batch_progress(
-        settled_crates: usize,
-        total_crates: usize,
-    ) -> pill_editor_core::splash::SplashProgress {
-        use pill_editor_core::splash::{
-            SplashCompileProgress, SplashPosture, SplashProgress, SplashStep,
-        };
-        SplashProgress {
-            posture: SplashPosture::Loading,
-            modules: Vec::new(),
-            active_module_index: None,
-            step: SplashStep::Building,
-            batch_module_count: Some(7),
-            compile_progress: Some(SplashCompileProgress {
-                settled_crate_count: settled_crates,
-                total_crate_count: total_crates,
-            }),
-            elapsed_seconds: 0.0,
-        }
-    }
-
-    /// The crate count in the message changes with every crate, but its log
-    /// line is written once per tenth of the batch.
-    #[test]
-    fn a_batch_message_is_logged_once_per_tenth_of_its_crates() {
-        let splash_message_log_keys: Vec<String> = [0usize, 24, 25, 246, 247]
-            .into_iter()
-            .map(|settled_crates| {
-                let progress = new_batch_progress(settled_crates, 247);
-                let splash_message = pill_editor_core::splash::build_message(&progress);
-                build_splash_message_log_key(&progress, &splash_message)
-            })
-            .collect();
-        assert_eq!(
-            splash_message_log_keys[0], splash_message_log_keys[1],
-            "the first tenth is one log line"
-        );
-        assert_ne!(
-            splash_message_log_keys[1], splash_message_log_keys[2],
-            "crossing a tenth writes a new line"
-        );
-        assert_ne!(
-            splash_message_log_keys[3], splash_message_log_keys[4],
-            "the finished batch writes the last line"
-        );
-    }
-
-    /// A message that names a module is logged on its own text, whatever crate
-    /// progress the batch left behind.
-    #[test]
-    fn a_module_message_is_logged_on_its_own_text() {
-        let mut progress = new_batch_progress(120, 247);
-        progress.modules = vec![pill_editor_core::splash::SplashModule {
-            name: "project".to_owned(),
-            state: pill_editor_core::splash::SplashModuleState::Working,
-        }];
-        progress.active_module_index = Some(0);
-        let splash_message = pill_editor_core::splash::build_message(&progress);
-        assert_eq!(
-            build_splash_message_log_key(&progress, &splash_message),
-            splash_message,
-            "a module line keeps its own text as the key"
         );
     }
 }

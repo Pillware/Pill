@@ -112,7 +112,7 @@ impl ShaderWatcher {
         }
 
         let (cooked_sender, cooked_shaders) = channel::<CookedShader>();
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             tree = tree_label,
             directory = %shaders_directory.display(),

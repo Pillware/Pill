@@ -97,7 +97,7 @@ fn load_from_path(layout_path: &Path) -> EditorDock {
                 // A document this build can upgrade in place: keep the layout
                 // the user arranged and write it back with the current version.
                 save_or_warn(&dock, layout_path);
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     path = %layout_path.display(),
                     from = previous_schema_version,
@@ -185,7 +185,7 @@ fn append_tab_beside(
 /// Log that the default layout replaced the document at `layout_path`, and the
 /// `reason` it did.
 fn log_layout_reset(layout_path: &Path, reason: &str) {
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         path = %layout_path.display(),
         reason,

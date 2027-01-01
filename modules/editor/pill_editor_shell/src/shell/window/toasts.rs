@@ -73,7 +73,7 @@ pub fn push_notices(shell_state: &mut EditorShellState, notices: &EditorNotices)
         shell_state
             .toast_session
             .push_toast(Toast::new(notice.notice_id, notice.notification.clone()));
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             seq = notice.notice_id,
             level = notice.notification.level.name(),
@@ -152,7 +152,7 @@ pub fn draw_toasts(
         if close_clicked && toast.closing_started_at.is_none() {
             toast.closing_started_at = Some(now_seconds);
             is_animating = true;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 seq = toast.notice_id,
                 "toast dismissed"
@@ -169,7 +169,7 @@ pub fn draw_toasts(
         let is_first_pass = toast.appeared_at == Some(now_seconds);
         if !is_first_pass && !toast_session.logged_notice_ids.contains(&toast.notice_id) {
             toast_session.logged_notice_ids.push(toast.notice_id);
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 level = toast.notification.level.name(),
                 seq = toast.notice_id,

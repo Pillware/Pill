@@ -758,7 +758,7 @@ impl HostConfig {
         let renderer_setting =
             Self::renderer_setting_for_posture(load_editor_crates, settings.requested_renderer());
         if renderer_setting != settings.requested_renderer() {
-            tracing::info!(
+            tracing::debug!(
                 target: telemetry_target::EDITOR,
                 setting = crate::switches::RENDERER_SETTING,
                 named = settings.requested_renderer().unwrap_or_default(),

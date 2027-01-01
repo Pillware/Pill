@@ -31,8 +31,8 @@ use std::thread::JoinHandle;
 
 // External crates
 use pill_core::error::{HostError, ModuleError};
-use pill_core::info;
 use pill_core::telemetry::telemetry_target;
+use pill_core::{debug, info};
 use pill_engine::{Engine, EngineApi, SystemOwner};
 
 // Current crate
@@ -251,7 +251,7 @@ mod slot {
             }
 
             crate::startup_progress::mark_loaded(extension_config.name.as_str());
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = extension_config.name.as_str(),
                 owner = system_owner.0,

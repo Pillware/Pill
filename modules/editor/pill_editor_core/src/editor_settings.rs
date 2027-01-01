@@ -942,7 +942,7 @@ pub fn adopt_former_file(layout_directory: &Path) {
         return;
     }
     match std::fs::rename(&former_file_path, &editor_settings_path) {
-        Ok(()) => pill_core::info!(
+        Ok(()) => pill_core::debug!(
             target: telemetry_target::EDITOR,
             from = %former_file_path.display(),
             to = %editor_settings_path.display(),

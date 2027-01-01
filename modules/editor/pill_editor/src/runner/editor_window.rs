@@ -785,14 +785,6 @@ impl EditorWindow {
             Arc::clone(&window),
             splash_size,
         );
-        if let Some(overlay) = &overlay {
-            info!(
-                target: telemetry_target::EDITOR,
-                window_surface = matches!(overlay.mode(), OverlayMode::WindowSurface),
-                floating = matches!(overlay.mode(), OverlayMode::Floating),
-                "overlay posture"
-            );
-        }
         // Step 4: the game viewport's window first - it carries the primary
         // surface, so the project renders through its own camera into a
         // child window the Game tab shows through. A refusal leaves the
@@ -862,7 +854,7 @@ impl EditorWindow {
                 // stopped build and returns.
                 if is_start_cancelled(&close_request_watch_in_tick) {
                     is_stopping = true;
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         "asked to leave during the start; stopping the build"
                     );
@@ -889,7 +881,7 @@ impl EditorWindow {
             if is_start_cancelled(&close_request_watch) {
                 window.set_visible(false);
                 drop(host_start);
-                info!(target: telemetry_target::EDITOR, "start cancelled");
+                debug!(target: telemetry_target::EDITOR, "start cancelled");
                 return Ok(None);
             }
             let host = host_start?;
@@ -899,7 +891,7 @@ impl EditorWindow {
             let splash_was_shown = splash.has_presented_frame();
             let (overlay, egui_renderer) = splash.into_ui_parts();
             if splash_was_shown {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     modules = pill_development_host::startup_progress::snapshot().modules.len(),
                     frames = drawn_frame_count.get(),
@@ -915,7 +907,17 @@ impl EditorWindow {
         let (_, visible_size) = system_frame::measure_visible_rectangle(&window);
         let size = (visible_size.width.max(1), visible_size.height.max(1));
         let scale_factor = window.scale_factor() as f32;
-        info!(
+        // Logged only now, because the host's start applies the project's log
+        // levels.
+        if let Some(overlay) = &overlay {
+            debug!(
+                target: telemetry_target::EDITOR,
+                window_surface = matches!(overlay.mode(), OverlayMode::WindowSurface),
+                floating = matches!(overlay.mode(), OverlayMode::Floating),
+                "overlay posture"
+            );
+        }
+        debug!(
             target: telemetry_target::EDITOR,
             detached = game_surface.as_ref().is_some_and(|game| game.detached),
             width = primary_size.0,
@@ -1144,13 +1146,13 @@ impl EditorWindow {
                 let cadence =
                     RedrawCadence::new(super::startup_settings().is_continuous_redraw_enabled);
                 if cadence.draws_every_frame() {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         editor_setting = pill_editor_core::editor_settings::CONTINUOUS_REDRAW_KEY,
                         "redraw continuous"
                     );
                 } else {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         idle_poll_ms = pill_editor_core::cadence::IDLE_POLL_INTERVAL.as_millis() as u64,
                         "redraw on demand"
@@ -1175,7 +1177,7 @@ impl EditorWindow {
             let world = editor.host.host_mut().engine_mut().world_mut();
             tool_fixture::register(world);
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             width = size.0,
             height = size.1,
@@ -1250,7 +1252,7 @@ impl EditorWindow {
         window.set_visible(false);
         drop(splash.into_ui_parts());
         if splash_was_shown {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 modules = pill_development_host::startup_progress::snapshot().modules.len(),
                 "splash hidden"
