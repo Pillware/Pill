@@ -1890,6 +1890,7 @@ impl Engine {
     /// [`should_exit_on_error`]: Engine::should_exit_on_error
     pub fn process_frame(&mut self) -> Result<(), Vec<CommandError>> {
         let frame_started_at = Instant::now();
+        pill_core::jobs::begin_frame();
         // The scope recorder groups the frame's roots by thread kind, and the
         // thread that runs the frame is the one that marks it here.
         #[cfg(feature = "metrics")]

@@ -16,8 +16,9 @@
 //! constructors.
 
 // Standard library
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -78,30 +79,53 @@ pub struct SceneTexture {
     pub kind: TextureKind,
     pub width: u32,
     pub height: u32,
-    image: SceneImage,
+    image: SceneBytes,
 }
 
-/// An encoded image, shared by every texture that uses it.
+/// A part of a file's bytes, such as an encoded image; its clones share them.
 #[derive(Clone)]
-struct SceneImage {
-    bytes: Arc<[u8]>,
+pub struct SceneBytes {
+    file: Arc<Vec<u8>>,
+    range: Range<usize>,
 }
 
-impl SceneTexture {
-    /// The base level as RGBA8: `(texels, width, height)`. A normal map that stores only red
-    /// and green gets its blue computed.
-    pub fn decode(&self) -> Result<(Vec<u8>, u32, u32), String> {
-        let (mut rgba, width, height) = decode_image(&self.image.bytes)?;
-        if self.kind == TextureKind::Normal {
-            fill_missing_blue(&mut rgba);
+impl SceneBytes {
+    fn whole(bytes: Vec<u8>) -> Self {
+        Self {
+            range: 0..bytes.len(),
+            file: Arc::new(bytes),
         }
-        Ok((rgba, width, height))
     }
 }
 
-impl std::fmt::Debug for SceneImage {
+impl std::ops::Deref for SceneBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.file[self.range.clone()]
+    }
+}
+
+impl SceneTexture {
+    /// The encoded image file.
+    pub fn encoded(&self) -> &SceneBytes {
+        &self.image
+    }
+}
+
+/// An encoded image's base level as RGBA8: `(texels, width, height)`. A normal map that stores
+/// only red and green gets its blue computed.
+pub fn decode_texture(encoded: &[u8], kind: TextureKind) -> Result<(Vec<u8>, u32, u32), String> {
+    let (mut rgba, width, height) = decode_image(encoded)?;
+    if kind == TextureKind::Normal {
+        fill_missing_blue(&mut rgba);
+    }
+    Ok((rgba, width, height))
+}
+
+impl std::fmt::Debug for SceneBytes {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "SceneImage({} bytes)", self.bytes.len())
+        write!(formatter, "SceneBytes({} bytes)", self.len())
     }
 }
 
@@ -143,32 +167,114 @@ pub struct Scene {
 pub fn load(path: &Path) -> Result<Scene, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let folder = path.parent().unwrap_or(Path::new("."));
-    parse(&bytes, |uri| {
+    SceneReader::open(bytes, |uri| {
         let file = folder.join(percent_decode(uri));
         std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))
-    })
+    })?
+    .into_scene()
 }
 
 /// Parses glTF or GLB bytes; `read_uri` returns the bytes of an external
 /// buffer or image named by a relative uri.
 pub fn parse(
     bytes: &[u8],
-    mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    read_uri: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Scene, String> {
-    let (document, blob) =
-        Document::from_bytes(bytes).map_err(|error| format!("glTF: {error:?}"))?;
+    SceneReader::open(bytes.to_vec(), read_uri)?.into_scene()
+}
+
+/// A glTF read up to its geometry; iterating reads one [`SceneMesh`] at a time, so a caller can
+/// spread a large model over frames.
+pub struct SceneReader {
+    pub textures: Vec<SceneTexture>,
+    pub materials: Vec<SceneMaterial>,
+    document: Document,
+    buffers: Vec<SceneBytes>,
+    primitives: VecDeque<DrawnPrimitive>,
+}
+
+/// One primitive of a node's mesh, not read yet.
+struct DrawnPrimitive {
+    label: String,
+    mesh: usize,
+    primitive: usize,
+    material: usize,
+    world: Matrix,
+}
+
+impl SceneReader {
+    /// [`parse`] without the meshes. Embedded images stay in `bytes`.
+    pub fn open(
+        bytes: Vec<u8>,
+        read_uri: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        open(bytes, read_uri)
+    }
+
+    fn into_scene(mut self) -> Result<Scene, String> {
+        Ok(Scene {
+            textures: std::mem::take(&mut self.textures),
+            materials: std::mem::take(&mut self.materials),
+            meshes: self.collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl Iterator for SceneReader {
+    type Item = Result<SceneMesh, String>;
+
+    /// The next primitive that draws something.
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(drawn) = self.primitives.pop_front() {
+            let primitive = &self.document.meshes[drawn.mesh].primitives[drawn.primitive];
+            match read_primitive(&self.document, &self.buffers, primitive, &drawn.world) {
+                Ok((_, indices, _)) if indices.is_empty() => {}
+                Ok((vertices, indices, has_tangents)) => {
+                    return Some(Ok(SceneMesh {
+                        name: format!("{}_{}", drawn.label, drawn.primitive),
+                        vertices,
+                        indices,
+                        material: drawn.material,
+                        has_tangents,
+                    }))
+                }
+                Err(error) => {
+                    return Some(Err(format!(
+                        "mesh {} primitive {}: {error}",
+                        drawn.mesh, drawn.primitive
+                    )))
+                }
+            }
+        }
+        None
+    }
+}
+
+fn open(
+    bytes: Vec<u8>,
+    mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<SceneReader, String> {
+    let (document, blob_bytes) = Document::from_bytes(&bytes)
+        .map(|(document, blob)| (document, blob.map(<[u8]>::len)))
+        .map_err(|error| format!("glTF: {error:?}"))?;
+    let file = SceneBytes::whole(bytes);
+    // The BIN chunk runs to the end of the file.
+    let blob = blob_bytes.map(|length| SceneBytes {
+        range: file.len() - length..file.len(),
+        ..file.clone()
+    });
 
     // Step 1: Every buffer's bytes.
-    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(document.buffers.len());
+    let mut buffers: Vec<SceneBytes> = Vec::with_capacity(document.buffers.len());
     for (index, buffer) in document.buffers.iter().enumerate() {
         let data = match &buffer.uri {
-            Some(uri) if uri.starts_with("data:") => decode_data_uri(uri)?,
-            Some(uri) => {
-                read_uri(uri).map_err(|error| format!("buffer {index} ({uri}): {error}"))?
-            }
-            None => blob
-                .ok_or_else(|| format!("buffer {index} has no uri and the file has no BIN chunk"))?
-                .to_vec(),
+            Some(uri) if uri.starts_with("data:") => SceneBytes::whole(decode_data_uri(uri)?),
+            Some(uri) => SceneBytes::whole(
+                read_uri(uri).map_err(|error| format!("buffer {index} ({uri}): {error}"))?,
+            ),
+            None => blob.clone().ok_or_else(|| {
+                format!("buffer {index} has no uri and the file has no BIN chunk")
+            })?,
         };
         if data.len() < buffer.byte_length {
             return Err(format!(
@@ -229,32 +335,23 @@ pub fn parse(
     }
 
     // Step 3: Read each used image once, and its size from its header.
-    let mut images: HashMap<usize, (SceneImage, u32, u32)> = HashMap::new();
+    let mut images: HashMap<usize, (SceneBytes, u32, u32)> = HashMap::new();
     for &(image, _) in &jobs {
         if images.contains_key(&image) {
             continue;
         }
         let entry = &document.images[image];
         let bytes = match (&entry.uri, entry.buffer_view) {
-            (Some(uri), _) if uri.starts_with("data:") => decode_data_uri(uri)?,
-            (Some(uri), _) => {
-                read_uri(uri).map_err(|error| format!("image {image} ({uri}): {error}"))?
-            }
-            (None, Some(view)) => buffer_view_bytes(&document, &buffers, view)?.to_vec(),
+            (Some(uri), _) if uri.starts_with("data:") => SceneBytes::whole(decode_data_uri(uri)?),
+            (Some(uri), _) => SceneBytes::whole(
+                read_uri(uri).map_err(|error| format!("image {image} ({uri}): {error}"))?,
+            ),
+            (None, Some(view)) => buffer_view_bytes(&document, &buffers, view)?,
             (None, None) => return Err(format!("image {image} has neither uri nor buffer view")),
         };
         let (width, height) =
             image_size(&bytes).map_err(|error| format!("image {image}: {error}"))?;
-        images.insert(
-            image,
-            (
-                SceneImage {
-                    bytes: bytes.into(),
-                },
-                width,
-                height,
-            ),
-        );
+        images.insert(image, (bytes, width, height));
     }
     let textures = jobs
         .iter()
@@ -271,7 +368,7 @@ pub fn parse(
         .collect();
 
     // Step 4: Walk the scene graph and bake each node's world transform.
-    let mut meshes = Vec::new();
+    let mut primitives = VecDeque::new();
     let mut default_material = None;
     let instances: Vec<(String, usize, Matrix)> = match document
         .scenes
@@ -330,27 +427,22 @@ pub fn parse(
                     materials.len() - 1
                 }),
             };
-            let (vertices, indices, has_tangents) =
-                read_primitive(&document, &buffers, primitive, &world).map_err(|error| {
-                    format!("mesh {mesh_index} primitive {primitive_index}: {error}")
-                })?;
-            if indices.is_empty() {
-                continue;
-            }
-            meshes.push(SceneMesh {
-                name: format!("{label}_{primitive_index}"),
-                vertices,
-                indices,
+            primitives.push_back(DrawnPrimitive {
+                label: label.clone(),
+                mesh: mesh_index,
+                primitive: primitive_index,
                 material,
-                has_tangents,
+                world,
             });
         }
     }
 
-    Ok(Scene {
-        meshes,
+    Ok(SceneReader {
         textures,
         materials,
+        document,
+        buffers,
+        primitives,
     })
 }
 
@@ -543,7 +635,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 /// Reads one triangle primitive in world space: (vertices, indices, has tangents).
 fn read_primitive(
     document: &Document,
-    buffers: &[Vec<u8>],
+    buffers: &[SceneBytes],
     primitive: &goth_gltf::Primitive<goth_gltf::default_extensions::Extensions>,
     world: &Matrix,
 ) -> Result<(Vec<SceneVertex>, Vec<u32>, bool), String> {
@@ -633,7 +725,7 @@ fn read_primitive(
 /// checks that every element lies inside the buffer.
 fn accessor_layout<'a>(
     document: &Document,
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [SceneBytes],
     accessor: usize,
 ) -> Result<(&'a [u8], usize, usize, usize), String> {
     let entry = document
@@ -672,13 +764,13 @@ fn accessor_layout<'a>(
             buffer.len()
         ));
     }
-    Ok((buffer.as_slice(), base, stride, component_size))
+    Ok((&buffer[..], base, stride, component_size))
 }
 
 /// Every component of a float (or normalised integer) accessor, flattened.
 fn read_floats(
     document: &Document,
-    buffers: &[Vec<u8>],
+    buffers: &[SceneBytes],
     accessor: usize,
 ) -> Result<Vec<f32>, String> {
     let (buffer, base, stride, size) = accessor_layout(document, buffers, accessor)?;
@@ -715,7 +807,7 @@ fn read_floats(
 /// An index accessor as `u32`.
 fn read_indices(
     document: &Document,
-    buffers: &[Vec<u8>],
+    buffers: &[SceneBytes],
     accessor: usize,
 ) -> Result<Vec<u32>, String> {
     let (buffer, base, stride, _) = accessor_layout(document, buffers, accessor)?;
@@ -752,18 +844,25 @@ fn decode_normalized(component_type: ComponentType, raw: f32) -> f32 {
 }
 
 /// The bytes of a buffer view (an image stored inside a buffer).
-fn buffer_view_bytes<'a>(
+fn buffer_view_bytes(
     document: &Document,
-    buffers: &'a [Vec<u8>],
+    buffers: &[SceneBytes],
     view: usize,
-) -> Result<&'a [u8], String> {
+) -> Result<SceneBytes, String> {
     let entry = document
         .buffer_views
         .get(view)
         .ok_or_else(|| format!("buffer view {view} out of range"))?;
     buffers
         .get(entry.buffer)
-        .and_then(|buffer| buffer.get(entry.byte_offset..entry.byte_offset + entry.byte_length))
+        .filter(|buffer| entry.byte_offset + entry.byte_length <= buffer.len())
+        .map(|buffer| {
+            let start = buffer.range.start + entry.byte_offset;
+            SceneBytes {
+                file: Arc::clone(&buffer.file),
+                range: start..start + entry.byte_length,
+            }
+        })
         .ok_or_else(|| format!("buffer view {view} exceeds its buffer"))
 }
 
@@ -1036,6 +1135,45 @@ mod tests {
         assert_eq!(decode_normalized(ComponentType::Short, -32768.0), -1.0);
         assert_eq!(decode_normalized(ComponentType::Byte, -128.0), -1.0);
         assert_eq!(decode_normalized(ComponentType::Byte, 127.0), 1.0);
+    }
+
+    /// The triangle as a GLB whose BIN chunk also holds a 1x1 PNG, used as the base colour.
+    #[test]
+    fn glb_embedded_image_is_a_range_of_the_file() {
+        let mut png_bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().expect("a header");
+        writer.write_image_data(&[9, 8, 7, 255]).expect("a texel");
+        drop(writer);
+        let mut json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{0}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{0}}}],
+            "images":[{{"bufferView":0,"mimeType":"image/png"}}],"textures":[{{"source":0}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}]}}"#,
+            png_bytes.len()
+        );
+        while json.len() % 4 != 0 {
+            json.push(' ');
+        }
+        let mut glb = b"glTF".to_vec();
+        let total = 28 + json.len() + png_bytes.len();
+        for word in [2, total as u32, json.len() as u32, 0x4E4F_534A] {
+            glb.extend(word.to_le_bytes());
+        }
+        glb.extend(json.as_bytes());
+        glb.extend((png_bytes.len() as u32).to_le_bytes());
+        glb.extend(0x004E_4942_u32.to_le_bytes());
+        glb.extend(&png_bytes);
+
+        let scene = parse(&glb, |_| Err("no files".to_string())).expect("parses");
+
+        let texture = &scene.textures[0];
+        assert_eq!(**texture.encoded(), png_bytes[..]);
+        assert_eq!(
+            decode_texture(texture.encoded(), texture.kind),
+            Ok((vec![9, 8, 7, 255], 1, 1))
+        );
     }
 
     #[test]

@@ -3,16 +3,15 @@
 
 // External crates
 use glam::{EulerRot, Quat, Vec3};
-use pill_assets::gltf_scene::Scene;
+use pill_assets::gltf_scene::{SceneMaterial, SceneMesh, SceneTexture};
 use pill_engine::{
-    pill_project, system, AssetLoader, AssetManager, Component, Engine, Handle, Input, MouseButton,
-    Query, Res, ResMut, Resource, SystemError, World,
+    pill_project, system, AssetManager, Component, Engine, Handle, Input, MouseButton, Query, Res,
+    ResMut, Resource, SystemError, World,
 };
 use pill_rendering::gltf::GltfImport;
 use pill_rendering::{
     sky_material, CameraComponent, DirectionalLightComponent, Material, Mesh,
-    MeshRendererComponent, Shader, SkyComponent, Texture, TextureType, TransformComponent,
-    EQUIRECT_SHADER_PATH,
+    MeshRendererComponent, Shader, SkyComponent, Texture, TransformComponent, EQUIRECT_SHADER_PATH,
 };
 
 extern crate self as gltf_viewer_rust;
@@ -59,10 +58,37 @@ pub fn register(engine: &mut Engine) -> u32 {
     pill_rendering::register(engine)
 }
 
-/// The model and the panorama, read but not in the world yet.
+/// The model and the panorama, and how much of them is in the world.
 struct Files {
-    scene: Scene,
-    panorama: Texture,
+    textures: Vec<SceneTexture>,
+    materials: Vec<SceneMaterial>,
+    meshes: Meshes,
+    panorama: Option<Texture>,
+    added_materials: Vec<Handle<Material>>,
+    low: Vec3,
+    high: Vec3,
+}
+
+/// The model's meshes in order; the web reads each one as it is taken.
+type Meshes = Box<dyn Iterator<Item = Result<SceneMesh, String>> + Send + Sync>;
+
+impl Files {
+    fn new(
+        textures: Vec<SceneTexture>,
+        materials: Vec<SceneMaterial>,
+        meshes: Meshes,
+        panorama: Texture,
+    ) -> Self {
+        Self {
+            textures,
+            materials,
+            meshes,
+            panorama: Some(panorama),
+            added_materials: Vec::new(),
+            low: Vec3::MAX,
+            high: Vec3::MIN,
+        }
+    }
 }
 
 /// Native: the files `PILL_GLTF` and `PILL_SKY` name, or the defaults under `<repo>/local/assets`.
@@ -73,9 +99,10 @@ mod source {
 
     // External crates
     use pill_engine::{AssetLoader, World};
+    use pill_rendering::TextureType;
 
     // Internal modules
-    use super::{apply_files, files, Files};
+    use super::{apply_files, Files, Texture};
 
     const DEFAULT_MODEL: &str = "gltf/DamagedHelmet.glb";
     const DEFAULT_SKY: &str = "hdri/studio_small_08_1k.hdr";
@@ -93,12 +120,18 @@ mod source {
         );
     }
 
-    fn read_files() -> Result<Option<Files>, String> {
+    fn read_files() -> Result<Files, String> {
         let scene = pill_assets::gltf_scene::load(&asset_path("PILL_GLTF", DEFAULT_MODEL))?;
-        files(
-            scene,
-            AssetLoader::Path(asset_path("PILL_SKY", DEFAULT_SKY)),
-        )
+        let sky = AssetLoader::Path(asset_path("PILL_SKY", DEFAULT_SKY));
+        let panorama =
+            Texture::new("sky", TextureType::Equirect, sky).map_err(|error| error.to_string())?;
+        let meshes = Box::new(scene.meshes.into_iter().map(Ok));
+        Ok(Files::new(
+            scene.textures,
+            scene.materials,
+            meshes,
+            panorama,
+        ))
     }
 
     /// The file the environment variable names, or `default` under `<repo>/local/assets`.
@@ -106,8 +139,9 @@ mod source {
         if let Some(path) = std::env::var_os(variable) {
             return path.into();
         }
+        // `file!()` is absolute when the launcher builds this crate, and then `join` keeps it whole.
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(file!())
+            .join(Path::new(file!()))
             .ancestors()
             .nth(7)
             .expect(
@@ -122,53 +156,60 @@ mod source {
 #[cfg(target_arch = "wasm32")]
 mod source {
     // External crates
+    use pill_assets::gltf_scene::SceneReader;
     use pill_core::platform::http;
-    use pill_engine::{AssetLoader, World};
+    use pill_engine::World;
+    use pill_rendering::TextureType;
 
     // Internal modules
-    use super::{apply_files, files, Files};
+    use super::{apply_files, Files, Texture};
 
     const MODEL_URL: &str = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/DamagedHelmet/glTF-Binary/DamagedHelmet.glb";
     const SKY_URL: &str =
         "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/studio_small_08_1k.hdr";
 
-    /// Downloads the files on the browser's event loop, then decodes them on a load job.
+    /// Downloads the files and decodes the sky on a Web Worker, then parses the model on a load
+    /// job.
     pub(super) fn start_load(world: &mut World) {
         world.spawn_load_after(
             "gltf_viewer",
-            async { Ok((http::get(MODEL_URL).await?, http::get(SKY_URL).await?)) },
-            |(model, sky), _progress| parse_files(&model, sky),
+            async {
+                let model = http::get(MODEL_URL).await?;
+                let sky = http::download(SKY_URL).await?;
+                let panorama = Texture::decode_off_thread("sky", TextureType::Equirect, sky)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok((model, panorama))
+            },
+            |(model, panorama), _progress| open_files(model, panorama),
             apply_files,
         );
     }
 
-    fn parse_files(model: &[u8], sky: Vec<u8>) -> Result<Option<Files>, String> {
-        let scene = pill_assets::gltf_scene::parse(model, |uri| {
+    fn open_files(model: Vec<u8>, panorama: Texture) -> Result<Files, String> {
+        let mut scene = SceneReader::open(model, |uri| {
             Err(format!(
                 "{uri} is a separate file; the web build reads a .glb or embedded data"
             ))
         })?;
-        files(scene, AssetLoader::Bytes(sky.into_boxed_slice()))
+        let textures = std::mem::take(&mut scene.textures);
+        let materials = std::mem::take(&mut scene.materials);
+        Ok(Files::new(textures, materials, Box::new(scene), panorama))
     }
 }
 
-fn files(scene: Scene, sky: AssetLoader) -> Result<Option<Files>, String> {
-    let panorama =
-        Texture::new("sky", TextureType::Equirect, sky).map_err(|error| error.to_string())?;
-    Ok(Some(Files { scene, panorama }))
-}
-
-fn apply_files(world: &mut World, files: &mut Option<Files>) -> Result<bool, String> {
-    match files.take() {
-        Some(files) => build_scene(world, files).map(|()| true),
-        None => Ok(true),
+/// Adds the textures, materials and sky, then a mesh per call, then the lights and the camera.
+fn apply_files(world: &mut World, files: &mut Files) -> Result<bool, String> {
+    if let Some(panorama) = files.panorama.take() {
+        add_materials(world, files)?;
+        spawn_sky(world, panorama)?;
+        return Ok(false);
     }
-}
-
-fn build_scene(world: &mut World, files: Files) -> Result<(), String> {
-    world.insert_resource(Orbit::around(&files.scene));
-    spawn_model(world, files.scene)?;
-    spawn_sky(world, files.panorama)?;
+    if let Some(mesh) = files.meshes.next() {
+        add_mesh(world, files, mesh?)?;
+        return Ok(false);
+    }
+    world.insert_resource(Orbit::around(files.low, files.high));
     for (travel, color, intensity) in LIGHTS {
         let travel = Vec3::from(travel).normalize();
         spawn(
@@ -190,17 +231,16 @@ fn build_scene(world: &mut World, files: Files) -> Result<(), String> {
         CameraComponent::default(),
     )?;
     pill_core::info!(target: "project", "[gltf_viewer] loaded");
-    Ok(())
+    Ok(true)
 }
 
-fn spawn_model(world: &mut World, scene: Scene) -> Result<(), String> {
+fn add_materials(world: &mut World, files: &mut Files) -> Result<(), String> {
     let import = GltfImport::default();
-    let textures: Vec<Handle<Texture>> = scene
-        .textures
+    let textures: Vec<Handle<Texture>> = std::mem::take(&mut files.textures)
         .into_iter()
         .map(|texture| Ok(assets(world)?.add(import.texture(texture)?)))
         .collect::<Result<_, String>>()?;
-    let materials: Vec<Handle<Material>> = scene
+    files.added_materials = files
         .materials
         .iter()
         .map(|material| {
@@ -208,16 +248,21 @@ fn spawn_model(world: &mut World, scene: Scene) -> Result<(), String> {
             Ok(assets(world)?.add(material))
         })
         .collect::<Result<_, String>>()?;
-    for mesh in scene.meshes {
-        let material = materials[mesh.material];
-        let mesh: Handle<Mesh> = assets(world)?.add(import.mesh(mesh));
-        let renderer = MeshRendererComponent::builder()
-            .mesh(&mesh)
-            .material(&material)
-            .build();
-        spawn(world, TransformComponent::default(), renderer)?;
-    }
     Ok(())
+}
+
+fn add_mesh(world: &mut World, files: &mut Files, mesh: SceneMesh) -> Result<(), String> {
+    for vertex in &mesh.vertices {
+        files.low = files.low.min(vertex.position.into());
+        files.high = files.high.max(vertex.position.into());
+    }
+    let material = files.added_materials[mesh.material];
+    let mesh: Handle<Mesh> = assets(world)?.add(GltfImport::default().mesh(mesh));
+    let renderer = MeshRendererComponent::builder()
+        .mesh(&mesh)
+        .material(&material)
+        .build();
+    spawn(world, TransformComponent::default(), renderer)
 }
 
 fn spawn_sky(world: &mut World, panorama: Texture) -> Result<(), String> {
@@ -268,16 +313,8 @@ pub(crate) fn orbit_system(
 }
 
 impl Orbit {
-    /// In front of `scene`, far enough away to see all of it.
-    fn around(scene: &Scene) -> Self {
-        let positions = scene
-            .meshes
-            .iter()
-            .flat_map(|mesh| &mesh.vertices)
-            .map(|vertex| Vec3::from(vertex.position));
-        let (low, high) = positions.fold((Vec3::MAX, Vec3::MIN), |(low, high), position| {
-            (low.min(position), high.max(position))
-        });
+    /// In front of the box from `low` to `high`, far enough away to see all of it.
+    fn around(low: Vec3, high: Vec3) -> Self {
         Self {
             centre: (low + high) / 2.0,
             distance: (high - low).length() / 2.0 * START_DISTANCE,

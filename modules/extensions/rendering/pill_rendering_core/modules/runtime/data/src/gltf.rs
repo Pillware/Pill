@@ -5,7 +5,10 @@
 use std::sync::Arc;
 
 // External crates
-use pill_assets::gltf_scene::{SceneMaterial, SceneMesh, SceneTexture, TextureKind};
+use pill_assets::gltf_scene::{
+    decode_texture, SceneBytes, SceneMaterial, SceneMesh, SceneTexture, TextureKind,
+};
+use pill_core::platform::worker;
 use pill_engine::Handle;
 
 // Current crate
@@ -64,9 +67,13 @@ impl GltfImport {
             texture.width >> halvings,
             texture.height >> halvings,
             Arc::new(GltfTexels {
-                negates_green: self.normal_green_points_down && texture.kind == TextureKind::Normal,
-                texture,
-                halvings,
+                finish: Finish {
+                    kind: texture.kind,
+                    negates_green: self.normal_green_points_down
+                        && texture.kind == TextureKind::Normal,
+                    halvings,
+                },
+                encoded: texture.encoded().clone(),
             }),
         )
         .map_err(|error| error.to_string())
@@ -107,14 +114,25 @@ pub fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>)
 /// A glTF image, decoded and halved to the size cap when it is uploaded.
 #[derive(Debug)]
 struct GltfTexels {
-    texture: SceneTexture,
-    halvings: u32,
-    negates_green: bool,
+    encoded: SceneBytes,
+    finish: Finish,
 }
 
-impl TexelSource for GltfTexels {
-    fn decode(&self) -> Result<Vec<u8>, String> {
-        let (mut rgba, mut width, mut height) = self.texture.decode()?;
+/// What a decoded glTF image goes through to become the texture's texels.
+#[derive(Clone, Copy, Debug)]
+struct Finish {
+    kind: TextureKind,
+    negates_green: bool,
+    halvings: u32,
+}
+
+impl Finish {
+    /// The texture kinds in the order they are declared, which [`Self::header`] numbers them by.
+    const KINDS: [TextureKind; 3] = [TextureKind::Color, TextureKind::Linear, TextureKind::Normal];
+
+    /// The texels of `encoded`: decoded, green negated when asked, halved to the cap.
+    fn texels(self, encoded: &[u8]) -> Result<Vec<u8>, String> {
+        let (mut rgba, mut width, mut height) = decode_texture(encoded, self.kind)?;
         if self.negates_green {
             for texel in rgba.as_chunks_mut::<4>().0 {
                 texel[1] = 255 - texel[1];
@@ -124,6 +142,44 @@ impl TexelSource for GltfTexels {
             (rgba, width, height) = halve(&rgba, width, height);
         }
         Ok(rgba)
+    }
+
+    /// The three bytes a worker job reads the finish from.
+    fn header(self) -> [u8; 3] {
+        [
+            self.kind as u8,
+            u8::from(self.negates_green),
+            self.halvings as u8,
+        ]
+    }
+
+    /// [`Self::texels`] of a [`Self::header`] and the encoded image after it.
+    fn texels_on_worker(input: &[u8]) -> Result<Vec<u8>, String> {
+        let [kind, negates_green, halvings, encoded @ ..] = input else {
+            return Err("a texel job without its header".to_owned());
+        };
+        let kind = *Self::KINDS
+            .get(usize::from(*kind))
+            .ok_or_else(|| format!("a texel job of unknown kind {kind}"))?;
+        let finish = Self {
+            kind,
+            negates_green: *negates_green != 0,
+            halvings: u32::from(*halvings),
+        };
+        finish.texels(encoded)
+    }
+}
+
+impl TexelSource for GltfTexels {
+    fn decode(&self) -> Result<Vec<u8>, String> {
+        self.finish.texels(&self.encoded)
+    }
+
+    fn decode_off_thread(&self) -> crate::TexelsOffThread<'_> {
+        Box::pin(async {
+            let image = worker::Input::from(&self.encoded[..]);
+            worker::run(Finish::texels_on_worker, &self.finish.header(), &image).await
+        })
     }
 }
 
@@ -185,6 +241,17 @@ mod tests {
         }
     }
 
+    /// A 2x2 image of one colour, as the crate's decoder reads it.
+    fn encoded_2x2(texel: [u8; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().expect("a header");
+        writer.write_image_data(&texel.repeat(4)).expect("texels");
+        drop(writer);
+        bytes
+    }
+
     #[test]
     fn mesh_without_uvs_has_finite_unit_tangents() {
         let mesh = GltfImport::default().mesh(triangle([[0.0; 2]; 3]));
@@ -201,6 +268,20 @@ mod tests {
         let mesh = GltfImport::default().mesh(triangle([[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]));
         assert_eq!(mesh.vertices[0].tangent, [1.0, 0.0, 0.0]);
         assert_eq!(mesh.vertices[0].bitangent, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn texels_on_worker_finish_survives_the_header() {
+        let finish = Finish {
+            kind: TextureKind::Normal,
+            negates_green: true,
+            halvings: 1,
+        };
+        let image = encoded_2x2([10, 20, 30, 255]);
+        let sent = [&finish.header()[..], &image].concat();
+        let answer = Finish::texels_on_worker(&sent);
+        assert_eq!(answer, Ok(vec![10, 235, 30, 255]));
+        assert_eq!(answer, finish.texels(&image));
     }
 
     #[test]

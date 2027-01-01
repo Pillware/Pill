@@ -229,6 +229,53 @@ pub(crate) fn read_mapped_buffer<T>(
     }
 }
 
+/// The texels of one level of `texture`, every layer, without row padding.
+#[cfg(test)]
+pub(crate) fn read_texture_level(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    level: u32,
+) -> Vec<u8> {
+    let size = texture
+        .size()
+        .mip_level_size(level, wgpu::TextureDimension::D2);
+    let texel_bytes = texture.format().block_copy_size(None).expect("a colour");
+    let padded = crate::gpu::texture_uploader::padded_row_bytes(size.width, texel_bytes);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("texture level"),
+        size: u64::from(padded) * u64::from(size.height * size.depth_or_array_layers),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            mip_level: level,
+            ..texture.as_image_copy()
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(size.height),
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let sources = [(&buffer, buffer.size())];
+    read_buffers_blocking(device, queue, "texture level", &sources, |read| {
+        read[0]
+            .chunks_exact(padded as usize)
+            .flat_map(|row| &row[..(size.width * texel_bytes) as usize])
+            .copied()
+            .collect()
+    })
+    .expect("the level is read back")
+}
+
 /// Reads one or more buffers back to the CPU, waiting for the GPU to finish.
 ///
 /// Each `(source, byte_count)` pair is copied into its own `MAP_READ` staging

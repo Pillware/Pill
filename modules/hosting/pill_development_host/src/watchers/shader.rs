@@ -264,7 +264,7 @@ fn cook_shader_tree_for_changed_outputs(
     for source in &cook_report.discovered_sources {
         let output_path = source.with_extension("wgsl");
         // A source that the SPIR-V rule compiled instead of the WGSL rule (a
-        // ray tracing or compute stage) has no WGSL to hand over. The module
+        // ray tracing stage) has no WGSL to hand over. The module
         // embeds its SPIR-V at build time, so the watcher logs this at debug
         // and moves on.
         if !output_path.is_file() && source.with_extension("spv").is_file() {

@@ -68,6 +68,16 @@ pub(crate) fn create_texture_with_view(
     (texture, view)
 }
 
+/// A view of one mip level of `texture`.
+pub(crate) fn level_view(texture: &Texture, level: u32) -> TextureView {
+    texture.create_view(&TextureViewDescriptor {
+        label: Some("one level"),
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    })
+}
+
 /// Writes `texels` into `mip_level` of a 2D texture `layer_count` layers deep,
 /// with tightly packed rows of `bytes_per_texel` bytes each.
 pub(crate) fn write_texture_mip_level(

@@ -3,7 +3,7 @@
 
 // Current crate
 use crate::{
-    assets::TextureType,
+    assets::{expected_byte_count, TextureType},
     error::{try_run_gpu_work_capturing_errors, Result},
     gpu::sampler::clamp_sampler,
     gpu::texture::create_texture_with_view,
@@ -83,20 +83,34 @@ impl RendererTexture {
         texture_type: TextureType,
         staging: Option<&wgpu::Buffer>,
     ) -> Result<Self> {
+        let byte_count = texel_bytes.len();
+        let size = (width, height);
+        let created = Self::new_empty(device, texture_name, byte_count, size, texture_type)?;
+        // The copy and mip draws reach the GPU when `encoder` is submitted, which has to happen
+        // before any submit that samples the texture.
+        uploader.upload(device, encoder, &created.texture, texel_bytes, staging);
+        Ok(created)
+    }
+
+    /// [`Self::new_texture`] before its texels, `byte_count` of them, are copied in.
+    pub(crate) fn new_empty(
+        device: &wgpu::Device,
+        texture_name: Option<&str>,
+        byte_count: usize,
+        (width, height): (u32, u32),
+        texture_type: TextureType,
+    ) -> Result<Self> {
         // Step 1: Check that the bytes match the declared size and type.
         // `write_texture` fails validation when they do not, with a report
         // about the copy itself; this check names the asset and gives the
         // expected byte count instead.
         let layer_count = texture_type.layer_count();
-        let bytes_per_texel = texture_type.bytes_per_texel() as u32;
-        let expected_bytes =
-            width as usize * height as usize * bytes_per_texel as usize * layer_count as usize;
-        if texel_bytes.len() != expected_bytes {
+        let expected_bytes = expected_byte_count(texture_type, width, height);
+        if byte_count != expected_bytes {
             return Err(crate::error::RendererError::Other {
                 detail: format!(
-                    "texture `{}` declares {width}x{height} {texture_type:?} but carries {} bytes (expected {expected_bytes})",
-                    texture_name.unwrap_or("<unnamed>"),
-                    texel_bytes.len()
+                    "texture `{}` declares {width}x{height} {texture_type:?} but carries {byte_count} bytes (expected {expected_bytes})",
+                    texture_name.unwrap_or("<unnamed>")
                 ),
             });
         }
@@ -141,10 +155,6 @@ impl RendererTexture {
             })
         })
         .map_err(|detail| texture_failure(texture_name, "creation", detail))?;
-
-        // The copy and mip draws reach the GPU when `encoder` is submitted, which has to happen
-        // before any submit that samples the texture.
-        uploader.upload(device, encoder, &texture, texel_bytes, staging);
 
         // Step 4: Create the view. A cubemap's six layers are one cube to a
         // shader.

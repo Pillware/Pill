@@ -24,6 +24,7 @@ use crate::{
     },
     renderer::SharedGpuState,
     resources::{
+        environment_textures::SkyBakes,
         uploads::{MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads},
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTextureHandle, UniformGroupReads, Vertex,
@@ -133,6 +134,7 @@ pub(crate) struct RenderingResourcesManager {
     /// Store revision the mesh and texture columns were last compared against; between
     /// revisions only finished uploads come in, so the comparison is skipped.
     scanned_revision: Option<u64>,
+    sweep_due: bool,
     textures_refused: bool,
     /// Shader objects by asset key.
     shaders: GpuObjectColumn<RendererShaderHandle>,
@@ -146,6 +148,7 @@ pub(crate) struct RenderingResourcesManager {
     pub(crate) upload_jobs: Uploads,
     /// The texture jobs on their way and the ones that failed.
     texture_jobs: UploadLedger,
+    bakes: HashMap<u64, SkyBakes>,
     /// The mesh jobs on their way and the ones that failed.
     mesh_jobs: UploadLedger,
     /// Builds the shader objects off the frame.
@@ -255,13 +258,15 @@ impl RenderingResourcesManager {
         Ok(Self {
             synced_revision: None,
             scanned_revision: None,
+            sweep_due: false,
             textures_refused: false,
             shaders: GpuObjectColumn::new(),
             materials: GpuObjectColumn::new(),
             textures: GpuObjectColumn::new(),
             meshes: GpuObjectColumn::new(),
-            upload_jobs: Uploads::new(&state.device),
+            upload_jobs: Uploads::new(&state.device, &state.queue),
             texture_jobs: UploadLedger::default(),
+            bakes: HashMap::new(),
             mesh_jobs: UploadLedger::default(),
             shader_compiles: JobSet::default(),
             shader_jobs: UploadLedger::default(),
@@ -296,7 +301,7 @@ impl RenderingResourcesManager {
 
         // Step 1: Shaders, which materials build against.
         self.changed_asset_keys.clear();
-        let scan = self.scanned_revision != Some(revision);
+        let scan = std::mem::take(&mut self.sweep_due) || self.scanned_revision != Some(revision);
         self.scanned_revision = Some(revision);
         let shaders_deferred = self.sync_shaders(assets, state, scan);
         // Step 2: Meshes and textures finished on the pool. A mesh draws once it lands; a
@@ -325,14 +330,11 @@ impl RenderingResourcesManager {
             .uploads
             .longest_frame_ms
             .max(sync_started_at.elapsed().as_secs_f64() * 1000.0);
-        // Step 4: The revision counts as synced only once nothing is left over.
-        if shaders_deferred || meshes_deferred || textures_deferred {
-            return;
-        }
-        // An object that landed without a scan may belong to an asset removed while its job ran;
-        // one more scan sweeps it.
-        if landed && !scan {
-            self.scanned_revision = None;
+        // Step 4: An object that landed without a scan may belong to an asset removed while its job
+        // ran; one more scan sweeps it, even while a sky's light still bakes.
+        self.sweep_due = landed && !scan;
+        // The revision counts as synced only once nothing is left over.
+        if shaders_deferred || meshes_deferred || textures_deferred || self.sweep_due {
             return;
         }
         self.synced_revision = Some(revision);
@@ -562,7 +564,7 @@ impl RenderingResourcesManager {
     }
 
     /// Takes in finished texture uploads and, when `scan`, sends every changed texture. Returns
-    /// whether one is on its way or unsent; an old object stays bound until its replacement lands.
+    /// whether one is on its way, unsent or baking its light; an old one stays bound meanwhile.
     fn sync_textures(
         &mut self,
         assets: &AssetManager,
@@ -611,15 +613,22 @@ impl RenderingResourcesManager {
             if let Some(texel_buffer) = texel_buffer {
                 storage.texel_buffers.insert(uploaded.key, texel_buffer);
             }
-            storage.environments.remove(&uploaded.key);
-            if let Some(environment) = environment {
-                storage.environments.insert(uploaded.key, environment);
+            // The old light stays bound until the new one is baked.
+            if let Some(bake) = environment {
+                match self.bakes.get_mut(&uploaded.key) {
+                    Some(bakes) => bakes.queue(bake),
+                    None => drop(self.bakes.insert(uploaded.key, SkyBakes::new(bake))),
+                }
+            } else {
+                storage.environments.remove(&uploaded.key);
+                self.bakes.remove(&uploaded.key);
             }
             self.uploads.textures += 1;
             self.uploads.bytes += uploaded.bytes;
         }
+        self.bake_one_step_each(state);
         if !scan {
-            return self.texture_jobs.waiting();
+            return self.texture_jobs.waiting() || !self.bakes.is_empty();
         }
 
         // Step 2: Send every changed texture not already in flight or failed at this version.
@@ -664,10 +673,26 @@ impl RenderingResourcesManager {
             let storage = &mut state.renderer_resource_storage;
             storage.texel_buffers.remove(&removed_key);
             storage.environments.remove(&removed_key);
+            self.bakes.remove(&removed_key);
         }
         self.texture_jobs.retain_failures(&self.live_asset_keys);
         self.textures_refused = refused;
-        self.texture_jobs.waiting() || refused
+        self.texture_jobs.waiting() || refused || !self.bakes.is_empty()
+    }
+
+    /// Submits the next step of each sky's light, after the uploads that landed this frame;
+    /// a light binds once its last step is in.
+    fn bake_one_step_each(&mut self, state: &mut SharedGpuState) {
+        self.bakes.retain(|key, bakes| {
+            let (step, light) = bakes.take_step();
+            state.upload_commands.extend(step);
+            let Some(light) = light else {
+                return true;
+            };
+            let environments = &mut state.renderer_resource_storage.environments;
+            environments.insert(*key, light);
+            bakes.start_next()
+        });
     }
 
     /// Takes in finished compiles and, when `scan`, sends changed shaders and drops removed ones.

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 // External crates
-use pill_core::jobs::{self, Job};
+use pill_core::jobs::{self, InlineTurn, Job};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 
@@ -61,6 +61,7 @@ pub struct Loads {
     next_id: u64,
     active: Vec<ActiveLoad>,
     finished: VecDeque<(LoadId, LoadState)>,
+    turn: InlineTurn,
 }
 
 impl Resource for Loads {
@@ -241,11 +242,12 @@ impl World {
         // `apply` needs the whole world, so the loads leave the resource while it runs; a load
         // spawned inside `apply` lands in the resource and is kept.
         let mut active = std::mem::take(&mut loads.active);
+        let turn = loads.turn;
         let deadline = Instant::now() + APPLY_BUDGET;
         let mut outcomes = Vec::new();
         let mut index = 0;
         while index < active.len() {
-            let Some(state) = advance(&mut active[index], self, deadline) else {
+            let Some(state) = advance(&mut active[index], self, turn, deadline) else {
                 index += 1;
                 continue;
             };
@@ -280,10 +282,19 @@ impl World {
 
 /// Moves one load forward: starts `work` once its input lands, takes it in once done, then
 /// runs `apply` slices until the deadline. Returns the outcome once it has one.
-fn advance(load: &mut ActiveLoad, world: &mut World, deadline: Instant) -> Option<LoadState> {
+fn advance(
+    load: &mut ActiveLoad,
+    world: &mut World,
+    turn: InlineTurn,
+    deadline: Instant,
+) -> Option<LoadState> {
     if let Work::Waiting(slot) = &load.work {
         let run = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         load.work = Work::Running(jobs::spawn("load", run));
+    }
+    // Work that ran inline took this frame's time, so the next load and `apply` get later frames.
+    if !turn.may_run() {
+        return None;
     }
     if let Work::Running(job) = &mut load.work {
         match job.try_take()? {
@@ -294,14 +305,20 @@ fn advance(load: &mut ActiveLoad, world: &mut World, deadline: Instant) -> Optio
     let Work::Done(applying) = &mut load.work else {
         return None;
     };
-    while Instant::now() < deadline {
-        match applying.apply_slice(world) {
-            Ok(false) => {}
-            Ok(true) => return Some(LoadState::Ready),
-            Err(reason) => return Some(LoadState::Failed(reason)),
-        }
+    if !turn.may_run() {
+        return None;
     }
-    None
+    let started = Instant::now();
+    let mut outcome = None;
+    while outcome.is_none() && Instant::now() < deadline {
+        outcome = match applying.apply_slice(world) {
+            Ok(false) => None,
+            Ok(true) => Some(LoadState::Ready),
+            Err(reason) => Some(LoadState::Failed(reason)),
+        };
+    }
+    turn.charge(started.elapsed());
+    outcome
 }
 
 #[cfg(test)]

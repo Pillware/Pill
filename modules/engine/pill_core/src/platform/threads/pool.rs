@@ -7,6 +7,9 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 // Current crate
 use crate::telemetry::telemetry_target;
 
+/// Whether jobs run on the thread that takes their results.
+pub(crate) const RUNS_INLINE: bool = false;
+
 /// The job pool's size, once [`start`] or the first job has chosen it.
 static JOB_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 

@@ -2,8 +2,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Compile every raster stage source in the root, either from its `shaders/`
-//!   directory or from the root itself.
+//! - Compile every raster and compute stage source in the root, either from its
+//!   `shaders/` directory or from the root itself.
 //! - Infer the stage and entry point from the file name, refusing any name that
 //!   does not declare one.
 //! - Find the compiler at an explicit path, from `PILL_SLANGC` or `PATH`,
@@ -127,9 +127,9 @@ impl Rule for HlslToWgsl {
     }
 
     fn claims(&self, input: &Path) -> bool {
-        // The raster stages, and nothing else. The ray tracing and compute
-        // stages are SPIR-V, so `hlsl_to_spirv` claims them.
-        file_name_ends_with(input, "_vertex.hlsl") || file_name_ends_with(input, "_fragment.hlsl")
+        // The raster and compute stages. The ray tracing stages are SPIR-V, so
+        // `hlsl_to_spirv` claims them.
+        entry_and_stage_for(input).is_ok()
     }
 
     fn output_for(&self, input: &Path) -> PathBuf {
@@ -403,13 +403,16 @@ fn entry_and_stage_for(file: &Path) -> Result<(&'static str, &'static str), Cook
     if file_name_ends_with(file, "_fragment.hlsl") {
         return Ok(("fs_main", "fragment"));
     }
+    if file_name_ends_with(file, "_compute.hlsl") {
+        return Ok(("cs_main", "compute"));
+    }
     Err(CookError::Rule {
         rule: "hlsl_to_wgsl",
         input: file.to_owned(),
         detail: format!(
             "cannot infer a stage from {name}: name a raster source *_vertex.hlsl or \
-             *_fragment.hlsl, or a ray tracing or compute source *_raygen.hlsl, *_miss.hlsl, \
-             *_closesthit.hlsl, *_anyhit.hlsl, *_intersection.hlsl or *_compute.hlsl"
+             *_fragment.hlsl, a compute source *_compute.hlsl, or a ray tracing source \
+             *_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl or *_intersection.hlsl"
         ),
     })
 }
@@ -485,6 +488,10 @@ mod tests {
         assert_eq!(
             entry_and_stage_for(Path::new("shaders/default_vertex.hlsl")).expect("vertex"),
             ("vs_main", "vertex")
+        );
+        assert_eq!(
+            entry_and_stage_for(Path::new("shaders/blur_compute.hlsl")).expect("compute"),
+            ("cs_main", "compute")
         );
     }
 

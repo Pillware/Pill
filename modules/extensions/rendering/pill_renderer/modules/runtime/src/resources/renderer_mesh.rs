@@ -31,6 +31,7 @@ use wgpu::util::DeviceExt;
 use crate::{
     assets::{Mesh, MeshVertex},
     error::{RendererError, Result},
+    gpu::texture_uploader::TextureUploader,
 };
 
 // =============================================================================
@@ -106,6 +107,61 @@ impl RendererMesh {
     /// mistake in the asset, and naming it helps more than an upload failure
     /// buried in the log.
     pub fn new(device: &wgpu::Device, name: &str, mesh: &Mesh, traces_rays: bool) -> Result<Self> {
+        Self::with_buffers(name, mesh, traces_rays, |label, contents, usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        })
+    }
+
+    /// [`Self::new`] before its vertices and indices are written ([`Self::write`]).
+    pub(crate) fn new_empty(
+        device: &wgpu::Device,
+        name: &str,
+        mesh: &Mesh,
+        traces_rays: bool,
+    ) -> Result<Self> {
+        Self::with_buffers(name, mesh, traces_rays, |label, contents, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: contents.len() as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    /// Writes at most `most` of `mesh`'s bytes, vertices then indices, from byte `start` of them.
+    /// Returns how many it wrote; 0 once all are.
+    pub(crate) fn write(
+        &self,
+        uploader: &TextureUploader,
+        mesh: &Mesh,
+        start: usize,
+        most: usize,
+    ) -> usize {
+        let vertices: &[u8] = bytemuck::cast_slice(&mesh.vertices);
+        let indices: &[u8] = bytemuck::cast_slice(&mesh.indices);
+        let (buffer, bytes, at) = match start.checked_sub(vertices.len()) {
+            None => (&self.vertex_buffer, vertices, start),
+            Some(at) => (&self.index_buffer, indices, at),
+        };
+        // A buffer write is a multiple of four bytes long.
+        let count = (bytes.len() - at).min((most & !3).max(4));
+        if count > 0 {
+            uploader.write_buffer(buffer, at as u64, &bytes[at..at + count]);
+        }
+        count
+    }
+
+    fn with_buffers(
+        name: &str,
+        mesh: &Mesh,
+        traces_rays: bool,
+        buffer: impl Fn(&str, &[u8], wgpu::BufferUsages) -> wgpu::Buffer,
+    ) -> Result<Self> {
         // Step 1: Refuse a mesh that has nothing to upload.
         if mesh.vertices.is_empty() || mesh.indices.is_empty() {
             return Err(RendererError::Other {
@@ -123,18 +179,17 @@ impl RendererMesh {
             vertex_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
             index_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
         }
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("{:?}_vertex_buffer", name)),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            // `COPY_DST` lets a same-sized update be written in place.
-            usage: vertex_buffer_usage,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("{:?}_index_buffer", name)),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: index_buffer_usage,
-        });
+        // `COPY_DST` lets a same-sized update be written in place.
+        let vertex_buffer = buffer(
+            &format!("{:?}_vertex_buffer", name),
+            bytemuck::cast_slice(&mesh.vertices),
+            vertex_buffer_usage,
+        );
+        let index_buffer = buffer(
+            &format!("{:?}_index_buffer", name),
+            bytemuck::cast_slice(&mesh.indices),
+            index_buffer_usage,
+        );
 
         // Step 3: Keep the buffers, the name and the index count for the draw.
         // A ray tracing build also keeps the positions and normals, packed for
@@ -258,5 +313,52 @@ impl Vertex for RendererMesh {
                 },
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{readback::read_buffers_blocking, windowless_device};
+
+    #[test]
+    fn write_slices_of_100_bytes_same_bytes_as_sent() {
+        let Some((device, queue)) = windowless_device() else {
+            return;
+        };
+        let uploader = TextureUploader::new(&device, &queue);
+        let vertices = (0..5)
+            .map(|index| MeshVertex {
+                position: [index as f32; 3],
+                ..bytemuck::Zeroable::zeroed()
+            })
+            .collect();
+        let mesh = Mesh::from_data("mesh", vertices, vec![0, 1, 2, 2, 3, 4]);
+        let sliced = RendererMesh::with_buffers("mesh", &mesh, false, |label, contents, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: contents.len() as u64,
+                usage: usage | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        })
+        .expect("the buffers are made");
+        let mut written = 0;
+        loop {
+            match sliced.write(&uploader, &mesh, written, 100) {
+                0 => break,
+                bytes => written += bytes,
+            }
+        }
+
+        let (vertices, indices) = (&sliced.vertex_buffer, &sliced.index_buffer);
+        let sources = [(vertices, vertices.size()), (indices, indices.size())];
+        let read = read_buffers_blocking(&device, &queue, "mesh", &sources, |read| read.concat());
+        let sent = [
+            bytemuck::cast_slice::<_, u8>(&mesh.vertices),
+            bytemuck::cast_slice(&mesh.indices),
+        ]
+        .concat();
+        assert_eq!(read.expect("the buffers are read back"), sent);
     }
 }

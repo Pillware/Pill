@@ -24,7 +24,7 @@
 //!   every source's include path, in sorted path order.
 //! - Any other directory that directly holds `.hlsl` files is a source
 //!   directory. Its sources are cooked next to them (`.wgsl`, or `.spv` for
-//!   the ray tracing and compute stages), and the stage comes from the file
+//!   the ray tracing stages), and the stage comes from the file
 //!   name (see [`HlslToWgsl`] and [`HlslToSpirv`]).
 //! - In any other directory, only subdirectories matter: nothing it holds is
 //!   cooked.
@@ -109,7 +109,7 @@ pub fn shader_tree_layout(root: &Path) -> Result<ShaderTreeLayout, CookError> {
 /// keeps its shaders in.
 ///
 /// A source is stale when its output (`.wgsl`, or `.spv` for the ray tracing
-/// and compute stages) is missing, or older than the source, or older than
+/// stages) is missing, or older than the source, or older than
 /// any header. So a header edit re-cooks every source that could include it,
 /// and a tree nobody edited cooks nothing.
 ///

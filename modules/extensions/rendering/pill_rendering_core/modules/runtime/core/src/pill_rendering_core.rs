@@ -44,9 +44,6 @@ pub mod default_pipeline;
 /// The 5 by 7 bitmap font debug labels are drawn in, shared by every renderer.
 pub mod debug_font;
 
-/// The diffuse and specular light a panorama gives the surfaces under it.
-pub mod environment;
-
 /// Building a frame from the world.
 pub mod frame;
 

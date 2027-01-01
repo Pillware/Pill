@@ -81,19 +81,15 @@ impl StagingLease {
     /// until the upload has written and unmapped it.
     pub(crate) fn buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
         self.buffer
-            .get_or_insert_with(|| mapped_staging_buffer(device, self.bytes, "upload staging"))
+            .get_or_insert_with(|| mapped_staging_buffer(device, self.bytes))
     }
 }
 
 /// A `COPY_SRC` buffer of `bytes`, mapped for writing. `MAP_WRITE` maps the buffer itself;
 /// without it wgpu stages a second, zeroed copy.
-pub(crate) fn mapped_staging_buffer(
-    device: &wgpu::Device,
-    bytes: u64,
-    label: &str,
-) -> wgpu::Buffer {
+fn mapped_staging_buffer(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
+        label: Some("upload staging"),
         size: bytes,
         usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: true,

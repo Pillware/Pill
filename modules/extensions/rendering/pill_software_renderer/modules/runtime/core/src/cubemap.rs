@@ -177,11 +177,11 @@ impl CubemapCache {
         let (faces, face_size) = match texture.texture_type {
             TextureType::Cubemap => {
                 let expected_bytes = FACE_COUNT * (texture.width * texture.height) as usize * 8;
-                if texture.rgba.len() != expected_bytes || texture.width == 0 || texture.height == 0
-                {
+                let stored = texture.texels().ok()?;
+                if stored.len() != expected_bytes || texture.width == 0 || texture.height == 0 {
                     return None;
                 }
-                let face_texels = decode_faces(&texture.rgba);
+                let face_texels = decode_faces(&stored);
                 let floats_per_face = texture.width as usize * texture.height as usize * 4;
                 (
                     face_texels
@@ -194,13 +194,14 @@ impl CubemapCache {
             TextureType::Equirect => {
                 let (width, height) = (texture.width, texture.height);
                 let expected_bytes = width as usize * height as usize * 8;
-                if texture.rgba.len() != expected_bytes || width == 0 || height == 0 {
+                let stored = texture.texels().ok()?;
+                if stored.len() != expected_bytes || width == 0 || height == 0 {
                     return None;
                 }
                 // The size the data crate projects a panorama to at import, so
                 // the two sample the same texels.
                 let face_size = (width / 4).max(1);
-                let panorama = decode_texels(&texture.rgba);
+                let panorama = decode_texels(&stored);
                 let projected = project_equirect_to_cubemap(&panorama, width, height, face_size);
                 let floats_per_face = (face_size as usize).pow(2) * 4;
                 (
@@ -405,6 +406,26 @@ mod tests {
             seam[0] > 0.1 && seam[2] > 0.1,
             "a seam sample read {seam:?}, which is one face rather than a blend"
         );
+    }
+
+    /// A sky read from a file stores no texels, and each cache still gets its faces.
+    #[test]
+    fn a_sky_from_a_file_gives_every_cache_its_faces() {
+        // A flat 4x2 Radiance image of (1, 0, 0), in mantissas and a shared exponent.
+        let mut file = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+        file.extend([128, 0, 0, 129].repeat(8));
+        let loader = pill_engine::AssetLoader::Bytes(file.into());
+        let sky = Texture::new("sky", TextureType::Equirect, loader).expect("a panorama");
+        assert!(sky.rgba.is_empty());
+        let mut assets = AssetManager::new();
+        let sky = assets.add(sky);
+        for _ in 0..2 {
+            let mut cache = CubemapCache::new();
+            let index = cache.ensure(&assets, sky).expect("a cubemap");
+            let ahead = cache.entry(index).expect("the entry just added");
+            let [red, green, _] = ahead.sample_direction([0.0, 0.0, -1.0]);
+            assert!(red > 0.9 && green < 0.1, "read {red} red, {green} green");
+        }
     }
 
     /// A panorama's centre texel becomes the `-Z` face's centre, which is the one

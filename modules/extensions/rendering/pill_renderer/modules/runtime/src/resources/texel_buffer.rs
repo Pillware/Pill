@@ -111,26 +111,11 @@ fn whole_image_byte_count(texture: &Texture) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assets::TextureType;
+    use crate::assets::{expected_byte_count, TextureType};
 
     fn texture(texture_type: TextureType, width: u32, height: u32) -> Texture {
-        let layer_count = texture_type.layer_count() as usize;
-        Texture {
-            name: "image".to_owned(),
-            rgba: vec![
-                0;
-                width as usize
-                    * height as usize
-                    * layer_count
-                    * texture_type.bytes_per_texel()
-            ]
-            .into(),
-            width,
-            height,
-            texture_type,
-            placement: pill_rendering::assets::TexturePlacement::Auto,
-            source: None,
-        }
+        let texels = vec![0; expected_byte_count(texture_type, width, height)];
+        Texture::from_rgba("image", texture_type, texels, width, height).unwrap()
     }
 
     /// Any image gives a buffer holding every texel of it, whatever the type:
@@ -160,10 +145,8 @@ mod tests {
             Some(64 * 64 * 6 * 8)
         );
 
-        let five_faces = Texture {
-            rgba: vec![0; 64 * 64 * 5 * 8].into(),
-            ..texture(TextureType::Cubemap, 64, 64)
-        };
+        let mut five_faces = texture(TextureType::Cubemap, 64, 64);
+        five_faces.rgba = vec![0; 64 * 64 * 5 * 8].into();
         assert_eq!(whole_image_byte_count(&five_faces), None);
     }
 
@@ -171,10 +154,8 @@ mod tests {
     /// a shader reading past the end would read another asset's memory.
     #[test]
     fn only_a_whole_image_uploads() {
-        let truncated_texture = Texture {
-            rgba: vec![0; 4 * 2 * 8 - 1].into(),
-            ..texture(TextureType::Equirect, 4, 2)
-        };
+        let mut truncated_texture = texture(TextureType::Equirect, 4, 2);
+        truncated_texture.rgba = vec![0; 4 * 2 * 8 - 1].into();
         assert_eq!(whole_image_byte_count(&truncated_texture), None);
 
         assert_eq!(

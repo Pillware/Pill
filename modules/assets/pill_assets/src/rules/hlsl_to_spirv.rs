@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Compile the stages WGSL cannot express: ray generation, miss, closest hit,
-//!   any hit, intersection and compute.
+//!   any hit and intersection.
 //! - Infer the stage and the entry point from the file name, so a source that
 //!   does not say which stage it is fails instead of guessing.
 //! - Write `<name>.spv` beside the source, so the staleness check and a build
@@ -53,18 +53,17 @@ const STAGES: &[(&str, &str, &str)] = &[
     ("_closesthit.hlsl", "closesthit_main", "closesthit"),
     ("_anyhit.hlsl", "anyhit_main", "anyhit"),
     ("_intersection.hlsl", "intersection_main", "intersection"),
-    ("_compute.hlsl", "cs_main", "compute"),
 ];
 
 /// The suffixes this rule accepts, as one line for an error message.
-const STAGE_SUFFIXES: &str = "*_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl, \
-     *_intersection.hlsl or *_compute.hlsl";
+const STAGE_SUFFIXES: &str = "*_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl \
+     or *_intersection.hlsl";
 
 // =============================================================================
 // HlslToSpirv
 // =============================================================================
 
-/// Compiles the ray tracing and compute stages to SPIR-V beside the source
+/// Compiles the ray tracing stages to SPIR-V beside the source
 /// through `slangc`.
 ///
 /// Sources `#include` headers from an `include/` directory beside them, and
@@ -239,7 +238,6 @@ mod tests {
                 "intersection_main",
                 "intersection",
             ),
-            ("denoise_compute.hlsl", "cs_main", "compute"),
         ];
         for (file, entry_point, stage) in cases {
             assert_eq!(

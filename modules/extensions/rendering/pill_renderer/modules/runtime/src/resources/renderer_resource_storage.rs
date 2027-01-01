@@ -184,7 +184,7 @@ impl RendererResourceStorage {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<()> {
-        let uploader = TextureUploader::new(device);
+        let uploader = TextureUploader::new(device, queue);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stand-in texture uploads"),
         });

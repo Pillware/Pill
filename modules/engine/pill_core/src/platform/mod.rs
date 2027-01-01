@@ -43,6 +43,8 @@ pub mod styling;
 /// The background job pool's threads: below frame priority on native, none on the web and the
 /// embedded device.
 pub(crate) mod threads;
+/// Running Rust jobs on Web Workers, off the page's frame thread.
+pub mod worker;
 
 /// Builds the ECS pool and the job pool, before anything runs parallel work. A count of 0 takes
 /// the default split; only the first call builds, and the web and the embedded device build none.
