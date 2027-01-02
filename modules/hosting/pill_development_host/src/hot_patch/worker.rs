@@ -65,6 +65,18 @@ pub(crate) struct PatchAttempt {
     pub(crate) started: Instant,
 }
 
+impl PatchAttempt {
+    /// Joins the qualified names of the functions this attempt replaces, for a
+    /// log line.
+    pub(crate) fn join_function_names(&self) -> String {
+        self.bodies
+            .iter()
+            .map(|body| body.qualified.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// A changed body, ready to compile.
 pub(crate) struct PreparedBody {
     /// The declaration as the scanner reported it.

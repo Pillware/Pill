@@ -485,7 +485,7 @@ pub(crate) fn spawn_source_watcher(
                 changed_paths = %changed_path_report,
                 detection_delay_ms = format!("{detection_delay_ms:.0}").as_str(),
                 debounce_ms = debounce_duration().as_millis() as u64,
-                "source change detected"
+                "source code change detected"
             );
 
             // Ask for a reload by adding one to the counter. The main loop

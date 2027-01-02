@@ -42,7 +42,7 @@ mod loaded {
     use pill_core::error::{HostError, LibraryError};
     use pill_core::platform::Instant;
     use pill_core::telemetry::telemetry_target;
-    use pill_core::{error, info};
+    use pill_core::{debug, error};
     use pill_engine::{Engine, EngineApi, SystemOwner};
 
     // Current crate
@@ -526,7 +526,7 @@ mod loaded {
                 }
                 FastCompileOutcome::Failed { diagnostics } => BuildOutcome::Failed { diagnostics },
                 FastCompileOutcome::Unavailable { reason } => {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         reason = reason.as_str(),
                         "falling back to a full C# build"
@@ -539,7 +539,7 @@ mod loaded {
                 }
             },
             None => {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     reason = "no in-process compiler is loaded",
                     "falling back to a full C# build"

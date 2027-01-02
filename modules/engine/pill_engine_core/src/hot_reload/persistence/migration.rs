@@ -65,7 +65,7 @@ impl World {
             sorted_changed_type_names.sort_unstable();
         }
 
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "[persistence] Selective migration starting for {} component type(s)",
             sorted_changed_type_names.len(),
@@ -92,7 +92,7 @@ impl World {
                 .get(*type_name)
                 .copied()
                 .unwrap_or(0);
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "[persistence]   '{}' -> migrating (schema {} -> {})",
                 type_name, previous_metadata.schema_hash, current_schema_hash,
@@ -118,7 +118,7 @@ impl World {
             });
             match failure {
                 None => {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         "[persistence]   '{}' -> OK ({} entities)",
                         type_name, migrated_entity_count_for_type,
@@ -139,7 +139,7 @@ impl World {
             }
         }
 
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "[persistence] Selective migration finished: {} type(s) migrated, {} entities touched, {} type(s) skipped",
             migration_report.migrated_type_count,

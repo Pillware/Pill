@@ -1517,10 +1517,10 @@ mod tests {
     #[test]
     fn terminal_formatter_omits_the_separator_without_fields() {
         let output = render_plain(|| {
-            tracing::info!(target: telemetry_target::HOT_RELOAD, "source change detected");
+            tracing::info!(target: telemetry_target::HOT_RELOAD, "source code change detected");
         });
         assert!(
-            output.starts_with("INFO  engine::hot_reload  source change detected"),
+            output.starts_with("INFO  engine::hot_reload  source code change detected"),
             "{output}"
         );
         assert!(!output.contains(FIELD_SEPARATOR), "{output}");

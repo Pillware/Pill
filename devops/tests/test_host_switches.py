@@ -18,7 +18,7 @@ DESCRIPTION
       1. defaults - the switch line reports all three on, the project's assets
          are watched, and the source watchers started for every module.
       2. `PILL__HOST__HOT_RELOADING=0` - an edit to the project's
-         `src/simulation_time.rs` is never noticed: no `hot reload triggered`
+         `src/simulation_time.rs` is never noticed: no `module hot reload triggered`
          appears while the project's own systems keep printing.
       3. `PILL__HOST__FUNCTION_HOT_PATCHING=0` - a body edit in the `#[pill_hot]`
          system reloads the module (`building project module`, then
@@ -99,7 +99,7 @@ ASSET_APPENDED_LINE = "// host switches suite touch\n"
 SWITCHES_TOKEN = "the hot reload switches"
 SOURCE_WATCH_TOKEN = "watching for source changes"
 ASSET_WATCH_TOKEN = "[assets] watching the project's assets for edits"
-RELOAD_TRIGGERED_TOKEN = "hot reload triggered"
+RELOAD_TRIGGERED_TOKEN = "module hot reload triggered"
 BUILDING_TOKEN = "building project module"
 RELOAD_COMPLETE_TOKEN = "hot reload complete"
 PATCH_INSTALLED_TOKEN = "patch generation installed"

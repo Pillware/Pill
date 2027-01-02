@@ -89,7 +89,7 @@ from core.workspace_graph import read_manifest  # noqa: E402
 PATCH_APPLIED_PATTERN = re.compile(r"\[hot\] (\S+) LIVE (\d+) ms \(generation \d+ via ([\w+-]+)")
 PATCH_REFUSED_TOKEN = "fast patch refused"
 PATCH_FAILED_TOKEN = "patch failed"
-RELOAD_TRIGGERED_TOKEN = "hot reload triggered"
+RELOAD_TRIGGERED_TOKEN = "module hot reload triggered"
 
 # How long to wait for the host to report an outcome for one edit. Generous
 # because the first patch of a session re-derives compiler flags (~1.2 s) and

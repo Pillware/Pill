@@ -387,7 +387,7 @@ impl DevHost {
     /// without driving a GUI.
     fn bump_editor_revision(&mut self) {
         self.editor_revision = self.editor_revision.wrapping_add(1);
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             revision = self.editor_revision,
             "editor revision bumped"
@@ -473,7 +473,7 @@ impl DevHost {
             .find(|slot| slot.name() == module_name)
         {
             slot.request_reload();
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = module_name,
                 "module rebuild requested"
@@ -944,7 +944,7 @@ impl RenderingHost {
                     .iter()
                     .filter(|system| system.name == "rendering")
                     .count();
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     outcome = ?outcome,
                     rendering_systems,
@@ -994,7 +994,7 @@ impl RenderingHost {
             _ => false,
         };
         if data_reloaded {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 layout_changed = data_layout_changed,
                 "the renderer's data crate reloaded; rebuilding the renderer against it"
@@ -1020,7 +1020,7 @@ impl RenderingHost {
                     reason = ?reason,
                     "rendering paused: the renderer is not built against the current data layout; the window keeps its last frame until a renderer edit builds and loads"
                 ),
-                None => info!(
+                None => debug!(
                     target: telemetry_target::HOT_RELOAD,
                     "rendering resumed: the renderer is built against the current data layout"
                 ),
@@ -2027,7 +2027,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             }
         }
     } else {
-        info!(
+        debug!(
             target: telemetry_target::ENGINE,
             setting = crate::switches::HOT_RELOADING_SETTING,
             "source watching is switched off; edits are not noticed until the host restarts"
@@ -2846,14 +2846,14 @@ fn apply_settings_edits(host: &mut DevHost) {
                 for name in modules_to_rebuild {
                     match host.extensions.iter_mut().find(|slot| slot.name() == name) {
                         Some(slot) => {
-                            info!(
+                            debug!(
                                 target: telemetry_target::HOT_RELOAD,
                                 module = name.as_str(),
                                 "a build option moved; rebuilding the module"
                             );
                             slot.request_reload();
                         }
-                        None => info!(
+                        None => debug!(
                             target: telemetry_target::HOT_RELOAD,
                             module = name.as_str(),
                             "a build option moved; this host does not load the module, which takes it at the next start"
@@ -2998,6 +2998,14 @@ fn begin_patch_attempt(
 ) -> bool {
     match session.begin_attempt() {
         Ok(attempt) => {
+            // Logged only once the edit qualifies, so an edit that needs a full
+            // reload reports the module trigger alone.
+            info!(
+                target: telemetry_target::HOT_RELOAD,
+                function = attempt.join_function_names().as_str(),
+                generation = pending_generation,
+                "function hot reload triggered"
+            );
             // The build runs on its own thread. The pending generation counts
             // as handled only once its replacement is installed, which is what
             // keeps a save that arrives mid-build pending.
@@ -3157,7 +3165,7 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
     let mut replaced = false;
     match report.outcome {
         BuildOutcome::Compiled { milliseconds } => {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = host.project_module_config.name.as_str(),
                 compile_ms = milliseconds,
@@ -3166,7 +3174,7 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
             host.loaded_project
                 .record_assembly_rebuilt_at(report.finished_at);
             host.loaded_project.notify_assembly_replaced();
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "C# build complete; polling managed loader"
             );
@@ -3196,7 +3204,7 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
         BuildOutcome::Full(Ok(())) => {
             host.loaded_project
                 .record_assembly_rebuilt_at(report.finished_at);
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "C# build complete; polling managed loader"
             );
@@ -3260,7 +3268,7 @@ fn reload_project_editor_if_changed(host: &mut DevHost) {
     );
     match outcome {
         ReloadOutcome::Reloaded { generation } => {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = slot.name(),
                 generation,
@@ -3329,7 +3337,7 @@ fn note_replaced_project(host: &mut DevHost, build_ms: u64) {
     // The project's editor crate follows the project's reload: queued here,
     // run by the module pass, which owns building and swapping it.
     if let Some(slot) = &mut host.project_editor {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = slot.name(),
             "the project reloaded; queuing its editor crate's reload"
@@ -3486,7 +3494,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         native_build_finished && host.runtime.engine().world().loads_in_flight();
     if native_build_finished {
         if commit_waits_for_loads && !host.reload_waits_for_loads {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "hot reload waits for the world's loads to finish"
             );
@@ -3571,7 +3579,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 .iter_mut()
                 .filter(|other| other.is_editor_crate() && other.folder() == folder)
             {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = editor_slot.name(),
                     "a runtime crate of the folder reloaded; queuing the editor crate's reload"
@@ -3588,7 +3596,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 // once the borrow below ends; forgetting is idempotent, so doing it
                 // once after the loop is the same as doing it per reload.
                 any_module_reloaded = true;
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = slot.name(),
                     generation,
@@ -3610,7 +3618,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 //
                 // The check is cheap: one small manifest read.
                 if project_depends_on_crate(workspace_root, project_module_config, slot.name()) {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         module = slot.name(),
                         "module is a direct dependency of the project; queuing a project reload"
@@ -3705,7 +3713,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         }
         crate::csharp::publish_mirror_methods(&rows);
         if needs_csharp_reload {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "module reload changed the C# mirror surface; queuing a C# project reload"
             );
@@ -3757,7 +3765,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
     // the first boundary after the load is done.
     let loads_in_flight = host.runtime.engine().world().loads_in_flight();
     if reload_pending && loads_in_flight && !host.reload_waits_for_loads {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "hot reload waits for the world's loads to finish"
         );
@@ -3770,7 +3778,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
             target: telemetry_target::HOT_RELOAD,
             generation = source_edit_generation,
             queued = queued_reload_generation,
-            "hot reload triggered"
+            "module hot reload triggered"
         );
 
         // Count the reload as caused by the watcher signal that asked for it,
@@ -3919,7 +3927,7 @@ fn suspend_stale_subjects(host: &mut DevHost) {
                 .engine_mut()
                 .set_systems_enabled_for_owner(owner, true);
             host.stale_suspended_owners.retain(|other| *other != owner);
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = subject.as_str(),
                 "systems resumed: rebuilt against the current shared component layouts"
@@ -4511,7 +4519,7 @@ fn process_patch_faults(host: &mut DevHost) {
 fn print_patch_generations(host: &DevHost) {
     let generations = host.patch_generations();
     if generations.is_empty() {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "No patch generations yet; edit a function body to create one"
         );
@@ -4533,7 +4541,7 @@ fn print_patch_generations(host: &DevHost) {
             .dimmed()
             .to_string(),
     );
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         "{}",
         log_block_colored(
@@ -4601,13 +4609,15 @@ fn report_patch_outcome(outcome: crate::hot_patch::PatchOutcome) -> bool {
                 if best_effort { " - best effort" } else { "" }
             );
             // `[hot] <function> LIVE <ms> ms (generation <n> via <route>` is the
-            // text `devops/tests/test_hot_patch_coverage.py` parses; keep it.
+            // text `devops/tests/test_hot_patch_coverage.py` parses; keep it. The
+            // line is `DEBUG` because the host notice pushed below already tells
+            // a person that the patch is live.
             let note = if best_effort {
                 note.yellow()
             } else {
                 note.dimmed()
             };
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "{}",
                 log_block_colored(
@@ -4637,7 +4647,7 @@ fn report_patch_outcome(outcome: crate::hot_patch::PatchOutcome) -> bool {
             true
         }
         crate::hot_patch::PatchOutcome::NotPatchable { refusal } => {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 code = refusal.code,
                 detail = refusal.detail.as_str(),

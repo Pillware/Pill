@@ -34,7 +34,6 @@ use std::time::{Duration, SystemTime};
 // External crates
 use pill_core::debug;
 use pill_core::error::BuildError;
-use pill_core::info;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
@@ -2155,7 +2154,7 @@ pub(crate) fn build_project_module(
     // A startup build is reported through the announced build plan; a reload
     // build is logged here instead, and the suites wait for that line.
     if !crate::startup_progress::mark_building(&project_config.name) {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = project_config.name.as_str(),
             "building project module"
@@ -2949,7 +2948,7 @@ pub(crate) fn build_extension(
     // A startup build is reported through the announced build plan; a reload
     // build is logged here instead, and the suites wait for that line.
     if !crate::startup_progress::mark_building(&extension_config.name) {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = extension_config.name.as_str(),
             "building extension"

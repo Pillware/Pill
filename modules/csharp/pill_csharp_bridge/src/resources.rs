@@ -41,7 +41,7 @@ use std::sync::{OnceLock, RwLock};
 // External crates
 use pill_core::error::{CSharpError, EngineMessage};
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, error, info, warn};
+use pill_core::{debug, error, warn};
 use pill_engine::archetype::{FieldPlan, LayoutField};
 use pill_engine::component_registry::{ComponentFieldDescriptor, FieldDecorator};
 use pill_engine::{Engine, ResourceId, World};
@@ -455,7 +455,7 @@ fn rename_resource_entry(
             "managed resource fields changed type and were reset to their zero bytes"
         );
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         resource = %resource.full_name,
         predecessor = %predecessor.alias,
@@ -536,7 +536,7 @@ fn undo_resource_entry(engine: &mut Engine, undo: ResourceUndo) {
         );
         return;
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         resource = %predecessor_name,
         "rolled back a managed resource rename"
@@ -702,7 +702,7 @@ fn relayout_declared_resource(
     // layout together with the shape it described, so the new one is published
     // here rather than left until the next startup.
     publish_field_layout(engine, existing.resource_id, arriving);
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         resource = %arriving.full_name,
         size = arriving.size,

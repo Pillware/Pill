@@ -40,7 +40,7 @@ use std::sync::atomic::AtomicU64;
 use pill_core::error::{BuildError, LibraryError};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, error, info, warn};
+use pill_core::{debug, error, warn};
 use pill_engine::hot_reload::persistence::{
     PersistResourceManifestEntry, PersistTypeManifestEntry, PersistTypeMetadata,
 };
@@ -527,7 +527,7 @@ impl ReloadTransaction<'_> {
         // that re-initializes without a word hides the work it repeats.
         let status = match new_library.call_register(engine_api) {
             Some(status) => {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = self.subject,
                     "this artifact exports a registration entry point; its one-time init does not run again"
@@ -535,7 +535,7 @@ impl ReloadTransaction<'_> {
                 status
             }
             None => {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = self.subject,
                     "this artifact has no registration entry point; its one-time init runs again on this reload"
@@ -719,7 +719,7 @@ impl ReloadTransaction<'_> {
         if changed_type_names.is_empty() {
             // Avoid touching archetype storage when every persisted type kept
             // both its id and its layout.
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = self.subject,
                 "no persistable component type moved - fast path"
@@ -804,7 +804,7 @@ impl ReloadTransaction<'_> {
 
         analytics::record_reload(self.subject);
 
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = self.subject,
             entities = engine.world().entity_count(),
@@ -1049,7 +1049,7 @@ pub(crate) fn initialize_generation(
             }
             FirstLoadFailure::ClearSystemsOnly => {
                 let removed_system_count = engine.clear_systems_owned_by(clearing_system_owner);
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = subject,
                     removed_systems = removed_system_count,
@@ -1082,7 +1082,7 @@ pub(crate) fn initialize_generation(
                 let dropped_row_count = engine
                     .world_mut()
                     .drop_forgotten_components(&owned_component_names);
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = subject,
                     removed_systems = removed_system_count,
@@ -1180,7 +1180,7 @@ fn clear_failed_generation(engine: &mut Engine, subject: &str, system_owner: Sys
     let abandoned_world = std::mem::replace(engine.world_mut(), World::new());
     let resource_count = abandoned_world.resource_count();
     drop(abandoned_world);
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         module = subject,
         resources = resource_count,
