@@ -1222,7 +1222,7 @@ mod tests {
             .find(|setting| setting.key == "fixed_timestep")
             .expect("fixed_timestep is declared");
         assert_eq!(timestep.minimum, Some(0.0001));
-        assert_eq!(timestep.maximum, None);
+        assert_eq!(timestep.maximum, Some(0.25));
     }
 
     #[test]

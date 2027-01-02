@@ -35,6 +35,9 @@ pub(crate) const SECOND: SurfaceId = SurfaceId(1);
 /// The second surface, in pixels.
 pub(crate) const SECOND_SIZE: (u32, u32) = (160, 160);
 const MAX_WARM_UP_FRAMES: u32 = 600;
+/// The display period the tests draw with. At a real one the renderer skips a
+/// draw while the GPU is behind, and the picture read back is an older one.
+const FRAME_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One image, four bytes per pixel without row padding.
 #[derive(Clone, PartialEq)]
@@ -78,6 +81,10 @@ impl Stage {
     /// Runs the systems once and draws a frame.
     pub(crate) fn draw(&mut self) -> FrameOutcome {
         self.engine.process_frame().expect("the systems run");
+        for surface in [SurfaceId::PRIMARY, SECOND] {
+            self.renderer
+                .set_surface_frame_period(surface, FRAME_PERIOD);
+        }
         let world = self.engine.world();
         let frame = world.get_resource::<RenderFrame>().expect("inserted");
         let assets = world.get_resource::<AssetManager>().expect("registered");

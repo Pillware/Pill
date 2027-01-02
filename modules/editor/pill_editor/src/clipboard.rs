@@ -582,7 +582,9 @@ mod tests {
 
     /// The clipboard is one resource for the whole process, so the tests below
     /// take turns. A `CloseClipboard` on one thread ends an `OpenClipboard` that
-    /// another thread made.
+    /// another thread made. This covers `cargo test`, which runs them on threads;
+    /// nextest runs each in its own process, and the `windows-clipboard` group
+    /// in `modules/.config/nextest.toml` keeps those apart.
     static CLIPBOARD_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Waits until no other test is using the clipboard, and keeps it until the

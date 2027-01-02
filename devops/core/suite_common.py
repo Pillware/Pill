@@ -980,10 +980,11 @@ EDITOR_SOURCE_ROOTS = HOST_SOURCE_ROOTS + tuple(
     MODULES_ROOT / "csharp" / "pill_csharp_bridge",
 )
 
-# The images a `pill_editor` launch resolves beside its executable. Every cargo
-# artifact of this workspace is named `pill_*`, which is what tells them from the
-# images beside them that no build of this workspace writes: the std dylib a
-# build script stages, and the test project DLLs other suites build.
+# The images a `pill_editor` launch may resolve beside its executable. Every
+# cargo artifact of this workspace is named `pill_*`, which is what tells them
+# from the images beside them that no build of this workspace writes: the std
+# dylib a build script stages, and the test project DLLs other suites build.
+# Only the ones the editor imports are checked (see `editor_load_set`).
 EDITOR_LOAD_SET_GLOB = "pill_*.dll"
 
 # Directories under a source root that are not build inputs: cargo's own
@@ -1061,10 +1062,28 @@ def verify_editor_binary(binary: Path) -> Optional[str]:
 
 
 def editor_load_set(binary: Path) -> List[Path]:
-    """Every workspace-built image a launch of `binary` resolves beside it."""
-    return sorted(
+    """Every workspace-built image a launch of `binary` resolves beside it.
+
+    That is each sibling dylib the binary imports, directly or through another
+    of them. A dylib of another product in the same folder is left out: the
+    launch never loads it, and a build of that product may rewrite it at any
+    time. An image counts as imported when its file name appears in the
+    importing file, which can only add a file to the check, never drop one.
+    """
+    unvisited_libraries = {
         path for path in binary.parent.glob(EDITOR_LOAD_SET_GLOB) if path.is_file()
-    )
+    }
+    load_set = set()
+    pending_images = [binary]
+    while pending_images:
+        image_bytes = pending_images.pop().read_bytes()
+        imported_libraries = {
+            path for path in unvisited_libraries if path.name.encode("ascii") in image_bytes
+        }
+        unvisited_libraries -= imported_libraries
+        load_set |= imported_libraries
+        pending_images.extend(imported_libraries)
+    return sorted(load_set)
 
 
 def concurrent_workspace_build_refusal() -> Optional[str]:
