@@ -8,8 +8,10 @@
 //! - Applies edits to either component to the live body, and moves a dynamic
 //!   body whose transform was moved from outside the simulation.
 //! - Copies a dynamic body's stepped pose and velocities back into the
-//!   entity's transform and rigid body component.
-//! - Hands a kinematic body the pose game code moved its transform to.
+//!   entity's transform and rigid body component, and the stepped pose of a
+//!   body that moves at the velocity game code set.
+//! - Hands a kinematic body the pose game code moved its transform to, and
+//!   moves a fixed body whose transform moved.
 //! - Steps the simulation by the frame's time.
 
 // Standard library
@@ -82,14 +84,16 @@ pub fn physics_sync(
         // An Inspector or game-code edit to either component reaches the live
         // body first, so the pose checks below see the body kind it now has.
         manager.apply_component_edits(entity, &body, collider);
-        if body.body_kind == BodyKind::Dynamic {
-            // A dynamic body owns its pose, unless someone moved the transform
-            // since the last write-back.
-            manager.follow_moved_transform(entity, &transform);
-        } else if body.body_kind == BodyKind::KinematicPosition {
-            // A kinematic body is placed by game code, so its transform is the
-            // authority and the body follows it.
-            manager.push_kinematic(entity, &transform);
+        match body.body_kind {
+            // The simulation owns the pose of these, unless someone moved the
+            // transform since the last write-back.
+            BodyKind::Dynamic | BodyKind::KinematicVelocity => {
+                manager.follow_moved_transform(entity, &transform);
+            }
+            // Game code places this one, so its transform is the authority and
+            // the body follows it, pushing what is in its way.
+            BodyKind::KinematicPosition => manager.push_kinematic(entity, &transform),
+            BodyKind::Fixed => manager.place_fixed_body(entity, &transform),
         }
     }
     // A collider with no rigid body is static geometry (or a trigger zone):
@@ -115,11 +119,16 @@ pub fn physics_sync(
     }
 
     // Step 3: copy the stepped poses and velocities into the components of the
-    // bodies the simulation moved. A fixed or kinematic body is left where it
-    // is.
+    // bodies the simulation moved. The velocities of a kinematic body are what
+    // game code set, so only its pose is copied.
     for (entity, mut body, _collider, mut transform) in bodies.iter_mut() {
-        if body.body_kind == BodyKind::Dynamic {
+        if matches!(
+            body.body_kind,
+            BodyKind::Dynamic | BodyKind::KinematicVelocity
+        ) {
             manager.write_back(entity, &mut transform);
+        }
+        if body.body_kind == BodyKind::Dynamic {
             manager.write_back_velocities(entity, &mut body);
         }
     }
