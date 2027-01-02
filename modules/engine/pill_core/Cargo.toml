@@ -118,11 +118,17 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
     "Blob",
     "BlobPropertyBag",
     "console",
     "ErrorEvent",
     "MessageEvent",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamReadResult",
+    "RequestInit",
     "Response",
     "Url",
     "Window",
