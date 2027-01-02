@@ -45,6 +45,7 @@ impl EditorWindow {
         let frame_started_at = Instant::now();
         self.begin_frame(frame_started_at);
         self.apply_window_size();
+        self.record_window_placement();
         self.publish_frame_inputs();
         self.service_editor_requests();
         self.publish_frame_resources();
@@ -365,6 +366,14 @@ impl EditorWindow {
         }
         self.has_system_frame = false;
         system_frame::remove(&self.window);
+        if let (true, Some(position)) = (self.window.is_maximized(), self.window_placement.position)
+        {
+            system_frame::set_restored_rectangle(
+                &self.window,
+                position,
+                self.window_placement.size,
+            );
+        }
         // The compositor's corners and border were set on a framed window.
         window_frame::apply(
             &self.window,

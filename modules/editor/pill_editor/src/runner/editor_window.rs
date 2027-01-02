@@ -27,6 +27,7 @@ use super::close_request::CloseRequestWatch;
 use super::splash_window::{
     SplashWindow, CLOSING_SPLASH_DELAY_SECONDS, STARTUP_SPLASH_DELAY_SECONDS,
 };
+use super::windows::read_display_rectangle;
 
 // =============================================================================
 // Types
@@ -331,6 +332,9 @@ pub(super) struct EditorWindow {
     /// Whether the window still wears the system's title bar and borders, as it
     /// does until the editor's first frame is presented.
     pub(super) has_system_frame: bool,
+    /// Where the window is, as the next run opens it. While the window is
+    /// maximized this keeps the rectangle it returns to.
+    pub(super) window_placement: WindowPlacement,
     /// How many frames still run behind the splash before the editor presents
     /// its first one.
     pub(super) settling_frame_count: u32,
@@ -675,13 +679,33 @@ impl EditorWindow {
         // person expects them. The first frame of the editor takes the system
         // frame away: from then on the shell draws the title strip, its buttons and
         // the edges a drag resizes from, and the window is frameless.
+        //
+        // It opens where the last run left it, unless the display it was on is
+        // gone.
+        let displays: Vec<WindowRect> = event_loop
+            .available_monitors()
+            .map(|monitor| read_display_rectangle(&monitor))
+            .collect();
+        let saved_placement = pill_editor_core::layout::load_window_placement()
+            .filter(|window_placement| window_placement.is_reachable_on(&displays));
+        let initial_size: winit::dpi::Size = match saved_placement {
+            Some(window_placement) => PhysicalSize::<u32>::from(window_placement.size).into(),
+            None => INITIAL_WINDOW_SIZE.into(),
+        };
+        let saved_position = saved_placement.and_then(|window_placement| window_placement.position);
         let window_attributes = Window::default_attributes()
             .with_title(pill_editor_core::brand::PILL_EDITOR_WINDOW_TITLE)
-            .with_inner_size(INITIAL_WINDOW_SIZE)
+            .with_inner_size(initial_size)
             .with_min_inner_size(MINIMUM_WINDOW_SIZE)
             .with_decorations(true)
             .with_resizable(true)
             .with_window_icon(window_icon::window_icon());
+        let window_attributes = match saved_position {
+            Some(position) => {
+                window_attributes.with_position(PhysicalPosition::<i32>::from(position))
+            }
+            None => window_attributes,
+        };
         // The taskbar's button is the window's big icon, which winit sets only
         // when it is asked for separately. Without it Windows takes the icon
         // the build script links into the executable instead, and the window's
@@ -708,12 +732,27 @@ impl EditorWindow {
         window_icon::install_platform_icon(&window);
         // The initial size is the editor's, which takes over the system frame's
         // space. During the splash the frame has to fit in it as well.
-        let frameless_size = INITIAL_WINDOW_SIZE.to_physical::<u32>(window.scale_factor());
+        let frameless_size = initial_size.to_physical::<u32>(window.scale_factor());
         let framed_content_size = window.inner_size();
         let (_, framed_visible_size) = system_frame::measure_visible_rectangle(&window);
         let fit_in_frame = |length: u32, visible_length: u32, content_length: u32| {
             length.saturating_sub(visible_length.saturating_sub(content_length))
         };
+        // The smallest size is the frameless window's too. Left as it is, it would
+        // make a window saved at that size open larger by the frame.
+        let minimum_size = MINIMUM_WINDOW_SIZE.to_physical::<u32>(window.scale_factor());
+        window.set_min_inner_size(Some(PhysicalSize::new(
+            fit_in_frame(
+                minimum_size.width,
+                framed_visible_size.width,
+                framed_content_size.width,
+            ),
+            fit_in_frame(
+                minimum_size.height,
+                framed_visible_size.height,
+                framed_content_size.height,
+            ),
+        )));
         let _ = window.request_inner_size(PhysicalSize::new(
             fit_in_frame(
                 frameless_size.width,
@@ -726,8 +765,18 @@ impl EditorWindow {
                 framed_content_size.height,
             ),
         ));
-        let initial_size = window.inner_size();
-        let splash_size = (initial_size.width.max(1), initial_size.height.max(1));
+        if let Some(position) = saved_position {
+            system_frame::move_visible_rectangle_to(&window, position);
+        }
+        let window_placement = saved_placement.unwrap_or_else(|| {
+            let (visible_position, visible_size) = system_frame::measure_visible_rectangle(&window);
+            WindowPlacement::new(visible_position.map(Into::into), visible_size.into())
+        });
+        if window_placement.is_maximized {
+            window.set_maximized(true);
+        }
+        let content_size = window.inner_size();
+        let splash_size = (content_size.width.max(1), content_size.height.max(1));
         let splash_scale_factor = window.scale_factor() as f32;
         // Step 1b: the window's own frame, where the platform draws one. On
         // Windows the desktop compositor rounds the corners and draws the
@@ -916,6 +965,12 @@ impl EditorWindow {
         let scale_factor = window.scale_factor() as f32;
         // Logged only now, because the host's start applies the project's log
         // levels.
+        debug!(
+            target: telemetry_target::EDITOR,
+            restored = saved_placement.is_some(),
+            maximized = window_placement.is_maximized,
+            "window placed"
+        );
         if let Some(overlay) = &overlay {
             debug!(
                 target: telemetry_target::EDITOR,
@@ -1131,6 +1186,7 @@ impl EditorWindow {
             // so the first frame gives them the current one.
             applied_size: None,
             has_system_frame: true,
+            window_placement,
             settling_frame_count: SETTLING_FRAME_COUNT,
             resize_drag: None,
             press_pointer: None,

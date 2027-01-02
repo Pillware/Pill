@@ -6,6 +6,8 @@
 //!   the window's visible edges where they are.
 //! - [`measure_visible_rectangle`]: the rectangle those edges enclose, which
 //!   the content fills once the frame is gone.
+//! - [`move_visible_rectangle_to`] and [`set_restored_rectangle`]: put a window
+//!   back where an earlier run left it.
 //!
 //! # Design
 //!
@@ -72,7 +74,49 @@ pub(super) fn measure_visible_rectangle(
     (window.outer_position().ok(), window.outer_size())
 }
 
-/// The compositor query and the window procedure behind [`remove`].
+/// Moves `window` so that its visible rectangle starts at `position`. Windows
+/// adds invisible resize borders around a framed window, which its outer
+/// position includes.
+pub(super) fn move_visible_rectangle_to(window: &Window, position: (i32, i32)) {
+    let border_offset = match (window.outer_position(), measure_visible_rectangle(window).0) {
+        (Ok(outer_position), Some(visible_position)) => (
+            outer_position.x - visible_position.x,
+            outer_position.y - visible_position.y,
+        ),
+        _ => (0, 0),
+    };
+    window.set_outer_position(PhysicalPosition::new(
+        position.0 + border_offset.0,
+        position.1 + border_offset.1,
+    ));
+}
+
+/// Asks the system whether `window` is maximized.
+///
+/// Winit answers from the last size message, which arrives after the window
+/// already has its maximized rectangle.
+pub(super) fn read_is_maximized(window: &Window) -> bool {
+    #[cfg(windows)]
+    if let Some(window_handle) = crate::overlay::to_hwnd(window) {
+        return platform::read_is_maximized(window_handle);
+    }
+    window.is_maximized()
+}
+
+/// Sets the rectangle a maximized `window` returns to when it is restored.
+///
+/// Windows remembers that rectangle from before the system frame was removed,
+/// so it still includes the frame's invisible borders. Elsewhere this does
+/// nothing.
+pub(super) fn set_restored_rectangle(window: &Window, position: (i32, i32), size: (u32, u32)) {
+    #[cfg(windows)]
+    platform::set_restored_rectangle(window, position, size);
+    #[cfg(not(windows))]
+    let _ = (window, position, size);
+}
+
+/// The compositor query, the restored rectangle and the window procedure behind
+/// [`remove`].
 #[cfg(windows)]
 mod platform {
     // Standard library
@@ -82,9 +126,13 @@ mod platform {
     use pill_core::{debug, telemetry::telemetry_target};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        GetWindowPlacement, IsZoomed, SetWindowPlacement, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+        SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WINDOWPOS, WM_WINDOWPOSCHANGING,
     };
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::window::Window;
@@ -117,6 +165,62 @@ mod platform {
                 u32::try_from(drawn_rectangle.bottom - drawn_rectangle.top).ok()?,
             ),
         ))
+    }
+
+    /// Asks Windows whether the window is maximized.
+    pub(super) fn read_is_maximized(window_handle: HWND) -> bool {
+        // SAFETY: the call only reads the state of a live window.
+        unsafe { IsZoomed(window_handle) }.as_bool()
+    }
+
+    /// Writes the rectangle `window`, which is maximized, returns to.
+    pub(super) fn set_restored_rectangle(window: &Window, position: (i32, i32), size: (u32, u32)) {
+        let Some(window_handle) = crate::overlay::to_hwnd(window) else {
+            return;
+        };
+        let screen_rectangle = RECT {
+            left: position.0,
+            top: position.1,
+            right: position.0 + size.0 as i32,
+            bottom: position.1 + size.1 as i32,
+        };
+        let mut monitor_information = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the calls read and write live locals whose size fields are
+        // set, and the handle belongs to a live window.
+        let is_read = unsafe {
+            let monitor = MonitorFromRect(&screen_rectangle, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut monitor_information).as_bool()
+                && GetWindowPlacement(window_handle, &mut placement).is_ok()
+        };
+        if !is_read {
+            return;
+        }
+        // A placement counts from the corner of the monitor's work area, which
+        // excludes the taskbar, and not from the monitor's own corner.
+        let taskbar_width = monitor_information.rcWork.left - monitor_information.rcMonitor.left;
+        let taskbar_height = monitor_information.rcWork.top - monitor_information.rcMonitor.top;
+        placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+        placement.rcNormalPosition = RECT {
+            left: screen_rectangle.left - taskbar_width,
+            top: screen_rectangle.top - taskbar_height,
+            right: screen_rectangle.right - taskbar_width,
+            bottom: screen_rectangle.bottom - taskbar_height,
+        };
+        // SAFETY: the placement is a live local with its length set.
+        if let Err(error) = unsafe { SetWindowPlacement(window_handle, &placement) } {
+            debug!(
+                target: telemetry_target::EDITOR,
+                error = %error,
+                "the restored window rectangle was refused"
+            );
+        }
     }
 
     /// Drops the frame and gives the window the rectangle at `position` of

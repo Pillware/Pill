@@ -74,6 +74,7 @@ from core.editor_log_tokens import (
     SPLASH_SHOWN_TOKEN,
     START_CANCELLED_TOKEN,
     SYSTEMS_DUMP_TOKEN,
+    SYSTEM_FRAME_REMOVED_TOKEN,
     SYSTEM_ROW_PATTERN,
     TOAST_TOKEN,
     WINDOWS_DUMP_TOKEN,
@@ -102,6 +103,7 @@ def run_lifecycle_steps(session: EditorSession, binary: Path, project: str) -> N
     step_15_close_during_start(binary, project)
     step_16_terminal_interrupt(binary, project)
     step_17_window_close(binary, project)
+    step_18_window_placement(binary, project)
 
 
 AREAS = (
@@ -162,6 +164,11 @@ AREAS = (
         name="window_close",
         order=17.4,
         run=lambda context: step_17_window_close(context.binary, context.project),
+    ),
+    StepArea(
+        name="window_placement",
+        order=17.45,
+        run=lambda context: step_18_window_placement(context.binary, context.project),
     ),
 )
 
@@ -1245,3 +1252,89 @@ def step_17_window_close(binary: Path, project: str) -> None:
         print_ok("closing the window saved the layout and quit cleanly")
     finally:
         closed.close()
+
+
+def step_18_window_placement(binary: Path, project: str) -> None:
+    """The window reopens where it was closed, and maximized when it was.
+
+    Four runs share one sandbox. The last two are maximized, so a restored
+    rectangle that grew by the system frame on each run would show here.
+    Windows only: the helpers that move the window bind Win32.
+    """
+    if sys.platform != "win32":
+        print_ok("SKIP the window's placement: the window helpers need Windows")
+        return
+    sandbox = None
+
+    # Starts an editor on the shared sandbox, hands its process id to
+    # `check_window` once frames are drawn, and closes it.
+    def run_editor(label: str, check_window) -> None:
+        nonlocal sandbox
+        editor = EditorSession(
+            "egui",
+            "window_placement_" + label,
+            project=project,
+            test_seconds=120,
+            binary=binary,
+            sandbox=sandbox,
+        )
+        sandbox = editor.sandbox
+        editor.start(editor_settings={"editor.continuous_redraw": True})
+        try:
+            # Without the system frame the outer rectangle is the visible one.
+            editor.wait(
+                re.escape(SYSTEM_FRAME_REMOVED_TOKEN), 120, "the editor's own frame"
+            )
+            check_window(editor.process.pid)
+            assert win_windows.close_process_windows(editor.process.pid) > 0
+            exit_code = editor.wait_exit(30)
+            assert exit_code == 0, "the editor exited with {}".format(exit_code)
+        finally:
+            editor.close()
+
+    placed_rectangle = None
+
+    # Gives the window another place and the smallest size the editor allows,
+    # which is three quarters of the default one.
+    def place_window(process_id: int) -> None:
+        nonlocal placed_rectangle
+        left, top, width, height = win_windows.read_window_rectangle(process_id)
+        placed_rectangle = (left + 37, top + 23, width * 3 // 4, height * 3 // 4)
+        win_windows.move_window(process_id, placed_rectangle)
+        rectangle = win_windows.read_window_rectangle(process_id)
+        assert rectangle == placed_rectangle, (
+            "the window moved to {} instead of {}".format(rectangle, placed_rectangle)
+        )
+
+    # Expects the saved rectangle, then maximizes the window.
+    def check_and_maximize(process_id: int) -> None:
+        rectangle = win_windows.read_window_rectangle(process_id)
+        assert rectangle == placed_rectangle, (
+            "the window reopened at {} instead of {}".format(
+                rectangle, placed_rectangle
+            )
+        )
+        win_windows.maximize_window(process_id)
+
+    # Expects a maximized window and leaves it so.
+    def check_maximized(process_id: int) -> None:
+        assert win_windows.is_window_maximized(process_id), (
+            "the window did not reopen maximized"
+        )
+
+    # Expects a maximized window that returns to the saved rectangle.
+    def check_restored(process_id: int) -> None:
+        check_maximized(process_id)
+        win_windows.restore_window(process_id)
+        rectangle = win_windows.read_window_rectangle(process_id)
+        assert rectangle == placed_rectangle, (
+            "the restored window is at {} instead of {}".format(
+                rectangle, placed_rectangle
+            )
+        )
+
+    run_editor("place", place_window)
+    run_editor("reopen", check_and_maximize)
+    run_editor("maximized", check_maximized)
+    run_editor("restored", check_restored)
+    print_ok("the window reopened at its saved place, also when maximized")

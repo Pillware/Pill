@@ -118,6 +118,47 @@ impl EditorWindow {
         }
     }
 
+    /// Remembers where the window is, for the next run to open it there.
+    ///
+    /// A maximized window keeps the rectangle it had before, which it returns
+    /// to. A minimized or full-screen one changes nothing, because it reports
+    /// no rectangle a person chose.
+    pub(super) fn record_window_placement(&mut self) {
+        // Measured before the state is read, so a window that is maximized in
+        // between does not pass its full-screen rectangle off as the normal one.
+        let (visible_position, visible_size) =
+            system_frame::measure_visible_rectangle(&self.window);
+        if self.window.is_minimized() == Some(true) || self.window.fullscreen().is_some() {
+            return;
+        }
+        if system_frame::read_is_maximized(&self.window) {
+            self.window_placement.is_maximized = true;
+            return;
+        }
+        self.window_placement =
+            WindowPlacement::new(visible_position.map(Into::into), visible_size.into());
+    }
+
+    /// Saves where the window is, for the next run to open it there.
+    pub(super) fn save_window_placement(&mut self) {
+        self.record_window_placement();
+        let mut window_placement = self.window_placement;
+        if window_placement.is_maximized {
+            if let Some(monitor) = self.window.current_monitor() {
+                window_placement =
+                    window_placement.move_to_display(read_display_rectangle(&monitor));
+            }
+        }
+        pill_editor_core::layout::save_window_placement(&window_placement);
+        debug!(
+            target: telemetry_target::EDITOR,
+            width = window_placement.size.0,
+            height = window_placement.size.1,
+            maximized = window_placement.is_maximized,
+            "window placement saved"
+        );
+    }
+
     /// Whether this frame runs behind the splash instead of being presented.
     ///
     /// Only the composition overlay allows it: it covers the scene and game
@@ -1468,6 +1509,17 @@ impl EditorWindow {
 /// A pointer-driven drag can otherwise shrink the window below the four-point
 /// band that grabs it, and a window that narrow cannot be pulled back out.
 const MIN_WINDOW_POINTS: (f32, f32) = (320.0, 240.0);
+
+/// Returns the rectangle `monitor` covers on the desktop, in physical pixels.
+pub(super) fn read_display_rectangle(monitor: &winit::monitor::MonitorHandle) -> WindowRect {
+    let (position, size) = (monitor.position(), monitor.size());
+    WindowRect {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    }
+}
 
 /// Returns the smallest window a border-band drag may leave, in physical
 /// pixels at `scale_factor`.

@@ -70,7 +70,7 @@ use pill_editor_core::history::CommandHistory;
 use pill_editor_core::hooks::{EditorHookRegistry, EditorHookRequests, HookNotices};
 use pill_editor_core::inspector;
 use pill_editor_core::layout::{
-    layout_directory, EditorPanel, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
+    layout_directory, EditorPanel, WindowPlacement, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
 };
 use pill_editor_core::navigation::{self, SceneCameraRequest};
 use pill_editor_core::notices::{EditorNotices, Notification, ProblemRow};
@@ -94,6 +94,7 @@ use pill_editor_core::style::{
 use pill_editor_core::systems;
 use pill_editor_core::tools;
 use pill_editor_core::viewport::EditorViewportState;
+use pill_editor_core::window_resize::WindowRect;
 use pill_engine_core::common_components::TRANSFORM_SHARED_NAME;
 use pill_engine_core::input::{ButtonState, KeyCode, Modifiers as EngineModifiers, MouseButton};
 use pill_engine_core::Entity;
@@ -4757,7 +4758,8 @@ impl EditorWindow {
         }
     }
 
-    /// Leave the editor: write the dock layout, then set the quit flag.
+    /// Leave the editor: write the dock layout and the window's place, then set
+    /// the quit flag.
     ///
     /// Every way out - the menu, the window's close request, the scripted
     /// channel, the test deadline - comes through here, so the layout a restart
@@ -4789,6 +4791,7 @@ impl EditorWindow {
                 "layout saved"
             );
         }
+        self.save_window_placement();
         // The run is ending on purpose: there is nothing left to recover.
         pill_editor_core::layout::remove_recovery();
         self.quit_requested = true;

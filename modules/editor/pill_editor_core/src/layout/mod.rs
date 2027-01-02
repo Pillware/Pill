@@ -3,8 +3,9 @@
 //! # Responsibilities
 //!
 //! - Re-export the layout pieces the shell and the executable share: the tab
-//!   set ([`dock`]), the saved layout document ([`persistence`]) and the
-//!   recovery document ([`recovery`]).
+//!   set ([`dock`]), the saved layout document ([`persistence`]), the recovery
+//!   document ([`recovery`]) and the main window's saved place
+//!   ([`window_placement`]).
 //!
 //! # Design
 //!
@@ -17,6 +18,7 @@
 mod dock;
 mod persistence;
 mod recovery;
+mod window_placement;
 
 pub use dock::{
     activate_panel, ensure_focus_and_collect_unfocused_front_tabs, EditorDock, EditorPanel,
@@ -29,3 +31,4 @@ pub use recovery::{
     read as read_recovery, recovery_path, remove as remove_recovery, write as write_recovery,
     RecoveryDocument, RECOVERY_FILE_NAME, RECOVERY_VERSION,
 };
+pub use window_placement::{load_window_placement, save_window_placement, WindowPlacement};

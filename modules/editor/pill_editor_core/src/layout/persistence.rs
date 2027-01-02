@@ -242,8 +242,8 @@ fn save_to_path(dock: &EditorDock, layout_path: PathBuf) -> Result<(), LayoutPer
 }
 
 /// The directory the editor keeps its state files in: the dock layout, the
-/// editor settings (which also hold the gizmo settings), the keybindings and the
-/// recovery snapshot.
+/// editor settings (which also hold the gizmo settings), the keybindings, the
+/// main window's placement and the recovery snapshot.
 pub fn layout_directory() -> PathBuf {
     editor_state_directory().join(APPLICATION_DIRECTORY_NAME)
 }
