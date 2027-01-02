@@ -45,7 +45,7 @@ benchmark reports and a person or `compare --fail-on-regression` decides. See
 ## tests/
 
 Pass/fail suites for the hot-reload and persistence architecture, plus the
-`project/` Rust test project they hot-reload against. Each runs standalone:
+test projects under `projects/` they run. Each runs standalone:
 
 ```powershell
 # Host-driving regression suites
@@ -241,7 +241,7 @@ A standalone script reaches it by putting `devops/` on `sys.path` first:
 
 ```python
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core import criterion
+from core import suite_common
 ```
 
 ## ci_cd/
@@ -275,8 +275,8 @@ The gate itself carries the editor end to end: its `editor` step runs the
 host-tier revision suite, builds `pill_editor` (the uplift), and then
 runs `test_editor_egui.py` - that order is required, because the revision
 suite's narrowed build re-splits the shared DLLs and the editor launches a
-pre-built binary. It is the slowest step - about fifteen minutes on a warm
-cache - and it never runs under `--quick`.
+pre-built binary. It takes about six minutes on a warm cache,
+and it never runs under `--quick`.
 
 ```powershell
 python devops/ci_cd/check_relevant.py --dry-run   # what would run, and why

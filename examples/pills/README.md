@@ -22,8 +22,7 @@ res/ui/          the overlay's theme override
 ```
 
 Nothing else is in the scene: no ground, no pillars and no sky, so the swarm is
-what the camera flies through and what the renderer draws. `examples/local/pills_awakens/`
-is the full level this was distilled from.
+what the camera flies through and what the renderer draws.
 
 The four assets are also what the theme pipeline is tested against
 (`devops/tests/test_ui_theme.py`): the code default is `Theme::brutalist()`,

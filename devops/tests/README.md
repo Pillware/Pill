@@ -18,14 +18,14 @@
 14. **Timeouts.** Long suites take a `--timeout`, so a wait on the wrong log text ends instead of hanging.
 15. **Keep out while it runs.** Don't edit a file a running suite owns - its restore would overwrite it.
 16. **Docs come from the suites.** The catalogue below is generated from each suite's own header (`--write-catalogue`).
-17. **Numbers live elsewhere.** Performance measurement lives in the untracked `local/devops/`, not here.
+17. **Numbers live elsewhere.** Performance measurement lives in `devops/benchmarks/` (PillMark), not here.
 18. **The full gate.** `verify.py` runs this directory plus every other CI check - it is what CI calls.
 19. **Editor rule.** Build `pill_editor` right before its suite, with nothing in between.
 
 The pass/fail checks for Pill. Every script here asserts and
 returns a non-zero exit code on failure, and every script runs standalone
-from any working directory. Performance measurement lives in the untracked
-`local/devops/` tree because it reports numbers instead of asserting on them.
+from any working directory. Performance measurement lives in
+`devops/benchmarks/` because it reports numbers instead of asserting on them.
 
 The scripts fall into three kinds:
 
@@ -117,9 +117,8 @@ Roughly how long runs take on the development machine:
 | ---------------------------------------------------------------------- | ------------------------------ |
 | The static tier                                                        | seconds                        |
 | One editor suite                                                       | 15 s to 190 s                  |
-| `cargo build -p pill_editor` + `run_all.py --only test_editor_egui.py` | ~18 min                        |
+| `cargo build -p pill_editor` + `run_all.py --only test_editor_egui.py` | ~6 min plus the build          |
 | The hot-reload set (`run_hot_reload_tests.sh`)                         | 15-20 min plus the first build |
-| The full gate (`verify.py`)                                            | ~2 h                           |
 
 `run_all.py` finds the suites itself: every `test_*.py` here is one, and its
 docstring declares `PROTECTS:` (what it guards) and `TIER:` (`static`, `host`,
@@ -159,12 +158,12 @@ Common flags on the end-to-end suites:
 
 ### Where they run in CI
 
-| Workflow                           | Runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml` (manual dispatch for now) | `verify.py`, every step. From this directory that includes the static guards (coding standards, renderer boundaries, engine layout, asset metadata, engine exports, feature drift, wrapper entry points). CI installs `cargo-nextest` first, so the two Rust test lanes run each test in its own process with per-test timings. The gate's `editor` step runs the host-tier editor suites, builds `pill_editor` and runs the `SETS: editor` suites end-to-end (the real executable; the manual drag-out session is reported as skipped). |
-| `nightly.yml`, 04:00 UTC           | Builds the windowed host, then the suites tagged `SETS: nightly` (failures fail the nightly) and `SETS: nightly-allowed-to-fail` (known drift, logged only), and the hot-reload benchmark. Logs are uploaded as an artifact.                                                                                                                                                                                                                                                                                                             |
+| Workflow | Runs |
+| --- | --- |
+| `ci.yml`, on every push and pull request to `main` and `golden`, and by hand | On Windows, Linux and macOS: `verify.py --quick`, then the host and editor suites its `SUITES` list names (`theme`, `rendering-chains`, `renderer-shaders`, `resource-layout`, `manager-settings`, `host-switches`, `editor`). CI installs `cargo-nextest` first, so the two Rust test lanes run each test in its own process with per-test timings. The editor's validation logs are uploaded when a step fails. A second job checks the size of a web build. |
+| `nightly.yml`, by hand only (its schedule is switched off) | On Windows: builds the windowed host, then the suites tagged `SETS: nightly` (a failure fails the run) and `SETS: nightly-allowed-to-fail` (known drift, logged only), and the hot-reload benchmark. Logs are uploaded as an artifact. On macOS: builds the editor and both host postures and runs the headless example. |
 
-Every other end-to-end suite is local only. Run the ones that cover the area
+Every end-to-end suite neither workflow names is local only. Run the ones that cover the area
 you changed: `check_relevant.py` selects them from the change set, and the
 reference below (plus the `pill-run-and-reload` skill) maps areas to suites by
 hand.
@@ -173,7 +172,7 @@ hand.
 
 All host-driving suites share their plumbing through
 `devops/core/suite_common.py` (in `devops/core/`, because the suites and the
-untracked measurement scripts use it too). A run goes through the same steps
+benchmarks use it too). A run goes through the same steps
 every time:
 
 1. **Take the host lock.** `ensure_host_lock` takes an exclusive lock on
@@ -248,15 +247,15 @@ runs. Every suite puts its files back when it finishes, including when it fails.
 
 | Suite                               | Files it changes                                                                                                                                                                                                                                                                          | How it restores them                                                                                              |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `test_hot_reload_suite.py`          | `devops/tests/projects/native/src/lib.rs`, `modules/extensions/pill_spline/modules/runtime/src/pill_spline.rs`, and `project_settings.yaml` of both `devops/tests/projects/native` and `devops/tests/projects/native`                                                                         | `BACKUP`, original bytes and timestamp. The two settings files are then written once more with a fresh timestamp. |
-| `test_hot_reload_migration.py`      | `devops/tests/projects/native/src/lib.rs`                                                                                                                                                                                                                                                 | Its own text copy, fresh timestamp                                                                                |
-| `test_editor_revision.py`           | `pill_spline.rs`, `devops/tests/projects/native/project_settings.yaml`                                                                                                                                                                                                                    | Its own text copies, fresh timestamp                                                                              |
-| `test_shared_component_identity.py` | `pill_spline.rs`, `devops/tests/projects/native/src/lib.rs`, `devops/tests/projects/native/project_settings.yaml`                                                                                                                                                                         | `BackupRegistry` for the sources (fresh timestamp), its own text copy for the settings                            |
+| `test_hot_reload_suite.py`          | `devops/tests/projects/native/src/lib.rs`, `modules/extensions/pill_spline/modules/runtime/src/pill_spline.rs`, and `devops/tests/projects/native/project_settings.yaml`                                                                         | `BACKUP`, original bytes and timestamp. The settings file is then written once more with a fresh timestamp. |
+| `test_hot_reload_migration.py` | `devops/tests/projects/native/src/lib.rs` and its `project_settings.yaml` | Its own text copies with the line endings kept, fresh timestamp |
+| `test_editor_revision.py` | `pill_spline.rs`, `devops/tests/projects/native/project_settings.yaml` | `BACKUP`, original bytes |
+| `test_shared_component_identity.py` | `pill_spline.rs`, `devops/tests/projects/native/src/lib.rs`, `devops/tests/projects/native/project_settings.yaml`                                                                                                                                                                         | `BACKUP` for the sources and the settings, original bytes, fresh timestamp for the sources                          |
 | `test_csharp_bridge.py`             | `devops/tests/projects/managed/project_settings.yaml`, `src/Components.cs`, `src/Systems.cs`, `pill_spline.rs`, the generated C# mirror files (deleted once to check they regenerate); creates `src/BridgeProbe.cs`                                                                       | `BACKUP`, original bytes and timestamp; the probe file is deleted                                                 |
 | `test_csharp_analyzer.py`           | Creates `devops/tests/projects/managed/src/_AnalyzerProbe.cs`                                                                                                                                                                                                                             | Deleted at the end unless `--keep-probe`                                                                          |
 | `test_reload_edit_during_build.py`  | `pill_spline.rs`                                                                                                                                                                                                                                                                          | `BackupRegistry`, fresh timestamp                                                                                 |
 | `test_hot_reload_assets.py`         | In `devops/tests/projects/scene/res/`: `textures/reimport_sample.png` (overwritten with junk bytes), its `.meta`, `materials/teapot.material`; moves the image pair into `textures/moved_by_suite/` and back. Also `pill_rendering.rs` (a comment appended to force a rebuild) | `BackupRegistry`, fresh timestamp; the move is undone in its own `finally`                                        |
-| `test_manager_settings.py`          | `devops/tests/projects/native/src/simulation_time.rs` (a comment appended to force a reload), and the manager settings files the host creates under `devops/tests/projects/native/settings/`                                                                                              | `BackupRegistry` for the source, fresh timestamp; the whole `settings/` directory is removed at the end           |
+| `test_manager_settings.py` | `devops/tests/projects/native/project_settings.yaml` (the fixture manager's values and an undeclared key) and `src/simulation_time.rs` (a comment appended to force a reload) | Its own byte copies |
 | `test_host_switches.py`             | `devops/tests/projects/native/src/simulation_time.rs` and `src/physics.rs` (a comment and a body edit), and `res/shaders/reload_probe_fragment.hlsl` (a comment appended)                                                                                                                 | Its own byte copies, written back in each scenario's `finally`                                                    |
 | `test_hot_patch_coverage.py`        | One function body in every crate listed in `devops/tests/projects/native/project_settings.yaml`, plus the project                                                                                                                                                                         | `BackupRegistry`, original bytes and timestamp                                                                    |
 | `test_ui_theme.py`                  | `devops/tests/projects/scene/res/ui/accent.theme` (the accent, twice) and `.../src/lib.rs` (a comment appended to force a reload)                                                                                                                                                         | `BackupRegistry`; the project's mtime stays fresh so the next host start rebuilds the original                    |
@@ -315,8 +314,9 @@ runs. Every suite puts its files back when it finishes, including when it fails.
 
 ### Catalogue
 
-Generated from the suites' own headers by `run_all.py --write-catalogue`;
-edit the suite, not this table. `run_all.py --catalogue` prints the same table.
+The full list of suites, generated from their own headers by
+`run_all.py --write-catalogue`; edit the suite, not this table. The tables after
+it describe some of the suites in more detail. `run_all.py --catalogue` prints the same table.
 
 <!-- catalogue:start (generated by run_all.py --write-catalogue) -->
 | Suite | Tier | Sets | Protects |
@@ -324,20 +324,22 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 | `test_app_icons.py` | static |  | The editor's icon files are a fresh generation of the Pill mark - so they cannot drift from the mark the menu bar draws, or be hand-edited into something Windows, macOS or Linux refuses - and each file's structure and pixels are valid. |
 | `test_app_packaging.py` | static |  | A Linux install carries a desktop entry a compositor can find the editor's icon through, and a macOS bundle carries the Info.plist and .icns that give it a Dock icon - the entry names files the tree really holds, and the pictures are the generated ones. |
 | `test_asset_metadata.py` | static |  | Every .meta under each project's res directory has its asset, and no two assets share a guid. |
-| `test_build_targets.py` | static |  | A build asked for a target by name builds that target's triple, and the bundle it generates carries the profile that target draws with - so two embedded device configs that share one triple are still told apart. |
+| `test_build_targets.py` | static |  | A build asked for by name builds the triple its embedded device config states, and the bundle it generates carries the profile that build draws with - so two embedded device configs that share one triple are still told apart. |
 | `test_coding_standards.py` | static |  | Every .rs file follows the Pill comment and layout rules. |
-| `test_engine_feature_drift.py` | static |  | Every build the host spawns resolves the same engine features as the host itself. |
+| `test_crate_budget.py` | static | engine | The external crates the engine's postures compile stay at the recorded |
+| `test_engine_feature_drift.py` | static |  | Every build the host spawns resolves the same engine features as the host itself, |
 | `test_engine_layout.py` | static |  | The engine core never links the facade or reads a registry; shared dylibs stay UI-free. |
 | `test_example_discovery.py` | static |  | The rules that find example and benchmark projects, so a project added to `examples/`, `devops/benchmarks/projects/` or an extension's `examples/` is built without an edit and never silently skipped. |
 | `test_harness_parsing.py` | static | hot-reload | The parsing the end-to-end suites decide pass or fail with, on real host output. |
 | `test_keycode_mirror.py` | static |  | The C# KeyCode mirror names the same keys in the same order as the engine table. |
 | `test_log_contract.py` | static | hot-reload | Every host log token a suite waits for still exists in the Rust sources. |
-| `test_renderer_boundaries.py` | static |  | Only GPU modules link wgpu, the renderer API stays renderer-free, data crates GPU-free. |
-| `test_pill_cli.py` | static |  | The one command line a project starts with: `run`, `build` and `settings`, the artifact a build target names, and the five lines it refuses - so a renderer project, a headless project and the editor posture are decided by the settings rather than by whoever typed the command. |
+| `test_logo_font.py` | static |  | The editor's logo font is a fresh build of the Pill logo SVG - so the menu bar's brand mark cannot drift from the logo the website ships, or be hand-edited into a font egui draws wrong - and the glyph's metrics are the box the menu bar lays out by. |
+| `test_pill_cli.py` | static |  | The one command a project is run with, the build its target names, and the refusals that keep a command from meaning two things - so a renderer project, a headless project, the editor posture and each frontend are decided by the settings rather than by whoever typed the command. |
 | `test_pill_spinner.py` | static |  | The splash spinner's contour tables and centre are the Pill mark in `assets/pill_mark.svg`, so the start-up splash cannot draw a different mark from the window and app icons. |
+| `test_renderer_boundaries.py` | static |  | Only GPU modules link wgpu, the renderer API stays renderer-free, data crates GPU-free. |
 | `test_shipping_bundle_roots.py` | static |  | A shipped build reads a module's resources from its asset pack: the generated build script names every linked module's `res` (its shader tree included) and packs it with the multi-root writer. |
 | `test_suite_standards.py` | static |  | Suites keep their run_all header, stop re-forking the core helpers, say |
-| `test_ui_tooltips.py` | static |  | Every tooltip in the editor and the shared UI crates is asked for through `pill_ui_kit::tooltip`, which aims it above the widget; egui's own `Response::on_hover_text` and its siblings aim it below and cannot be reached from either tree any more. |
+| `test_ui_tooltips.py` | static |  | Every tooltip in the editor and the shared UI crates is asked for through a `tooltip` module that aims it above the widget; egui's own `Response::on_hover_text` and its siblings aim it below and cannot be reached from either tree any more. |
 | `test_verify_failed_flag.py` | static |  | A red gate is followed by a rerun of the failed steps, not by a second whole gate. |
 | `test_csharp_bridge.py` | host | hot-reload | C# hot reload: mirror layout, calls both ways, assembly swaps keeping state, layout migration. |
 | `test_editor_revision.py` | host |  | A module reload bumps the editor revision counter, so the editor drops its caches. |
@@ -354,6 +356,7 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 | `test_project_editor_crate.py` | host |  | `<project>/<package>_editor/` is built and loaded only by an editor |
 | `test_ray_tracing_validation.py` | host |  | With `WGPU_VALIDATION=1` the Demo 1 scene traces its shadows and its indirect light, and the log carries no GPU error, no lost device and no crash. |
 | `test_reload_edit_during_build.py` | host | hot-reload | A save made during a build wins: the newer edit is the one built and loaded. |
+| `test_render_graph_capture.py` | host |  | With `PILL_RENDER_GRAPH_CAPTURE` set, a game run writes a render |
 | `test_rendering_chains.py` | host |  | The example's .pipeline loads by path and the renderer records its pass in the frame rendering chain with a positive draw count. |
 | `test_resource_layout_fingerprint.py` | host |  | A declared resource survives an unrelated edit, and is dropped through the retiring image and rebuilt when the file its layout lives in changes. |
 | `test_shader_recompile.py` | host |  | A project's `.hlsl` edit is re-cooked, reimported and rebuilt on the GPU, and a project with no cooked output still loads its shader. |
@@ -362,7 +365,7 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 | `test_editor_egui.py` | editor | editor | The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and editor settings, theme layers, game view, viewport toolbar and grid, recovery and clean exit. |
 | `test_editor_reload_eviction.py` | editor | editor | The editor keeps drawing across repeated project reloads: every entity, component, gizmo declaration, system and resource a generation records still resolves after the next generation arrives, and no image is unloaded while the process runs. |
 | `test_editor_tools.py` | editor | editor | The editor's tools layer end to end - the spline tool editing a `Spline` (points and tangents as elements, the tool's own coordinate frame, a drag written back and undone as one step, insert from the context menu, delete through the tool, an extension's kind and row attaching by a component) and the collider tool editing a `ColliderComponent` (six face handles, a face drag that changes `dimensions`, and a ball's single radius handle). |
-| `test_commit_policy.py` | build |  | Only the documented example projects live under `examples/`, no binary file a branch added or changed is over the size limit, nothing in the shipping bundle's folder is tracked but the stub, and no commit credits an AI tool as a co-author. |
+| `test_commit_policy.py` | build |  | Only the documented example projects live under `examples/`, no binary |
 | `test_csharp_analyzer.py` | build |  | The PILL Roslyn analyzer rules: the C# project builds clean and a rule-breaking probe fails. |
 | `test_embedded_device_build.py` | build |  | The shipping binary still compiles, links and fits its size budget |
 | `test_engine_exports.py` | build |  | Each engine dylib stays below the Windows limit of 65,535 exported symbols. |
@@ -390,10 +393,10 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 
 | Suite                               | Covers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `test_hot_reload_suite.py`          | The main suite, in two sessions. **A** (`devops/tests/projects/native` + `pill_spline`): project reload with data surviving, schema migration, types removed from the project, module reload keeping its data (`existing=1`), repeated reloads staying stable, a removed module type dropped and re-seeded (`existing=0` after the restore), rollback when init fails. **B** (`devops/tests/projects/native` + `pill_spline`): the module-to-project cascade on its own - editing `pill_spline` reloads the module, the host queues a project reload, and the project's probe reports the new value, derived from the midpoint the running host printed (the check the folded `test_module_project_auto_reload.py` made alone). Also checks a clean restart. |
+| `test_hot_reload_suite.py`          | The main suite, in two sessions. **A** (`devops/tests/projects/native` + `pill_spline`): project reload with data surviving, schema migration, types removed from the project, module reload keeping its data (`existing=1`), repeated reloads staying stable, a removed module type dropped and re-seeded (`existing=0` after the restore), rollback when init fails. **B** (the same project, in a fresh host): the module-to-project cascade on its own - editing `pill_spline` reloads the module, the host queues a project reload, and the project's probe reports the new value, derived from the midpoint the running host printed (the check the folded `test_module_project_auto_reload.py` made alone). Also checks a clean restart. |
 | `test_hot_reload_migration.py`      | Component schema changes on reload: unchanged shape (fast path), added, removed, renamed and reordered fields, persistable downgraded to plain, a widened `Vec` element type, a retyped one whose snapshot no longer parses (row reset), and an alignment change that must be refused and rolled back. Asserts migrated entity counts and values. `--cycles N` repeats it.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `test_multi_surface.py`             | One renderer, two windows: the standalone dev host's test frontend (`PILL_SECOND_VIEW=1`) opens surface 1 with its own camera; both present, a renderer reload reattaches surface 1, and closing its window detaches only it. Backs up and restores `pill_renderer/src/pill_renderer.rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `test_shared_component_identity.py` | A component and a resource linked by both the project and a module DLL, so each binary has its own `TypeId`. With `#[pill(shared)]` they bind to one registration; without it startup must fail with a collision error. Also: a module reload with two registrants, a resource inserted by one DLL and read by the other, and releasing values after a failed reload or failed first load. Runs the windowed host, because the native test project links the renderer.                                                                                                                                                                                                                                                                                            |
+| `test_shared_component_identity.py` | A component and a resource linked by both the project and a module DLL, so each binary has its own `TypeId`. With `#[component(shared)]` they bind to one registration; without it startup must fail with a collision error. Also: a module reload with two registrants, a resource inserted by one DLL and read by the other, and releasing values after a failed reload or failed first load. Runs the windowed host, because the native test project links the renderer.                                                                                                                                                                                                                                                                                            |
 | `test_csharp_bridge.py`             | The C# side (needs .NET 10 SDK): the generated mirror's exact layout, a warning-free managed build, calls in both directions, assembly swaps keeping state, three swaps in one session (the old `AssemblyLoadContext` must unload), component layout migration, systems re-registered after a signature change, and a changed startup method refused while the old assembly keeps running. Also checks the committed mirror matches what the host generates.                                                                                                                                                                                                                                                                                                  |
 | `test_reload_edit_during_build.py`  | Two saves, the second during the build started by the first: the newer save must win and actually be built. `--second-edit-delay` tunes the gap.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `test_hot_reload_assets.py`         | Live asset reimport in the headless host on `devops/tests/projects/scene`: a `.meta` edit reimports in place, a broken image keeps the loaded value and recovers when restored, reimport still works after the renderer data crate reloads, a moved image and `.meta` are followed without a new import, and a material edit applies.                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -459,26 +462,25 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 
 ## Gate matrix
 
-The gates a change must keep green at stage boundaries and milestones. For
+The gates a change must keep green at milestones. For
 iteration, `check_relevant.py` runs the subset the change actually needs (see
 [Run only what your change needs](#run-only-what-your-change-needs)). Run
-these from `modules/`. The counts were measured on 2026-09-17; record what you
-actually measure and update a row in the same commit that changes it.
+the `cargo` lines from `modules/`.
 
 | Gate                      | Command                                                                     | Expected         |
 | ------------------------- | --------------------------------------------------------------------------- | ---------------- |
-| Engine unit tests         | `cargo test -p pill_engine --lib --offline`                                 | 322 passed       |
+| Engine unit tests         | `cargo test -p pill_engine --lib --offline`                                 | all pass         |
 | Engine, all targets       | `cargo test -p pill_engine --offline`                                       | all targets pass |
-| Host, default posture     | `cargo test -p pill_development_host --lib --offline`                       | 98 passed        |
-| Host, rendering           | `cargo test -p pill_development_host --features rendering --lib --offline`  | 152 passed       |
-| Host, shipping posture    | `cargo test -p pill_development_host --no-default-features --lib --offline` | 25 passed        |
+| Host, default posture     | `cargo test -p pill_development_host --lib --offline`                       | all pass         |
+| Host, rendering           | `cargo test -p pill_development_host --features rendering --lib --offline`  | all pass         |
+| Host, shipping posture    | `cargo test -p pill_development_host --no-default-features --lib --offline` | all pass         |
 | Clippy, formatting, lints | `python devops/ci_cd/verify.py --quick`                                     | clean            |
 | End-to-end suites         | `python devops/tests/run_all.py`                                            | all pass         |
 
 ## Generated C# mirrors
 
-`modules/extensions/<extension>/<module>/generated/<module>_Components.g.cs` files are
-**committed**. They are build inputs, not artifacts: `devops/tests/projects/managed`
+`modules/extensions/<extension>/modules/runtime/generated/<module>_Components.g.cs`
+files are **committed**. They are build inputs, not artifacts: `devops/tests/projects/managed`
 compiles against them, so the C# side must build without a host run. The host
 regenerates each mirror on start and reload but writes only when the content
 differs, so a matching file and its timestamp are left alone.
@@ -490,17 +492,6 @@ the regenerated file.
 
 ## Known quirks
 
-- **Two crates named `project`.** `devops/tests/projects/native` and
-  `devops/tests/projects/native` both build `target/debug/project.dll`, so a DLL left
-  from the other project can be loaded before the fresh build replaces it
-  ("Counter did not tick"). Delete `modules/target/debug/project.dll` and rerun.
-- **Text-mode restores.** `test_hot_reload_migration`,
-  `test_editor_revision` and the settings
-  file in `test_shared_component_identity` restore through `read_text` and
-  `write_text` rather than `BackupRegistry`. On Windows that writes CRLF line
-  endings over files `.gitattributes` keeps as LF, and leaves a fresh
-  timestamp. The content is the same, but expect an extra rebuild, and
-  possibly the files showing in `git status` until git refreshes its index.
 - **Migration counts are cumulative.** The project re-seeds entities on every
   reload, so adding a scenario to `test_hot_reload_migration.py` changes the
   expected counts of the ones after it.
@@ -510,7 +501,6 @@ the regenerated file.
 
 ## Performance measurement
 
-Hot-reload timing lives in the untracked `local/devops/` tree
-(`benchmarks/hot_reload.py`, `benchmarks/hot_reload_harness.py`), driven by the
-PillMark CLI there. It uses the same `suite_common.py` plumbing, so a reworded
-log token must keep both working.
+Hot-reload timing is a PillMark benchmark, `devops/benchmarks/scenarios/hot_reload.py`
+(see `devops/benchmarks/README.md`). It uses the same `suite_common.py` plumbing,
+so a reworded log token must keep both working.

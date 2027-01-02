@@ -1,18 +1,16 @@
-# Fast per-commit checks: every feature posture compiles, the unit tests run,
-# the comment/layout lint passes, and rustdoc's intra-doc links resolve.
+# Per-commit checks: every feature posture compiles, the unit tests run, the
+# comment and layout lint passes, rustdoc's intra-doc links resolve, and the
+# host and editor suites named in SUITES below pass.
 #
-# The heavy end-to-end lanes (hot reload, benchmarks) run on a schedule in
-# nightly.yml instead: they drive real host processes and real builds.
+# The remaining heavy lanes (the hot reload suites, the benchmarks) are in
+# nightly.yml.
 #
-# Every command lives in devops/ci_cd/verify.py, the one list CI and
-# CI runs the script once, so a step added there runs here
-# with no edit to this file. `python devops/ci_cd/verify.py --list` prints the
-# steps, and a local run of the script executes the same commands.
+# Every command lives in devops/ci_cd/verify.py, so a quick step added there runs
+# here with no edit to this file. `python devops/ci_cd/verify.py --list` prints
+# the steps, and a local run of the script executes the same commands.
 name: CI
 
 on:
-  # Automatic triggers are disabled for now; uncomment them to re-enable CI.
-  # The workflow still runs manually from the Actions tab.
   push:
     branches:
       - main
@@ -127,7 +125,7 @@ jobs:
         run: python -m pip install pyyaml pillow
 
       - name: verify.py (quick)
-        # One step runs the whole gate, so CI cannot drift from the list.
+        # One step runs every quick check, so CI cannot drift from the list.
         # verify.py prints each check as a collapsible log group and writes
         # its PASS/FAIL table to the job summary; --keep-going reports every
         # failing check, not only the first.

@@ -1,17 +1,16 @@
 # Examples
 
-The official examples, tracked in this repository. Each one is a pair: the same
+The official examples, tracked in this repository. Most are a pair: the same
 demo written twice, once in Rust and once in C#, so the two scripting surfaces
 can be compared directly.
 
 | Example                                      | What it shows                                                                                |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| [`cube`](cube/README.md)                     | The smallest drawn scene, with its mesh and material authored as files under `res`.          |
+| [`cube`](cube/README.md)                     | The smallest drawn scene, with its mesh and material authored as files under `res`. `cube_rt_rust` is the same kind of scene with ray tracing, Rust only. |
 | [`cube_no_editor`](cube_no_editor/README.md) | The same cube from one OBJ file and no metadata: no `.meta`, no scene file. |
-| [`pills`](pills/README.md)                   | 200,000 pills drifting through a curl noise field, with an in-game tuning overlay.           |
+| [`pills`](pills/README.md)                   | 100,000 pills drifting through a curl noise field, with an in-game tuning overlay.           |
 | [`headless`](headless/README.md)             | An ECS-only simulation: no module listed, no window, no GPU.                                |
 | [`cube_esp32`](cube_esp32/README.md)         | The cube on an ESP32-C6 DevKitC-1 or either XIAO: logs `hello`, and with `rendering` shows a rotating cube on an ST7789 panel. Rust only. |
-| [`rendering`](rendering/README.md)           | Renderer examples: `traced_lighting_rust` is the fixed shot the ray-tracing benchmark measures. Rust only.                       |
 
 ## Running one
 
@@ -112,17 +111,21 @@ pill_engine::tracing::info!(target: "project", entities = spawned, "[project] wa
 - **An extension example's ready line** keeps the form its suite waits for:
   `[<folder name>] ready`, once, when the example has set itself up.
 
-A C# project's `Diagnostics.Info(...)` (and its siblings) reaches the same log
-through the bridge, on the `engine::csharp` target, with the managed category
-in a `managed_target` field.
+A C# project's `Log.Info(...)` (and its siblings) reaches the same log through
+the bridge, on the `engine::csharp` target, with the managed category in a
+`managed_target` field. That target shows warnings and errors by default, so a
+C# project that wants its `info` lines raises it:
+
+```yaml
+host:
+  logging:
+    targets:
+      engine::csharp: info
+```
 
 ## `examples/local`
 
-`examples/local/` is a developer checkout, not repository content: the whole
-folder is gitignored, and the devops suites read it from disk. Nothing in it is
-shipped, and a fresh clone does not carry it.
-
-It holds the checkout's own demos - `circus_demo`, `circus_demo_cs`,
-`circus_recreation`, `cube` and `pills_awakens` - which the tracked examples
-were distilled from. `pills_awakens` is the full level: the `pills` example in
-this folder is the same field with the ground, the pillars and the sky removed.
+`examples/local/` is the place for a developer's own demos. The whole folder is
+gitignored, so a fresh clone does not have it, and nothing in it is shipped. The
+devops suites look into it when it exists, so a project placed there is built
+with the tracked ones.
