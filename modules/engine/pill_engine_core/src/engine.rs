@@ -131,7 +131,8 @@ impl SystemOwner {
 
 impl std::fmt::Display for SystemOwner {
     /// Writes `project`, `project editor`, `renderer`, `engine` or
-    /// `extension <n>`; this is the one place an owner becomes text.
+    /// `extension <n>`. [`Engine::describe_system_owner`] gives an extension's
+    /// module name instead.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.extension_index() {
             None if *self == Self::PROJECT => formatter.write_str("project"),
@@ -628,6 +629,10 @@ pub struct Engine {
     /// must not run before it is resumed. A `Vec` is enough because only a
     /// handful of owners ever exist.
     disabled_owners: Vec<SystemOwner>,
+    /// The package name of each module that loads on its own, by its owner, set
+    /// by [`Engine::set_system_owner_name`]. The names are owned copies, so
+    /// they stay valid after the module that had the name is unloaded.
+    system_owner_names: Vec<(SystemOwner, String)>,
     /// Dispatch slots for hot-patchable systems, keyed by registration name
     /// and, when that differs, by the function's qualified path. A slot holds
     /// the one function pointer a patch replaces.
@@ -737,6 +742,7 @@ impl Engine {
             frame_breakdown: crate::frame_breakdown::FrameBreakdownState::new(),
             active_owner: SystemOwner::PROJECT,
             disabled_owners: Vec::new(),
+            system_owner_names: Vec::new(),
             hot_patch_registry: crate::hot_patch::HotPatchRegistry::new(),
             module_settings: std::collections::BTreeMap::new(),
         };
@@ -1807,6 +1813,51 @@ impl Engine {
     /// name while the engine records which module each system came from.
     pub fn begin_module_registration(&mut self, system_owner: SystemOwner) {
         self.active_owner = system_owner;
+    }
+
+    /// Records the package name of the module that registers its systems under
+    /// `system_owner`, replacing the name the owner had.
+    ///
+    /// A host calls this before it loads the module. The name is what a person
+    /// reads for an extension ([`Self::describe_system_owner`]), and it stops
+    /// another image that links the same crate from registering the crate's
+    /// systems a second time ([`Self::find_owner_of_crate`]).
+    pub fn set_system_owner_name(&mut self, system_owner: SystemOwner, module_name: &str) {
+        self.system_owner_names
+            .retain(|(named_owner, _)| *named_owner != system_owner);
+        self.system_owner_names
+            .push((system_owner, module_name.to_string()));
+    }
+
+    /// Returns the owner of the module built from the crate `crate_name`, or
+    /// `None` when no module that loads on its own has that name.
+    ///
+    /// A package name may hold hyphens where its crate name has underscores,
+    /// and the two count as equal here.
+    pub fn find_owner_of_crate(&self, crate_name: &str) -> Option<SystemOwner> {
+        self.system_owner_names
+            .iter()
+            .find(|(_, module_name)| module_name.replace('-', "_") == crate_name)
+            .map(|(system_owner, _)| *system_owner)
+    }
+
+    /// The owner that systems registered now are recorded under.
+    pub fn active_system_owner(&self) -> SystemOwner {
+        self.active_owner
+    }
+
+    /// Returns the text that names `system_owner` to a person: an extension's
+    /// module name when [`Self::set_system_owner_name`] recorded one, and the
+    /// owner's own text otherwise.
+    pub fn describe_system_owner(&self, system_owner: SystemOwner) -> String {
+        self.system_owner_names
+            .iter()
+            .filter(|(named_owner, _)| named_owner.extension_index().is_some())
+            .find(|(named_owner, _)| *named_owner == system_owner)
+            .map_or_else(
+                || system_owner.to_string(),
+                |(_, module_name)| module_name.clone(),
+            )
     }
 
     /// Returns registration attribution to [`SystemOwner::PROJECT`].
@@ -3395,6 +3446,48 @@ mod tests {
         assert_eq!(engine.clear_systems_owned_by(SystemOwner::extension(3)), 1);
         assert_eq!(engine.is_system_enabled("owned_by_project"), Some(true));
         assert_eq!(engine.is_system_enabled("owned_by_module"), None);
+    }
+
+    /// A named owner is labelled with its module's name, the newest name wins,
+    /// and an owner without a name keeps its own text.
+    #[test]
+    fn an_owner_is_labelled_with_its_module_name() {
+        let mut engine = Engine::new();
+        let extension_owner = SystemOwner::extension(1);
+        assert_eq!(engine.describe_system_owner(extension_owner), "extension 1");
+
+        engine.set_system_owner_name(extension_owner, "first_sample_module");
+        engine.set_system_owner_name(extension_owner, "sample_module");
+        assert_eq!(
+            engine.describe_system_owner(extension_owner),
+            "sample_module"
+        );
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::extension(2)),
+            "extension 2"
+        );
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::PROJECT),
+            "project"
+        );
+    }
+
+    /// A crate is found by its module's package name whatever separator the name
+    /// uses, and the project keeps its own text when it is named too.
+    #[test]
+    fn a_crate_is_found_by_its_modules_name() {
+        let mut engine = Engine::new();
+        engine.set_system_owner_name(SystemOwner::PROJECT, "my-game");
+
+        assert_eq!(
+            engine.find_owner_of_crate("my_game"),
+            Some(SystemOwner::PROJECT)
+        );
+        assert_eq!(engine.find_owner_of_crate("unknown_module"), None);
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::PROJECT),
+            "project"
+        );
     }
 
     /// Clearing an owner with no registered systems changes nothing, so a

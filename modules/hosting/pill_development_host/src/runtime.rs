@@ -1774,6 +1774,23 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     //
     // Each module gets its own owner tag and its own generation counter, which
     // is what keeps later reloads from affecting each other.
+    //
+    // Every subject is named before the first one loads, so a crate that is a
+    // module of its own registers its systems once, whichever image links it. A
+    // module that fails here and loads on a later retry has its name too.
+    for (index, extension_config) in host_config.extensions.iter().enumerate() {
+        runtime
+            .engine_mut()
+            .set_system_owner_name(extension_owner(index), &extension_config.name);
+    }
+    runtime
+        .engine_mut()
+        .set_system_owner_name(SystemOwner::PROJECT, &project_module_config.name);
+    if let Some(project_editor) = &host_config.project_editor {
+        runtime
+            .engine_mut()
+            .set_system_owner_name(SystemOwner::PROJECT_EDITOR, &project_editor.name);
+    }
     let mut extensions = Vec::with_capacity(host_config.extensions.len());
     let mut pending_modules: Vec<PendingModule> = Vec::new();
     // Each loaded extension carries its own patch session, attached as it

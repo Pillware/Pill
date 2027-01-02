@@ -33,6 +33,7 @@ from core.editor_log_tokens import (
     REFERENCE_ROW_TOKEN,
     SCENE_BADGE_RECT_TOKEN,
     SCENE_RECT_PATTERN,
+    SYSTEM_ROW_PATTERN,
     TRANSFORM_COMPONENT,
     VIEWPORT_DUMP_TOKEN,
     VIEWPORT_TOOLBAR_CLICK_TOKEN,
@@ -73,6 +74,17 @@ def read_budget_exceeded(session: EditorSession) -> bool:
 def occurrence_count(session: EditorSession, pattern: str) -> int:
     """How many times `pattern` appears in the log so far."""
     return len(re.findall(pattern, session.text()))
+
+
+def find_repeated_system_names(systems_dump: str) -> "list[str]":
+    """The system names a `dump systems` text lists more than once.
+
+    An editor crate that links its runtime crate holds the runtime's system
+    declarations too, so a system registered by both would run twice a frame.
+    """
+    system_names = [match.group(2) for match in re.finditer(SYSTEM_ROW_PATTERN, systems_dump)]
+    assert system_names, f"the systems dump carried no rows: {systems_dump[-500:]}"
+    return sorted({name for name in system_names if system_names.count(name) > 1})
 
 
 def newest_log_match(

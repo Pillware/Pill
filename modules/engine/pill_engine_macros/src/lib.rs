@@ -2617,6 +2617,7 @@ pub fn system(attribute: TokenStream, item: TokenStream) -> TokenStream {
 
         ::pill_engine::submit! {
             ::pill_engine::declarations::PillSystemDescriptor {
+                declaring_crate: ::core::env!("CARGO_CRATE_NAME"),
                 name: #name,
                 order: #order,
                 phase: #phase,
@@ -2824,6 +2825,7 @@ pub fn script(attribute: TokenStream, item: TokenStream) -> TokenStream {
 
         ::pill_engine::submit! {
             ::pill_engine::declarations::PillScriptDescriptor {
+                declaring_crate: ::core::env!("CARGO_CRATE_NAME"),
                 register: #register_ident,
             }
         }

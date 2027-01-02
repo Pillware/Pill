@@ -40,7 +40,7 @@ impl SystemsCache {
     pub fn refresh(&mut self, engine: &Engine) -> Vec<SystemSummary> {
         let snapshots = engine.system_snapshots();
         if snapshots != self.snapshots {
-            self.summaries = build_system_summaries(&snapshots, &engine.system_details());
+            self.summaries = build_system_summaries(engine, &snapshots);
             self.snapshots = snapshots;
         }
         self.summaries.clone()

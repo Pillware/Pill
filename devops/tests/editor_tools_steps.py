@@ -44,6 +44,7 @@ from core.editor_log_tokens import (
     HISTORY_UNDO_TOKEN,
     NEW_ENTITY_TOKEN,
     SELECTION_CHANGED_TOKEN,
+    SYSTEMS_DUMP_TOKEN,
     TOOL_ACTIVATED_TOKEN,
     VIEWPORT_TOOLBAR_ITEM_TOKEN,
     VIEWPORT_TOOLBAR_RECT_TOKEN,
@@ -52,6 +53,7 @@ from core.editor_session import EditorSession
 from core.projects import EXTENSION_EXAMPLES_ROOT, host_project_path
 from editor_step_support import (
     entity_count,
+    find_repeated_system_names,
     occurrence_count,
     print_ok,
     send_toolbar_cell_click,
@@ -383,6 +385,23 @@ def run_collider_tool_steps(binary) -> None:
     """The collider tool, on the project that ships two colliders."""
     session = open_session(binary, COLLIDER_PROJECT, "tools_collider")
     try:
+        # The physics editor crate links the runtime crate, and the simulation
+        # would step twice a frame if both registered its systems.
+        systems_dump = session.request(
+            "dump systems",
+            message_pattern(SYSTEMS_DUMP_TOKEN, r"\s+count=\d+"),
+            30,
+            "the system list",
+        )
+        assert 'owner="pill_physics"' in systems_dump, (
+            "no system names the physics module: {}".format(systems_dump[-500:])
+        )
+        repeated_system_names = find_repeated_system_names(systems_dump)
+        assert not repeated_system_names, (
+            "systems registered more than once: {}".format(repeated_system_names)
+        )
+        print_ok("each system of the physics project is registered once")
+
         # Step 1: the example spawns the cuboid first, so the entity list reads
         # it above the ball. The order is the example's own documentation.
         rows = read_entities(session)

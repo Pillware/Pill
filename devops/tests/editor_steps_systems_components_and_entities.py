@@ -35,6 +35,7 @@ from core.editor_log_tokens import (
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
+    find_repeated_system_names,
     print_ok,
     StepState,
     ROWS_HEARTBEAT_TIMEOUT_SECONDS,
@@ -147,6 +148,17 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
             dump,
         )
     ), "no system row names anything it touches"
+    # An extension's system names the module that owns it, never its place in
+    # the load order.
+    system_owner_names = set(re.findall(r'\s+owner="?([^"]+?)"?\s+enabled=', dump))
+    assert "pill_editor_shell" in system_owner_names, f"the shell's systems name no module: {system_owner_names}"
+    assert not any(
+        system_owner_name.startswith("extension ") for system_owner_name in system_owner_names
+    ), f"a system is listed under a load index: {system_owner_names}"
+    # A module's editor crate links its runtime crate, and the runtime's systems
+    # still have to run once a frame, so no name is listed twice.
+    repeated_system_names = find_repeated_system_names(dump)
+    assert not repeated_system_names, f"systems registered more than once: {repeated_system_names}"
     assert all(states.values()), f"a system started disabled: {states}"
     first_index = min(states)
     # The areas share one editor, and under some keymap presets a key pressed

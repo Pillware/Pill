@@ -33,7 +33,7 @@ use std::sync::Arc;
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_engine::component_registry::ComponentFieldDescriptor;
-use pill_engine::{Engine, Entity, FieldValue, RunPhase, SystemDetail, SystemOwner};
+use pill_engine::{Engine, Entity, FieldValue, RunPhase, SystemOwner};
 
 // Current crate
 use command::CommandOutcome;
@@ -362,7 +362,7 @@ pub struct SystemSummary {
     /// Registration name.
     pub name: String,
     /// Human label of the owning module: `"project"`, `"project editor"`,
-    /// `"engine"`, `"renderer"` or `"extension <n>"`.
+    /// `"engine"`, `"renderer"` or the extension module's name.
     pub owner_label: String,
     /// What registered the system, which decides the section the tab lists it
     /// under.
@@ -1651,7 +1651,7 @@ impl EditorSnapshot {
     /// Builds the system tier: one summary per registered system, with each
     /// system's run options and access names resolved by the engine.
     pub fn capture_systems(engine: &Engine) -> Vec<SystemSummary> {
-        build_system_summaries(&engine.system_snapshots(), &engine.system_details())
+        build_system_summaries(engine, &engine.system_snapshots())
     }
 
     /// Builds the component tier: every registered component type and whether
@@ -1828,16 +1828,16 @@ fn resolve_asset_reference(
 /// position; a detail beyond the snapshots is dropped rather than listed under
 /// a made-up name.
 fn build_system_summaries(
+    engine: &Engine,
     system_snapshots: &[pill_engine::SystemSnapshot],
-    system_details: &[SystemDetail],
 ) -> Vec<SystemSummary> {
     system_snapshots
         .iter()
-        .zip(system_details)
+        .zip(&engine.system_details())
         .map(|(snapshot, detail)| SystemSummary {
             index: snapshot.index,
             name: snapshot.name.clone(),
-            owner_label: snapshot.owner.to_string(),
+            owner_label: engine.describe_system_owner(snapshot.owner),
             system_owner: snapshot.owner,
             enabled: snapshot.enabled,
             phase: detail.phase,
@@ -3257,6 +3257,22 @@ mod tests {
         assert!(system.component_reads.is_empty());
         assert_eq!(system.resource_reads.len(), 1);
         assert_eq!(system.resource_reads[0], std::any::type_name::<Budget>());
+    }
+
+    /// An extension's system names the module that registered it, not the
+    /// module's place in the load order.
+    #[test]
+    fn an_extensions_system_is_labelled_with_its_module_name() {
+        let mut engine = Engine::new();
+        engine.set_ecs_diagnostics_interval(None);
+        let extension_owner = SystemOwner::extension(2);
+        engine.set_system_owner_name(extension_owner, "sample_module");
+        engine.begin_module_registration(extension_owner);
+        engine.register_system("step", || {});
+        engine.end_module_registration();
+
+        let systems = EditorSnapshot::capture_systems(&engine);
+        assert_eq!(systems[0].owner_label, "sample_module");
     }
 
     #[test]

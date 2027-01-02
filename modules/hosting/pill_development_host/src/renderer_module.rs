@@ -140,6 +140,8 @@ impl RendererModule {
                 system_owner,
             });
         };
+        engine.set_system_owner_name(system_owner, renderer_name);
+
         // Step 2: Build the configuration and start the watcher before the
         // first load, because the watcher is what retries a load that fails
         // below.
