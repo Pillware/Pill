@@ -16,7 +16,7 @@
 //! - [`CameraSpeeds`]: the multipliers the editor settings put on a pan, a turn and
 //!   a zoom.
 //! - [`find_navigation_binding`]: which gesture a mouse button and the keyboard
-//!   modifiers mean under a keymap preset. The default preset pans on the
+//!   modifiers mean under a keymap preset. The default preset orbits on the
 //!   middle button.
 //! - The projection a view draws with: [`OrbitCamera::orthographic`] with the
 //!   world height it covers, which dolly and zoom scale instead of the distance.
@@ -420,8 +420,8 @@ pub struct FlyAxes {
 /// The gesture a press means under `preset`, or `None` when no camera gesture
 /// claims the press.
 ///
-/// Pill, the default preset, and Blender pan with a plain middle-button drag and
-/// orbit with Shift+middle. Godot orbits with the plain drag and pans with
+/// Pill, the default preset, and Godot orbit with a plain middle-button drag and
+/// pan with Shift+middle. Blender pans with the plain drag and orbits with
 /// Shift+middle. All three dolly with Ctrl+middle. Unity and Unreal orbit with Alt
 /// and the left button, pan with Alt and the middle button, and dolly with Alt
 /// and the right button.
@@ -437,13 +437,13 @@ pub fn find_navigation_binding(
             (CameraButton::Right, true) => Some(CameraNavigation::Dolly),
             _ => None,
         },
-        KeymapPreset::Pill | KeymapPreset::Blender => find_middle_button_navigation(
+        KeymapPreset::Blender => find_middle_button_navigation(
             button,
             modifiers,
             CameraNavigation::Pan,
             CameraNavigation::Orbit,
         ),
-        KeymapPreset::Godot => find_middle_button_navigation(
+        KeymapPreset::Pill | KeymapPreset::Godot => find_middle_button_navigation(
             button,
             modifiers,
             CameraNavigation::Orbit,
@@ -698,10 +698,34 @@ mod tests {
     }
 
     #[test]
-    fn the_default_preset_pans_on_the_middle_button() {
+    fn the_default_preset_orbits_on_the_middle_button() {
+        let default_preset = KeymapPreset::default();
+        assert_eq!(
+            find_navigation_binding(
+                default_preset,
+                CameraButton::Middle,
+                KeyboardModifiers::default()
+            ),
+            Some(CameraNavigation::Orbit)
+        );
+        assert_eq!(
+            find_navigation_binding(
+                default_preset,
+                CameraButton::Middle,
+                KeyboardModifiers {
+                    shift_held: true,
+                    ..KeyboardModifiers::default()
+                }
+            ),
+            Some(CameraNavigation::Pan)
+        );
+    }
+
+    #[test]
+    fn the_blender_preset_pans_on_the_middle_button() {
         let no_modifiers = KeyboardModifiers::default();
         assert_eq!(
-            find_navigation_binding(KeymapPreset::default(), CameraButton::Middle, no_modifiers),
+            find_navigation_binding(KeymapPreset::Blender, CameraButton::Middle, no_modifiers),
             Some(CameraNavigation::Pan)
         );
         assert_eq!(
