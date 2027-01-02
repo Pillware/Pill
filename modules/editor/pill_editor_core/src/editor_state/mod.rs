@@ -1234,7 +1234,7 @@ pub struct EditorSnapshot {
     /// row per command whose menu path names the menu, and a spec that is not
     /// here has no row.
     pub commands: Vec<crate::commands::CommandView>,
-    /// The Console tab's filters and newest rows.
+    /// The Console tab's filters and the rows they leave.
     pub console: crate::console::ConsoleView,
     /// Build errors and warnings, one row per diagnostic with the module that
     /// reported it.

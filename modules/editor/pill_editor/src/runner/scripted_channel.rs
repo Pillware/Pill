@@ -230,7 +230,7 @@ impl EditorWindow {
         let engine_line_count = console_state
             .lines
             .iter()
-            .filter(|line| line.channel == ConsoleChannel::Engine)
+            .filter(|kept_line| kept_line.line.channel == ConsoleChannel::Engine)
             .count();
         let game_line_count = console_state.lines.len() - engine_line_count;
         let first_line_text = console_view

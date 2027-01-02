@@ -31,7 +31,8 @@ pub use pill_editor_core::commands::{
 };
 pub use pill_editor_core::console::{
     self as console, ConsoleChannel, ConsoleChannels, ConsoleFilterSettings, ConsoleLevelCounts,
-    ConsoleLevels, ConsoleLine, ConsoleSelection, ConsoleSession, ConsoleState, ConsoleView,
+    ConsoleLevels, ConsoleLine, ConsoleRowLayout, ConsoleSelection, ConsoleSession, ConsoleState,
+    ConsoleView,
 };
 pub use pill_editor_core::editor_icons;
 pub use pill_editor_core::editor_settings;

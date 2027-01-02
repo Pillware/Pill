@@ -14,11 +14,15 @@
 //!
 //! # Design
 //!
-//! The rows come from `ConsoleView` in the frame's snapshot: the newest
-//! `CONSOLE_VIEW_ROWS` lines the filters leave, already owned strings. The
-//! tab only reads that snapshot and edits the session's filter copy and its
+//! The rows come from `ConsoleView` in the frame's snapshot: every line of the
+//! history the filters leave, shared rather than copied. The tab only reads that snapshot and edits the session's filter copy and its
 //! wrap and selection, so drawing it never needs the history the executable
 //! keeps.
+//!
+//! Laying out text is the tab's main cost, so the rows arrive as a stream: a
+//! pass lays out only rows on screen, newest first and only so much text, and
+//! the next passes bring the rest. The session's `ConsoleRowLayouts` holds each
+//! row's line count, which sizes the rows that are not drawn.
 
 // External crates
 use pill_editor_core::clipboard::{ClipboardRequest, EditorClipboard};
@@ -58,11 +62,23 @@ pub const CONSOLE_CLEAR_LABEL: &str = "clear";
 /// The text of the tab when no line matches the filters.
 pub const CONSOLE_EMPTY_LABEL: &str = "No lines match";
 
+/// How many bytes of row text one pass may lay out, which bounds what a frame
+/// costs when many rows appear at once. A development build takes about 20
+/// milliseconds for this much text. The row that crosses the limit is still
+/// finished, so a long block appears whole.
+pub const CONSOLE_LAYOUT_BYTES_PER_PASS: usize = 1500;
+
+/// The egui id of the wrapped rows' scroll area.
+pub const CONSOLE_WRAPPED_ROWS_ID: &str = "console.rows";
+
+/// The egui id of the unwrapped rows' scroll area.
+pub const CONSOLE_UNWRAPPED_ROWS_ID: &str = "console.rows.unwrapped";
+
 /// The Copy row of a console line's context menu.
 pub const CONSOLE_COPY_LABEL: &str = "Copy";
 
 /// Draws the Console tab: the filter row and the counts line above, the
-/// newest rows below.
+/// rows below.
 pub fn draw_console_panel(
     ui: &mut egui::Ui,
     editor_snapshot: &EditorSnapshot,
@@ -227,18 +243,14 @@ pub fn draw_rows(
         line_height,
         copy_shortcut,
     };
-    if console_row_pass.console_session.should_wrap_rows {
-        draw_wrapped_rows(ui, &mut console_row_pass);
-    } else {
-        draw_unwrapped_rows(ui, &mut console_row_pass);
-    }
+    draw_scrolling_rows(ui, &mut console_row_pass);
 }
 
 /// What one pass over the console rows carries: the view, the tab's session
 /// and clipboard, the frame's overlay regions and the text line's height.
 ///
-/// One value rather than a list of arguments, because the wrapped rows and the
-/// unwrapped rows hand the same pass to each row they draw.
+/// One value rather than a list of arguments, because placing the rows, reading
+/// their input and painting them all take the same pass.
 pub struct ConsoleRowPass<'a> {
     /// The view the rows belong to: its lines are the displayed order a
     /// Shift-click extends over.
@@ -255,60 +267,258 @@ pub struct ConsoleRowPass<'a> {
     pub copy_shortcut: Option<&'a str>,
 }
 
-/// Draws the rows wrapped at the panel's width, in a list that stays scrolled
-/// to the bottom.
-pub fn draw_wrapped_rows(ui: &mut egui::Ui, console_row_pass: &mut ConsoleRowPass<'_>) {
-    egui::ScrollArea::vertical()
-        .id_salt("console.rows")
+/// Draws the rows in a list that stays scrolled to the bottom: wrapped at the
+/// panel's width, or as wide as the widest line in a list that scrolls both
+/// ways.
+///
+/// Only the rows on screen are drawn. New text is laid out newest first, up to
+/// [`CONSOLE_LAYOUT_BYTES_PER_PASS`] in one pass, and the rest follows in the
+/// next passes, so opening the tab never waits for every row.
+pub fn draw_scrolling_rows(ui: &mut egui::Ui, console_row_pass: &mut ConsoleRowPass<'_>) {
+    let should_wrap_rows = console_row_pass.console_session.should_wrap_rows;
+    let scroll_area = if should_wrap_rows {
+        egui::ScrollArea::vertical().id_salt(CONSOLE_WRAPPED_ROWS_ID)
+    } else {
+        egui::ScrollArea::both().id_salt(CONSOLE_UNWRAPPED_ROWS_ID)
+    };
+    keep_reading_position(ui, console_row_pass);
+    scroll_area
         .stick_to_bottom(true)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (row_index, line) in console_row_pass.console_view.lines.iter().enumerate() {
-                draw_console_row(ui, console_row_pass, line, row_index);
-            }
-            if console_row_pass.console_view.lines.is_empty() {
-                ui.weak(CONSOLE_EMPTY_LABEL);
-            }
-            // A click on the empty space the rows leave below clears the
-            // selection.
-            let leftover_size = ui.available_size_before_wrap();
-            if leftover_size.x > 1.0 && leftover_size.y > 1.0 {
-                let leftover_response = ui.allocate_rect(
-                    egui::Rect::from_min_size(ui.cursor().min, leftover_size),
-                    egui::Sense::click(),
+        .show_viewport(ui, |ui, viewport| {
+            let content_width = if should_wrap_rows {
+                ui.available_width()
+            } else {
+                measure_unwrapped_content_width(ui, console_row_pass.console_view)
+            };
+            // A whole number of columns, so dragging the panel's edge lays the
+            // rows out again once per character instead of once per point.
+            let wrap_column_count = if should_wrap_rows {
+                ((content_width / measure_monospace_advance_width(ui)) as usize).max(1)
+            } else {
+                usize::MAX
+            };
+            let (placed_rows, rows_height) =
+                place_console_rows(ui, console_row_pass, wrap_column_count);
+
+            // Fix the content's size first: the scrollbars read the content's
+            // minimum rect, and the rows are painted at computed positions
+            // rather than laid out by the cursor.
+            let content_size = egui::vec2(content_width, rows_height.max(viewport.height()));
+            let content_origin = ui.cursor().min;
+            let _ = ui.allocate_exact_size(content_size, egui::Sense::hover());
+            // The background sits under the rows, so a click on one picks the
+            // row and a click on the empty space clears the selection.
+            let background_response = ui.interact(
+                egui::Rect::from_min_size(content_origin, content_size),
+                ui.id().with("console.rows.background"),
+                egui::Sense::click(),
+            );
+            if placed_rows.is_empty() {
+                ui.painter().text(
+                    content_origin,
+                    egui::Align2::LEFT_TOP,
+                    CONSOLE_EMPTY_LABEL,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    ui.visuals().weak_text_color(),
                 );
-                if leftover_response.clicked() {
-                    console_row_pass.console_session.selection.clear();
-                }
+            }
+
+            let visible_rows = read_console_rows_input(
+                ui,
+                console_row_pass,
+                &placed_rows,
+                content_origin,
+                content_width,
+                viewport,
+            );
+            paint_visible_rows(ui, console_row_pass, &visible_rows, wrap_column_count);
+            if background_response.clicked() {
+                console_row_pass.console_session.selection.clear();
             }
         });
 }
 
-/// Draws one wrapped console row across the panel's width.
-pub fn draw_console_row(
-    ui: &mut egui::Ui,
+/// Moves the scroll offset up by the height of the rows a full history dropped
+/// since the last pass, so the text a person scrolled back to stays where it
+/// is. A list at the bottom is unaffected: it follows its newest row.
+pub fn keep_reading_position(ui: &egui::Ui, console_row_pass: &mut ConsoleRowPass<'_>) {
+    let Some(oldest_line) = console_row_pass.console_view.lines.first() else {
+        return;
+    };
+    let console_session = &mut *console_row_pass.console_session;
+    let dropped_line_count = console_session
+        .row_layouts
+        .forget_rows_before(oldest_line.sequence);
+    if dropped_line_count == 0 {
+        return;
+    }
+    let scroll_area_name = if console_session.should_wrap_rows {
+        CONSOLE_WRAPPED_ROWS_ID
+    } else {
+        CONSOLE_UNWRAPPED_ROWS_ID
+    };
+    // `ScrollArea` salts its id with an `IdSalt`; a plain string gives another
+    // id.
+    let scroll_area_id = ui.make_persistent_id(egui::IdSalt::new(scroll_area_name));
+    if let Some(mut scroll_state) = egui::scroll_area::State::load(ui.ctx(), scroll_area_id) {
+        let dropped_height = dropped_line_count as f32 * console_row_pass.line_height;
+        scroll_state.offset.y = (scroll_state.offset.y - dropped_height).max(0.0);
+        scroll_state.store(ui.ctx(), scroll_area_id);
+    }
+}
+
+/// One console row's place in the list.
+pub struct PlacedConsoleRow {
+    /// The row's index in the view's lines.
+    pub row_index: usize,
+    /// The row's top edge, in points: from the top of the list as
+    /// [`place_console_rows`] returns it.
+    pub top: f32,
+    /// The layout the row's height comes from.
+    pub row_layout: ConsoleRowLayout,
+}
+
+/// Places every row below the one before it, from its last layout or an
+/// estimate. Returns the rows, oldest first, and the height of them all.
+pub fn place_console_rows(
+    ui: &egui::Ui,
     console_row_pass: &mut ConsoleRowPass<'_>,
-    console_line: &ConsoleLine,
-    row_index: usize,
+    wrap_column_count: usize,
+) -> (Vec<PlacedConsoleRow>, f32) {
+    let current_pass = ui.ctx().cumulative_pass_nr();
+    let row_layouts = &mut console_row_pass.console_session.row_layouts;
+    row_layouts.forget_hidden_rows(&console_row_pass.console_view.lines);
+    let mut placed_rows = Vec::with_capacity(console_row_pass.console_view.lines.len());
+    let mut next_row_top = 0.0;
+    for (row_index, console_line) in console_row_pass.console_view.lines.iter().enumerate() {
+        let row_layout =
+            row_layouts.find_or_estimate(console_line, wrap_column_count, current_pass);
+        placed_rows.push(PlacedConsoleRow {
+            row_index,
+            top: next_row_top,
+            row_layout,
+        });
+        next_row_top += row_layout.line_count as f32 * console_row_pass.line_height;
+    }
+    (placed_rows, next_row_top)
+}
+
+/// Applies the input of the rows `viewport` shows and returns those rows,
+/// oldest first, each with its rectangle on screen.
+///
+/// A row whose context menu is open takes input even when it has scrolled off,
+/// so lines that keep arriving do not close the menu.
+pub fn read_console_rows_input<'rows>(
+    ui: &egui::Ui,
+    console_row_pass: &mut ConsoleRowPass<'_>,
+    placed_rows: &'rows [PlacedConsoleRow],
+    content_origin: egui::Pos2,
+    content_width: f32,
+    viewport: egui::Rect,
+) -> Vec<(&'rows PlacedConsoleRow, egui::Rect)> {
+    let console_view = console_row_pass.console_view;
+    let is_any_menu_open = egui::Popup::is_any_open(ui.ctx());
+    let mut visible_rows = Vec::new();
+    for placed_row in placed_rows {
+        let console_line = &console_view.lines[placed_row.row_index];
+        let row_height = placed_row.row_layout.line_count as f32 * console_row_pass.line_height;
+        let is_visible =
+            placed_row.top < viewport.max.y && placed_row.top + row_height > viewport.min.y;
+        let row_id = ui.id().with(("console.row", console_line.sequence));
+        let has_open_menu =
+            is_any_menu_open && egui::Popup::is_id_open(ui.ctx(), row_id.with("popup"));
+        if !is_visible && !has_open_menu {
+            continue;
+        }
+        let row_rect = egui::Rect::from_min_size(
+            content_origin + egui::vec2(0.0, placed_row.top),
+            egui::vec2(content_width, row_height),
+        );
+        let row_response = ui.interact(row_rect, row_id, egui::Sense::click());
+        apply_console_row_input(ui, console_row_pass, &row_response, console_line);
+        if is_visible {
+            visible_rows.push((placed_row, row_rect));
+        }
+    }
+    visible_rows
+}
+
+/// Paints the rows on screen, newest first, and asks for another pass while
+/// some of them still wait for their text.
+///
+/// A row whose text egui still holds is always painted. Past the pass's layout
+/// budget, a row that needs new text shows only its background, and a row that
+/// needs a new width keeps its old one.
+pub fn paint_visible_rows(
+    ui: &egui::Ui,
+    console_row_pass: &mut ConsoleRowPass<'_>,
+    visible_rows: &[(&PlacedConsoleRow, egui::Rect)],
+    wrap_column_count: usize,
 ) {
-    let row_width = ui.available_width();
-    let layout_job =
-        build_row_layout_job(ui, console_line, row_width, console_row_pass.line_height);
-    let galley = ui.painter().layout_job(layout_job);
-    let row_size = egui::vec2(row_width, galley.size().y.max(console_row_pass.line_height));
-    let (row_rect, row_response) = ui.allocate_exact_size(row_size, egui::Sense::click());
-    // The row's input comes before its background, so the selection a click
-    // makes paints on the pass that received the click.
-    apply_console_row_input(ui, console_row_pass, &row_response, console_line);
-    paint_console_row_background(
-        ui,
-        console_row_pass.console_session,
-        console_line,
-        row_index,
-        row_rect,
-    );
-    ui.painter()
-        .galley(row_rect.left_top(), galley, style::text());
+    let console_view = console_row_pass.console_view;
+    let current_pass = ui.ctx().cumulative_pass_nr();
+    let advance_width = measure_monospace_advance_width(ui);
+    let mut laid_out_byte_count = 0;
+    let mut is_another_pass_needed = false;
+    for (placed_row, row_rect) in visible_rows.iter().rev() {
+        let console_line = &console_view.lines[placed_row.row_index];
+        paint_console_row_background(
+            ui,
+            console_row_pass.console_session,
+            console_line,
+            placed_row.row_index,
+            *row_rect,
+        );
+        let is_text_kept = placed_row.row_layout.is_text_kept(current_pass);
+        let needs_layout =
+            !is_text_kept || placed_row.row_layout.wrap_column_count != wrap_column_count;
+        let can_lay_out = laid_out_byte_count < CONSOLE_LAYOUT_BYTES_PER_PASS;
+        if needs_layout && !can_lay_out {
+            is_another_pass_needed = true;
+            if !is_text_kept {
+                continue;
+            }
+        }
+        let drawn_column_count = if can_lay_out {
+            wrap_column_count
+        } else {
+            placed_row.row_layout.wrap_column_count
+        };
+        // The quarter column keeps rounding in the glyph positions from
+        // wrapping a line one character early.
+        let wrap_width = if drawn_column_count == usize::MAX {
+            f32::INFINITY
+        } else {
+            (drawn_column_count as f32 + 0.25) * advance_width
+        };
+        let layout_job =
+            build_row_layout_job(ui, console_line, wrap_width, console_row_pass.line_height);
+        if needs_layout && can_lay_out {
+            laid_out_byte_count += layout_job.text.len();
+        }
+        let galley = ui.painter().layout_job(layout_job);
+        let line_count = galley.rows.len().max(1);
+        // The rows below move on the next pass, which places them from the
+        // recorded count.
+        is_another_pass_needed |= line_count != placed_row.row_layout.line_count;
+        console_row_pass
+            .console_session
+            .row_layouts
+            .record_drawn_row(
+                console_line.sequence,
+                ConsoleRowLayout {
+                    wrap_column_count: drawn_column_count,
+                    line_count,
+                    last_drawn_pass: Some(current_pass),
+                },
+            );
+        ui.painter()
+            .galley(row_rect.left_top(), galley, style::text());
+    }
+    if is_another_pass_needed {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// The content width of the unwrapped layout: the widest row's columns at the
@@ -318,79 +528,6 @@ pub fn measure_unwrapped_content_width(ui: &egui::Ui, console_view: &ConsoleView
     ((console_view.widest_row_column_count as f32) * measure_monospace_advance_width(ui)
         + console_metrics.unwrapped_margin)
         .max(ui.available_width())
-}
-
-/// Draws the rows unwrapped: every row as wide as the widest line, in a scroll
-/// area that moves both ways, laying out and painting only the rows whose
-/// range meets the viewport.
-pub fn draw_unwrapped_rows(ui: &mut egui::Ui, console_row_pass: &mut ConsoleRowPass<'_>) {
-    let content_width = measure_unwrapped_content_width(ui, console_row_pass.console_view);
-    let row_heights: Vec<f32> = console_row_pass
-        .console_view
-        .lines
-        .iter()
-        .map(|line| display_line_count(line) as f32 * console_row_pass.line_height)
-        .collect();
-    let total_height: f32 = row_heights.iter().sum();
-
-    egui::ScrollArea::both()
-        .id_salt("console.rows.unwrapped")
-        .stick_to_bottom(true)
-        .auto_shrink([false, false])
-        .show_viewport(ui, |ui, viewport| {
-            let content_origin = ui.cursor().min;
-            // Fix the content's size first: the scrollbars read the content's
-            // minimum rect, and the rows are painted at computed positions
-            // rather than laid out by the cursor.
-            let _ = ui.allocate_exact_size(
-                egui::vec2(content_width, total_height),
-                egui::Sense::hover(),
-            );
-            // The background sits under the rows, so a click on one picks the
-            // row and a click on the empty space clears the selection.
-            let background_response = ui.interact(
-                egui::Rect::from_min_size(content_origin, egui::vec2(content_width, total_height)),
-                ui.id().with("console.rows.background"),
-                egui::Sense::click(),
-            );
-            let mut row_top = 0.0;
-            for (row_index, line) in console_row_pass.console_view.lines.iter().enumerate() {
-                let row_height = row_heights[row_index];
-                let row_content_rect = egui::Rect::from_min_size(
-                    egui::pos2(0.0, row_top),
-                    egui::vec2(content_width, row_height),
-                );
-                let row_rect = egui::Rect::from_min_size(
-                    content_origin + egui::vec2(0.0, row_top),
-                    egui::vec2(content_width, row_height),
-                );
-                row_top += row_height;
-                if !viewport.intersects(row_content_rect) {
-                    continue;
-                }
-                let row_response = ui.interact(
-                    row_rect,
-                    ui.id().with(("console.row", line.sequence)),
-                    egui::Sense::click(),
-                );
-                apply_console_row_input(ui, console_row_pass, &row_response, line);
-                paint_console_row_background(
-                    ui,
-                    console_row_pass.console_session,
-                    line,
-                    row_index,
-                    row_rect,
-                );
-                let layout_job =
-                    build_row_layout_job(ui, line, content_width, console_row_pass.line_height);
-                let galley = ui.painter().layout_job(layout_job);
-                ui.painter()
-                    .galley(row_rect.left_top(), galley, style::text());
-            }
-            if background_response.clicked() {
-                console_row_pass.console_session.selection.clear();
-            }
-        });
 }
 
 /// Paints a row's background: the selection's fill and bar when the row is
@@ -503,14 +640,6 @@ pub fn queue_console_copy(
         return;
     }
     editor_clipboard.request = Some(ClipboardRequest::Write(selected_text));
-}
-
-/// The display lines of `line`: its heading plus one per body line, the count
-/// the unwrapped layout gives the row's height.
-pub fn display_line_count(console_line: &ConsoleLine) -> usize {
-    1 + console::split_message_body(&console_line.message)
-        .lines()
-        .count()
 }
 
 /// The advance width of one monospace character, in points: the width the
@@ -1480,5 +1609,168 @@ mod tests {
             !regions.is_empty(),
             "the open menu claims its rectangle as an overlay region"
         );
+    }
+
+    /// Rows long enough that one pass's layout budget covers only some of the
+    /// rows the test screen shows.
+    fn snapshot_with_long_rows() -> EditorSnapshot {
+        snapshot_with_lines(
+            (0..180u64)
+                .map(|index| {
+                    let message = format!("row {index} {}", "x".repeat(300));
+                    make_console_line(index + 1, 3, "engine::ecs", &message)
+                })
+                .collect(),
+        )
+    }
+
+    /// The row numbers a pass painted, from the messages
+    /// [`snapshot_with_long_rows`] writes.
+    fn collect_painted_row_numbers(frame_output: &egui::FullOutput) -> Vec<u64> {
+        let mut painted_row_numbers: Vec<u64> = collect_painted_texts(&frame_output.shapes)
+            .into_iter()
+            .filter_map(|(text, _)| {
+                let after_target = text.split_once("  row ")?.1.to_string();
+                after_target.split(' ').next()?.parse().ok()
+            })
+            .collect();
+        painted_row_numbers.sort_unstable();
+        painted_row_numbers
+    }
+
+    /// Opening the tab lays out a few rows per pass, newest first, until the
+    /// screen is full, and then asks for no more passes. Reopening it does the
+    /// same, because egui drops the text while the tab is hidden.
+    #[test]
+    fn the_rows_stream_in_newest_first() {
+        let editor_snapshot = snapshot_with_long_rows();
+        for should_wrap_rows in [true, false] {
+            let egui_context = egui::Context::default();
+            style::apply_current_theme(&egui_context);
+            let mut console_filters = ConsoleFilterSettings::default();
+            let mut console_session = ConsoleSession {
+                should_wrap_rows,
+                ..Default::default()
+            };
+            let mut editor_clipboard = EditorClipboard::default();
+            let mut draw_passes = |pass_count: usize| -> Vec<Vec<u64>> {
+                (0..pass_count)
+                    .map(|_| {
+                        let frame_output = draw_console_pass(
+                            &egui_context,
+                            &editor_snapshot,
+                            &mut console_filters,
+                            &mut console_session,
+                            &mut editor_clipboard,
+                            Vec::new(),
+                        );
+                        collect_painted_row_numbers(&frame_output)
+                    })
+                    .collect()
+            };
+            // The first pass of all starts at the top of the list, before the
+            // scroll area knows the content's height.
+            let full_screen_rows = draw_passes(20).pop().unwrap_or_default();
+            assert_eq!(full_screen_rows.last(), Some(&179));
+            assert!(
+                (10..100).contains(&full_screen_rows.len()),
+                "only the rows on screen are painted: {full_screen_rows:?}"
+            );
+            assert!(
+                !egui_context.has_requested_repaint(),
+                "a full screen asks for no more passes"
+            );
+
+            // A hidden tab: passes that do not draw the rows.
+            for _ in 0..2 {
+                run_pass(&egui_context, &mut |_ui| {});
+            }
+            let painted_by_pass = draw_passes(20);
+            assert!(
+                painted_by_pass[0].len() * 2 < full_screen_rows.len(),
+                "the first pass lays out a part of the screen: {:?}",
+                painted_by_pass[0]
+            );
+            assert_eq!(painted_by_pass[0].last(), Some(&179), "newest first");
+            assert!(
+                painted_by_pass
+                    .windows(2)
+                    .all(|passes| passes[0].len() <= passes[1].len()),
+                "a painted row stays painted: {painted_by_pass:?}"
+            );
+            assert_eq!(painted_by_pass.last(), Some(&full_screen_rows));
+        }
+    }
+
+    /// Scrolling up reaches the oldest line of a full history, and the line
+    /// being read keeps its place while new lines push old ones out.
+    #[test]
+    fn older_rows_are_reachable_and_keep_their_place() {
+        let make_numbered_line = |sequence: u64| {
+            make_console_line(sequence, 3, "engine::ecs", &format!("row {sequence} end"))
+        };
+        for should_wrap_rows in [true, false] {
+            let mut console_state = ConsoleState::default();
+            for sequence in 1..=console::CONSOLE_LINES_MAX as u64 {
+                console_state.push(make_numbered_line(sequence));
+            }
+            let egui_context = egui::Context::default();
+            style::apply_current_theme(&egui_context);
+            let mut console_filters = ConsoleFilterSettings::default();
+            let mut console_session = ConsoleSession {
+                should_wrap_rows,
+                ..Default::default()
+            };
+            let mut editor_clipboard = EditorClipboard::default();
+            let mut draw_settled = |console_state: &ConsoleState, scroll_points: f32| {
+                let editor_snapshot = EditorSnapshot {
+                    console: console_state.view(),
+                    ..Default::default()
+                };
+                let pointer_event = egui::Event::PointerMoved(egui::pos2(400.0, 400.0));
+                let wheel_event = egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, scroll_points),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let mut input_events = vec![pointer_event, wheel_event];
+                let mut frame_output = None;
+                for _ in 0..30 {
+                    frame_output = Some(draw_console_pass(
+                        &egui_context,
+                        &editor_snapshot,
+                        &mut console_filters,
+                        &mut console_session,
+                        &mut editor_clipboard,
+                        std::mem::take(&mut input_events),
+                    ));
+                }
+                frame_output.expect("the loop drew a pass")
+            };
+
+            let newest_row_numbers =
+                collect_painted_row_numbers(&draw_settled(&console_state, 0.0));
+            assert_eq!(newest_row_numbers.last(), Some(&2000));
+            let oldest_row_numbers =
+                collect_painted_row_numbers(&draw_settled(&console_state, 1.0e6));
+            assert_eq!(oldest_row_numbers.first(), Some(&1));
+
+            // Scroll down a little, then let 20 new lines push out the oldest.
+            let output_before = draw_settled(&console_state, -2000.0);
+            let read_row_number = collect_painted_row_numbers(&output_before)[5];
+            assert!(read_row_number > 20);
+            let read_text = format!("INFO  engine::ecs  row {read_row_number} end");
+            let top_before = find_painted_rect(&output_before, &read_text).top();
+            for new_line_sequence in 2001..=2020 {
+                console_state.push(make_numbered_line(new_line_sequence));
+            }
+            let output_after = draw_settled(&console_state, 0.0);
+            let top_after = find_painted_rect(&output_after, &read_text).top();
+            assert!(
+                (top_before - top_after).abs() < 0.5,
+                "the read row moved from {top_before} to {top_after}"
+            );
+        }
     }
 }

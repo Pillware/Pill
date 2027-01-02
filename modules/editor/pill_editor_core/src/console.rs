@@ -6,6 +6,8 @@
 //!   capped at [`CONSOLE_LINES_MAX`].
 //! - Sort every line into the engine channel or the game channel, so a
 //!   project's own messages can be read apart from the engine's.
+//! - Remember how each row was last laid out, so the tab can size the rows it
+//!   has not drawn and spread new text layout over several frames.
 //! - Define the filter state (the level and channel toggles, the search text)
 //!   and the session state (wrap, line selection, a pending clear) that the
 //!   shell's tab edits and the scripted channel also sets.
@@ -20,7 +22,8 @@
 //! borrowed target would dangle across a reload.
 
 // Standard library
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 // External crates
 use pill_core::telemetry::capture::LogField;
@@ -49,9 +52,6 @@ pub const CONSOLE_LINES_MAX: usize = 2000;
 /// by the `engine` prefix. That is a name collision, not a classification
 /// error, and keeping the prefixes in one list makes it easy to see.
 pub const ENGINE_LOG_TARGET_PREFIXES: [&str; 3] = ["engine", "pill_", "profile"];
-
-/// How many rows a [`ConsoleView`] carries: the newest rows the filters leave.
-pub const CONSOLE_VIEW_ROWS: usize = 200;
 
 /// The column width a level word is padded to, as the terminal pads it, so
 /// every target lines up: `INFO `, `ERROR`.
@@ -373,12 +373,23 @@ impl ConsoleLine {
     }
 }
 
+/// A line in the history, with the width its tab needs.
+#[derive(Clone, Debug)]
+pub struct KeptConsoleLine {
+    /// The line, shared with every view that shows it, so a view of the whole
+    /// history copies no text.
+    pub line: Arc<ConsoleLine>,
+    /// The row's widest text line, in characters. Measured once, when the line
+    /// arrives, because every frame's view needs the maximum.
+    pub widest_column_count: usize,
+}
+
 /// The console's history: the captured lines, the filters that narrow them,
 /// and the feed's read position.
 #[derive(Clone, Debug)]
 pub struct ConsoleState {
     /// The kept lines, oldest first, capped at [`CONSOLE_LINES_MAX`].
-    pub lines: VecDeque<ConsoleLine>,
+    pub lines: VecDeque<KeptConsoleLine>,
     /// The newest capture sequence already folded in.
     pub last_sequence: u64,
     /// The level toggles in force.
@@ -393,7 +404,10 @@ impl ConsoleState {
     /// Adds one captured line, dropping the oldest once the history is full.
     pub fn push(&mut self, line: ConsoleLine) {
         self.last_sequence = self.last_sequence.max(line.sequence);
-        self.lines.push_back(line);
+        self.lines.push_back(KeptConsoleLine {
+            widest_column_count: measure_widest_row_columns(&format_row_text(&line)),
+            line: Arc::new(line),
+        });
         while self.lines.len() > CONSOLE_LINES_MAX {
             self.lines.pop_front();
         }
@@ -412,9 +426,12 @@ impl ConsoleState {
     /// The lines the filters leave, oldest first.
     pub fn visible_lines(&self) -> impl Iterator<Item = &ConsoleLine> {
         let search_lowercase = self.search_text.trim().to_lowercase();
-        self.lines.iter().filter(move |line| {
-            self.levels.shows(line.level) && self.passes_other_filters(line, &search_lowercase)
-        })
+        self.lines
+            .iter()
+            .map(|kept_line| &*kept_line.line)
+            .filter(move |line| {
+                self.levels.shows(line.level) && self.passes_other_filters(line, &search_lowercase)
+            })
     }
 
     /// How many lines the filters leave.
@@ -427,11 +444,11 @@ impl ConsoleState {
     pub fn level_counts(&self) -> ConsoleLevelCounts {
         let search_lowercase = self.search_text.trim().to_lowercase();
         let mut counts = ConsoleLevelCounts::default();
-        for line in &self.lines {
-            if !self.passes_other_filters(line, &search_lowercase) {
+        for kept_line in &self.lines {
+            if !self.passes_other_filters(&kept_line.line, &search_lowercase) {
                 continue;
             }
-            counts.add_line(line.level);
+            counts.add_line(kept_line.line.level);
         }
         counts
     }
@@ -460,27 +477,31 @@ impl ConsoleState {
         }
     }
 
-    /// Builds the tab's view: the filters in force, the counts, and the newest
-    /// rows they leave.
+    /// Builds the tab's view: the filters in force, the counts, and every row
+    /// they leave.
     pub fn view(&self) -> ConsoleView {
-        let visible_lines: Vec<&ConsoleLine> = self.visible_lines().collect();
-        let first_shown_index = visible_lines.len().saturating_sub(CONSOLE_VIEW_ROWS);
-        let lines: Vec<ConsoleLine> = visible_lines[first_shown_index..]
-            .iter()
-            .map(|line| (*line).clone())
-            .collect();
-        let widest_row_column_count = lines
-            .iter()
-            .map(|line| measure_widest_row_columns(&format_row_text(line)))
-            .max()
-            .unwrap_or(0);
+        let search_lowercase = self.search_text.trim().to_lowercase();
+        let mut level_counts = ConsoleLevelCounts::default();
+        let mut widest_row_column_count = 0;
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for kept_line in &self.lines {
+            if !self.passes_other_filters(&kept_line.line, &search_lowercase) {
+                continue;
+            }
+            level_counts.add_line(kept_line.line.level);
+            if self.levels.shows(kept_line.line.level) {
+                widest_row_column_count =
+                    widest_row_column_count.max(kept_line.widest_column_count);
+                lines.push(Arc::clone(&kept_line.line));
+            }
+        }
         ConsoleView {
             levels: self.levels,
             channels: self.channels,
-            level_counts: self.level_counts(),
+            level_counts,
             search_text: self.search_text.clone(),
             total_line_count: self.lines.len(),
-            visible_line_count: visible_lines.len(),
+            visible_line_count: lines.len(),
             widest_row_column_count,
             lines,
         }
@@ -536,10 +557,10 @@ pub struct ConsoleView {
     pub total_line_count: usize,
     /// How many lines the filters leave.
     pub visible_line_count: usize,
-    /// The widest drawn row, in characters, of the rows this view carries.
+    /// The widest row, in characters, of the rows this view carries.
     pub widest_row_column_count: usize,
-    /// The newest visible rows, oldest first.
-    pub lines: Vec<ConsoleLine>,
+    /// The rows the filters leave, oldest first, shared with the history.
+    pub lines: Vec<Arc<ConsoleLine>>,
 }
 
 /// The filters the Console tab edits.
@@ -648,6 +669,105 @@ impl ConsoleSelection {
     }
 }
 
+/// How one Console row was last laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleRowLayout {
+    /// The columns the row wrapped at; `usize::MAX` for a row that does not
+    /// wrap.
+    pub wrap_column_count: usize,
+    /// How many text lines the row takes at that width.
+    pub line_count: usize,
+    /// The egui pass that last drew the row's text, or `None` while the line
+    /// count is only an estimate.
+    pub last_drawn_pass: Option<u64>,
+}
+
+/// The layouts of the rows the Console tab shows, by line sequence number.
+///
+/// egui keeps laid out text only while every pass draws it. A row drawn in the
+/// previous pass therefore costs almost nothing to draw again, and any other
+/// row has to be laid out from its text, which is the tab's main cost.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConsoleRowLayouts {
+    /// Each row's last layout.
+    layouts_by_sequence: BTreeMap<u64, ConsoleRowLayout>,
+}
+
+impl ConsoleRowLayouts {
+    /// Forgets the rows older than `oldest_sequence`, which the view no longer
+    /// carries, and returns how many text lines they took.
+    pub fn forget_rows_before(&mut self, oldest_sequence: u64) -> usize {
+        let is_oldest_row_kept = self
+            .layouts_by_sequence
+            .first_key_value()
+            .is_none_or(|(sequence, _)| *sequence >= oldest_sequence);
+        if is_oldest_row_kept {
+            return 0;
+        }
+        let kept_layouts = self.layouts_by_sequence.split_off(&oldest_sequence);
+        let forgotten_layouts = std::mem::replace(&mut self.layouts_by_sequence, kept_layouts);
+        forgotten_layouts
+            .values()
+            .map(|row_layout| row_layout.line_count)
+            .sum()
+    }
+
+    /// Forgets every row that `shown_lines`, oldest first, does not carry, so a
+    /// changed filter leaves no layout behind.
+    pub fn forget_hidden_rows(&mut self, shown_lines: &[Arc<ConsoleLine>]) {
+        if self.layouts_by_sequence.len() > shown_lines.len() {
+            self.layouts_by_sequence.retain(|sequence, _| {
+                shown_lines
+                    .binary_search_by_key(sequence, |line| line.sequence)
+                    .is_ok()
+            });
+        }
+    }
+
+    /// The layout `console_line` has now: the kept one when it has the
+    /// requested width or its text was drawn in the previous pass, else a new
+    /// estimate for the requested width.
+    ///
+    /// A row drawn at an old width keeps it, so a resized panel shows the old
+    /// text until the row is laid out again.
+    pub fn find_or_estimate(
+        &mut self,
+        console_line: &ConsoleLine,
+        wrap_column_count: usize,
+        current_pass: u64,
+    ) -> ConsoleRowLayout {
+        if let Some(row_layout) = self.layouts_by_sequence.get(&console_line.sequence) {
+            if row_layout.wrap_column_count == wrap_column_count
+                || row_layout.is_text_kept(current_pass)
+            {
+                return *row_layout;
+            }
+        }
+        let estimated_layout = ConsoleRowLayout {
+            wrap_column_count,
+            line_count: count_wrapped_lines(&format_row_text(console_line), wrap_column_count),
+            last_drawn_pass: None,
+        };
+        self.layouts_by_sequence
+            .insert(console_line.sequence, estimated_layout);
+        estimated_layout
+    }
+
+    /// Records the layout a row was drawn with.
+    pub fn record_drawn_row(&mut self, sequence: u64, row_layout: ConsoleRowLayout) {
+        self.layouts_by_sequence.insert(sequence, row_layout);
+    }
+}
+
+impl ConsoleRowLayout {
+    /// Whether egui still holds the row's laid out text in `current_pass`: the
+    /// row was drawn in this pass or the one before.
+    pub fn is_text_kept(&self, current_pass: u64) -> bool {
+        self.last_drawn_pass
+            .is_some_and(|drawn_pass| drawn_pass + 1 >= current_pass)
+    }
+}
+
 /// The Console tab's session state: how rows are laid out, which lines are
 /// selected, and a clear the tab asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -660,6 +780,8 @@ pub struct ConsoleSession {
     /// Set by the tab's clear button and the scripted `console clear`. The
     /// executable empties the history on its next frame and resets the flag.
     pub clear_requested: bool,
+    /// How each row was last laid out.
+    pub row_layouts: ConsoleRowLayouts,
 }
 
 impl Default for ConsoleSession {
@@ -668,6 +790,7 @@ impl Default for ConsoleSession {
             should_wrap_rows: true,
             selection: ConsoleSelection::default(),
             clear_requested: false,
+            row_layouts: ConsoleRowLayouts::default(),
         }
     }
 }
@@ -755,13 +878,30 @@ pub fn measure_widest_row_columns(row_text: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// How many text lines `row_text` takes when every line breaks after
+/// `wrap_column_count` characters. Exact for monospace text; a character the
+/// font draws wider makes the real count larger.
+pub fn count_wrapped_lines(row_text: &str, wrap_column_count: usize) -> usize {
+    row_text
+        .lines()
+        .map(|text_line| {
+            text_line
+                .chars()
+                .count()
+                .div_ceil(wrap_column_count.max(1))
+                .max(1)
+        })
+        .sum::<usize>()
+        .max(1)
+}
+
 /// The selected lines' text, in the order given: each line as the terminal
 /// prints it, one per line.
-pub fn format_selected_lines(lines: &[ConsoleLine], selection: &ConsoleSelection) -> String {
+pub fn format_selected_lines(lines: &[Arc<ConsoleLine>], selection: &ConsoleSelection) -> String {
     let selected_row_texts: Vec<String> = lines
         .iter()
         .filter(|line| selection.contains(line.sequence))
-        .map(format_row_text)
+        .map(|line| format_row_text(line))
         .collect();
     selected_row_texts.join("\n")
 }
@@ -887,7 +1027,7 @@ mod tests {
         assert_eq!(console_state.last_sequence, CONSOLE_LINES_MAX as u64 + 10);
         // Ten lines went past the cap, so the first row kept is sequence 11.
         assert_eq!(
-            console_state.lines.front().map(|row| row.sequence),
+            console_state.lines.front().map(|row| row.line.sequence),
             Some(11)
         );
     }
@@ -1119,7 +1259,7 @@ mod tests {
         console_state.push(make_console_line(3, 3, "engine::ecs", "after the clear"));
         assert_eq!(console_state.visible_line_count(), 1);
         assert_eq!(
-            console_state.lines.front().map(|line| line.sequence),
+            console_state.lines.front().map(|row| row.line.sequence),
             Some(3)
         );
     }
@@ -1270,7 +1410,7 @@ mod tests {
         second.time = "[09:05:07:043]".to_string();
         let mut third = make_console_line(3, 3, "project_rs::game", "spawned a cube");
         third.time = "[09:05:07:044]".to_string();
-        let lines = vec![first, second, third];
+        let lines = [first, second, third].map(Arc::new);
 
         let mut selection = ConsoleSelection::default();
         selection.select_one(3);
@@ -1303,12 +1443,26 @@ mod tests {
         );
         assert!(view.widest_row_column_count > format_row_text(&view.lines[0]).chars().count());
 
-        // The long line leaves the newest rows: the width follows.
-        for sequence in 3..=(CONSOLE_VIEW_ROWS as u64 + 4) {
+        // The view reaches back over the whole history, sharing its lines.
+        for sequence in 3..=(CONSOLE_LINES_MAX as u64) {
             console_state.push(make_console_line(sequence, 3, "engine::ecs", "short"));
         }
+        let full_view = console_state.view();
+        assert_eq!(full_view.lines.len(), CONSOLE_LINES_MAX);
+        assert_eq!(full_view.lines[0].sequence, 1);
+        assert!(Arc::ptr_eq(&full_view.lines[0], &view.lines[0]));
+
+        // The long line drops out of the history: the width follows.
+        for extra_line_number in 1..=2 {
+            console_state.push(make_console_line(
+                CONSOLE_LINES_MAX as u64 + extra_line_number,
+                3,
+                "engine::ecs",
+                "short",
+            ));
+        }
         let narrowed_view = console_state.view();
-        assert_eq!(narrowed_view.lines.len(), CONSOLE_VIEW_ROWS);
+        assert_eq!(narrowed_view.lines.len(), CONSOLE_LINES_MAX);
         assert!(!narrowed_view
             .lines
             .iter()
@@ -1319,5 +1473,44 @@ mod tests {
                 .chars()
                 .count()
         );
+    }
+
+    #[test]
+    fn wrapped_lines_are_counted_per_text_line() {
+        assert_eq!(count_wrapped_lines("", 10), 1);
+        assert_eq!(count_wrapped_lines("0123456789", 10), 1);
+        assert_eq!(count_wrapped_lines("0123456789a", 10), 2);
+        assert_eq!(count_wrapped_lines("heading\n\n0123456789a", 10), 4);
+        assert_eq!(count_wrapped_lines("heading\nbody", usize::MAX), 2);
+    }
+
+    /// A row keeps its old width while its text is still on screen, and gets
+    /// an estimate for the new width once egui has dropped the text.
+    #[test]
+    fn a_row_layout_follows_the_width_once_its_text_is_dropped() {
+        let console_line = make_console_line(7, 3, "engine::ecs", &"x".repeat(100));
+        let mut row_layouts = ConsoleRowLayouts::default();
+        let estimated_layout = row_layouts.find_or_estimate(&console_line, 200, 1);
+        assert_eq!(estimated_layout.line_count, 1);
+        assert!(!estimated_layout.is_text_kept(1));
+
+        let drawn_layout = ConsoleRowLayout {
+            last_drawn_pass: Some(1),
+            ..estimated_layout
+        };
+        row_layouts.record_drawn_row(7, drawn_layout);
+        assert_eq!(
+            row_layouts.find_or_estimate(&console_line, 50, 2),
+            drawn_layout
+        );
+
+        let narrowed_layout = row_layouts.find_or_estimate(&console_line, 50, 3);
+        assert_eq!(narrowed_layout.wrap_column_count, 50);
+        assert_eq!(narrowed_layout.line_count, 3);
+        assert_eq!(narrowed_layout.last_drawn_pass, None);
+
+        assert_eq!(row_layouts.forget_rows_before(7), 0);
+        assert_eq!(row_layouts.forget_rows_before(8), 3);
+        assert_eq!(row_layouts, ConsoleRowLayouts::default());
     }
 }
