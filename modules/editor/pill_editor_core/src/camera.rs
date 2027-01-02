@@ -7,8 +7,9 @@
 //!   the forward, right and up directions and the rotation from them.
 //! - The four gestures a camera answers - [`OrbitCamera::orbit`],
 //!   [`OrbitCamera::pan`], [`OrbitCamera::dolly`] and [`OrbitCamera::zoom`].
-//!   Orbit stops the pitch just short of the poles, and dolly and zoom keep
-//!   the distance inside its range.
+//!   Orbit stops the pitch just short of the poles. Dolly and zoom keep the
+//!   distance inside its range, and push the pivot forward once the eye is as
+//!   close to it as it may come.
 //! - Free-fly motion: [`OrbitCamera::move_in_flight`] moves the camera along its own axes
 //!   scaled by the orbit distance, [`OrbitCamera::change_view_in_flight`] turns it in place,
 //!   and [`apply_shift_boost`] and [`compute_tuned_fly_speed`] shape the speed multiplier.
@@ -61,12 +62,27 @@ pub const ORBIT_RADIANS_PER_PIXEL: f32 = 0.008;
 /// the whole scene moves across the screen with every pixel.
 pub const FLY_LOOK_RADIANS_PER_PIXEL: f32 = 0.004;
 
-/// How fast a dolly drag changes the distance. Every pixel scales the distance
-/// by the same ratio, so a dolly feels the same at any distance.
-pub const DOLLY_EXPONENT_PER_PIXEL: f32 = 0.006;
+/// How far one pixel of a dolly drag moves the eye one world unit away from the
+/// pivot, in world units. [`ZOOM_DISTANCE_EXPONENT`] scales it farther out.
+pub const DOLLY_UNITS_PER_PIXEL: f32 = 0.006;
 
-/// How much one wheel line moves the eye, as a distance ratio.
-pub const ZOOM_RATIO_PER_LINE: f32 = 1.15;
+/// How far one wheel line moves the eye one world unit away from the pivot, in
+/// world units. At the default zoom speed of 0.6 a line moves it 0.12 units.
+pub const ZOOM_UNITS_PER_LINE: f32 = 0.2;
+
+/// How strongly a dolly or zoom step grows with the distance to the pivot.
+///
+/// Beyond one world unit a step is its length at one unit times the distance
+/// raised to this power: 0 would make every step equally long and 1 would make
+/// it a fixed share of the distance. Within one unit the step stays the same.
+const ZOOM_DISTANCE_EXPONENT: f32 = 0.85;
+
+/// How fast a dolly drag changes the height an orthographic view covers, as a
+/// power of two per pixel.
+const ORTHOGRAPHIC_DOLLY_EXPONENT_PER_PIXEL: f32 = 0.006;
+
+/// How much one wheel line scales the height an orthographic view covers.
+const ORTHOGRAPHIC_ZOOM_RATIO_PER_LINE: f32 = 1.15;
 
 /// The downward pitch a new camera starts with, in radians.
 const DEFAULT_PITCH: f32 = 0.30;
@@ -206,38 +222,58 @@ impl OrbitCamera {
     }
 
     /// Moves the eye along the view by a drag's pixel delta. Dragging up moves
-    /// closer and dragging down moves farther, at a rate that feels the same
-    /// at every distance.
+    /// closer and dragging down moves farther, in steps that grow with the
+    /// distance to the pivot. At the closest distance the pivot moves forward
+    /// with the eye.
     ///
     /// An orthographic view has no eye to move further away - the size of what
     /// it covers is what changes - so the drag scales
     /// [`Self::orthographic_height`] instead, keeping the distance for the
     /// switch back.
     pub fn dolly(&mut self, delta_y_pixels: f32) {
-        let zoom_factor = 2.0f32.powf(delta_y_pixels * DOLLY_EXPONENT_PER_PIXEL);
-        self.scale_view_size(zoom_factor);
+        if self.orthographic {
+            self.scale_orthographic_height(
+                2.0f32.powf(delta_y_pixels * ORTHOGRAPHIC_DOLLY_EXPONENT_PER_PIXEL),
+            );
+        } else {
+            self.move_eye_from_pivot(delta_y_pixels * DOLLY_UNITS_PER_PIXEL);
+        }
     }
 
     /// Zooms by a wheel's line count. A positive count (wheel up) moves the
-    /// eye closer and a negative one moves it farther.
+    /// eye closer and a negative one moves it farther, the way
+    /// [`Self::dolly`] does.
     ///
     /// An orthographic view scales what it covers, like [`Self::dolly`] does.
     pub fn zoom(&mut self, wheel_lines: f32) {
-        let zoom_factor = ZOOM_RATIO_PER_LINE.powf(-wheel_lines);
-        self.scale_view_size(zoom_factor);
+        if self.orthographic {
+            self.scale_orthographic_height(ORTHOGRAPHIC_ZOOM_RATIO_PER_LINE.powf(-wheel_lines));
+        } else {
+            self.move_eye_from_pivot(-wheel_lines * ZOOM_UNITS_PER_LINE);
+        }
     }
 
-    /// Applies one zoom step to whichever size the projection uses: the
-    /// distance for a perspective view, the covered height for an orthographic
-    /// one.
-    fn scale_view_size(&mut self, zoom_factor: f32) {
-        if self.orthographic {
-            self.orthographic_height = (self.orthographic_height * zoom_factor)
-                .clamp(MIN_ORTHOGRAPHIC_HEIGHT, MAX_ORTHOGRAPHIC_HEIGHT);
-        } else {
-            self.distance =
-                (self.distance * zoom_factor).clamp(MIN_ORBIT_DISTANCE, MAX_ORBIT_DISTANCE);
+    /// Scales the height an orthographic view covers, inside its range.
+    fn scale_orthographic_height(&mut self, zoom_factor: f32) {
+        self.orthographic_height = (self.orthographic_height * zoom_factor)
+            .clamp(MIN_ORTHOGRAPHIC_HEIGHT, MAX_ORTHOGRAPHIC_HEIGHT);
+    }
+
+    /// Moves the eye away from the pivot by `zoom_offset`, or toward it when
+    /// the offset is negative. The offset is the length of the step at one world
+    /// unit from the pivot.
+    ///
+    /// The part of a step that would bring the eye closer than
+    /// [`MIN_ORBIT_DISTANCE`] moves the pivot forward instead, so the eye never
+    /// stops in front of a pivot that lies in empty space.
+    fn move_eye_from_pivot(&mut self, zoom_offset: f32) {
+        let distance = convert_to_distance(convert_to_zoom_position(self.distance) + zoom_offset);
+        let pivot_push = (MIN_ORBIT_DISTANCE - distance).max(0.0);
+        let forward = self.forward();
+        for (pivot_coordinate, forward_coordinate) in self.pivot.iter_mut().zip(forward) {
+            *pivot_coordinate += forward_coordinate * pivot_push;
         }
+        self.distance = distance.clamp(MIN_ORBIT_DISTANCE, MAX_ORBIT_DISTANCE);
     }
 
     /// Flies the camera along its own forward, right and up axes.
@@ -416,6 +452,30 @@ pub fn find_navigation_binding(
     }
 }
 
+/// Converts a distance to the pivot into a position on the zoom scale, where
+/// every wheel line covers the same length.
+///
+/// The scale is zero at one world unit. Steps added on it join up: two half
+/// lines end where one line does, and zooming out undoes zooming in.
+fn convert_to_zoom_position(distance: f32) -> f32 {
+    if distance <= 1.0 {
+        return distance - 1.0;
+    }
+    let growth = 1.0 - ZOOM_DISTANCE_EXPONENT;
+    (distance.powf(growth) - 1.0) / growth
+}
+
+/// Converts a position on the zoom scale back into a distance to the pivot, the
+/// reverse of [`convert_to_zoom_position`]. The result is negative for a
+/// position past the pivot.
+fn convert_to_distance(zoom_position: f32) -> f32 {
+    if zoom_position <= 0.0 {
+        return zoom_position + 1.0;
+    }
+    let growth = 1.0 - ZOOM_DISTANCE_EXPONENT;
+    (zoom_position * growth + 1.0).powf(1.0 / growth)
+}
+
 /// Returns the fly-speed multiplier with the Shift boost applied.
 pub fn apply_shift_boost(fly_speed: f32, shift_held: bool) -> f32 {
     if shift_held {
@@ -557,8 +617,68 @@ mod tests {
             camera.distance < MIN_ORBIT_DISTANCE * 1.5,
             "wheel up comes closer"
         );
-        camera.zoom(-100.0);
+        camera.zoom(-1_000.0);
         assert!(is_close(camera.distance, MAX_ORBIT_DISTANCE));
+    }
+
+    /// A wheel line at the default zoom speed covers 0.12 units at one unit,
+    /// and more farther out, but less than in proportion to the distance.
+    #[test]
+    fn a_zoom_step_grows_slower_than_the_distance() {
+        let wheel_lines = crate::editor_settings::ZOOM_SPEED_DEFAULT;
+        let measure_step = |distance: f32| {
+            let mut camera = OrbitCamera {
+                distance,
+                ..OrbitCamera::default()
+            };
+            camera.zoom(wheel_lines);
+            distance - camera.distance
+        };
+        assert!(is_close(measure_step(1.0), 0.12));
+        assert!(is_close(measure_step(0.5), 0.12));
+        let far_step = measure_step(16.0);
+        assert!(
+            far_step > 1.0 && far_step < 0.12 * 16.0,
+            "step at 16 units: {far_step}"
+        );
+    }
+
+    #[test]
+    fn zooming_out_undoes_zooming_in() {
+        let mut camera = OrbitCamera::default();
+        let start_distance = camera.distance;
+        camera.zoom(2.0);
+        camera.zoom(2.0);
+        camera.zoom(-4.0);
+        assert!((camera.distance - start_distance).abs() < 1e-3);
+    }
+
+    /// At the closest distance the pivot moves on with the eye, and the eye
+    /// keeps covering a full step.
+    #[test]
+    fn zooming_past_the_closest_distance_pushes_the_pivot() {
+        let mut camera = OrbitCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: MIN_ORBIT_DISTANCE,
+            ..OrbitCamera::default()
+        };
+        let eye_before = camera.eye();
+        camera.zoom(crate::editor_settings::ZOOM_SPEED_DEFAULT);
+        assert!(is_close(camera.distance, MIN_ORBIT_DISTANCE));
+        assert!(is_close(camera.pivot[2], -0.12), "{:?}", camera.pivot);
+        assert!(is_close(camera.eye()[2] - eye_before[2], -0.12));
+    }
+
+    #[test]
+    fn an_orthographic_zoom_scales_the_height_and_keeps_the_eye() {
+        let mut camera = OrbitCamera {
+            orthographic: true,
+            ..OrbitCamera::default()
+        };
+        camera.zoom(1.0);
+        assert!(camera.orthographic_height < DEFAULT_ORTHOGRAPHIC_HEIGHT);
+        assert_eq!(camera.eye(), OrbitCamera::default().eye());
     }
 
     #[test]
