@@ -65,7 +65,9 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -74,9 +76,14 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]`'s generated code names `windows_core` directly.
 windows-core = "0.62"
+
+# The signal Ctrl+C sends on Linux and macOS.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Only the Linux build adds the GL backend.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -92,12 +99,29 @@ wgpu = { version = "30.0.0", default-features = false, features = [
 ] }
 
 [features]
-# Tracy zones for the editor's UI path. `host_posture_features` forwards this
-# level to every module build anchored on the editor.
+# Scope recording for the editor's UI path. `host_posture_features` forwards
+# these levels to every module build anchored on the editor.
 profiling = ["pill_player/profiling", "pill_development_host/profiling"]
+profiling-tracy = [
+    "profiling",
+    "pill_player/profiling-tracy",
+    "pill_development_host/profiling-tracy",
+]
 profiling-fine = [
+    "profiling",
     "pill_player/profiling-fine",
     "pill_development_host/profiling-fine",
+]
+profiling-tracy-verify = [
+    "profiling-tracy",
+    "pill_player/profiling-tracy-verify",
+    "pill_development_host/profiling-tracy-verify",
+]
+# egui's own callstack for the editor UI debugger's pins. `pill.py run --editor
+# --editor-ui-debugger-callstack` turns it on.
+editor_ui_debugger_callstack = [
+    "pill_editor_core/editor_ui_debugger_callstack",
+    "pill_development_host/editor_ui_debugger_callstack",
 ]
 
 [target.'cfg(target_os = "macos")'.dependencies]

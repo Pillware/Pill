@@ -7,9 +7,9 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    editor::{SnapshotRequest, SnapshotResult},
-    DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData, RenderFrame, SurfaceId,
-    SurfaceOptions,
+    editor::{PreviewImage, SnapshotAnswer, SnapshotOutput, SnapshotRequest, SnapshotResult},
+    DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData, RenderFrame, RenderGraphChange,
+    SurfaceId, SurfaceOptions,
 };
 
 // Internal crates
@@ -153,6 +153,19 @@ impl StartingRenderer {
     }
 }
 
+/// The answer to `request` when no renderer can draw it: an empty image for a
+/// colour snapshot, no instance for a pick.
+fn build_snapshot_refusal(request: &SnapshotRequest) -> SnapshotResult {
+    let answer = match request.output {
+        SnapshotOutput::Colour => SnapshotAnswer::Colour(PreviewImage::refused(request.id)),
+        SnapshotOutput::InstanceIds => SnapshotAnswer::InstanceIds(0),
+    };
+    SnapshotResult {
+        id: request.id,
+        answer,
+    }
+}
+
 fn replay(renderer: &mut Renderer, call: Deferred) {
     match call {
         Deferred::Resize(id, width, height) => renderer.resize_surface(id, width, height),
@@ -214,6 +227,13 @@ impl PillRenderer for StartingRenderer {
 
     fn render_graph_capture_json(&self) -> Option<String> {
         self.ready()?.render_graph_capture_json()
+    }
+
+    fn take_render_graph_changes(&mut self) -> Vec<RenderGraphChange> {
+        match &mut self.stage {
+            Stage::Ready(renderer) => renderer.take_render_graph_changes(),
+            Stage::Building { .. } | Stage::Failed(_) => Vec::new(),
+        }
     }
 
     fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {
@@ -316,7 +336,13 @@ impl PillRenderer for StartingRenderer {
     fn take_snapshot_results(&mut self) -> Vec<SnapshotResult> {
         match &mut self.stage {
             Stage::Ready(renderer) => renderer.take_snapshot_results(),
-            _ => Vec::new(),
+            // No renderer will draw what the build held, so each request is
+            // refused under its own id rather than left unanswered.
+            Stage::Failed(_) => std::mem::take(&mut self.held_snapshots)
+                .iter()
+                .map(build_snapshot_refusal)
+                .collect(),
+            Stage::Building { .. } => Vec::new(),
         }
     }
 
@@ -330,5 +356,39 @@ impl PillRenderer for StartingRenderer {
 
     fn set_display_frame_size(&mut self, width: u32, height: u32) {
         self.forward(Deferred::DisplayFrameSize(width, height));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_renderer_api::editor::SnapshotContent;
+
+    /// A request with `snapshot_output`, asking for a texture file's picture.
+    fn build_request(id: u64, snapshot_output: SnapshotOutput) -> SnapshotRequest {
+        SnapshotRequest {
+            id,
+            size: 4,
+            background: [0.0; 4],
+            content: SnapshotContent::TextureFile {
+                path: "textures/sample.png".into(),
+            },
+            output: snapshot_output,
+        }
+    }
+
+    /// When the build fails, a held colour snapshot is answered with an empty
+    /// picture and a held pick with no instance, each under its own id.
+    #[test]
+    fn a_snapshot_no_renderer_can_draw_is_answered_with_a_refusal() {
+        let colour_refusal = build_snapshot_refusal(&build_request(7, SnapshotOutput::Colour));
+        assert_eq!(colour_refusal.id, 7);
+        assert_eq!(
+            colour_refusal.answer,
+            SnapshotAnswer::Colour(PreviewImage::refused(7))
+        );
+        let pick_refusal = build_snapshot_refusal(&build_request(8, SnapshotOutput::InstanceIds));
+        assert_eq!(pick_refusal.id, 8);
+        assert_eq!(pick_refusal.answer, SnapshotAnswer::InstanceIds(0));
     }
 }

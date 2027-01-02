@@ -257,13 +257,13 @@ impl Drop for ActiveScopeGuard {
                     observed.clear();
                 }
             });
-            // Step 3: Close profiling zones the managed code left open.
-            // A managed system that opened a profiling zone and never ended it,
-            // or threw between the two calls, would leave a Tracy zone open
-            // past the invocation. Closing it here keeps the zone list from
-            // growing by one entry per frame, and keeps the zone on the
+            // Step 3: Close profiling scopes the managed code left open.
+            // A managed system that opened a profiling scope and never ended it,
+            // or threw between the two calls, would leave a Tracy scope open
+            // past the invocation. Closing it here keeps the scope list from
+            // growing by one entry per frame, and keeps the scope on the
             // timeline of the invocation that opened it.
-            super::abi::end_unfinished_zones();
+            super::abi::end_unfinished_scopes();
             // Step 4: Clear the scope last, so the pointers above stay valid.
             scope_slot.set(None);
         });

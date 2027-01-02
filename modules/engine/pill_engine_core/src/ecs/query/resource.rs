@@ -152,7 +152,7 @@ impl<'w, T: Resource> ResMut<'w, T> {
 /// keeps the lock limited to one system.
 ///
 /// A system's parameters are fetched just before it runs and dropped when it
-/// returns, so the lock covers exactly that span.
+/// returns, so the lock covers exactly that interval.
 #[cfg(debug_assertions)]
 impl<T: Resource> Drop for ResMut<'_, T> {
     fn drop(&mut self) {

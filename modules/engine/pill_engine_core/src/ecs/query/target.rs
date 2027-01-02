@@ -145,7 +145,7 @@ impl QueryTarget for Entity {
     }
 
     fn init_state(archetype: &mut Archetype, _this_run: Tick) -> Self::State {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create state for entity query target",
             [("Entities in this archetype: {}", archetype.entity_count())]
         );
@@ -187,7 +187,7 @@ impl<T: Component + Sync> QueryTarget for &T {
     }
 
     fn init_state(archetype: &mut Archetype, _this_run: Tick) -> Self::State {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create state for immutable component query target",
             [
                 ("Entities in archetype: {}", archetype.entity_count()),
@@ -298,7 +298,7 @@ impl<T: Component> QueryTarget for &mut T {
     }
 
     fn init_state(archetype: &mut Archetype, this_run: Tick) -> Self::State {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create state for mutable component query target",
             [
                 ("Entities in archetype: {}", archetype.entity_count()),
@@ -369,7 +369,7 @@ macro_rules! impl_query_target_tuple {
 
             #[allow(non_snake_case)]
             fn init_state(archetype: &mut Archetype, this_run: Tick) -> Self::State {
-                let _zone = crate::profile_scope!(
+                let _scope = crate::profile_scope!(
                     "create state for tuple query target",
                     [("Entities in archetype: {}", archetype.entity_count())]
                 );

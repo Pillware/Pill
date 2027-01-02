@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, error, info, warn};
+use pill_core::{debug, error, warn};
 
 // Current crate
 #[cfg(feature = "development")]
@@ -545,6 +545,15 @@ pub struct World {
     /// registered the type, so a reload re-registers it with the other per-type
     /// functions.
     pub(crate) component_clone_functions: HashMap<ComponentId, crate::world::CloneColumnFn>,
+    /// The list fields of each component by name, with the functions that
+    /// reach their buffers. Compiled in the DLL that registered the type, like
+    /// the cloning functions above, and recorded again by every generation.
+    pub(crate) container_fields:
+        HashMap<ComponentId, HashMap<String, crate::component_field::RecordedContainerField>>,
+    /// The fields of each component that own data no field value describes
+    /// ([`World::record_unbuildable_fields`]). A component without an entry has
+    /// not said what it owns.
+    pub(crate) unbuildable_fields: HashMap<ComponentId, Vec<String>>,
     /// The play-mode class of every resource type, recorded at registration.
     ///
     /// A resource with no entry is game state and is restored on Stop; see
@@ -630,6 +639,8 @@ impl World {
             component_field_layouts: HashMap::new(),
             component_default_images: HashMap::new(),
             component_clone_functions: HashMap::new(),
+            container_fields: HashMap::new(),
+            unbuildable_fields: HashMap::new(),
             resource_play_states: HashMap::new(),
             resource_clone_functions: HashMap::new(),
             asset_field_types: HashMap::new(),
@@ -656,7 +667,7 @@ impl World {
     /// }
     /// ```
     pub fn reserve_entities(&mut self, additional: usize) {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "reserve entities",
             [("Additional entities to reserve: {}", additional)]
         );
@@ -767,7 +778,7 @@ impl World {
     /// generation stored for it, so old handles to the slot stay invalid.
     /// Otherwise it takes an id that was never used.
     pub(crate) fn allocate_entity(&mut self) -> Entity {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "allocate entity",
             [
                 (
@@ -823,6 +834,29 @@ impl World {
     #[must_use]
     pub fn entity_id_is_taken(&self, id: EntityId) -> bool {
         self.storage.entity_handles.contains_key(&id)
+    }
+
+    /// Gives a live entity the id `id` in place of the one it was created with.
+    ///
+    /// An entity that is created again after it was destroyed gets its old id
+    /// back this way, so saved data that names the id still finds it.
+    ///
+    /// Returns `false`, and changes nothing, when `entity` is not alive or when
+    /// another live entity already has the id.
+    pub fn assign_entity_id(&mut self, entity: Entity, id: EntityId) -> bool {
+        let Some(replaced_id) = self.entity_id(entity) else {
+            return false;
+        };
+        if replaced_id == id {
+            return true;
+        }
+        if self.entity_id_is_taken(id) {
+            return false;
+        }
+        self.storage.entity_handles.remove(&replaced_id);
+        self.storage.entity_handles.insert(id, entity);
+        self.storage.entity_ids.insert(entity, id);
+        true
     }
 
     /// Makes a fresh id for an entity that is about to be inserted.
@@ -893,7 +927,7 @@ impl World {
         &mut self,
         component_ids: Vec<ComponentId>,
     ) -> ArchetypeId {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "get or create archetype",
             [("Component types in archetype: {}", component_ids.len())]
         );
@@ -1000,7 +1034,7 @@ impl World {
     ) where
         F: FnOnce(&mut ComponentColumns),
     {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "insert entity",
             [("Target entity being inserted: {:?}", entity)]
         );
@@ -1138,7 +1172,7 @@ impl World {
     where
         F: FnOnce(&mut ComponentColumns) -> Result<(), WorldError>,
     {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "move entity to archetype",
             [(
                 "Entity being migrated: {:?}, New component type count: {}",
@@ -1449,7 +1483,7 @@ impl World {
     /// Returns `true` if the entity was found and removed, `false` otherwise.
     #[must_use]
     pub fn destroy_entity(&mut self, entity: Entity) -> bool {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "destroy entity",
             [("Target entity being destroyed: {:?}", entity)]
         );
@@ -1562,7 +1596,7 @@ impl World {
             .map(|(id, _)| *id)
             .collect();
 
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "cleanup empty archetypes",
             [("removed: {}", empty_archetype_ids.len())]
         );
@@ -1719,7 +1753,7 @@ impl<'w> EntityBuilder<'w> {
             .iter()
             .map(|component_inserter| component_inserter.component_id())
             .collect();
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "entity build",
             [("Component types on entity: {}", component_ids.len())]
         );

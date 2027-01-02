@@ -116,6 +116,10 @@ pub fn line_quad(
 /// The six clip-space corners of a point's screen-aligned quad around its
 /// projected centre. The half extent is half of `size_pixels`, at least half a
 /// pixel, plus `extra_pixels`. `None` when the point is behind the camera.
+///
+/// The corners are bottom-left, bottom-right, top-right, then bottom-left,
+/// top-right, top-left as they appear on screen, since clip space's y points
+/// up.
 pub fn point_quad(
     position: [f32; 3],
     size_pixels: f32,

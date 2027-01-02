@@ -173,7 +173,7 @@ fn denoised_stage() -> Option<(Stage, Seen)> {
     Some((stage, seen))
 }
 
-/// How many frames the indirect history of every pixel spans, when all agree.
+/// How many frames the indirect history of every pixel covers, when all agree.
 fn indirect_length(seen: &Seen) -> u32 {
     let (_, lengths) = &*seen.lock().expect("no panic");
     let first = lengths[0];

@@ -20,7 +20,7 @@
 #   DLLs under it.
 #
 # USAGE: python devops/tools/run_editor_suite.py --steps <areas|all|failed> [--no-build] [suite args...]
-#          --steps     a comma-separated list of step areas, `all` for the
+#          --steps     step areas, comma- or space-separated, `all` for the
 #                      whole suite, or `failed` for the areas the last run
 #                      failed in (`--steps list` on the suite prints the names)
 #          --no-build  skip the cargo build (the binary is current)
@@ -60,9 +60,13 @@ def run_phase(title: str, command: list, working_directory: Path) -> int:
 def main() -> int:
     """Preflight, build, then the selected areas; stops at the first failing phase."""
     parser = argparse.ArgumentParser(description="Preflight, build and run the egui editor suite.")
-    parser.add_argument("--steps", required=True, help="areas, `all` or `failed`")
+    # `nargs="+"` takes `--steps a b c` as well as `--steps a,b,c`: the space-
+    # separated form used to leak the extra names to the suite, which then
+    # failed on "unrecognized arguments" after the build had already run.
+    parser.add_argument("--steps", required=True, nargs="+", help="areas, `all` or `failed`")
     parser.add_argument("--no-build", action="store_true", help="skip the cargo build")
     arguments, suite_arguments = parser.parse_known_args()
+    steps = ",".join(part.strip() for name in arguments.steps for part in name.split(",") if part.strip())
 
     # The preflight imports every area module; it needs no build and no editor.
     if run_phase("preflight", [sys.executable, str(SUITE), "--steps", "list"], REPOSITORY_ROOT) != 0:
@@ -71,7 +75,7 @@ def main() -> int:
     if not arguments.no_build:
         if run_phase("build", ["cargo", "build", "-p", "pill_editor", "--offline"], MODULES_ROOT) != 0:
             return 1
-    return run_phase("suite", [sys.executable, str(SUITE), "--steps", arguments.steps] + suite_arguments,
+    return run_phase("suite", [sys.executable, str(SUITE), "--steps", steps] + suite_arguments,
                      REPOSITORY_ROOT)
 
 

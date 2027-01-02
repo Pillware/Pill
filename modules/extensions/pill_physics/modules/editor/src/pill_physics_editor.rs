@@ -7,7 +7,9 @@
 //!   and the elements each shape offers.
 //! - Writes a drag back into the collider's `dimensions`, so the simulation
 //!   moves with the shape the reader dragged.
-//! - Registers itself into the tool registry on every generation.
+//! - Outlines the selected collider's shape, so its handles sit on a visible
+//!   shape even while the settings document leaves collider outlines off.
+//! - Registers the tool and the outline override on every generation.
 //!
 //! # Design
 //!
@@ -39,8 +41,9 @@ use pill_editor_core::tools::{
     self, EditorTool, ElementKind, ElementMove, ElementTransform, PressResponse, ToolElement,
     ToolElementHooks, ToolRegistry,
 };
-use pill_engine::{pill_module, Engine, Entity, TransformComponent, World};
-use pill_physics::{ColliderComponent, ColliderShape};
+use pill_engine::{gizmo_override, pill_module, Engine, Entity, TransformComponent, World};
+use pill_physics::{ColliderComponent, ColliderShape, PhysicsManager};
+use pill_renderer_api::{GizmoContext, GizmoDraw};
 
 // The build script scans this crate and emits one address entry per function
 // into `function_inventory.rs`.
@@ -120,32 +123,64 @@ impl EditorTool for ColliderTool {
     }
 
     /// Offered for an entity that carries a [`ColliderComponent`].
-    fn requires_component(&self) -> Option<&'static str> {
+    fn required_component_name(&self) -> Option<&'static str> {
         Some("ColliderComponent")
     }
 }
 
 /// Registers the tool and its element hooks into `registry`.
 pub fn register_into(registry: &mut ToolRegistry) {
-    registry.register_plugin(
+    registry.register_tool_with_hooks(
         &ColliderTool,
         ToolElementHooks {
-            kinds: Some(collider_kinds),
-            elements: Some(collider_elements),
+            report_kinds: Some(collider_kinds),
+            report_elements: Some(collider_elements),
             set_transforms: Some(collider_set_transforms),
-            press: Some(collider_press),
+            respond_to_press: Some(collider_press),
             ..ToolElementHooks::default()
         },
     );
 }
 
-/// Registers the tool against a host engine, which runs on every generation.
+/// Outlines the selected collider's shape while the settings document leaves
+/// collider outlines off.
+///
+/// The tool's handles sit on the collider's surface, so without an outline a
+/// selected collider shows its handles over nothing. `Add` keeps the declared
+/// gizmo: with the switch on it already outlines every collider, and this one
+/// draws nothing, so the selected collider is not drawn twice.
+#[gizmo_override(type = ColliderComponent, mode = Add, when = Selected, order = 500)]
+fn draw_selected_collider_outline(
+    collider: &ColliderComponent,
+    gizmo_context: &GizmoContext<'_>,
+    draw: &mut GizmoDraw,
+) {
+    let declared_outline_draws = gizmo_context
+        .get_resource::<PhysicsManager>()
+        .is_some_and(PhysicsManager::debug_draw_enabled);
+    if declared_outline_draws {
+        return;
+    }
+    let Some(transform) = gizmo_context.transform() else {
+        return;
+    };
+    pill_physics::draw_collider_shape(draw, transform, collider);
+}
+
+/// Registers the tool and the outline override against a host engine, which
+/// runs on every generation: the arriving image's hooks and draw pointer
+/// replace the retired one's.
 ///
 /// # Errors
 ///
-/// Returns 0 always: the tool registers no world state that can fail.
+/// Returns 0 always: neither registration touches state that can fail.
 pub fn register(engine: &mut Engine) -> u32 {
     register_into(tools::tool_registry_mut(engine.world_mut()));
+    pill_renderer_api::gizmos::override_gizmos(
+        engine.world_mut(),
+        env!("CARGO_PKG_NAME"),
+        &[draw_selected_collider_outline_override()],
+    );
     0
 }
 
@@ -169,19 +204,19 @@ fn collider_kinds(out: &mut Vec<ElementKind>) {
     face.color = FACE_COLOR;
     // A box over face handles would select whichever ones it covered rather
     // than the faces the reader meant to bring in.
-    face.box_select = false;
+    face.allows_box_select = false;
     out.push(face);
 
     let mut radius = ElementKind::new(RADIUS_KIND);
     radius.size_pixels = DIMENSION_SIZE_PIXELS;
     radius.color = DIMENSION_COLOR;
-    radius.box_select = false;
+    radius.allows_box_select = false;
     out.push(radius);
 
     let mut height = ElementKind::new(HEIGHT_KIND);
     height.size_pixels = DIMENSION_SIZE_PIXELS;
     height.color = DIMENSION_COLOR;
-    height.box_select = false;
+    height.allows_box_select = false;
     out.push(height);
 }
 
@@ -216,7 +251,9 @@ fn collider_elements(entity: Entity, world: &World, out: &mut Vec<ToolElement>) 
                     out.push(ToolElement {
                         id: FACE_ID_BASE + (axis * 2 + side) as u64,
                         kind: FACE_KIND.to_string(),
-                        transform: ElementTransform::at(place(transform, centre, local)),
+                        transform: ElementTransform::from_translation(place(
+                            transform, centre, local,
+                        )),
                     });
                 }
             }
@@ -229,7 +266,7 @@ fn collider_elements(entity: Entity, world: &World, out: &mut Vec<ToolElement>) 
             out.push(ToolElement {
                 id: HEIGHT_ID,
                 kind: HEIGHT_KIND.to_string(),
-                transform: ElementTransform::at(place(
+                transform: ElementTransform::from_translation(place(
                     transform,
                     centre,
                     Vector3f::new(0.0, first, 0.0),
@@ -244,7 +281,11 @@ fn radius_handle(transform: &TransformComponent, centre: [f32; 3], radius: f32) 
     ToolElement {
         id: RADIUS_ID,
         kind: RADIUS_KIND.to_string(),
-        transform: ElementTransform::at(place(transform, centre, Vector3f::new(radius, 0.0, 0.0))),
+        transform: ElementTransform::from_translation(place(
+            transform,
+            centre,
+            Vector3f::new(radius, 0.0, 0.0),
+        )),
     }
 }
 
@@ -292,7 +333,7 @@ fn collider_set_transforms(entity: Entity, moves: &[ElementMove], world: &mut Wo
             inverse,
             Vector3f::from_array(moved.transform.translation) - centre,
         );
-        match moved.element {
+        match moved.element_id {
             RADIUS_ID => {
                 let axis = match live.shape {
                     ColliderShape::Ball => 0,
@@ -379,6 +420,47 @@ mod tests {
         (world, entity)
     }
 
+    /// Runs the outline override over a cuboid collider's world, with the
+    /// settings switch and the selection as given, and answers how many
+    /// segments it drew.
+    fn override_outline_segments(declared_outline_on: bool, collider_selected: bool) -> usize {
+        let (mut world, entity) = world_with_collider(ColliderShape::Cuboid, [1.0, 1.0, 1.0]);
+        let mut physics_manager = PhysicsManager::new();
+        physics_manager.set_debug_draw(declared_outline_on);
+        world.insert_resource(physics_manager);
+        let selected_entities = if collider_selected {
+            vec![entity]
+        } else {
+            Vec::new()
+        };
+        let frame = pill_renderer_api::GizmoFrame::new(selected_entities, None);
+        let mut draw = GizmoDraw::new();
+        (draw_selected_collider_outline_override().draw)(&world, &frame, &mut draw);
+        draw.segment_count()
+    }
+
+    /// A selected collider is outlined while the settings switch is off, and
+    /// left to the declared gizmo while it is on, so it is drawn once either way.
+    #[test]
+    fn a_selected_collider_is_outlined_once_whatever_the_switch() {
+        assert_eq!(
+            override_outline_segments(false, true),
+            12,
+            "with the switch off the override draws the cuboid's twelve edges"
+        );
+        assert_eq!(
+            override_outline_segments(true, true),
+            0,
+            "with the switch on the declared gizmo draws it, and the override does not"
+        );
+    }
+
+    /// The override draws for the selection only.
+    #[test]
+    fn an_unselected_collider_gets_no_override_outline() {
+        assert_eq!(override_outline_segments(false, false), 0);
+    }
+
     /// A registry with the collider tool registered and active.
     fn active_registry() -> ToolRegistry {
         let mut registry = ToolRegistry::default();
@@ -395,7 +477,7 @@ mod tests {
         let (world, entity) = world_with_collider(ColliderShape::Cuboid, [2.0, 3.0, 4.0]);
         let registry = active_registry();
 
-        let elements = registry.active_elements(entity, &world);
+        let elements = registry.collect_active_elements(entity, &world);
         assert_eq!(elements.len(), 6, "a cuboid has six faces");
         assert!(elements.iter().all(|element| element.kind == FACE_KIND));
         // The `+X` face sits two units out along x; the `-Z` face four units
@@ -438,7 +520,7 @@ mod tests {
         let (world, entity) = world_with_collider(ColliderShape::Ball, [1.5, 0.0, 0.0]);
         let registry = active_registry();
 
-        let elements = registry.active_elements(entity, &world);
+        let elements = registry.collect_active_elements(entity, &world);
         assert_eq!(elements.len(), 1, "a ball has one handle");
         assert_eq!(elements[0].kind, RADIUS_KIND);
         assert_eq!(elements[0].id, RADIUS_ID);
@@ -451,7 +533,7 @@ mod tests {
         for shape in [ColliderShape::Capsule, ColliderShape::Cylinder] {
             let (world, entity) = world_with_collider(shape, [2.0, 0.75, 0.0]);
             let registry = active_registry();
-            let elements = registry.active_elements(entity, &world);
+            let elements = registry.collect_active_elements(entity, &world);
             let kinds: Vec<&str> = elements
                 .iter()
                 .map(|element| element.kind.as_str())
@@ -477,11 +559,11 @@ mod tests {
         let registry = active_registry();
 
         let moved = vec![ElementMove {
-            element: FACE_ID_BASE + 1,
-            transform: ElementTransform::at([5.0, 0.0, 0.0]),
+            element_id: FACE_ID_BASE + 1,
+            transform: ElementTransform::from_translation([5.0, 0.0, 0.0]),
         }];
         assert!(
-            registry.active_set_transforms(entity, &moved, &mut world),
+            registry.set_element_transforms(entity, &moved, &mut world),
             "the tool writes transforms back"
         );
 
@@ -501,10 +583,10 @@ mod tests {
         // The `+X` face dragged to the other side of the centre: its own side
         // of the shape is what it measures, so it stops at the minimum.
         let moved = vec![ElementMove {
-            element: FACE_ID_BASE + 1,
-            transform: ElementTransform::at([-0.5, 0.0, 0.0]),
+            element_id: FACE_ID_BASE + 1,
+            transform: ElementTransform::from_translation([-0.5, 0.0, 0.0]),
         }];
-        registry.active_set_transforms(entity, &moved, &mut world);
+        registry.set_element_transforms(entity, &moved, &mut world);
         let collider = world
             .get_component::<ColliderComponent>(entity)
             .expect("the collider");
@@ -517,10 +599,10 @@ mod tests {
         let (mut world, entity) = world_with_collider(ColliderShape::Ball, [1.0, 0.0, 0.0]);
         let registry = active_registry();
         let moved = vec![ElementMove {
-            element: RADIUS_ID,
-            transform: ElementTransform::at([0.0, 3.0, 0.0]),
+            element_id: RADIUS_ID,
+            transform: ElementTransform::from_translation([0.0, 3.0, 0.0]),
         }];
-        registry.active_set_transforms(entity, &moved, &mut world);
+        registry.set_element_transforms(entity, &moved, &mut world);
         let collider = world
             .get_component::<ColliderComponent>(entity)
             .expect("the collider");
@@ -531,10 +613,10 @@ mod tests {
         let (mut capsule_world, capsule) =
             world_with_collider(ColliderShape::Capsule, [2.0, 0.5, 0.0]);
         let moved = vec![ElementMove {
-            element: RADIUS_ID,
-            transform: ElementTransform::at([0.0, 0.0, 1.25]),
+            element_id: RADIUS_ID,
+            transform: ElementTransform::from_translation([0.0, 0.0, 1.25]),
         }];
-        registry.active_set_transforms(capsule, &moved, &mut capsule_world);
+        registry.set_element_transforms(capsule, &moved, &mut capsule_world);
         let collider = capsule_world
             .get_component::<ColliderComponent>(capsule)
             .expect("the collider");

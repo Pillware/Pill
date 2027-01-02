@@ -85,7 +85,7 @@ impl WorldQuery for SceneQuery {
 impl SceneQuery {
     /// The draws a view can see. A mesh that is not on the GPU yet is left out.
     pub fn draws(&self, gpu: &dyn Gpu, view: &View) -> Vec<SceneDraw> {
-        let _zone = pill_core::profile_scope!("scene query: draws");
+        let _scope = pill_core::profile_scope!("scene query: draws");
         let frustum = ViewFrustum::of_view(view);
         let mut draws = Vec::with_capacity(self.scene.bin_count());
         let mut runs = Vec::new();

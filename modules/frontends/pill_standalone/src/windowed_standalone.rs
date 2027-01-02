@@ -10,6 +10,7 @@
 //!   the frame is done.
 //! - In a development build, start the optional second renderer surface
 //!   (`PILL_SECOND_VIEW=1`, [`SecondView`]).
+//! - Leave the loop on Ctrl+C through the same teardown a window close uses.
 //! - Tear the run down between two log lines, so a crash during teardown
 //!   shows as a missing closing line.
 //!
@@ -41,7 +42,7 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_input::gamepads::Gamepads;
 use pill_input::winit_events::{translate_device_event, translate_window_event};
-use pill_player::{report_failure, report_main_thread_span, FrameDriver, WindowedFrameDriver};
+use pill_player::{report_failure, report_main_thread_time, FrameDriver, WindowedFrameDriver};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -73,6 +74,10 @@ const SETUP_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 /// How often a covered window with nothing to load looks for hot reloads.
 const COVERED_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest the loop sleeps between two looks at the interrupt flag, which
+/// wakes no event loop of its own.
+const INTERRUPT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The setup thread's stack: the main thread's size, which setup ran on before.
 const SETUP_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -234,6 +239,19 @@ impl WindowedApplication {
 }
 
 impl WindowedApplication {
+    /// Leaves the event loop when Ctrl+C asked the process to stop, and
+    /// returns whether it did. The request is logged once.
+    fn leave_if_interrupted(&self, event_loop: &ActiveEventLoop) -> bool {
+        if !pill_core::platform::interrupt_requested() {
+            return false;
+        }
+        if !event_loop.exiting() {
+            info!(target: telemetry_target::ENGINE, "Interrupt requested; leaving the event loop");
+            event_loop.exit();
+        }
+        true
+    }
+
     /// Takes the driver once the setup thread is done and attaches the renderer to the window.
     /// Until then the loop polls, so the window stays responsive while the project builds.
     fn finish_setup_if_ready(&mut self, event_loop: &ActiveEventLoop) {
@@ -277,7 +295,7 @@ impl WindowedApplication {
             window_size.width,
             window_size.height,
         );
-        report_main_thread_span(
+        report_main_thread_time(
             attach_started.elapsed().as_secs_f64() * 1000.0,
             "renderer attach",
         );
@@ -388,6 +406,10 @@ impl ApplicationHandler for WindowedApplication {
             return;
         }
 
+        if self.leave_if_interrupted(event_loop) {
+            return;
+        }
+
         // Step 1: Create the native window first, shown: the first development launch compiles
         // the game for tens of seconds, and the window answers for all of it.
         let window_attributes = Window::default_attributes()
@@ -438,7 +460,11 @@ impl ApplicationHandler for WindowedApplication {
     }
 
     /// Take the setup thread's outcome once it is ready, and start the next frame once it is due.
+    /// Ctrl+C also fails a setup that is still running, so the interrupt is read first.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.leave_if_interrupted(event_loop) {
+            return;
+        }
         self.finish_setup_if_ready(event_loop);
         let (Some(next_frame_at), Some(window)) = (self.next_frame_at, &self.window) else {
             return;
@@ -448,7 +474,9 @@ impl ApplicationHandler for WindowedApplication {
             self.next_frame_at = None;
             window.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::wait_duration(remaining));
+        event_loop.set_control_flow(ControlFlow::wait_duration(
+            remaining.min(INTERRUPT_CHECK_INTERVAL),
+        ));
     }
 
     /// Route lifecycle, drawing and input events to the windowed driver.
@@ -575,6 +603,9 @@ fn teardown_frontend_state<T>(frontend_state: T) {
 
 /// Run the project in a native window.
 ///
+/// The loop leaves when the window closes or Ctrl+C asks it to stop, and
+/// both paths run the same teardown.
+///
 /// # Errors
 ///
 /// Returns [`RunError`] if the event loop cannot be created or run, or if
@@ -602,8 +633,9 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
         second_view: None,
     };
 
-    // Step 3: Run the event loop until the window is closed, then tear the
-    // application down, keeping the failure it recorded. The failure is
+    // Step 3: Run the event loop until the window is closed or an interrupt
+    // stops it, then tear the application down, keeping the failure it
+    // recorded. The failure is
     // deliberately not reported here. Every path that records one reports it
     // where it happens, before this teardown. A crash inside the drop would
     // end the process before a report made here could reach the console.

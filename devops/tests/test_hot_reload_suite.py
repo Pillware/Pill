@@ -122,22 +122,21 @@ NATIVE_GAME_PIPELINE_RS = NATIVE_PROJECT_SRC / "game_pipeline.rs"
 # Session settings: only the extension list lives in a file now; the
 # project itself is selected by PROJECT_PATH per session.
 #
-# The rendering pair is listed because this project's `init` imports a probe
-# shader whose vertex stage is a file of the renderer module's own `res`; a run
-# without the renderer leaves the project unable to initialize. A renderer
-# module also means a window, which this suite needs only for the project's own
-# rendering chain to load.
+# The renderer is listed because this project's `init` imports a probe shader
+# whose vertex stage is a file of the renderer module's own `res`; a run without
+# the renderer leaves the project unable to initialize. The renderer also brings
+# the rendering data crate it names, and a renderer module means a window, which
+# this suite needs only for the project's own rendering chain to load.
 #
-# `engine::hot_reload` runs at debug so the scenarios can read the layer's own
-# statement of what it dropped (`FORGOTTEN_DROP_TOKEN`). The drop is otherwise
-# invisible whenever the scene re-seeds the witness it removed, and a count
-# cannot tell those two apart.
+# Both sessions show every log, so the scenarios read the host's lines whatever
+# their level and target. One of them is the reload layer's own statement of
+# what it dropped (`FORGOTTEN_DROP_TOKEN`): the drop is otherwise invisible
+# whenever the scene re-seeds the witness it removed, and a count cannot tell
+# those two apart.
 SESSION_A_SETTINGS = """\
 name: "Suite Session A"
 build_binary_name: "SuiteSessionA"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
@@ -146,22 +145,22 @@ modules:
     enabled: true
 host:
   logging:
-    targets:
-      engine::hot_reload: debug
+    force_all_logs: true
 """
 
 SESSION_B_SETTINGS = """\
 name: "Suite Session B"
 build_binary_name: "SuiteSessionB"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
   pill_test:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 # --- Suite-specific output tokens --------------------------------------------
@@ -180,10 +179,10 @@ MODULE_FORGOTTEN_WARN_TOKEN = "no longer registered by this module"
 # reports the same count either way, while only a real drop logs this.
 FORGOTTEN_DROP_TOKEN = "dropped orphaned columns for component types no longer registered"
 
-# The analytics line a module reload prints, named after the module that
+# The report group a module reload prints, named after the module that
 # reloaded. `RELOAD_MODULE_TOKEN` is the spline's; `pill_test` reloads too, and
 # its scenario has to wait for its own line rather than one the spline prints.
-PILL_TEST_RELOAD_TOKEN = "| module=pill_test"
+PILL_TEST_RELOAD_TOKEN = "module=pill_test"
 
 # The project probe's report line, e.g. "midpoint (390.0, 120.0)". Session B's
 # cascade scenario derives the value it expects from the reports the host
@@ -867,7 +866,7 @@ def verify_clean_restart(
     write_project_settings(project_root, settings_content)
     process, monitor = launch_host(project_path)
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Clean restart did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False
@@ -923,7 +922,7 @@ def run_session(
     session_passed = True
 
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop in time.")
             output = monitor.output_since(0)
             print(f"  Output tail:\n{output[-1600:]}")

@@ -72,7 +72,10 @@ pub const DEFAULT_FIXED_TIMESTEP_SECONDS: f32 = 1.0 / 60.0;
 pub const MAXIMUM_SUBSTEPS_PER_FRAME: u32 = 8;
 
 /// The most frame time the accumulator may hold, in seconds.
-const MAXIMUM_ACCUMULATED_SECONDS: f32 = 0.25;
+///
+/// It is also the longest step a simulation can take: the accumulator never
+/// reaches a longer one, so the world would stand still.
+pub(crate) const MAXIMUM_ACCUMULATED_SECONDS: f32 = 0.25;
 
 // =============================================================================
 // PhysicsStatistics
@@ -249,8 +252,10 @@ impl PhysicsManager {
     }
 
     /// Sets the step length and the most steps one frame may run.
+    ///
+    /// A step length [`is_usable_timestep`] refuses changes nothing.
     pub fn set_fixed_timestep(&mut self, fixed_timestep: f32, max_substeps: u32) {
-        if !fixed_timestep.is_finite() || fixed_timestep <= 0.0 {
+        if !is_usable_timestep(fixed_timestep) {
             return;
         }
         self.settings.fixed_timestep = fixed_timestep;
@@ -814,6 +819,12 @@ impl std::default::Default for PhysicsManager {
 // rapier bodies from components
 // =============================================================================
 
+/// Whether a simulation can run with a step of `fixed_timestep` seconds: a
+/// positive number the accumulator can reach.
+pub(crate) fn is_usable_timestep(fixed_timestep: f32) -> bool {
+    fixed_timestep > 0.0 && fixed_timestep <= MAXIMUM_ACCUMULATED_SECONDS
+}
+
 /// An address inside this module's image, which differs between two loaded
 /// images of the module and is the same for every call within one.
 pub fn current_image_marker() -> usize {
@@ -1008,7 +1019,7 @@ mod tests {
         }
     }
 
-    /// A box collider spanning the test floor, whose top face is
+    /// A box collider covering the test floor, whose top face is
     /// [`FLOOR_TOP`] above the origin.
     fn floor_collider() -> ColliderComponent {
         ColliderComponent {

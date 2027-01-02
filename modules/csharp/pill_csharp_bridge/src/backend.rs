@@ -36,7 +36,7 @@ use std::sync::Arc;
 use pill_core::error::CSharpError;
 use pill_core::telemetry::telemetry_target;
 #[cfg(feature = "hot_reload")]
-use pill_core::{error, info, warn};
+use pill_core::{debug, error, warn};
 use pill_engine::commands::CommandQueue;
 #[cfg(feature = "hot_reload")]
 use pill_engine::SystemOwner;
@@ -123,7 +123,7 @@ pub(super) const MAX_ACCESSES_PER_SYSTEM: u32 = 1024;
 /// loading, in the host's `resolve_unmanaged_function_pointer`, and the error
 /// names the export it could not find. A numeric kind would instead dispatch
 /// wrongly at run time, on a live ABI that AOT projects forward by hand.
-pub const INTEROP_CONTRACT_VERSION: u32 = 20;
+pub const INTEROP_CONTRACT_VERSION: u32 = 21;
 
 // =============================================================================
 // Types + Impls
@@ -1271,7 +1271,7 @@ impl CSharpRuntime {
             if !self.verify_systems_unchanged() {
                 self.reregister_systems(engine)?;
             }
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "C# hot reload complete"
             );
@@ -1342,7 +1342,7 @@ impl CSharpRuntime {
                 if !self.verify_systems_unchanged() {
                     self.reregister_systems(engine)?;
                 }
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     added = report.added.len(),
                     migrated = report.migrated.len(),
@@ -1418,7 +1418,7 @@ impl CSharpRuntime {
         self.system_snapshot.clear();
         self.system_snapshot =
             commit_managed_systems(engine, &self.bindings, self.exports, prepared_systems);
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             removed,
             registered = self.system_snapshot.len(),

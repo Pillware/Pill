@@ -733,7 +733,7 @@ pub fn update_frame(
             .collect(),
     };
     if frame.rendering_chain_source.as_ref() != Some(&rendering_chain_source) {
-        let _passes_zone = pill_core::profile_scope!("frame: resolve passes");
+        let _passes_scope = pill_core::profile_scope!("frame: resolve passes");
         frame.passes = resolve_passes(assets, frame_input.pipeline);
         frame.append_passes = resolve_append_passes(assets, frame_input.append_pipelines);
         frame.rendering_chain_source = Some(rendering_chain_source);
@@ -783,7 +783,7 @@ pub fn update_frame(
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor
     // draws on.
-    let cameras_zone = pill_core::profile_scope!("frame: cameras");
+    let cameras_scope = pill_core::profile_scope!("frame: cameras");
     let world_cameras: Vec<(Entity, CameraComponent, TransformComponent)> =
         cameras.into_iter().collect();
     // A binding for the primary surface chooses its camera outright. Without
@@ -827,13 +827,20 @@ pub fn update_frame(
             }
         }
     }
-    // The scene grid's spacing, when a frontend turned the grid on and at least
-    // one surface is bound to a view camera. Only those view-bound surfaces draw
-    // the grid, and they are the editor views listed below; a surface drawn
-    // through a world camera never draws it.
-    frame.grid_cell_size = frame_input
+    // The scene grid's finest level, colour and line width, when a frontend
+    // turned the grid on and at least one surface is bound to a view camera. Only those
+    // view-bound surfaces draw the grid, and they are the editor views listed
+    // below; a surface drawn through a world camera never draws it.
+    let scene_grid = frame_input
         .surface_cameras
         .and_then(pill_renderer_api::editor::frame_grid);
+    frame.grid_cell_size = scene_grid.map(|grid| grid.cell_size);
+    frame.grid_colour = scene_grid
+        .map(|grid| grid.colour)
+        .unwrap_or(pill_renderer_api::editor::DEFAULT_GRID_COLOUR);
+    frame.grid_line_width = scene_grid
+        .map(|grid| grid.line_width)
+        .unwrap_or(pill_renderer_api::editor::DEFAULT_GRID_LINE_WIDTH);
     // The surfaces the editor draws its own gizmo handles and selection
     // outlines on. This is the view-bound set whether the grid is on or off, so
     // switching the grid off never moves the gizmo onto the game's surface.
@@ -845,7 +852,7 @@ pub fn update_frame(
         .surface_cameras
         .filter(|_| !frame.editor_views.is_empty())
         .and_then(|surface_cameras| surface_cameras.gbuffer_debug_view);
-    drop(cameras_zone);
+    drop(cameras_scope);
 
     // Step 4: Publish the frame's UI.
     // The frame's UI comes from the world's only producer. When a producer did

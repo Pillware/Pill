@@ -30,6 +30,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "addr2line"
+version = "0.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
+dependencies = [
+ "gimli",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -167,6 +176,21 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "backtrace"
+version = "0.3.77"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f"
+dependencies = [
+ "addr2line",
+ "cfg-if",
+ "libc",
+ "miniz_oxide 0.9.1",
+ "object",
+ "rustc-demangle",
+ "windows-link",
+]
 
 [[package]]
 name = "basisu"
@@ -608,6 +632,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor_api_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_core",
+ "pill_editor_core",
+ "pill_engine",
+ "pill_test",
+]
+
+[[package]]
 name = "egui"
 version = "0.36.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -615,6 +649,7 @@ checksum = "dc938cc27cd911415e1e4d151bc56ff9df063d8db081374e87aeb805ea74b2ba"
 dependencies = [
  "accesskit",
  "ahash",
+ "backtrace",
  "bitflags 2.13.1",
  "emath",
  "epaint",
@@ -801,7 +836,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -966,6 +1001,12 @@ dependencies = [
  "web-sys",
  "windows",
 ]
+
+[[package]]
+name = "gimli"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "gl_generator"
@@ -1177,6 +1218,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
+name = "host_module_editor_api_editor"
+version = "0.1.0"
+dependencies = [
+ "editor_api_editor",
+ "pill_engine",
+]
+
+[[package]]
+name = "host_module_pill_audio"
+version = "0.1.0"
+dependencies = [
+ "pill_audio",
+ "pill_engine",
+]
+
+[[package]]
+name = "host_module_pill_editor_shell"
+version = "0.1.0"
+dependencies = [
+ "pill_editor_shell",
+ "pill_engine",
+]
+
+[[package]]
+name = "host_module_pill_physics"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_physics",
+]
+
+[[package]]
+name = "host_module_pill_physics_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_physics_editor",
+]
+
+[[package]]
 name = "host_module_pill_renderer"
 version = "0.1.0"
 dependencies = [
@@ -1193,6 +1274,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_rendering_core_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_rendering_core_editor",
+]
+
+[[package]]
+name = "host_module_pill_software_renderer"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_software_renderer",
+]
+
+[[package]]
 name = "host_module_pill_spline"
 version = "0.1.0"
 dependencies = [
@@ -1201,12 +1298,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_cube_rust"
+name = "host_module_pill_spline_editor"
 version = "0.1.0"
 dependencies = [
- "glam 0.33.7",
  "pill_engine",
+ "pill_spline_editor",
+]
+
+[[package]]
+name = "host_module_pill_test"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_test",
+]
+
+[[package]]
+name = "host_module_pill_test_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_test_editor",
+]
+
+[[package]]
+name = "host_project_native"
+version = "0.1.0"
+dependencies = [
+ "pill_core",
+ "pill_engine",
+ "pill_renderer_api",
  "pill_rendering",
+ "pill_spline",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -1572,16 +1697,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1611,6 +1726,15 @@ checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]
@@ -2293,6 +2417,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2461,7 +2594,6 @@ dependencies = [
  "libm",
  "log",
  "memchr",
- "metrics",
  "miette",
  "num-traits",
  "pill_core_macros",
@@ -2547,6 +2679,7 @@ name = "pill_editor"
 version = "0.1.0"
 dependencies = [
  "egui-wgpu",
+ "libc",
  "miette",
  "objc2 0.5.2",
  "objc2-app-kit",
@@ -2693,13 +2826,13 @@ dependencies = [
  "pill_engine",
  "pill_hot_scan",
  "pill_physics",
+ "pill_renderer_api",
 ]
 
 [[package]]
 name = "pill_player"
 version = "0.1.0"
 dependencies = [
- "metrics",
  "miette",
  "pill_core",
  "pill_core_macros",
@@ -3058,7 +3191,7 @@ dependencies = [
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -3195,15 +3328,6 @@ name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
-
-[[package]]
-name = "rapidhash"
-version = "4.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
-dependencies = [
- "rustversion",
-]
 
 [[package]]
 name = "rapier3d"
@@ -3361,6 +3485,12 @@ dependencies = [
  "num-traits",
  "smallvec",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

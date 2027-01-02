@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 
 // External crates
-use pill_core::info;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
+use pill_core::{debug, info};
 use pill_engine::common_components::TransformComponent;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    CameraComponent, PassSurfaces, RawWindowData, ResolvedPass, Role, SurfaceId, SurfaceOptions,
+    CameraComponent, PassSurfaces, RawWindowData, RenderGraphChange, ResolvedPass, Role, SurfaceId,
+    SurfaceOptions,
 };
 // The sky's uniform block, which the lit shaders read beside the camera.
 use pill_rendering_shaders::layouts::SkyBlock;
@@ -43,6 +44,7 @@ use crate::{
 mod capture;
 mod frame_gate;
 mod gpu_interface;
+mod graph_changes;
 mod pipeline_frame;
 
 use capture::DrawnSurface;
@@ -57,10 +59,10 @@ use pipeline_frame::FramePipelines;
 // Constants
 // =============================================================================
 
-/// Frames between two sampled log reports: one from the GPU profiler and one
-/// from the UI pass. Tracy records every frame, but these two logs report a
-/// sample so they stay readable.
-const GPU_REPORT_FRAME_INTERVAL: u32 = 120;
+/// Frames between two sampled UI log reports. The UI pass reports a sample so
+/// the log stays readable; GPU timings are recorded every frame on the capture
+/// channel and the Tracy timeline instead.
+const UI_REPORT_FRAME_INTERVAL: u32 = 120;
 
 // =============================================================================
 // Renderer
@@ -475,6 +477,10 @@ impl PillRenderer for Renderer {
         is_captured.then(|| self.frame_json()).flatten()
     }
 
+    fn take_render_graph_changes(&mut self) -> Vec<RenderGraphChange> {
+        self.state.render_graph_changes.take()
+    }
+
     fn sync_scene(&mut self, world: &pill_engine::World, assets: &AssetManager) {
         let Some(frame) = world.get_resource::<RenderFrame>() else {
             return;
@@ -500,9 +506,23 @@ impl PillRenderer for Renderer {
         frame: &RenderFrame,
         assets_manager: &AssetManager,
     ) -> Result<FrameOutcome> {
-        // One zone for the whole rendering operation, so the frame's steps
+        // One scope for the whole rendering operation, so the frame's steps
         // appear as its subscopes instead of as siblings of each other.
-        let _frame_zone = pill_core::profile_scope!("renderer: frame");
+        let _frame_scope = pill_core::profile_scope!("renderer: frame");
+        self.state.render_graph_changes.clear();
+        self.state.sync_gpu_profiler_with_capture();
+        pill_core::capture::report_channel_state(
+            "gpu_draw_calls",
+            pill_core::capture::ChannelState::Gathered,
+        );
+        pill_core::capture::report_channel_state(
+            "gpu_render_graph",
+            pill_core::capture::ChannelState::Gathered,
+        );
+        pill_core::capture::report_channel_state(
+            "gpu_render_graph_detail",
+            pill_core::capture::ChannelState::Gathered,
+        );
         let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
         // Step 1: Apply the frame's UI textures. They belong to the update,
         // not to a surface, so they are applied here once, before any surface
@@ -541,16 +561,19 @@ impl PillRenderer for Renderer {
         }
         // Step 3: Sync the GPU with the asset store, once for every surface.
         let prepare_started_at = Instant::now();
-        let sync_zone = pill_core::profile_scope!("renderer: sync assets");
+        let sync_scope = pill_core::profile_scope!("renderer: sync assets");
         self.rendering_resources_manager
             .sync(assets_manager, &mut self.state);
-        drop(sync_zone);
+        drop(sync_scope);
         self.metrics.prepare_micros = prepare_started_at.elapsed().as_micros() as u64;
         let submit_started_at = Instant::now();
         let outcome = self.draw_pipelines(&surfaces_to_draw, frame, assets_manager)?;
         self.metrics.submit_micros = submit_started_at.elapsed().as_micros() as u64;
         if capture_this_frame && outcome == FrameOutcome::Presented {
             self.finish_capture();
+        }
+        if outcome == FrameOutcome::Presented {
+            self.record_graph_changes(capture_this_frame);
         }
         // Texture copies no surface submitted (a skipped or headless frame) go out alone,
         // before the editor previews recorded below can sample those textures.
@@ -609,6 +632,7 @@ impl PillRenderer for Renderer {
             return;
         };
         self.drawn_surfaces.remove(&id.0);
+        self.state.render_graph_changes.remove_surface(id.0);
         // Wait for the GPU before the swapchain goes: a frame still in flight
         // may be presenting into it.
         if let Err(error) = self.state.device.poll(wgpu::PollType::Wait {
@@ -738,11 +762,12 @@ pub struct SharedGpuState {
     /// Format of the depth buffer each surface owns, and of every geometry
     /// pass's depth attachment.
     pub(crate) depth_format: wgpu::TextureFormat,
-    /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
-    /// asked for them and the device has the features.
+    /// GPU timestamps and pipeline statistics, while a connected Tracy profiler
+    /// or a capture channel asks for them and the device has the features.
     gpu_profiler: Option<GpuProfiler>,
-    /// Frames rendered since the GPU profiler last logged its numbers.
-    frames_since_gpu_report: u32,
+    /// Whether starting the GPU profiler already failed for this request, so
+    /// its warning is reported once rather than every frame.
+    gpu_profiler_creation_failed: bool,
     /// How many more drawn frames request a full render graph capture. Zero on
     /// an ordinary frame, so the capture path allocates nothing.
     render_graph_capture_frames_remaining: u32,
@@ -775,9 +800,38 @@ pub struct SharedGpuState {
     /// UI frames since the UI pass last logged what it drew, so the log
     /// stays readable while the end-to-end suites still see the token.
     frames_since_ui_report: u32,
+    /// Surface graphs that changed in the last drawn frame, waiting for a capture.
+    render_graph_changes: graph_changes::RenderGraphChanges,
 }
 
 impl SharedGpuState {
+    /// Starts or stops the GPU profiler as a connected Tracy profiler or an
+    /// explicit GPU capture channel requests it, and reports why it is missing.
+    fn sync_gpu_profiler_with_capture(&mut self) {
+        let wanted = crate::profiler::gpu_profiling_requested();
+        if wanted && self.gpu_profiler.is_none() && !self.gpu_profiler_creation_failed {
+            let backend = self.adapter.get_info().backend;
+            self.gpu_profiler = create_gpu_profiler(&self.device, &self.queue, backend);
+            if self.gpu_profiler.is_none() {
+                self.gpu_profiler_creation_failed = true;
+            }
+        }
+        if !wanted {
+            self.gpu_profiler = None;
+            self.gpu_profiler_creation_failed = false;
+            if pill_core::capture::any_sink_selects_channel("gpu_pass_times") {
+                pill_core::capture::report_channel_state(
+                    "gpu_pass_times",
+                    pill_core::capture::ChannelState::Missing {
+                        reason: "GPU timing runs only while a capture names \
+                                 gpu_pass_times or a Tracy profiler is connected"
+                            .to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
     /// Submits the buffer writes of a frame that drew nothing. wgpu keeps their
     /// memory until a submit, so a covered window would pile up every frame's.
     fn flush_queued_writes(&self) {
@@ -970,7 +1024,7 @@ impl SharedGpuState {
             queue,
             depth_format,
             gpu_profiler,
-            frames_since_gpu_report: 0,
+            gpu_profiler_creation_failed: false,
             render_graph_capture_frames_remaining,
             render_graph_capture_output_path,
             camera_bind_group_layout,
@@ -981,6 +1035,7 @@ impl SharedGpuState {
             snapshot_camera,
             ui_renderer,
             frames_since_ui_report: 0,
+            render_graph_changes: graph_changes::RenderGraphChanges::default(),
         };
         Ok((state, primary))
     }
@@ -1015,16 +1070,16 @@ impl SharedGpuState {
         if frame.ui.is_empty() {
             return;
         }
-        // Logged every sampled frame, like the GPU profiler's report. It counts the game's lists only.
+        // Logged every sampled frame. It counts the game's lists only.
         let draw_count = draw_lists.len() - 1;
         let vertex_count: usize = draw_lists[1..]
             .iter()
             .map(|(draw_list, _)| draw_list.vertices.len())
             .sum();
         self.frames_since_ui_report += 1;
-        if self.frames_since_ui_report >= GPU_REPORT_FRAME_INTERVAL {
+        if self.frames_since_ui_report >= UI_REPORT_FRAME_INTERVAL {
             self.frames_since_ui_report = 0;
-            info!(
+            debug!(
                 target: telemetry_target::UI,
                 "surface={} draws={} vertices={}",
                 surface_id,
@@ -1049,16 +1104,16 @@ impl SharedGpuState {
             return Err(RendererError::Other { detail });
         }
         // Step 2: Acquire the image and make the view the passes draw into.
-        let gate_zone = pill_core::profile_scope!("renderer: frame gate");
+        let gate_scope = pill_core::profile_scope!("renderer: frame gate");
         if !target.frame_gate.wait(&self.device) {
             return Ok(None);
         }
-        drop(gate_zone);
-        let acquire_zone = pill_core::profile_scope!("renderer: acquire surface");
+        drop(gate_scope);
+        let acquire_scope = pill_core::profile_scope!("renderer: acquire surface");
         let Some(image) = target.surface.acquire(&self.device)? else {
             return Ok(None);
         };
-        drop(acquire_zone);
+        drop(acquire_scope);
         let size = target.surface.size();
         // Through the sRGB view the pipelines were built for, which is not the
         // texture's own format on a surface without sRGB formats.
@@ -1133,19 +1188,17 @@ impl SharedGpuState {
         earlier: Vec<wgpu::CommandEncoder>,
         mut encoder: wgpu::CommandEncoder,
         frame_image: crate::surface::FrameImage,
-        viewport: RenderViewport,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         // Step 1: Resolve the profiler's queries into the frame it closes.
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.resolve_timestamp_queries(&self.device, &mut encoder);
             profiler.resolve_pipeline_statistics_queries(&self.device, &mut encoder);
-            profiler.resolve_occlusion_queries(&self.device, &mut encoder);
         }
         // Step 2: Submit the frame's commands. This is the last step of the
         // frame that can fail while creating GPU objects. wgpu validates a
         // command buffer when it is submitted, and a validation failure would
         // otherwise reach the uncaptured-error handler as a panic.
-        let queue_submit_zone = pill_core::profile_scope!("renderer: queue submit");
+        let queue_submit_scope = pill_core::profile_scope!("renderer: queue submit");
         let SharedGpuState {
             device,
             queue,
@@ -1165,21 +1218,14 @@ impl SharedGpuState {
         submitted.map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
         })?;
-        drop(queue_submit_zone);
+        drop(queue_submit_scope);
         // Step 3: Hand the image to the surface, then close the profiler's
-        // frame and log its numbers when this is a report frame.
-        let present_zone = pill_core::profile_scope!("renderer: present");
+        // frame.
+        let present_scope = pill_core::profile_scope!("renderer: present");
         frame_image.present(&self.queue);
-        drop(present_zone);
+        drop(present_scope);
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.end_frame();
-            self.frames_since_gpu_report += 1;
-            if self.frames_since_gpu_report >= GPU_REPORT_FRAME_INTERVAL {
-                self.frames_since_gpu_report = 0;
-                profiler.log_latest_measurements(
-                    u64::from(viewport.width) * u64::from(viewport.height),
-                );
-            }
         }
         Ok(submission)
     }
@@ -1246,8 +1292,9 @@ fn create_ray_tracing_scene(
     }
 }
 
-/// The GPU profiler `engine.gpu_profiling` asks for, or `None` when it was not
-/// asked for or the device lacks the features.
+/// The GPU profiler GPU timing asks for (a connected Tracy profiler or a
+/// capture channel), or `None` when nobody asks or the device lacks the
+/// features.
 fn create_gpu_profiler(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1257,15 +1304,39 @@ fn create_gpu_profiler(
         return None;
     }
     if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        pill_core::capture::report_channel_state(
+            "gpu_pass_times",
+            pill_core::capture::ChannelState::Missing {
+                reason: "renderer has no timestamp queries".to_owned(),
+            },
+        );
+        if crate::profiler::pipeline_statistics_requested() {
+            pill_core::capture::report_channel_state(
+                pill_core::capture::Channel::GPU_PIPELINE_STATISTICS.as_str(),
+                pill_core::capture::ChannelState::Missing {
+                    reason: "renderer has no timestamp or pipeline statistics queries".to_owned(),
+                },
+            );
+        }
         pill_core::warn!(
             target: telemetry_target::RENDERING,
-            "engine.gpu_profiling is on, but this device has no timestamp queries"
+            "GPU timing was requested, but this device has no timestamp queries"
         );
         return None;
     }
+    pill_core::capture::report_channel_state(
+        "gpu_pass_times",
+        pill_core::capture::ChannelState::Gathered,
+    );
+    if crate::profiler::pipeline_statistics_requested() {
+        pill_core::capture::report_channel_state(
+            pill_core::capture::Channel::GPU_PIPELINE_STATISTICS.as_str(),
+            pill_core::capture::ChannelState::Gathered,
+        );
+    }
     pill_core::info!(
         target: telemetry_target::RENDERING,
-        "GPU profiling on: pass timings as a metric series every frame, logged every {GPU_REPORT_FRAME_INTERVAL} frames"
+        "GPU profiling on: pass timings as a metric series every frame"
     );
     let mut profiler = GpuProfiler::new(
         device,
@@ -1278,8 +1349,6 @@ fn create_gpu_profiler(
             | wgpu::PipelineStatisticsTypes::CLIPPER_INVOCATIONS
             | wgpu::PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT
             | wgpu::PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS,
-        // One occlusion query per geometry pass: its visible coverage.
-        8,
     );
     // The pass timings also go to Tracy, on a GPU track of their own.
     let gpu_api = match backend {
@@ -1327,8 +1396,8 @@ fn force_depth_prepass_enabled() -> bool {
 ///
 /// `PILL_RENDER_GRAPH_CAPTURE` names the output path, or `1` for
 /// `render_graph_capture.json` in the process working directory.
-/// `PILL_RENDER_GRAPH_CAPTURE_FRAMES` extends the capture to N consecutive
-/// drawn frames; it defaults to one.
+/// `PILL_RENDER_GRAPH_CAPTURE_FRAMES` waits for the Nth drawn frame and writes
+/// that frame's document; it defaults to one.
 fn render_graph_capture_request_from_environment() -> (u32, Option<String>) {
     let Some(value) = std::env::var_os("PILL_RENDER_GRAPH_CAPTURE") else {
         return (0, None);

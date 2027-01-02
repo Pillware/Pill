@@ -21,7 +21,9 @@ use pill_engine::{PillSettings, SettingsOutcome};
 
 // Current crate
 pub use crate::manager::PhysicsManager;
-use crate::manager::{DEFAULT_FIXED_TIMESTEP_SECONDS, DEFAULT_GRAVITY, MAXIMUM_SUBSTEPS_PER_FRAME};
+use crate::manager::{
+    is_usable_timestep, DEFAULT_FIXED_TIMESTEP_SECONDS, DEFAULT_GRAVITY, MAXIMUM_SUBSTEPS_PER_FRAME,
+};
 
 // =============================================================================
 // PhysicsSettings
@@ -53,6 +55,7 @@ pub struct PhysicsSettings {
     #[pill(
         default = 0.016666668,
         min = 0.0001,
+        max = 0.25,
         description = "The length of one simulation step in seconds. Every frame advances the world by whole steps of exactly this length."
     )]
     pub fixed_timestep: f32,
@@ -109,11 +112,11 @@ impl pill_engine::ModuleSettings for PhysicsManager {
     fn apply_settings(&mut self, settings: &PhysicsSettings) -> SettingsOutcome {
         // Step 1: Refuse values no simulation can run with, naming the field so
         // a typo in the file is easy to find.
-        if !settings.fixed_timestep.is_finite() || settings.fixed_timestep <= 0.0 {
+        if !is_usable_timestep(settings.fixed_timestep) {
             pill_core::warn!(
                 target: telemetry_target::ECS,
                 manager = "pill_physics",
-                error = "fixed_timestep must be greater than 0",
+                error = "fixed_timestep must be greater than 0 and at most 0.25 seconds",
                 "[settings] physics settings refused; the manager keeps its values"
             );
             return SettingsOutcome::Refused;
@@ -147,7 +150,7 @@ impl pill_engine::ModuleSettings for PhysicsManager {
         let debug_draw = settings.debug_draw;
         self.set_interpolation(interpolate);
         self.set_debug_draw(debug_draw);
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::ECS,
             gravity_x = gravity[0],
             gravity_y = gravity[1],
@@ -171,6 +174,7 @@ mod tests {
     use pill_engine::ModuleSettings;
 
     use super::*;
+    use crate::manager::MAXIMUM_ACCUMULATED_SECONDS;
 
     #[test]
     fn the_declared_defaults_are_the_manager_s() {
@@ -191,6 +195,36 @@ mod tests {
         };
         assert_eq!(manager.apply_settings(&settings), SettingsOutcome::Refused);
         assert_eq!(manager.fixed_timestep(), DEFAULT_FIXED_TIMESTEP_SECONDS);
+    }
+
+    /// The accumulator never holds more than a quarter of a second, so a longer
+    /// step would never run.
+    #[test]
+    fn a_timestep_the_accumulator_cannot_reach_is_refused() {
+        let mut physics_manager = PhysicsManager::new();
+        let too_long_step = PhysicsSettings {
+            fixed_timestep: 1.0,
+            ..PhysicsSettings::default()
+        };
+        assert_eq!(
+            physics_manager.apply_settings(&too_long_step),
+            SettingsOutcome::Refused
+        );
+        physics_manager.set_fixed_timestep(1.0, 8);
+        assert_eq!(
+            physics_manager.fixed_timestep(),
+            DEFAULT_FIXED_TIMESTEP_SECONDS
+        );
+
+        let longest_step = PhysicsSettings {
+            fixed_timestep: MAXIMUM_ACCUMULATED_SECONDS,
+            ..PhysicsSettings::default()
+        };
+        assert_eq!(
+            physics_manager.apply_settings(&longest_step),
+            SettingsOutcome::Applied
+        );
+        assert_eq!(physics_manager.step(1.0), 1);
     }
 
     #[test]

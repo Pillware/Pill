@@ -183,6 +183,9 @@ pub struct PillSystemDescriptor {
     /// are ordered by [`Self::name`] within one artifact and by registration
     /// order across artifacts.
     pub order: i32,
+    /// The crate the system is declared in, which decides the one image that
+    /// registers it ([`is_registered_by_this_walk`]).
+    pub declaring_crate: &'static str,
     /// The phase of the frame the system runs in.
     ///
     /// The walk sorts by it first, so a post-project declaration is registered
@@ -201,6 +204,9 @@ inventory::collect!(PillSystemDescriptor);
 
 /// One script component declared with `#[script]`.
 pub struct PillScriptDescriptor {
+    /// The crate the script is declared in, which decides the one image that
+    /// registers it ([`is_registered_by_this_walk`]).
+    pub declaring_crate: &'static str,
     /// Registers the script with a world.
     ///
     /// A function pointer rather than the type itself: the attribute emits the
@@ -274,6 +280,26 @@ enum DeclaredShape {
 // Free Functions
 // =============================================================================
 
+/// Whether the walk that is running registers what `declaring_crate` declares.
+///
+/// An image holds the declarations of every crate it links, not only of its
+/// own. An extension's editor crate links the runtime crate, and a statically
+/// linked game links all of them. Registering all of them in every walk would
+/// run one system several times a frame, so each crate has one walk:
+///
+/// - A crate that is a module of its own ([`Engine::set_system_owner_name`])
+///   belongs to that module's walk.
+/// - Any other crate belongs to the image that links it. That is the loaded
+///   library when the walk has a baseline. In a static build every module
+///   shares one image, so it is the project's walk.
+fn is_registered_by_this_walk(engine: &Engine, declaring_crate: &str) -> bool {
+    let active_owner = engine.active_system_owner();
+    match engine.find_owner_of_crate(declaring_crate) {
+        Some(crate_owner) => crate_owner == active_owner,
+        None => has_declaration_baseline() || active_owner.extension_index().is_none(),
+    }
+}
+
 /// Registers every system this artifact declares.
 ///
 /// The artifact's entry point calls this before the artifact's own `register`
@@ -298,6 +324,8 @@ pub fn register_all_systems(engine: &mut Engine) {
             .len()
             .saturating_sub(baseline_system_count),
     );
+    system_descriptors
+        .retain(|descriptor| is_registered_by_this_walk(engine, descriptor.declaring_crate));
     system_descriptors.sort_by(|left, right| {
         left.phase
             .cmp(&right.phase)
@@ -320,7 +348,7 @@ pub fn register_all_systems(engine: &mut Engine) {
 /// The walk's order does not matter. The update pass reads each lifecycle
 /// method's own order from the registration, and equal orders run by type name
 /// rather than by registration order.
-pub fn register_all_scripts(world: &mut World) {
+pub fn register_all_scripts(engine: &mut Engine) {
     // Step 1: Keep this image's declarations.
     let baseline_script_count = declaration_baseline().scripts;
     let mut script_descriptors: Vec<&'static PillScriptDescriptor> =
@@ -332,9 +360,11 @@ pub fn register_all_scripts(world: &mut World) {
             .len()
             .saturating_sub(baseline_script_count),
     );
+    script_descriptors
+        .retain(|descriptor| is_registered_by_this_walk(engine, descriptor.declaring_crate));
     // Step 2: Register each one through the function the attribute emitted.
     for descriptor in script_descriptors {
-        (descriptor.register)(world);
+        (descriptor.register)(engine.world_mut());
     }
 }
 

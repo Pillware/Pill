@@ -17,8 +17,13 @@ DESCRIPTION
                                               time: the page polls it and
                                               reloads itself when one changes
       GET  /live                              the live capture page
+      GET  /render-graph                      one render graph in its own page
+      GET  /api/capture?file=                 a whole capture file as NDJSON
+                                              under the 64 MiB budget
       GET  /api/live?source=stream&port=      relay a running app's capture
       GET  /api/live?source=file&file=        relay a capture file as it grows
+      GET  /api/ingest                        WebSocket capture ingest from a
+                                              web build; writes a local file
       POST /api/jobs   {"benchmark", "arguments"}
                                               start `pill-mark.py run ...`
       GET  /api/jobs/<id>?offset=N            a job's state and new output
@@ -30,7 +35,7 @@ DESCRIPTION
     shared build directory and host lock.
 
     The live relay is a server-sent-events stream: the engine's capture stream
-    (`PILL_STREAM_PORT`) is newline-delimited JSON, and the page receives it in
+    (`PILL_PROFILING_STREAM_PORT`) is newline-delimited JSON, and the page receives it in
     batches of lines as the app records them. A file source tails a capture the
     same way, so a benchmark run can be watched while it runs.
 
@@ -50,12 +55,23 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 # Current package
-from . import comparison, registry, reporting, storage
+from . import comparison, registry, reporting, storage, viewer_ingest
 from .locations import REPOSITORY_ROOT, VIEWER_ROOT, measurements_root, repository_relative
-from .viewer_api import _load_measurement, capture_files, catalog, trend, viewer_versions
+from .viewer_api import (
+    CaptureFileError,
+    CaptureFileNotFound,
+    CaptureFileTooLarge,
+    _load_measurement,
+    capture_files,
+    catalog,
+    read_capture_file,
+    remember_opened_capture,
+    trend,
+    viewer_versions,
+)
 from .viewer_jobs import JobRegistry
 
 # The static files the viewer is made of; nothing else is served from disk.
@@ -70,9 +86,15 @@ STATIC_FILES = (
     "report-sections.js",
     "charts.js",
     "styles.css",
-    "pill_mark.svg",
+    "pill-mark.svg",
     "live.html",
     "live.js",
+    "capture_model.mjs",
+    "timeline_layout.mjs",
+    "timeline_view.mjs",
+    "render-graph.js",
+    "render-graph.html",
+    "render-graph-popout.js",
 )
 # The capture relay: how many lines go out in one event, how long a socket read
 # waits before the relay checks whether the page is still there, and how often a
@@ -81,7 +103,7 @@ LIVE_BATCH_LINES = 500
 LIVE_SOCKET_TIMEOUT_SECONDS = 1.0
 LIVE_FILE_POLL_SECONDS = 0.05
 # The port the engine's capture stream listens on unless the page asks for
-# another one; see `PILL_STREAM_PORT` in the engine.
+# another one; see `PILL_PROFILING_STREAM_PORT` in the engine.
 DEFAULT_STREAM_PORT = 9090
 
 
@@ -137,6 +159,16 @@ def _origin_is_local(origin: str, server_port: int) -> bool:
     return port == server_port
 
 
+def _origin_host_is_loopback(origin: str) -> bool:
+    """Whether an `Origin` header names a loopback host on any port."""
+    parsed = urlparse(origin)
+    return (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and parsed.hostname.lower() in LOCAL_HOSTNAMES
+    )
+
+
 def _client_disconnected(connection: socket.socket) -> bool:
     """Whether a browser-side socket has closed without relying on a write."""
     try:
@@ -154,8 +186,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     server_version = "PillMark/1"
     jobs: JobRegistry = JobRegistry()
-    # Whether a live relay forwards span records; set per request.
-    send_spans: bool = True
+    # Whether a live relay forwards scope records; set per request.
+    send_scopes: bool = True
 
     def log_message(self, format_string: str, *values: Any) -> None:  # noqa: A002 - the base signature
         """Keeps the console quiet: only failed requests are logged."""
@@ -188,7 +220,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             return
         body = path.read_bytes()
         content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        if name.endswith(".js"):
+        if name.endswith(".js") or name.endswith(".mjs"):
             content_type = "text/javascript"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
@@ -229,6 +261,42 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         """Whether the page closed this relay's socket while the source is idle."""
         return _client_disconnected(self.connection)
 
+    def _handle_ingest_websocket(self) -> None:
+        """Accepts a loopback WebSocket and writes its capture lines to a file."""
+        if not _host_header_is_local(self.headers.get("Host", ""), self.server.server_port):
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Host is not this local viewer")
+            return
+        origin = self.headers.get("Origin", "")
+        if not origin or not _origin_host_is_loopback(origin):
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Origin is not a loopback origin")
+            return
+        issue = viewer_ingest.handshake_issue(self.headers)
+        if issue is not None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, issue)
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "").strip()
+        try:
+            capture_path, capture_handle = viewer_ingest.create_capture_file()
+        except OSError as error:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot start the capture file: {error}"
+            )
+            return
+        remember_opened_capture(capture_path)
+        try:
+            self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", viewer_ingest.accept_value(key))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            viewer_ingest.serve(self.rfile, self.wfile, capture_handle)
+        except OSError:
+            pass
+        finally:
+            capture_handle.close()
+
     def _request_is_local(self) -> bool:
         """Rejects requests whose Host or Origin is not this local viewer."""
         if not _host_header_is_local(self.headers.get("Host", ""), self.server.server_port):
@@ -242,9 +310,9 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     def _relay_live(self, query: Dict[str, str]) -> None:
         """Relays a running app's capture stream or a capture file, as it grows."""
-        # `spans=0` asks for the numbers only: the zone stream is the heavy
+        # `scopes=0` asks for the numbers only: the scope stream is the heavy
         # part, and a chart of frame times does not need it.
-        self.send_spans = query.get("spans", "1") != "0"
+        self.send_scopes = query.get("scopes", "1") != "0"
         if query.get("source", "stream") == "file":
             path = Path(query.get("file", ""))
             if not path.is_absolute():
@@ -256,11 +324,11 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "the port is not a number")
             return
-        self._relay_stream(query.get("host", "127.0.0.1"), port)
+        self._relay_stream(port)
 
     def _wanted(self, line: str) -> bool:
-        """Whether a record goes to this client; only spans can be filtered out."""
-        return self.send_spans or '"kind":"span"' not in line
+        """Whether a record goes to this client; only scope records can be filtered out."""
+        return self.send_scopes or '"kind":"scope_batch"' not in line
 
     def _relay_lines(self, chunks: Iterable[Iterable[str]]) -> bool:
         """Sends each chunk's wanted lines in batches; false when the page left."""
@@ -321,14 +389,14 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                 return
             time.sleep(LIVE_FILE_POLL_SECONDS)
 
-    def _relay_stream(self, host: str, port: int) -> None:
-        """Connects to the engine's capture stream and forwards its lines."""
+    def _relay_stream(self, port: int) -> None:
+        """Connects to the engine's loopback capture stream and forwards its lines."""
         try:
-            connection = socket.create_connection((host, port), timeout=2.0)
+            connection = socket.create_connection(("127.0.0.1", port), timeout=2.0)
         except OSError as error:
             self._send_error_json(
                 HTTPStatus.BAD_GATEWAY,
-                f"no capture stream at {host}:{port} ({error}); start the app with PILL_STREAM_PORT={port}",
+                f"no capture stream at 127.0.0.1:{port} ({error}); start the app with PILL_PROFILING_STREAM_PORT={port}",
             )
             return
         connection.settimeout(LIVE_SOCKET_TIMEOUT_SECONDS)
@@ -347,10 +415,39 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         if not path.is_file():
             self._send_error_json(HTTPStatus.NOT_FOUND, f"no capture file at {path}")
             return
+        remember_opened_capture(path)
         if not self._begin_events():
             return
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             self._relay_lines(self._file_chunks(handle))
+
+    def _send_capture_file(self, path_value: str) -> None:
+        """Serves one whole capture file as NDJSON text under the file budget."""
+        if not path_value:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "a capture file path is required")
+            return
+        try:
+            capture = read_capture_file(path_value)
+        except CaptureFileNotFound as error:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(error))
+            return
+        except CaptureFileTooLarge as error:
+            self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(error))
+            return
+        except CaptureFileError as error:
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(error))
+            return
+        body = capture["text"].encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Capture-Path", quote(capture["path"], safe="/:"))
+        self.send_header("X-Capture-Name", quote(capture["name"], safe=""))
+        self.send_header("X-Capture-Size", str(capture["size"]))
+        self.send_header("X-Capture-Limit", str(capture["limit"]))
+        self.end_headers()
+        self.wfile.write(body)
 
     # ------------------------------------------------------------------------
     # Routing
@@ -358,18 +455,25 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - the base class's name
         """Routes a GET to a static file or an API endpoint."""
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route == "/api/ingest":
+            self._handle_ingest_websocket()
+            return
         if not self._request_is_local():
             return
-        parsed = urlparse(self.path)
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
-        route = parsed.path
         try:
             if route in ("/", "/index.html"):
                 self._send_static("index.html")
             elif route in ("/live", "/live.html"):
                 self._send_static("live.html")
+            elif route in ("/render-graph", "/render-graph.html"):
+                self._send_static("render-graph.html")
             elif route == "/api/live":
                 self._relay_live(query)
+            elif route == "/api/capture":
+                self._send_capture_file(query.get("file", ""))
             elif route.startswith("/api/jobs/"):
                 job = self.jobs.get(route[len("/api/jobs/"):])
                 if job is None:
@@ -486,7 +590,7 @@ def serve(port: int, open_browser: bool) -> int:
         return 1
     address = f"http://127.0.0.1:{port}/"
     print(f"  PillMark viewer: {address}")
-    print(f"  Live capture:    {address}live  (start the app with PILL_STREAM_PORT={DEFAULT_STREAM_PORT})")
+    print(f"  Live capture:    {address}live  (start the app with PILL_PROFILING_STREAM_PORT={DEFAULT_STREAM_PORT})")
     print(f"  Measurements:    {repository_relative(measurements_root())}")
     print("  Ctrl+C stops the server.")
     if open_browser:

@@ -3,26 +3,28 @@
 //! # Responsibilities
 //!
 //! - Define [`EditorPlaySession`]: the resource that keeps the undo history, the
-//!   selection and the scene's unsaved marker aside while a game runs, and puts
+//!   selection and the scene session aside while a game runs, and puts
 //!   them back when it stops.
 //! - Define [`HeldEditorState`]: the three values a session keeps.
 //!
 //! # Design
 //!
-//! The engine copies the world's entities and its game-state resources at Play,
-//! and the editor's own state is `PlayState::Keep`, which means the engine leaves
-//! it alone. That is the right choice for the shell and the dock - a session must
-//! not blank the panels - and the wrong one for three values that describe the
-//! *document*: a step the game recorded, a selection it changed and the unsaved
-//! marker it set all describe a world that Stop throws away.
+//! At Play the engine copies the world's entities and its game-state resources,
+//! and leaves the editor's own `PlayState::Keep` state alone. Keeping that state
+//! is right for the shell and the dock: a session must not blank the panels. It
+//! is wrong for three values that describe the open document: the steps the
+//! game recorded, the selection it changed, and the scene edits it counted. All
+//! three describe a world that Stop throws away.
 //!
-//! So the editor keeps them itself. The history is *taken*, not copied: a
-//! `CommandHistory` is the undo stack with its limits, and an empty stack in its
-//! place means a play-time edit records somewhere harmless. The selection and the
-//! marker are small plain values, so they are copied.
+//! So the editor saves these three values itself. The history is taken out of
+//! the world, not copied: a `CommandHistory` is the undo stack with its limits,
+//! and leaving an empty stack in its place means a play-time edit records
+//! somewhere harmless. A step that only changed files is the exception: Stop
+//! leaves the files as they are, so it moves to the document's stack. The selection and the scene session are small values, so
+//! they are copied.
 //!
-//! The resource is `Keep` too, and that is deliberate: it belongs to the editor,
-//! and the values it holds outlive the session by definition.
+//! The session resource is `Keep` too, so the engine leaves it alone as well.
+//! It belongs to the editor, and the values it holds outlive the session.
 
 // External crates
 use pill_engine::resource::PlayState;
@@ -46,8 +48,8 @@ pub struct HeldEditorState {
     /// The selection as it was before Play. A game that selects something must
     /// not leave the Inspector pointed at an entity that Stop destroys.
     pub selection: EditorSelection,
-    /// Whether the open scene was unsaved before Play.
-    pub scene_dirty: bool,
+    /// The open scene and its unsaved marker as they were before Play.
+    pub scene_session: SceneSession,
 }
 
 // =============================================================================
@@ -58,12 +60,12 @@ pub struct HeldEditorState {
 #[derive(Default)]
 pub struct EditorPlaySession {
     /// The held state; `None` between sessions.
-    held: Option<HeldEditorState>,
+    held_editor_state: Option<HeldEditorState>,
 }
 
 impl Resource for EditorPlaySession {
-    /// Editor state, not game state: the session holds it across Play and Stop
-    /// itself, and the engine must not copy or restore it.
+    /// Marks the resource as editor state that the session itself keeps across
+    /// Play and Stop, so the engine must not copy or restore it.
     fn play_state() -> PlayState {
         PlayState::Keep
     }
@@ -73,22 +75,21 @@ impl EditorPlaySession {
     /// Registers the resource, and keeps the value already in the world, so a
     /// reload does not forget a running session's held state.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 
     /// Whether a session is holding editor state.
     #[must_use]
     pub fn is_holding(&self) -> bool {
-        self.held.is_some()
+        self.held_editor_state.is_some()
     }
 
-    /// Takes the editor state out of the world and keeps it.
+    /// Saves the editor state a game must not change.
     ///
-    /// Call it before the engine copies the world, so the copy a game runs
-    /// against cannot hold the document's history.
+    /// The history is taken out of the world and kept here; the selection and
+    /// the scene session are copied. Call it before the engine copies the
+    /// world, so the copy a game runs against cannot hold the document's
+    /// history.
     pub fn save(world: &mut World) {
         Self::ensure(world);
         let held_history = match world.get_resource_mut::<CommandHistory>() {
@@ -99,45 +100,70 @@ impl EditorPlaySession {
             .get_resource::<EditorSelection>()
             .cloned()
             .unwrap_or_default();
-        let scene_dirty = world
+        let scene_session = world
             .get_resource::<SceneSession>()
-            .is_some_and(|scene| scene.dirty);
+            .cloned()
+            .unwrap_or_default();
         let Some(session) = world.get_resource_mut::<EditorPlaySession>() else {
             return;
         };
-        session.held = Some(HeldEditorState {
+        session.held_editor_state = Some(HeldEditorState {
             history: held_history,
             selection: held_selection,
-            scene_dirty,
+            scene_session,
         });
+    }
+
+    /// Records on the held scene session a change no undo step reverses, which
+    /// was made to the scene Stop brings back. Does nothing between sessions.
+    pub(crate) fn record_irreversible_scene_change(&mut self) {
+        if let Some(held_editor_state) = &mut self.held_editor_state {
+            held_editor_state
+                .scene_session
+                .scene_revisions
+                .record_irreversible_change();
+        }
     }
 
     /// Puts the held editor state back, and drops it.
     ///
-    /// Returns whether a session was holding anything. The history that took
-    /// the session's place is dropped, so a play-time step is never in the
-    /// document's stack.
+    /// Returns whether a session was holding anything. The play-time steps that
+    /// only changed files are added to the document's stack, because Stop does
+    /// not take the files back. Every other play-time step is dropped with the
+    /// world it changed.
     pub fn restore(world: &mut World) -> bool {
-        // The taken state is read out in its own scope, so the borrow of the
-        // session ends before the world is borrowed again.
-        let Some(held) = world
+        // Take the held state out first, so the borrow of the session ends
+        // before the world is borrowed again.
+        let Some(held_editor_state) = world
             .get_resource_mut::<EditorPlaySession>()
-            .and_then(|session| session.held.take())
+            .and_then(|session| session.held_editor_state.take())
         else {
             return false;
         };
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            *history = held.history;
+            let play_time_history = std::mem::replace(&mut *history, held_editor_state.history);
+            history.adopt_file_steps(play_time_history);
         } else {
-            world.insert_resource(held.history);
+            world.insert_resource(held_editor_state.history);
         }
         if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-            *selection = held.selection;
+            *selection = held_editor_state.selection;
         } else {
-            world.insert_resource(held.selection);
+            world.insert_resource(held_editor_state.selection);
         }
-        if let Some(scene) = world.get_resource_mut::<SceneSession>() {
-            scene.dirty = held.scene_dirty;
+        if let Some(live_session) = world.get_resource_mut::<SceneSession>() {
+            let mut scene_session = held_editor_state.scene_session;
+            // A save during the session wrote the game's world, so the file no
+            // longer holds the scene that comes back now.
+            scene_session
+                .scene_revisions
+                .follow_play_session(&live_session.scene_revisions);
+            // The file is the same one, so what the session wrote to it is not
+            // a change from outside.
+            if scene_session.open_scene == live_session.open_scene {
+                scene_session.file_watch = live_session.file_watch.clone();
+            }
+            *live_session = scene_session;
         }
         true
     }
@@ -164,11 +190,11 @@ mod tests {
         world.insert_resource(EditorSelection::default());
         // One document step, and an open scene with unsaved edits.
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            let entry = HistoryEntry::engine("new entity", Vec::new(), Vec::new());
-            history.push(entry, 0, std::time::Duration::ZERO);
+            let history_entry = HistoryEntry::new("new entity", Vec::new(), Vec::new());
+            history.push(history_entry, 0, std::time::Duration::ZERO);
         }
         if let Some(scene) = world.get_resource_mut::<SceneSession>() {
-            scene.dirty = true;
+            scene.scene_revisions.record_edit();
         }
 
         EditorPlaySession::save(&mut world);
@@ -179,28 +205,28 @@ mod tests {
         assert_eq!(
             world
                 .get_resource::<CommandHistory>()
-                .map(CommandHistory::steps),
+                .map(CommandHistory::step_count),
             Some(0)
         );
 
-        // A play-time edit records into the empty stack, clears the marker and
+        // A play-time edit records into the empty stack, changes the scene and
         // moves the selection.
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            let entry = HistoryEntry::engine("play step", Vec::new(), Vec::new());
-            history.push(entry, 0, std::time::Duration::ZERO);
+            let play_time_history_entry = HistoryEntry::new("play step", Vec::new(), Vec::new());
+            history.push(play_time_history_entry, 0, std::time::Duration::ZERO);
         }
         if let Some(scene) = world.get_resource_mut::<SceneSession>() {
-            scene.dirty = false;
+            scene.scene_revisions.record_edit();
         }
         if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-            selection.asset = Some("models/play_time.obj".to_string());
+            selection.select_asset("models/play_time.obj".to_string());
         }
 
         assert!(EditorPlaySession::restore(&mut world));
         assert_eq!(
             world
                 .get_resource::<CommandHistory>()
-                .map(CommandHistory::steps),
+                .map(CommandHistory::step_count),
             Some(1),
             "the document's own stack comes back, without the play-time step"
         );
@@ -210,16 +236,30 @@ mod tests {
         assert_eq!(
             world
                 .get_resource::<SceneSession>()
-                .map(|scene| scene.dirty),
+                .map(SceneSession::is_unsaved),
             Some(true),
             "the unsaved marker comes back as it was"
         );
         assert_eq!(
             world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset.clone()),
+                .and_then(|selection| selection.asset_path().map(str::to_string)),
             None,
             "the selection comes back as it was, not where the session left it"
         );
+    }
+
+    /// A scene that a reload changed during a session comes back unsaved at
+    /// Stop, although the held copy was saved when Play started.
+    #[test]
+    fn an_irreversible_change_during_a_session_leaves_the_scene_unsaved() {
+        let mut world = World::new();
+        SceneSession::ensure(&mut world);
+        EditorPlaySession::save(&mut world);
+        crate::scene_workflow::record_irreversible_scene_change(&mut world);
+        assert!(EditorPlaySession::restore(&mut world));
+        assert!(world
+            .get_resource::<SceneSession>()
+            .is_some_and(SceneSession::is_unsaved));
     }
 }

@@ -203,7 +203,7 @@ impl pill_engine::ModuleSettings for AudioManager {
             );
             self.ear_separation = settings.ear_separation;
         }
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::ECS,
             ambient_sinks = settings.ambient_sinks,
             spatial_sinks = settings.spatial_sinks,

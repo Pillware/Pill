@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use pill_core::error::CSharpError;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::{debug, warn};
 use pill_csharp_bridge::{fetch_managed_buffer, DotnetRuntimeContext};
 
 // Current crate
@@ -157,7 +157,7 @@ impl FastCompiler {
         // No capture means the compiler has nothing to replay, so building it
         // would cost a second of startup for an assembly no reload can use.
         if !response_file_path.is_file() {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 path = %response_file_path.display(),
                 "no captured C# compiler arguments; reloads will run a full build"
@@ -208,7 +208,7 @@ impl FastCompiler {
         // starting, which keeps that cost away from the developer's first
         // edit.
         fast_compiler.start_warmup(runtime, &compiler_assembly_path);
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "in-process C# compiler ready; reloads will skip MSBuild"
         );

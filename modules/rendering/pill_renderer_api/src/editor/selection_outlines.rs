@@ -16,6 +16,18 @@
 use pill_engine::{Entity, Resource};
 
 // =============================================================================
+// Constants
+// =============================================================================
+
+/// The scene's selection colour: red, green, blue and alpha in linear light,
+/// each value in `0..=1`.
+///
+/// Every mark in the scene that means "selected" uses this one orange: the
+/// outline, the selected badge icon, the marquee, the selected light figure,
+/// the camera frustum and the element handles.
+pub const SELECTION_COLOR: [f32; 4] = [1.0, 0.55, 0.1, 1.0];
+
+// =============================================================================
 // SelectionOutlines
 // =============================================================================
 
@@ -33,7 +45,7 @@ impl Default for SelectionOutlines {
     fn default() -> Self {
         Self {
             entities: Vec::new(),
-            color: [1.0, 0.55, 0.1, 1.0],
+            color: SELECTION_COLOR,
         }
     }
 }

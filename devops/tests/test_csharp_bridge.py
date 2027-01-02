@@ -56,8 +56,10 @@ EXAMPLE USAGE
 """
 
 import argparse
+import json
 import os
 import re
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -112,18 +114,22 @@ MANAGED_PROJECT_PROBE_CS = MANAGED_PROJECT_BRIDGE_PROBE_CS
 # asserts `pill_spline`'s component mirror.
 #
 # `pill_renderer` draws the probe cube C# moves, so the scene check has a retained scene to compare.
+#
+# The session shows every log, so the scenarios read the bridge's lines at any
+# level and under any target.
 CSHARP_SETTINGS = """\
 name: "C# Bridge Test"
 build_binary_name: "CSharpBridgeTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
   pill_test:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 # The C# half of the bridge assertions.
@@ -224,12 +230,16 @@ public static class ModuleSplineBridgeDemo
         // component row involved.
         float alpha = global::pill_test.Mirror.TintAlpha();
 
-        // Scope profiling: two zones with one name take the managed cache's
+        // Scope profiling: two scopes with one name take the managed cache's
         // by-id path after the first, and both close with their guards.
-        using (Profiler.Zone("bridge probe zone"))
-        using (Profiler.Zone("bridge probe zone"))
+        using (Profiler.Scope("bridge probe scope"))
+        using (Profiler.Scope("bridge probe scope"))
         {
         }
+
+        // Declared managed metrics under their own capture channel.
+        Profiler.RecordHistogram("csharp.probe.histogram", 2.5, "csharp.probe");
+        Profiler.SetGauge("csharp.probe.gauge", 7, "csharp.probe");
 
         Console.WriteLine(
             $"[managed] cs spline bridge: sees {visibleSplines} spline(s), " +
@@ -839,29 +849,37 @@ def verify_managed_reload_report(scenario_name: str, output: str) -> bool:
     """Asserts a managed swap printed the shared reload report block.
 
     The block has to name the project and carry the managed phase mapping:
-    `kind=reload` (it is a reload of the project subject) with zero `init` and
-    `migrate`, which are the two phases the loader has no equivalent of. A
-    block that only appears for a module reload does not prove anything.
+    `kind=module hot reload` (it is a reload of the project subject) with zero
+    `init` and `migrate`, which are the two phases the loader has no equivalent
+    of. A block that only appears for a module reload does not prove anything.
     """
-    lines = [line for line in output.splitlines() if CSHARP_RELOAD_REPORT_TOKEN in line]
-    if not lines:
+    lines = output.splitlines()
+    reports: List[str] = []
+    for index, line in enumerate(lines):
+        if CSHARP_RELOAD_REPORT_TOKEN not in line:
+            continue
+        report_lines = [line]
+        for following in lines[index + 1 :]:
+            if not following.startswith("│"):
+                break
+            report_lines.append(following)
+        reports.append("\n".join(report_lines))
+        if any("kind=module hot reload" in report_line for report_line in report_lines) and any(
+            "init=0.0" in report_line and "migrate=0.0" in report_line for report_line in report_lines
+        ):
+            print(f"  [OK] {scenario_name}: the managed swap is in the shared reload report.")
+            return True
+    if not reports:
         print(f"  [FAIL] {scenario_name}: no {CSHARP_RELOAD_REPORT_TOKEN!r} line")
         return False
-    matching = [
-        line
-        for line in lines
-        if "kind=reload" in line and "init=0.0" in line and "migrate=0.0" in line
-    ]
-    if not matching:
-        print(
-            f"  [FAIL] {scenario_name}: the reload report does not describe the "
-            "managed swap (expected kind=reload with init=0.0 and migrate=0.0):"
-        )
-        for line in lines:
-            print(f"    {line}")
-        return False
-    print(f"  [OK] {scenario_name}: the managed swap is in the shared reload report.")
-    return True
+    print(
+        f"  [FAIL] {scenario_name}: the reload report does not describe the "
+        "managed swap (expected kind=module hot reload with init=0.0 and migrate=0.0):"
+    )
+    for report in reports:
+        for report_line in report.splitlines():
+            print(f"    {report_line}")
+    return False
 
 
 # The engine formatter's line prefix: the local time in brackets, to the
@@ -1336,12 +1354,62 @@ def write_bridge_probe() -> None:
     print(f"  [PREP] Wrote {MANAGED_PROJECT_PROBE_CS.relative_to(WORKSPACE_ROOT)}.")
 
 
-def launch_host():
+def launch_host(capture_export=None):
     """Launches the standalone host exe with PROJECT_PATH pinned to the C# project."""
     environment = os.environ.copy()
     environment["PROJECT_PATH"] = MANAGED_PROJECT_PATH
     environment[SCENE_CHECK_VARIABLE] = "1"
+    if capture_export is not None:
+        environment["PILL_PROFILING_OUTPUT_FILE"] = str(capture_export)
+        environment["PILL_PROFILING_CHANNELS"] = "csharp.probe"
     return launch_process([str(HOST_EXE)], MODULES_ROOT, environment)
+
+
+def verify_csharp_capture(capture_path: Path) -> bool:
+    """Checks the v3 capture file carries the managed metrics and their channel."""
+    if not capture_path.exists():
+        print("  [FAIL] Capture export file was not written.")
+        return False
+    header_seen = False
+    channel_gathered = False
+    metric_ids = {}
+    values_seen = set()
+    for line in capture_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        kind = record.get("kind")
+        if kind == "header":
+            header_seen = (
+                record.get("format") == "pill-capture" and record.get("version") == 3
+            )
+        elif kind == "channel" and record.get("name") == "csharp.probe":
+            channel_gathered = record.get("state") == "gathered"
+        elif kind == "metric" and record.get("channel") == "csharp.probe":
+            metric_ids[record["name"]] = record["id"]
+        elif kind == "frame":
+            for value in record.get("values", []):
+                if len(value) == 2:
+                    values_seen.add((value[0], value[1]))
+    histogram_id = metric_ids.get("csharp.probe.histogram")
+    gauge_id = metric_ids.get("csharp.probe.gauge")
+    if not header_seen:
+        print("  [FAIL] Capture export is not pill-capture version 3.")
+        return False
+    if not channel_gathered:
+        print("  [FAIL] Capture never reported channel csharp.probe as gathered.")
+        return False
+    if histogram_id is None or gauge_id is None:
+        print("  [FAIL] Capture metric table lacks the managed metrics: " + str(metric_ids))
+        return False
+    if (histogram_id, 2.5) not in values_seen:
+        print("  [FAIL] Capture has no histogram value 2.5 for csharp.probe.histogram.")
+        return False
+    if (gauge_id, 7.0) not in values_seen:
+        print("  [FAIL] Capture has no gauge value 7 for csharp.probe.gauge.")
+        return False
+    print("  [OK] Capture export carries the managed metrics on channel csharp.probe.")
+    return True
 
 
 def verify_unload_ledger(session_output: str) -> bool:
@@ -1414,26 +1482,36 @@ def run_csharp_session() -> bool:
     print("\n  [TEST] Launching standalone host with managed...")
     write_project_settings(MANAGED_PROJECT_ROOT, CSHARP_SETTINGS)
     write_bridge_probe()
-    process, monitor = launch_host()
-    session_passed = True
-
+    capture_handle = tempfile.NamedTemporaryFile(
+        prefix="pill-csharp-capture-", suffix=".jsonl", delete=False
+    )
+    capture_path = Path(capture_handle.name)
+    capture_handle.close()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
-            print("  [FAIL] Host did not reach the project loop in time.")
-            print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
-            return False
-        print("  [OK] Host started and entered the project loop.")
+        process, monitor = launch_host(capture_export=capture_path)
+        session_passed = True
+        try:
+            if not wait_for_startup(monitor, STARTUP_TIMEOUT):
+                print("  [FAIL] Host did not reach the project loop in time.")
+                print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
+                return False
+            print("  [OK] Host started and entered the project loop.")
 
-        startup_output = monitor.output_since(0)
-        if not verify_startup(monitor, startup_output):
-            return False
+            startup_output = monitor.output_since(0)
+            if not verify_startup(monitor, startup_output):
+                return False
 
-        for scenario in SESSION_SCENARIOS:
-            if not run_scenario(scenario, monitor, csharp_runner()):
+            for scenario in SESSION_SCENARIOS:
+                if not run_scenario(scenario, monitor, csharp_runner()):
+                    session_passed = False
+                    break
+
+            if session_passed and not verify_unload_ledger(monitor.output_since(0)):
                 session_passed = False
-                break
+        finally:
+            terminate_process(process, monitor)
 
-        if session_passed and not verify_unload_ledger(monitor.output_since(0)):
+        if session_passed and not verify_csharp_capture(capture_path):
             session_passed = False
 
         # The probe cube moves through `Write<TransformComponent>`, so a C#
@@ -1445,10 +1523,10 @@ def run_csharp_session() -> bool:
 
         if session_passed:
             print("\n  [PASS] C# session completed.")
+        return session_passed
     finally:
-        terminate_process(process, monitor)
-
-    return session_passed
+        if capture_path.exists():
+            capture_path.unlink()
 
 
 def verify_codegen_rebuild() -> bool:
@@ -1468,7 +1546,7 @@ def verify_codegen_rebuild() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Codegen-rebuild restart did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False

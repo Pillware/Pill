@@ -146,14 +146,22 @@ HOST_EXE = executable_name("pill_standalone")
 # pins incidental text, say why at the assertion that uses it.
 # =============================================================================
 
+# The suites wait for `info` lines on every engine target, and a project that
+# sets no level of its own shows most of them only as warnings. The level
+# reaches each host a suite starts, and the bundle a shipping or web build bakes.
+# A project or session that sets `host.logging.force_all_logs: true` shows every
+# line whatever this level is, which is what the test projects and suites set.
+LOG_LEVEL_VARIABLE = "PILL__HOST__LOGGING__LEVEL"
+os.environ.setdefault(LOG_LEVEL_VARIABLE, "info")
+
 STARTUP_TOKEN = "Entering project loop"
 MODULE_LOADED_TOKEN = "module DLL loaded successfully"
 ANALYTICS_REPORT_TOKEN = "BUILD / LINK / HOT-RELOAD ANALYTICS"
 # The native test project's package name, taken from its directory (the two agree by
 # convention), so a rename does not silently strand the reload tokens.
 NATIVE_PROJECT_PACKAGE = NATIVE_PROJECT_ROOT.name
-RELOAD_PROJECT_TOKEN = f"| module={NATIVE_PROJECT_PACKAGE}"
-RELOAD_MODULE_TOKEN = "| module=pill_spline"
+RELOAD_PROJECT_TOKEN = f"module={NATIVE_PROJECT_PACKAGE}"
+RELOAD_MODULE_TOKEN = "module=pill_spline"
 MODULE_RELOAD_COMPLETE_TOKEN = "extension hot reload complete"
 CASCADE_TOKEN = "queuing a project reload"
 COUNTER_TICK_TOKEN = "counter tick"
@@ -175,6 +183,10 @@ SCENE_CHECK_MISMATCH_TOKEN = "scene check mismatch"
 # =============================================================================
 
 STARTUP_TIMEOUT = 150
+# The longest a host's startup may take while it keeps printing. A cold start
+# builds every module before the project loop, which outlasts STARTUP_TIMEOUT
+# after any engine change; STARTUP_TIMEOUT then bounds the silence instead.
+STARTUP_CEILING_SECONDS = 600
 RELOAD_TIMEOUT = 60
 PROBE_TIMEOUT = 25
 COUNTER_TICK_TIMEOUT = 15
@@ -615,6 +627,40 @@ class OutputMonitor:
             time.sleep(0.1)
         return False
 
+    def wait_for_while_output_flows(
+        self,
+        token: str,
+        quiet_seconds: float,
+        ceiling_seconds: float,
+        start_index: int = 0,
+    ) -> bool:
+        """Waits for a token, restarting the `quiet_seconds` window at every new
+        output line, and gives up at `ceiling_seconds` in all.
+
+        For a host's startup: a cold start builds every module first and prints
+        cargo's progress the whole time, so a fixed window fails a host that is
+        working, while a host that prints nothing for `quiet_seconds` still
+        fails as early as a fixed window would.
+        """
+        started_at = time.monotonic()
+        last_output_at = started_at
+        seen_line_count = self.line_count
+        while True:
+            now = time.monotonic()
+            if now - last_output_at >= quiet_seconds or now - started_at >= ceiling_seconds:
+                return False
+            if self._process.poll() is not None:
+                return False
+            with self._lock:
+                if any(token in line for line in self._iter_since(start_index)):
+                    return True
+                current_line_count = self._sequence
+            # A new line means the process is still busy: the quiet window restarts.
+            if current_line_count != seen_line_count:
+                seen_line_count = current_line_count
+                last_output_at = now
+            time.sleep(0.1)
+
     def wait_for_any(
         self,
         tokens: Sequence[str],
@@ -638,6 +684,18 @@ class OutputMonitor:
 # =============================================================================
 # Waiting helpers
 # =============================================================================
+
+
+def wait_for_startup(monitor: OutputMonitor, quiet_seconds: float, start: int = 0) -> bool:
+    """Waits for the host's project loop to start.
+
+    Fails after `quiet_seconds` with no output, so a hung host fails as soon
+    as before, but a host still building its modules (cargo prints all the
+    while) gets up to STARTUP_CEILING_SECONDS in all.
+    """
+    return monitor.wait_for_while_output_flows(
+        STARTUP_TOKEN, quiet_seconds, max(quiet_seconds, STARTUP_CEILING_SECONDS), start
+    )
 
 
 def require(monitor: OutputMonitor, token: str, timeout: float, start: int, what: str) -> bool:
@@ -922,10 +980,11 @@ EDITOR_SOURCE_ROOTS = HOST_SOURCE_ROOTS + tuple(
     MODULES_ROOT / "csharp" / "pill_csharp_bridge",
 )
 
-# The images a `pill_editor` launch resolves beside its executable. Every cargo
-# artifact of this workspace is named `pill_*`, which is what tells them from the
-# images beside them that no build of this workspace writes: the std dylib a
-# build script stages, and the test project DLLs other suites build.
+# The images a `pill_editor` launch may resolve beside its executable. Every
+# cargo artifact of this workspace is named `pill_*`, which is what tells them
+# from the images beside them that no build of this workspace writes: the std
+# dylib a build script stages, and the test project DLLs other suites build.
+# Only the ones the editor imports are checked (see `editor_load_set`).
 EDITOR_LOAD_SET_GLOB = "pill_*.dll"
 
 # Directories under a source root that are not build inputs: cargo's own
@@ -1003,10 +1062,28 @@ def verify_editor_binary(binary: Path) -> Optional[str]:
 
 
 def editor_load_set(binary: Path) -> List[Path]:
-    """Every workspace-built image a launch of `binary` resolves beside it."""
-    return sorted(
+    """Every workspace-built image a launch of `binary` resolves beside it.
+
+    That is each sibling dylib the binary imports, directly or through another
+    of them. A dylib of another product in the same folder is left out: the
+    launch never loads it, and a build of that product may rewrite it at any
+    time. An image counts as imported when its file name appears in the
+    importing file, which can only add a file to the check, never drop one.
+    """
+    unvisited_libraries = {
         path for path in binary.parent.glob(EDITOR_LOAD_SET_GLOB) if path.is_file()
-    )
+    }
+    load_set = set()
+    pending_images = [binary]
+    while pending_images:
+        image_bytes = pending_images.pop().read_bytes()
+        imported_libraries = {
+            path for path in unvisited_libraries if path.name.encode("ascii") in image_bytes
+        }
+        unvisited_libraries -= imported_libraries
+        load_set |= imported_libraries
+        pending_images.extend(imported_libraries)
+    return sorted(load_set)
 
 
 def concurrent_workspace_build_refusal() -> Optional[str]:
@@ -1080,6 +1157,8 @@ def build_host(posture: HostPosture, timeout: int = BUILD_TIMEOUT) -> bool:
             cwd=str(MODULES_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -1327,6 +1406,7 @@ __all__ = [
     "SCENE_CHECK_ON_TOKEN",
     "SCENE_CHECK_MISMATCH_TOKEN",
     "STARTUP_TIMEOUT",
+    "STARTUP_CEILING_SECONDS",
     "RELOAD_TIMEOUT",
     "PROBE_TIMEOUT",
     "COUNTER_TICK_TIMEOUT",
@@ -1353,6 +1433,7 @@ __all__ = [
     "restore_paths",
     "OutputMonitor",
     "require",
+    "wait_for_startup",
     "verify_scene_check",
     "has_crash_signals",
     "launch_process",

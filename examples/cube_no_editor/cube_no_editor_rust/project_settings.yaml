@@ -1,5 +1,5 @@
 # The cube whose model is a shipped OBJ and whose material is code: no `.meta`,
-# no scene file, no editor layer.
+# no scene file.
 #
 # Its sibling `cube` ships the same model with a committed `cube.obj.meta`; this
 # project imports it with `MetadataPolicy::ReadIfPresent`, so nothing is written
@@ -12,5 +12,7 @@ version: "0.1.0"
 description: "A spinning cube from one OBJ file with no metadata, in Rust."
 
 modules:
+  pill_rendering:
+    enabled: true
   pill_renderer:
     enabled: true

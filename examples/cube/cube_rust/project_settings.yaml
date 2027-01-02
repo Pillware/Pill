@@ -16,12 +16,7 @@ version: "0.1.0"
 description: "A spinning cube whose mesh and material are files under res."
 
 modules:
+  pill_rendering:
+    enabled: true
   pill_renderer:
     enabled: true
-
-editor:
-  # The editor's project layer, merged over the editor's default theme (and
-  # over the user's own file) while this project is open. `res/editor/` is
-  # never packed into a game build, so the theme stays a development-time
-  # document.
-  theme: "editor/editor.theme"

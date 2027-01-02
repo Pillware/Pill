@@ -468,12 +468,8 @@ impl AppendPass {
 ///
 /// The shared name is a fixed identity rather than a path: the host and the
 /// renderer module find the same resource by this string across the artifact
-/// boundary. `pill_master_renderer::RenderFrame` is declared as a former name
-/// too: a reload snapshot taken before the rename carries that name.
-#[resource(
-    shared = "pill_rendering::RenderFrame",
-    former = "pill_master_renderer::RenderFrame"
-)]
+/// boundary.
+#[resource(shared = "pill_rendering::RenderFrame")]
 #[derive(Clone, Debug)]
 pub struct RenderFrame {
     /// The rendering chain to run this frame, built from the pipeline the game selected.
@@ -531,13 +527,21 @@ pub struct RenderFrame {
     /// The values come from [`crate::RayTracedShadows`] and
     /// [`crate::RayTracedReflections`].
     pub provider_toggles: crate::providers::ProviderToggles,
-    /// The distance between the scene grid's minor lines, in world units, when
-    /// a frontend turned the grid on. `None` draws no grid.
+    /// The finest level the scene grid draws, in world units, when a frontend
+    /// turned the grid on; the renderer picks each pixel's level from the
+    /// screen and never goes below it. `None` draws no grid.
     ///
     /// The grid is drawn only on the surfaces in [`Self::editor_views`], which
     /// are the same view-bound surfaces that carry the editor's other drawing.
     /// One surface list therefore serves both.
     pub grid_cell_size: Option<f32>,
+    /// The scene grid's line colour in linear red, green, blue and alpha. The
+    /// alpha scales the line opacity. It is read only while
+    /// [`Self::grid_cell_size`] is `Some`.
+    pub grid_colour: [f32; 4],
+    /// The scene grid's line width in pixels, the axis lines included. It is
+    /// read only while [`Self::grid_cell_size`] is `Some`.
+    pub grid_line_width: f32,
     /// Which G-buffer channel the editor's scene views show this frame, or
     /// `None` for the normal picture. The renderer draws it only on
     /// [`Self::editor_views`].
@@ -631,6 +635,8 @@ impl Default for RenderFrame {
             outlines: crate::editor::SelectionOutlines::default(),
             provider_toggles: crate::providers::ProviderToggles::new(),
             grid_cell_size: None,
+            grid_colour: crate::editor::DEFAULT_GRID_COLOUR,
+            grid_line_width: crate::editor::DEFAULT_GRID_LINE_WIDTH,
             gbuffer_debug_view: None,
             editor_views: Vec::new(),
             snapshot_requests: Vec::new(),

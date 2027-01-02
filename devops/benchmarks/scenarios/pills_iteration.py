@@ -21,10 +21,10 @@ DESCRIPTION
     does. The build generates the shipping bundle from the project, and the
     committed stub is put back after the run, whatever it did.
 
-    The binary is built with the `metrics` cargo feature and started with
-    `PILL_METRICS_EXPORT`, so the engine writes every frame's time to a file
-    (`pill-mark/core/metrics_export.py`). One sample of each metric is one
-    `--window-seconds` window of frames:
+    The binary is started with `PILL_PROFILING_OUTPUT_FILE` and
+    `PILL_PROFILING_CHANNELS`, so the engine writes pill-capture version 3 frames
+    to a file (`pill-mark/core/metrics_export.py`). One sample of each metric is
+    one `--window-seconds` window of frames:
 
       loop period           the mean time from one frame's start to the next
                             (`engine.loop_period_ms`): the whole loop, draw and
@@ -43,8 +43,14 @@ DESCRIPTION
                             engine frame - the tail is where hitches show
       world                 entities, archetypes, systems, components
 
-    `--no-metrics` skips the feature (no rebuild) and samples the binary's
-    Heartbeat line instead: one window-average frame rate every three seconds.
+    The capture export needs no profiling feature. Only a run that records the
+    scope tree (`--no-scopes` is off) builds with `profiling`; the build is
+    recorded as the `profiling_feature` parameter so a comparison across builds
+    is flagged. A windowed run names `gpu_pass_times` in `PILL_PROFILING_CHANNELS`
+    (through `FRAME_CAPTURE_CHANNELS`), so the renderer records each GPU pass's
+    time beside the frame time. `--render-graph` (with `--windowed`) adds the
+    render graph detail channel and keeps the capture in the run folder so the
+    stored run opens on the live page with its graph versions.
 
     The first `--warmup-windows` windows are discarded. The profile is always a
     release profile (`release` by default, `release-fast` for throughput):
@@ -53,13 +59,15 @@ DESCRIPTION
 
 USAGE
     python devops/benchmarks/scenarios/pills_iteration.py [shared options]
-        [--project DIR] [--windowed] [--profile release|release-fast]
-        [--window-seconds S] [--warmup-windows N] [--no-metrics] [--skip-build]
+        [--project DIR] [--windowed] [--render-graph]
+        [--profile release|release-fast] [--window-seconds S]
+        [--warmup-windows N] [--skip-build]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/pills_iteration.py
     python devops/benchmarks/scenarios/pills_iteration.py --profile release-fast --repetitions 15
     python devops/benchmarks/scenarios/pills_iteration.py --windowed
+    python devops/benchmarks/scenarios/pills_iteration.py --windowed --render-graph
     python devops/benchmarks/pill-mark.py run pills_iteration --compare-to previous
 
 --- SCRIPT ---
@@ -70,7 +78,7 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
@@ -79,8 +87,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
 from core import runner  # noqa: E402
 from core.host_logs import (  # noqa: E402
     HEARTBEAT_PATTERN,
-    parse_gpu_timestamp_blocks,
-    parse_heartbeat,
     parse_surface_size,
 )
 from core.host_runs import (  # noqa: E402
@@ -96,13 +102,15 @@ from core.cargo_timings import metric_safe  # noqa: E402
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
 from core.metrics_export import (  # noqa: E402
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
     ENGINE_PASS_METRIC,
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
-    SCOPE_PROFILING_ENVIRONMENT_VARIABLE,
-    SPAN_EXPORT_ENVIRONMENT_VARIABLE,
+    SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
     MetricsWindow,
+    add_render_graph_detail_channel,
 )
 from core.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 from core.statistics import percentile_of_sorted  # noqa: E402
@@ -112,16 +120,13 @@ from devops.core.projects import ECS_PERFORMANCE_PROJECT_ROOT  # noqa: E402
 
 DEFAULT_PROJECT = repository_relative(ECS_PERFORMANCE_PROJECT_ROOT)
 STARTUP_TIMEOUT_SECONDS = 900.0
-# A Heartbeat window is about three seconds; a missing one means a stall.
-HEARTBEAT_TIMEOUT_SECONDS = 60.0
-# The settings a windowed build bakes in: an uncapped present mode, and the
-# renderer timing every GPU pass. A shipped binary reads its settings from its
-# build, so these reach the build, not the run.
+# The settings a windowed build bakes in: an uncapped present mode. A shipped
+# binary reads its settings from its build, so this reaches the build, not the
+# run; GPU pass times come from the capture's `gpu_pass_times` channel.
 WINDOWED_SETTINGS_OVERRIDES = {
     "PILL__ENGINE__PRESENT_MODE": "immediate",
-    "PILL__ENGINE__GPU_PROFILING": "1",
 }
-# The histograms the engine records every frame. Each covers one span: the
+# The histograms the engine records every frame. Each covers one interval: the
 # loop's period (start to start), the frame up to the end of the systems, the
 # engine's own pass, and the draw and present that follow the frame.
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
@@ -153,14 +158,14 @@ def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--window-seconds", type=float, default=3.0, help="length of one sample window (default: 3)")
     parser.add_argument("--warmup-windows", type=int, default=2, help="windows discarded before recording (default: 2)")
     parser.add_argument(
-        "--no-metrics",
-        action="store_true",
-        help="sample the Heartbeat line instead of the metrics export (no `metrics` feature build)",
-    )
-    parser.add_argument(
         "--no-scopes",
         action="store_true",
         help="run with the scope recorder off: the frame-time baseline for an overhead A/B",
+    )
+    parser.add_argument(
+        "--render-graph",
+        action="store_true",
+        help="capture render graph detail records in the run folder (needs --windowed on pills_iteration)",
     )
     parser.add_argument("--skip-build", action="store_true", help="launch the existing binary without building it")
 
@@ -277,7 +282,7 @@ def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> 
             unit="ms",
             better="lower",
             group=group,
-            description=f"Every root zone recorded on {kind_label}, added up: CPU time, one group per thread kind.",
+            description=f"Every root scope recorded on {kind_label}, added up: CPU time, one group per thread kind.",
         )
         recorder.breakdown(
             f"scope.roots.{kind}",
@@ -333,7 +338,7 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
     """Records one window's frame metrics from the export; returns the progress text."""
     frames = sorted(window.histogram(FRAME_TIME_METRIC))
     if not frames:
-        raise BenchmarkFailure(f"the metrics export recorded no {FRAME_TIME_METRIC} sample in a {window_seconds:.0f} s window")
+        raise BenchmarkFailure(f"the capture export recorded no {FRAME_TIME_METRIC} sample in a {window_seconds:.0f} s window")
     engine_frame_mean = sum(frames) / len(frames)
     loop_periods = sorted(window.histogram(LOOP_PERIOD_METRIC))
     present_times = sorted(window.histogram(PRESENT_METRIC))
@@ -364,7 +369,7 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
         recorder.add_sample(identifier, value, label=label, unit="ms", better="lower", group=group, description=description)
 
     # The window's own length is the denominator, so the rate agrees with
-    # `frame_count`. Dividing time taken alone would report a rate for a span
+    # `frame_count`. Dividing time taken alone would report a rate for an interval
     # that leaves out the draw and the present - a rate the demo never runs at.
     recorder.add_sample(
         "frames_per_second",
@@ -486,11 +491,13 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
     return f"{len(frames)} frames, mean {engine_frame_mean:.2f} ms, p99 {p99:.2f} ms, worst {frames[-1]:.2f} ms"
 
 
-def _measure_with_export(context: runner.BenchmarkContext, process: TimedProcess, reader: MetricsExportReader) -> int:
+def _measure_with_export(
+    context: runner.BenchmarkContext, process: TimedProcess, reader: MetricsExportReader
+) -> List[Any]:
     """Discards the warm-up windows, then records one window per repetition.
 
-    Returns the output line index the recording began at, so log reports
-    (the GPU profile's) can be taken from the same span.
+    Returns the captured windows, so capture metrics (the GPU passes) can be
+    recorded from the same interval.
     """
     arguments = context.arguments
     reader.wait_until_started(context.timeout(30.0))
@@ -500,73 +507,29 @@ def _measure_with_export(context: runner.BenchmarkContext, process: TimedProcess
         # The warm-up is time the frames run unmeasured; nothing to poll for.
         time.sleep(warmup_seconds)
     reader.read_new()
-    recording_started_at_line = process.line_count
+    windows = []
     for repetition in range(1, context.repetitions + 1):
         # One window: the frames the export appends while this sleep runs.
         time.sleep(arguments.window_seconds)
         if not process.alive():
             raise BenchmarkFailure(f"the host exited during window {repetition}\n--- last output ---\n{process.tail()}")
-        summary = _record_frame_window(context.recorder, reader.read_new(), arguments.window_seconds)
+        window = reader.read_new()
+        windows.append(window)
+        summary = _record_frame_window(context.recorder, window, arguments.window_seconds)
         context.progress(repetition, summary)
-    return recording_started_at_line
+    return windows
 
 
-def _measure_with_heartbeat(context: runner.BenchmarkContext, process: TimedProcess, cursor: int) -> int:
-    """The fallback: one Heartbeat window (about three seconds) per repetition.
-
-    Returns the output line index the recording began at.
-    """
-    arguments = context.arguments
-    recording_started_at_line = cursor
-    needed = arguments.warmup_windows + context.repetitions
-    seen = 0
-    # Every Heartbeat after the project loop is one window.
-    while seen < needed:
-        heartbeat = process.wait_for(
-            HEARTBEAT_PATTERN,
-            context.timeout(HEARTBEAT_TIMEOUT_SECONDS),
-            start_index=cursor,
-            description="the next Heartbeat line",
-        )
-        cursor = heartbeat.index + 1
-        seen += 1
-        parsed = parse_heartbeat(heartbeat.text)
-        if parsed is None:
-            continue
-        frames_per_second, _ = parsed
-        if seen <= arguments.warmup_windows:
-            context.log(f"  [warm-up] {frames_per_second:.1f} fps (not recorded)")
-            recording_started_at_line = cursor
-            continue
-        if frames_per_second <= 0:
-            raise BenchmarkFailure(f"a Heartbeat reported {frames_per_second} fps after the warm-up")
-        context.recorder.add_sample(
-            "frame_period",
-            1000.0 / frames_per_second,
-            label="frame period (mean)",
-            unit="ms",
-            better="lower",
-            group="Frame time (Heartbeat windows)",
-            description="The mean frame period of one Heartbeat window: its duration over its frames, the whole loop. The Heartbeat reads no engine frame, so the period is all it reports.",
-        )
-        context.recorder.add_sample(
-            "frames_per_second",
-            frames_per_second,
-            label="frames per second",
-            unit="fps",
-            better="higher",
-            group="Frame time (Heartbeat windows)",
-            description="The Heartbeat's own rate for the window.",
-        )
-        context.progress(seen - arguments.warmup_windows, f"{frames_per_second:.1f} fps ({1000.0 / frames_per_second:.2f} ms)")
-    return recording_started_at_line
-
-
-def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, recording_started_at_line: int) -> None:
+def _record_rendering(
+    context: runner.BenchmarkContext,
+    process: TimedProcess,
+    windows: Optional[List[Any]] = None,
+) -> None:
     """Records the surface size and every GPU pass time the renderer reported while frames were recorded.
 
-    The renderer prints one GPU timestamps report every 120 frames, so one
-    sample of a pass is one report; a slow frame rate gives few of them.
+    One sample of a pass is the mean over one recording window from
+    `renderer.gpu_pass_ms`, recorded while the capture names the
+    `gpu_pass_times` channel.
     """
     recorder = context.recorder
     # The surface size: frames drawn at another size are another workload.
@@ -575,14 +538,20 @@ def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, r
         if size:
             recorder.parameter("surface", f"{size[0]}x{size[1]}")
             break
-    reports = parse_gpu_timestamp_blocks(line.text for line in process.lines(recording_started_at_line))
+    reports: List[Dict[str, float]] = []
+    for window in windows or []:
+        grouped = window.labelled_histogram("renderer.gpu_pass_ms")
+        if grouped:
+            reports.append(
+                {label: sum(values) / len(values) for label, values in grouped.items()}
+            )
     if not reports:
         recorder.note(
-            "No GPU timestamps report arrived while frames were recorded (the renderer prints one every "
-            "120 frames); record more windows to get GPU pass times."
+            "No GPU pass times arrived in the capture while frames were recorded; a windowed run "
+            "names gpu_pass_times in PILL_PROFILING_CHANNELS and needs a device with timestamp queries."
         )
         return
-    group = "GPU passes (one report per 120 frames)"
+    group = "GPU passes (one sample per window)"
     pass_identifiers: List[str] = []
     for report in reports:
         for label, milliseconds in report.items():
@@ -594,7 +563,7 @@ def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, r
                 unit="ms",
                 better="lower",
                 group=group,
-                description="The pass's GPU time in one profile report, from the renderer's timestamp queries.",
+                description="The pass's GPU time from the renderer's GPU timestamp queries.",
             )
             if identifier not in pass_identifiers:
                 pass_identifiers.append(identifier)
@@ -625,46 +594,53 @@ def run(context: runner.BenchmarkContext) -> None:
 def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: str) -> None:
     """The pills measurement: the shipping binary, headless or `windowed` with the renderer.
 
-    `scratch_name` names the scratch folder the metrics export and the copied
+    `scratch_name` names the scratch folder the capture export and the copied
     build artifacts are written to.
     """
     arguments = context.arguments
     recorder = context.recorder
+    if arguments.render_graph and not windowed:
+        raise BenchmarkFailure("--render-graph requires --windowed; the headless run draws no render graph")
     project = resolve_project(arguments.project)
-    use_metrics = not arguments.no_metrics
-    features: List[str] = (["rendering"] if windowed else []) + (["metrics"] if use_metrics else [])
+    use_scopes = not arguments.no_scopes
+    features: List[str] = ["rendering"] if windowed else []
+    if use_scopes:
+        features.append("profiling")
     feature_arguments = ("--features", ",".join(features)) if features else ()
+    capture_channels = SCOPE_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
+    if arguments.render_graph:
+        capture_channels = add_render_graph_detail_channel(capture_channels)
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("windowed", windowed)
+    recorder.parameter("render_graph", arguments.render_graph)
     recorder.parameter("posture", "shipping")
     recorder.parameter("profile", arguments.profile)
-    recorder.parameter("source", "metrics export" if use_metrics else "heartbeat")
-    use_scopes = use_metrics and not arguments.no_scopes
+    recorder.parameter("source", "capture export")
     recorder.parameter("scope_profiling", "standard" if use_scopes else "off")
-    recorder.parameter("window_seconds", arguments.window_seconds if use_metrics else 3.0)
+    recorder.parameter("profiling_feature", "on" if "profiling" in features else "off")
+    recorder.parameter("window_seconds", arguments.window_seconds)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
     recorder.note("The shipping binary runs the project linked in: no development host, no reload machinery.")
-    if use_metrics:
-        recorder.note("One sample is one window of frames; every frame's time comes from the engine's metrics export.")
-    else:
-        recorder.note("One sample is one Heartbeat window of about three seconds: its frame count over its duration.")
+    recorder.note(
+        "One sample is one window of frames; every frame's time comes from the engine's capture export, "
+        "which needs no profiling feature. A scope-tree run builds with the profiling feature."
+    )
 
     scratch_directory = SCRATCH_ROOT / scratch_name
-    export_path = scratch_directory / "metrics.jsonl"
+    capture_directory = context.output_directory() if arguments.render_graph else scratch_directory
+    export_path = capture_directory / "metrics.jsonl"
+    export_path.parent.mkdir(parents=True, exist_ok=True)
     # The shipping build copies its artifacts here instead of into the example.
     artifacts_directory = scratch_directory / "artifacts"
     artifacts_directory.mkdir(parents=True, exist_ok=True)
-    # A windowed build draws uncapped and has the renderer time every GPU pass
-    # (`WINDOWED_SETTINGS_OVERRIDES`, given to the build below).
-    extra: Dict[str, str] = {}
-    if use_metrics:
-        export_path.unlink(missing_ok=True)
-        extra[EXPORT_ENVIRONMENT_VARIABLE] = str(export_path)
-    if use_scopes:
-        span_path = SCRATCH_ROOT / scratch_name / "spans.jsonl"
-        span_path.unlink(missing_ok=True)
-        extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = "standard"
-        extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(span_path)
+    # A windowed build draws uncapped (`WINDOWED_SETTINGS_OVERRIDES`, given to
+    # the build below); its GPU pass times arrive on the capture's
+    # `gpu_pass_times` channel, named by the channel list below.
+    export_path.unlink(missing_ok=True)
+    extra: Dict[str, str] = {
+        PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(export_path),
+        PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: capture_channels,
+    }
     environment = shipping_environment(extra)
 
     with exclusive_host():
@@ -677,7 +653,10 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                         "and no cargo output to fall back on"
                     )
             else:
-                context.step("building the shipping binary" + (" with the metrics feature" if use_metrics else ""))
+                context.step(
+                    "building the shipping binary"
+                    + (" with the profiling feature" if "profiling" in features else "")
+                )
                 binary = build_shipping_binary(
                     project,
                     feature_arguments,
@@ -700,12 +679,11 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                 context.log(
                     f"  [STEP] frames running after {first_frame.milliseconds / 1000.0:.1f} s; measuring frames"
                 )
-                if use_metrics:
-                    recording_started_at_line = _measure_with_export(context, process, MetricsExportReader(export_path))
-                else:
-                    recording_started_at_line = _measure_with_heartbeat(context, process, first_frame.index + 1)
+                windows = _measure_with_export(
+                    context, process, MetricsExportReader(export_path)
+                )
                 if windowed:
-                    _record_rendering(context, process, recording_started_at_line)
+                    _record_rendering(context, process, windows)
                 recorder.add_sample(
                     "spawn_to_first_frame_report",
                     first_frame.milliseconds,
@@ -721,6 +699,21 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                 # when the run failed, so the tree never keeps a generation that
                 # a later build could compile against.
                 restore_shipping_bundle_stub()
+    if arguments.render_graph:
+        recorder.attach(
+            "capture",
+            {
+                "files": [export_path.name],
+                "render_graph": True,
+                "scope_profiling": "standard" if use_scopes else "off",
+                "profiling_channels": capture_channels,
+                "reads": (
+                    "One pill-capture version 3 file in this run's folder; with --render-graph it carries "
+                    "render graph structure records and full detail records for stable versions, plus the "
+                    "same windowed frame and GPU pass series as the benchmark."
+                ),
+            },
+        )
 
 
 DEFINITION = runner.BenchmarkDefinition(

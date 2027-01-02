@@ -12,10 +12,8 @@
 //! The camera is an ordinary scene component. It is shared, so the host, a
 //! project and the managed (C#) side all see the same component. It is
 //! persistable, so its values are saved with a scene and survive a reload.
-//! `shared` pins the name every renderer and every stored scene looks up, and
-//! `former` also accepts the name `pill_master_renderer::CameraComponent`, so a
-//! scene written by that build still loads. [`crate::components`] says why the
-//! pin matters.
+//! `shared` pins the name every renderer and every stored scene looks up.
+//! [`crate::components`] says why the pin matters.
 //!
 //! **Renderer contract.** [`crate::frame::RenderFrame`] carries this camera for
 //! every surface it draws through. That is why the component lives in
@@ -44,11 +42,7 @@ use pill_engine::{component, World};
 /// matrix is built. Without that, a field of view out of range, or a far plane
 /// at or inside the near one, would put NaN values into the matrix, and the
 /// frame would draw nothing.
-#[component(
-    shared = "pill_rendering::CameraComponent",
-    former = "pill_master_renderer::CameraComponent",
-    persistable
-)]
+#[component(shared = "pill_rendering::CameraComponent", persistable)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CameraComponent {

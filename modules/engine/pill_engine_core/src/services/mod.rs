@@ -6,6 +6,7 @@
 //! - Hold the frame's inputs: the clock a frame measures itself with
 //!   ([`time`]), and the keys, buttons and gamepads the frame was given
 //!   ([`input`]).
+//! - Hold the cursor a game asks the host for ([`cursor`]).
 //! - Hold the periodic ECS report a frame prints ([`diagnostics`]).
 //! - Re-export the profiling API ([`profiling`]).
 //! - Hold the profiling traces a project records ([`profiling_trace`]).
@@ -13,7 +14,7 @@
 //! # Design
 //!
 //! Every module here is also reachable at its crate-root path. `lib.rs`
-//! re-exports all four (`pub use services::{diagnostics, input, profiling,
+//! re-exports them all (`pub use services::{diagnostics, input, profiling,
 //! time}`), and the facade re-exports this crate, so callers keep naming
 //! `crate::input`, `crate::time` and the rest.
 //!
@@ -24,6 +25,9 @@
 //! Drawing is not a service. Debug drawing and component gizmos live in the
 //! renderer contract (`pill_renderer_api`). The renderer draws them, and the
 //! engine keeps no types for them.
+
+/// The cursor a game asks the host for, stored as a plain-data world resource.
+pub mod cursor;
 
 /// A periodic report of ECS state, switched on with
 /// `Engine::set_ecs_diagnostics_interval` and printed at that interval.

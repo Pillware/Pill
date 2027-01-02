@@ -214,6 +214,19 @@ mod tests {
             Some(&MaterialParameter::Scalar(256.0)),
             "the material and the generated tile agree on the tile's edge"
         );
+        for effect_slot in [
+            "barrel_k1",
+            "vignette_strength",
+            "chromatic_aberration",
+            "grade_mix",
+            "grain_amplitude",
+        ] {
+            assert_eq!(
+                lens.parameters.get(effect_slot),
+                Some(&MaterialParameter::Scalar(0.0)),
+                "`{effect_slot}` changes the picture of a project that asked for nothing"
+            );
+        }
     }
 
     /// The shipped profile lists the four materials, in the order the frame

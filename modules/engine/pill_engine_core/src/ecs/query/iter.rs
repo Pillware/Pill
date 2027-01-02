@@ -118,7 +118,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
         this_run: Tick,
         last_run: Tick,
     ) -> Self {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create mutable query iterator",
             [(
                 "Matching archetype ranges to iterate: {}",
@@ -151,7 +151,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             return None;
         }
 
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "advance to next archetype",
             [(
                 "archetype {}/{}",
@@ -176,7 +176,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
         // `'w`, the index passed the bounds check, and nothing has moved the
         // storage the cached pointers refer to.
         unsafe {
-            let _zone_pointers = crate::profile_scope_fine!(
+            let _scope_pointers = crate::profile_scope_fine!(
                 "get world and archetype id",
                 [(
                     "Advancing to archetype: {}/{}",
@@ -186,14 +186,14 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             );
             let world = &mut *self.world_ptr;
             let archetype_id = self.matching_archetypes[self.current_archetype_index];
-            let _ = _zone_pointers;
+            let _ = _scope_pointers;
 
-            let _zone_archetype = crate::profile_scope_fine!("get archetype");
+            let _scope_archetype = crate::profile_scope_fine!("get archetype");
             let archetype = world.storage.archetypes.get_mut(&archetype_id)?;
-            _zone_archetype.text_lazy(|| archetype.get_archetype_info(&world.component_registry));
-            let _ = _zone_archetype;
+            _scope_archetype.text_lazy(|| archetype.get_archetype_info(&world.component_registry));
+            let _ = _scope_archetype;
 
-            let _zone_cache = crate::profile_scope_fine!(
+            let _scope_cache = crate::profile_scope_fine!(
                 "cache storage pointers",
                 [("Entities in this archetype: {}", archetype.len())]
             );
@@ -256,7 +256,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
 /// Parallel iterator that runs a query's rows on Rayon's thread pool.
 ///
 /// Call these before running it:
-/// - `.label("system_name")` names the Tracy zones it creates.
+/// - `.label("system_name")` names the Tracy scopes it creates.
 /// - `.with_batch_size(n)` sets the most rows one work slice holds.
 /// - `.tracked()` makes `for_each` return [`BatchStats`].
 ///
@@ -270,9 +270,9 @@ pub struct ParQueryIter<'w, Q: QueryTarget, F: QueryFilter = ()> {
     /// scaled down from it, so a query with large components gets smaller
     /// slices.
     total_components_size_bytes: usize,
-    /// The label's own zone name, made once by `.label("system_name")`.
+    /// The label's own scope name, made once by `.label("system_name")`.
     label: Option<crate::profiling::ScopeName>,
-    /// The parallel-scope zone name built from the label by `.label`.
+    /// The parallel scope name built from the label by `.label`.
     parallel_scope: Option<crate::profiling::ScopeName>,
     /// The label's text, which keys its recorded splitting hint.
     label_text: Option<&'static str>,
@@ -320,7 +320,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
         iterator_timings: std::sync::Arc<std::sync::Mutex<crate::world::IteratorTimings>>,
         total_components_size_bytes: usize,
     ) -> Self {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create parallel query iterator",
             [(
                 "Matching archetype ranges for parallel iteration: {}",
@@ -341,7 +341,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
     }
 
     /// Attaches a label, usually the system name, used to name this iterator's
-    /// Tracy zones.
+    /// Tracy scopes.
     pub fn label(mut self, system_name: &'static str) -> Self {
         self.label = Some(crate::profiling::ScopeName::from_static_label(system_name));
         self.label_text = Some(system_name);
@@ -516,7 +516,7 @@ where
             };
         }
 
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "prepare batches",
             [
                 ("Total entities to process: {}", total_entities),
@@ -595,7 +595,7 @@ where
     /// This is the fallback below the parallel threshold. Tracked and untracked
     /// calls both run this path, so the rows run the same way whichever result
     /// the caller asked for.
-    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "profiling-tracy"), allow(unused_variables))]
     fn run_sequential<Func>(
         &self,
         visit_row: &Func,
@@ -605,7 +605,7 @@ where
     where
         Func: Fn(Q::Item<'_>),
     {
-        let _zone = crate::profile_scope!("sequential iteration below the parallel threshold");
+        let _scope = crate::profile_scope!("sequential iteration below the parallel threshold");
         crate::profile_message!(
             "rayon workload below parallel threshold: {} entities is less than {} ({} threads x {}), falling back to sequential iteration on the calling thread",
             total_entities,
@@ -646,9 +646,8 @@ where
         let parallel_scope = self.parallel_scope;
         let plan_slices = &plan.slices;
 
-        // Wrap the whole scope in one zone, so the entire parallel section shows
-        // up as a single named block in Tracy.
-        let _zone_scope = if let Some(parallel_scope) = parallel_scope {
+        // Keep the entire parallel section under one named profiling scope.
+        let _parallel_scope_guard = if let Some(parallel_scope) = parallel_scope {
             crate::profile_scope!(
                 name = parallel_scope;
                 [("Total entities to process: {}", plan.total_entities), ("Rayon thread pool size: {}", plan.pool_threads)]
@@ -670,11 +669,11 @@ where
                 scope.spawn(move |_| {
                     let iterator_work_group_slice =
                         &plan_slices[start_index..start_index + count];
-                    // One zone per work group, on the thread that runs it, so the
+                    // One scope per work group, on the thread that runs it, so the
                     // work shows up on the Rayon workers in Tracy instead of only
                     // as the caller waiting inside the parallel scope. The name is
                     // only built while a profiler is connected.
-                    let _zone = if let Some(system_name) = system_label {
+                    let _scope = if let Some(system_name) = system_label {
                         crate::profile_scope!(
                             name = system_name;
                             [
@@ -722,7 +721,7 @@ where
         let batch_count = Arc::new(AtomicUsize::new(0));
         let smallest_batch_size = Arc::new(AtomicUsize::new(usize::MAX));
         let largest_batch_size = Arc::new(AtomicUsize::new(0));
-        let _zone_dist = crate::profile_scope!(
+        let _scope_distribution = crate::profile_scope!(
             "start distribution",
             [
                 ("Work slices prepared: {}", plan.slices.len()),
@@ -736,9 +735,8 @@ where
         let parallel_scope = self.parallel_scope;
         let plan_slices = &plan.slices;
 
-        // Wrap the whole scope in one zone, so the entire parallel section shows
-        // up as a single named block in Tracy.
-        let _zone_scope = if let Some(parallel_scope) = parallel_scope {
+        // Keep the entire parallel section under one named profiling scope.
+        let _parallel_scope_guard = if let Some(parallel_scope) = parallel_scope {
             crate::profile_scope!(
                 name = parallel_scope;
                 [("Total entities to process: {}", plan.total_entities), ("Rayon thread pool size: {}", plan.pool_threads)]
@@ -762,9 +760,9 @@ where
                 let largest_batch_size = &largest_batch_size;
                 let iterator_work_group_slice = &plan_slices[start_index..start_index + count];
                 scope.spawn(move |_| {
-                    // One zone per thread group - all its slices run contiguously,
+                    // One scope per thread group - all its slices run contiguously,
                     // with no gap for another task on the same thread.
-                    let zone = if let Some(system_name) = system_label {
+                    let scope = if let Some(system_name) = system_label {
                         crate::profile_scope!(
                             name = system_name;
                             [
@@ -783,7 +781,7 @@ where
                     };
                     // The detail text is compiled out when the fine lane is.
                     let _ = (iterator_work_group_index, iterator_work_group_total);
-                    zone.text(format_args!("thread {:?}", std::thread::current().id()));
+                    scope.text(format_args!("thread {:?}", std::thread::current().id()));
 
                     let visited_row_count = run_group::<Q, F, _>(
                         archetype_ranges,
@@ -791,7 +789,7 @@ where
                         spawned_row_visitor,
                     );
 
-                    zone.text(format_args!("{} processed", visited_row_count));
+                    scope.text(format_args!("{} processed", visited_row_count));
 
                     batch_count.fetch_add(1, Ordering::Relaxed);
                     smallest_batch_size.fetch_min(visited_row_count, Ordering::Relaxed);

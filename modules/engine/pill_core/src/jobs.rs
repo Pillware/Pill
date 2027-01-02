@@ -116,7 +116,7 @@ impl<T> Drop for Job<T> {
 }
 
 /// Runs `work` on the background pool and returns its handle.
-/// `name` labels the job's profiler zone; inline, the work runs when its result is taken.
+/// `name` labels the job's profiler scope; inline, the work runs when its result is taken.
 pub fn spawn<T: Send + 'static>(
     name: &'static str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -136,7 +136,7 @@ pub fn spawn<T: Send + 'static>(
             *slot = Slot::Running;
         }
         let result = {
-            let _zone = crate::profile_scope!(name = ScopeName::from_static_label(name));
+            let _scope = crate::profile_scope!(name = ScopeName::from_static_label(name));
             catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_text(payload.as_ref()))
         };
         *job_shared.lock() = Slot::Done(result);
@@ -153,7 +153,7 @@ pub fn spawn<T: Send + 'static>(
 /// Runs `work` on the background pool with no handle; inline, runs it now. A panic is logged.
 pub fn spawn_detached(name: &'static str, work: impl FnOnce() + Send + 'static) {
     let run = move || {
-        let _zone = crate::profile_scope!(name = ScopeName::from_static_label(name));
+        let _scope = crate::profile_scope!(name = ScopeName::from_static_label(name));
         if let Err(payload) = catch_unwind(AssertUnwindSafe(work)) {
             crate::error!(
                 target: crate::telemetry::telemetry_target::SYSTEM,

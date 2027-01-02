@@ -365,7 +365,7 @@ impl Renderer {
         frame: &RenderFrame,
         assets: &AssetManager,
     ) -> Result<FrameOutcome> {
-        let upload_zone = pill_core::profile_scope!("renderer: upload queries");
+        let upload_scope = pill_core::profile_scope!("renderer: upload queries");
         self.update_pass_pipelines();
         self.written_buffer_bytes = 0;
         pipelines.shared.upload(self, frame, assets);
@@ -397,9 +397,9 @@ impl Renderer {
         let drawables = picture.map_or(0, |picture| picture.read(|p| p.drawables(shared)));
         self.metrics.instances = drawables as u32;
         self.metrics.instance_bytes = self.written_buffer_bytes;
-        drop(upload_zone);
+        drop(upload_scope);
 
-        let _submit_zone = pill_core::profile_scope!("renderer: submit");
+        let _submit_scope = pill_core::profile_scope!("renderer: submit");
         self.drawn_surfaces.clear();
         let mut outcome = FrameOutcome::Skipped;
         for (id, camera, transform) in surfaces {
@@ -490,6 +490,7 @@ impl Renderer {
         transform: &TransformComponent,
         frame: &RenderFrame,
     ) -> Result<Option<DrawnSurface>> {
+        let is_captured = self.captures_surface(id);
         let Some(target) = self.surface_targets.get_mut(&id) else {
             return Ok(None);
         };
@@ -514,7 +515,7 @@ impl Renderer {
             camera_bind_group: renderer_camera.bind_group.clone(),
             passes: Vec::new(),
             part: Part::default(),
-            is_captured: self.state.render_graph_capture_frames_remaining > 0,
+            is_captured,
             earlier: Vec::new(),
             roles: Vec::new(),
         });
@@ -533,7 +534,6 @@ impl Renderer {
             viewport: opened.viewport,
             size: opened.size,
         };
-        let is_captured = self.state.render_graph_capture_frames_remaining > 0;
         let context = is_captured.then(|| self.frame_context(frame, &view));
         let mut surface_frame = SurfaceFrame::new(view, SURFACE_COLOR, SURFACE_DEPTH, clear_color);
         surface_frame.generation = depth_generation;
@@ -542,12 +542,9 @@ impl Renderer {
             return Ok(None);
         };
         drawn?;
-        let submission = self.state.finish_surface_frame(
-            recording.earlier,
-            recording.encoder,
-            opened.image,
-            opened.viewport,
-        )?;
+        let submission =
+            self.state
+                .finish_surface_frame(recording.earlier, recording.encoder, opened.image)?;
         if let Some(target) = self.surface_targets.get_mut(&id) {
             target.frame_gate.submitted(submission);
             target.note_presented();

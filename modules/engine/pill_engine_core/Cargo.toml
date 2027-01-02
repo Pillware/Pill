@@ -42,8 +42,12 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 pill_engine = { path = "../pill_engine" }
 
 [features]
-# Tracy zones, text, plots, messages, frame marks, sampling and context switches.
-profiling = [
+# The scope recorder, the scope tree and scopes for captures.
+profiling = ["pill_core/profiling"]
+# Adds the Tracy backend: scopes, plots, frame marks, log lines, sampling and
+# context switches.
+profiling-tracy = [
+    "profiling",
     "dep:tracy-client",
     "tracy-client/enable",
     "tracy-client/sampling",
@@ -53,36 +57,19 @@ profiling = [
     "tracy-client/code-transfer",
     "tracy-client/callstack-inlines",
     "tracy-client/crash-handler",
-    "pill_core/profiling",
-    "pill_core/tracy",
+    "pill_core/profiling-tracy",
 ]
-# Fine-grained profiling zones.
+# Adds the fine-grained per-entity lane.
 profiling-fine = ["profiling", "pill_core/profiling-fine"]
-# Tracy's memory view through a profiled allocator; single-image builds only.
-profiling-memory = ["profiling"]
-# Zones and frame marks only.
-profiling-minimal = [
-    "dep:tracy-client",
-    "tracy-client/enable",
-    "tracy-client/sampling",
-    "tracy-client/ondemand",
-    "pill_core/profiling-minimal",
-]
-# Profiling plus instrumentation checks.
-profiling-verify = [
-    "profiling",
+# Adds Tracy's verification instrumentation checks.
+profiling-tracy-verify = [
+    "profiling-tracy",
     "tracy-client/verify",
-    "pill_core/profiling-verify",
+    "pill_core/profiling-tracy-verify",
 ]
 # Development host only: hot patching, persistence migration and storage
 # relayout. A module without it still loads into a host that has it.
 development = []
-
-# Emit repeated numerical measurements through the shared `metrics` recorder.
-# The engine records them through `pill_core::capture`, so the recorder comes
-# with `pill_core`; a build without this feature still records for a running
-# profiling trace.
-metrics = ["pill_core/metrics"]
 
 [lib]
 name = "pill_engine_core"

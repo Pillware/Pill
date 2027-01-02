@@ -270,11 +270,12 @@ install_rust() {
 
 # --- 3. Shader compiler (Slang) ----------------------------------------------
 
-# The pinned release; keep it equal to setup_windows_environment.ps1. The renderer-data
+# The pinned release; keep it equal to setup_windows_environment.ps1 and to
+# SLANG_VERSION in .github/workflows. The renderer-data
 # crate's build script and the host's shader watcher both shell out to
 # `slangc`; the zip is relocatable (its rpath is `$ORIGIN/../lib`), so an
 # install that keeps bin/ and lib/ together works from ~/.local without root.
-SLANG_VERSION="2025.21.2"
+SLANG_VERSION="2025.24"
 
 install_slangc() {
     if command -v slangc > /dev/null 2>&1; then

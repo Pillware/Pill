@@ -26,6 +26,10 @@ from core.editor_log_tokens import (
     SELECTION_CHANGED_TOKEN,
     SPLASH_HIDDEN_TOKEN,
     SPLASH_SHOWN_TOKEN,
+    STARTUP_BATCH_CRATES_TOKEN,
+    SPLITTER_PROBE_OFFSETS,
+    SPLITTER_PROBE_TIMEOUT,
+    SYSTEM_FRAME_REMOVED_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -62,12 +66,34 @@ def run_startup_and_hover_steps(state: StepState) -> None:
         "created at {}".format(splash_shown, splash_hidden, window_created)
     )
     print_ok("the startup splash was shown and hidden")
+    session.wait_for_match(
+        log_layout.message_then_fields_pattern(
+            re.escape(SYSTEM_FRAME_REMOVED_TOKEN),
+            r"\s+fills_screen=false\s+moved=false\s+resized=false",
+        ),
+        60,
+        "the system frame went and left the window in place",
+    )
+
+    # While the startup batch runs, the host precalculates the crates it will
+    # compile, which is the total the splash counts up to.
+    crates_line = session.wait_for_match(
+        log_layout.message_then_fields_pattern(
+            re.escape(STARTUP_BATCH_CRATES_TOKEN), r"\s+total=(\d+)\s+settled=\d+"
+        ),
+        120,
+        "the startup batch's crate total",
+    )
+    crate_total = int(re.search(r"total=(\d+)", crates_line).group(1))
+    assert crate_total > 0, f"the batch planned no crates: {crates_line}"
+    print_ok(f"the startup batch planned its crates: {crate_total}")
     session.wait_for_match(log_layout.message_then_fields_pattern(re.escape(SCENE_SURFACE_TOKEN), r"\s+surface=1\s+detached=false"),
         120,
         "scene surface",
     )
-    # Both scene viewports attach at startup: the Scene tab's surface
-    # and the second viewport's.
+    # Both scene viewports attach: the default layout's Scene tab at startup,
+    # and the second viewport the session opens through New Scene View once
+    # the shell has loaded (`open_second_scene_view`).
     session.wait_occurrence(
         log_layout.message_then_fields_pattern(re.escape(SCENE_SURFACE_TOKEN), r"\s+surface=\d+\s+detached=false"),
         2,
@@ -307,7 +333,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
             )
         except TimeoutError:
             # Nothing answered: the shell took the click - a badge, a chip or the
-            # floating toolbox - and no scene pick was ever asked.
+            # viewport toolbar - and no scene pick was ever asked.
             print_ok(f"click at ({click_x:.0f}, {click_y:.0f}) was the UI's, next")
             continue
         if found == PICK_ENTITY_PATTERN:
@@ -336,23 +362,40 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     # one-pixel line still moves the split - and the scene window, which
     # the shell places at the dock's own rectangle, moves with it. The
     # band is the line plus eight points of grab width on each side, so a
-    # press four points above the scene's bottom edge is inside it and
+    # press a few points above the scene's bottom edge is inside it and
     # was outside the four points the dock shipped with.
     badge_begin = session.length()
     splitter_x = scene_x + scene_width * 0.5
-    splitter_y = scene_y + scene_height - 4.0
     # A hover on the band asks the dock for the resize cursor, which the
     # executable maps and logs on change - the half of the splitter's
-    # story a drag cannot show.
-    hover_begin = session.length()
-    session.send(f"hover ui {splitter_x:.0f} {splitter_y:.0f}")
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(CURSOR_ICON_TOKEN), r'\s+icon="ResizeVertical"'),
-        30,
-        "the resize cursor over the splitter",
-        hover_begin,
+    # story a drag cannot show. Where the band sits depends on the bottom
+    # row's tab bar, which moves with the tabs the default layout docks
+    # there, so the hover tries points further and further above the scene's
+    # bottom edge and keeps the first one that gets the resize cursor.
+    resize_cursor_pattern = log_layout.message_then_fields_pattern(
+        re.escape(CURSOR_ICON_TOKEN), r'\s+icon="ResizeVertical"'
     )
-    print_ok("hovering the splitter asked for the resize cursor")
+    splitter_y = None
+    for offset_above_edge in SPLITTER_PROBE_OFFSETS:
+        candidate_y = scene_y + scene_height - offset_above_edge
+        hover_begin = session.length()
+        session.send(f"hover ui {splitter_x:.0f} {candidate_y:.0f}")
+        try:
+            session.wait_either([resize_cursor_pattern], SPLITTER_PROBE_TIMEOUT, hover_begin)
+        except TimeoutError:
+            continue
+        splitter_y = candidate_y
+        break
+    assert splitter_y is not None, (
+        "no hover from {} to {} points above the scene's bottom edge got the resize cursor".format(
+            SPLITTER_PROBE_OFFSETS[0], SPLITTER_PROBE_OFFSETS[-1]
+        )
+    )
+    print_ok(
+        "hovering the splitter {:.0f} points above the scene's edge asked for the resize cursor".format(
+            scene_y + scene_height - splitter_y
+        )
+    )
 
     state.badge_begin = badge_begin
     state.begin = begin

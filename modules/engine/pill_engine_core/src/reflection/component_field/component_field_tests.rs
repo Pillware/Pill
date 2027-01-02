@@ -20,7 +20,7 @@
 //! test rather than against what the derive would generate.
 
 // Current crate
-use super::codec::{decode_scalar, encode_scalar, is_scalar_tag, scalar_size};
+use super::codec::{decode_field, decode_scalar, encode_scalar, is_scalar_tag, scalar_size};
 use super::*;
 use crate::component::{Component, ComponentId};
 use crate::component_registry::ComponentFieldDescriptor;
@@ -546,7 +546,10 @@ fn captured_opaque_payloads_round_trip_and_are_pinned_to_their_field() {
             &[("mystery".to_string(), captured_payload.clone())],
         )
         .expect("the captured image builds");
-    assert_eq!(component_image, 0xAAAA_BBBBu32.to_ne_bytes());
+    assert_eq!(
+        component_image.into_plain_bytes(),
+        0xAAAA_BBBBu32.to_ne_bytes()
+    );
 
     // A payload whose size or tag does not match the field is refused.
     let short_payload = FieldValue::Opaque {
@@ -566,15 +569,57 @@ fn captured_opaque_payloads_round_trip_and_are_pinned_to_their_field() {
         bytes: bytes.clone(),
     };
     assert_eq!(
-        world.build_component_image(
-            &component_name,
-            &[("mystery".to_string(), mistagged_payload)],
-        ),
+        world
+            .build_component_image(
+                &component_name,
+                &[("mystery".to_string(), mistagged_payload)],
+            )
+            .map(ComponentImage::into_plain_bytes),
         Err(ComponentFieldError::TypeMismatch {
             field: "mystery".to_string(),
             expected: "struct:NoSuchTypeExists",
             found: "opaque",
         })
+    );
+}
+
+/// A component without a recorded default starts with its references unset.
+///
+/// Its image starts from zeros, and a zeroed reference is a valid reference to
+/// entity 0, not an unset one.
+#[test]
+fn a_component_built_without_a_default_starts_with_unset_references() {
+    static FOLLOWER_FIELDS: &[ComponentFieldDescriptor] = &[ComponentFieldDescriptor {
+        name: "target",
+        type_tag: "entity",
+        offset: 0,
+        size: std::mem::size_of::<Entity>(),
+        align: std::mem::align_of::<Entity>(),
+        element_count: 0,
+        decorators: std::borrow::Cow::Borrowed(&[]),
+    }];
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct Follower {
+        target: Entity,
+    }
+    impl Component for Follower {}
+
+    let mut world = World::new();
+    world.register_component_with_layout::<Follower>(FOLLOWER_FIELDS);
+    let component_name = crate::component::ComponentRegistry::registered_name::<Follower>();
+
+    let image_bytes = world
+        .build_component_image(&component_name, &[])
+        .expect("the image builds")
+        .into_plain_bytes();
+    assert_eq!(
+        decode_field(&image_bytes, &FOLLOWER_FIELDS[0]),
+        FieldValue::Entity {
+            id: Entity::NULL.id(),
+            generation: Entity::NULL.generation(),
+        }
     );
 }
 
@@ -1552,4 +1597,130 @@ fn an_undeclared_enum_field_stays_opaque() {
         .component_field_layout(ComponentId::of::<ShapedProbe>())
         .expect("registered with a layout");
     assert_eq!(layout[1].type_tag, "struct:ProbeShape");
+}
+
+// =============================================================================
+// Entity references
+// =============================================================================
+
+/// A component with a single reference and an array of them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReferenceHolder {
+    /// The single reference.
+    target: Entity,
+    /// The array.
+    neighbours: [Entity; 2],
+}
+impl Component for ReferenceHolder {}
+
+/// Its layout, tagged the way the derive tags the two fields.
+static REFERENCE_HOLDER_FIELDS: &[ComponentFieldDescriptor] = &[
+    ComponentFieldDescriptor {
+        name: "target",
+        type_tag: "entity",
+        offset: 0,
+        size: std::mem::size_of::<Entity>(),
+        align: 8,
+        element_count: 0,
+        decorators: std::borrow::Cow::Borrowed(&[]),
+    },
+    ComponentFieldDescriptor {
+        name: "neighbours",
+        type_tag: "array:entity",
+        offset: std::mem::size_of::<Entity>(),
+        size: 2 * std::mem::size_of::<Entity>(),
+        align: 8,
+        element_count: 2,
+        decorators: std::borrow::Cow::Borrowed(&[]),
+    },
+];
+
+/// Only the references that name the old handle move, and only their rows
+/// count as changed.
+#[test]
+fn replacing_entity_references_reaches_fields_and_arrays() {
+    let mut world = World::new();
+    world.register_component_with_layout::<ReferenceHolder>(REFERENCE_HOLDER_FIELDS);
+    let previous = Entity::from_raw(40, 1);
+    let assigned = Entity::from_raw(40, 2);
+    let bystander = Entity::from_raw(41, 1);
+    let mut spawn_holder = |target, neighbours| {
+        world
+            .create_entity()
+            .with(ReferenceHolder { target, neighbours })
+            .build()
+            .expect("entity builds")
+    };
+    let referrer = spawn_holder(previous, [bystander, previous]);
+    let unrelated = spawn_holder(bystander, [bystander, Entity::NULL]);
+
+    assert_eq!(world.replace_entity_references(previous, assigned), 2);
+    assert_eq!(
+        world.get_component::<ReferenceHolder>(referrer),
+        Some(&ReferenceHolder {
+            target: assigned,
+            neighbours: [bystander, assigned],
+        })
+    );
+    assert_eq!(
+        world.get_component::<ReferenceHolder>(unrelated),
+        Some(&ReferenceHolder {
+            target: bystander,
+            neighbours: [bystander, Entity::NULL],
+        })
+    );
+    assert_eq!(world.replace_entity_references(previous, assigned), 0);
+}
+
+/// What a read of an array of references returns can be written back.
+#[test]
+fn an_array_of_references_writes_back_what_it_read() {
+    let mut world = World::new();
+    world.register_component_with_layout::<ReferenceHolder>(REFERENCE_HOLDER_FIELDS);
+    let component_name = crate::component::ComponentRegistry::registered_name::<ReferenceHolder>();
+    let holder = ReferenceHolder {
+        target: Entity::NULL,
+        neighbours: [Entity::from_raw(3, 4), Entity::NULL],
+    };
+    let source = world
+        .create_entity()
+        .with(holder)
+        .build()
+        .expect("entity builds");
+    let destination = world
+        .create_entity()
+        .with(ReferenceHolder {
+            target: Entity::NULL,
+            neighbours: [Entity::NULL; 2],
+        })
+        .build()
+        .expect("entity builds");
+    let neighbours = world
+        .read_component_field(source, &component_name, "neighbours")
+        .expect("the array reads");
+    world
+        .write_component_field(destination, &component_name, "neighbours", neighbours)
+        .expect("the array writes back");
+    assert_eq!(
+        world.get_component::<ReferenceHolder>(destination),
+        Some(&holder)
+    );
+
+    // One element of another kind refuses the whole write.
+    let mixed_elements = FieldValue::Array(vec![
+        FieldValue::Entity {
+            id: 1,
+            generation: 1,
+        },
+        FieldValue::U32(5),
+    ]);
+    assert!(matches!(
+        world.write_component_field(destination, &component_name, "neighbours", mixed_elements),
+        Err(ComponentFieldError::TypeMismatch { .. })
+    ));
+    assert_eq!(
+        world.get_component::<ReferenceHolder>(destination),
+        Some(&holder)
+    );
 }

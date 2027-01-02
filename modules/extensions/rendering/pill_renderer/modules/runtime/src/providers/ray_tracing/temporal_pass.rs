@@ -26,7 +26,7 @@ const SHADER: &str = include_str!("../../../res/shaders/raytracing/temporal_comp
 
 /// A history holds what its signal does: four 16-bit floats.
 pub(crate) const HISTORY_BYTES_PER_PIXEL: u64 = 8;
-/// How many frames each signal's history spans, 8 bits each.
+/// How many frames each signal's history covers, 8 bits each.
 pub(crate) const LENGTHS_BYTES_PER_PIXEL: u64 = 4;
 
 const RESET_MODE_NONE: u32 = 0;

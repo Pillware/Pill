@@ -6,20 +6,23 @@ REQUIREMENTS: Python 3.11+ (standard library only).
 DESCRIPTION
     The development host already measures most of what a benchmark wants and
     prints it; these parsers turn those lines into numbers. They match the
-    rendered layout `core/log_layout.py` describes (`[time] LEVEL target
-    message | field=value ...`), on lines already stripped of colour:
+    rendered layout the host's formatter produces (`[time] LEVEL target
+    message | field=value ...`, with a `│ ` gutter on a block's later lines),
+    on lines already stripped of colour:
 
-      Heartbeat | fps=18.6 entity_count=200001
       module build started | step=1 steps=2 module="pill_rendering"
       module DLL loaded successfully | module="ecs_performance_rust" abi_version=1
       watching for source changes | module="ecs_performance_rust" ...
-      Hot reload finished | duration=(build=1040ms, stage=1.0ms, load=1.3ms,
-          init=0.2ms, migrate=0.1ms) | size=... | module=pill_spline | ...
-      crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 340ms
-      Total cascaded reload duration: 3.52s (3516ms)
+      Hot reload finished - Success
+      │ duration=4.63s (build=4502ms, stage=20.6ms, load=6.3ms, init=0.5ms,
+      │     migrate=0.2ms)
+      │ size=2.4MB
+      │ module=pill_spline
+      │ kind=module hot reload
+      │ number=2
+      │     crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 340ms
+      │ total duration=6.10s          (a cascade, one group per reloaded artifact)
       attaching the engine renderer to the window surface | width=1280 height=720
-      GPU timestamps                (engine.gpu_profiling, every 120 frames)
-      │ shadow                  :  0.412 ms
 
     plus the startup analytics table under
     `BUILD / LINK / HOT-RELOAD ANALYTICS`, whose rows give every module's
@@ -42,22 +45,25 @@ FIRST_FRAME_TOKEN = "First frame presented"
 UPLOADS_DRAINED_TOKEN = "Uploads drained"
 RENDERER_READY_TOKEN = "renderer ready"
 LOAD_READY_PATTERN = re.compile(r"Load `([^`]+)` ready")
-
 HEARTBEAT_PATTERN = re.compile(r"Heartbeat\s*\|\s*fps=([0-9.]+)\s+entity_count=(\d+)")
 MODULE_BUILD_STARTED_PATTERN = re.compile(r'module build started\s*\|\s*step=(\d+)\s+steps=(\d+)\s+module="([^"]+)"')
 MODULE_DLL_LOADED_PATTERN = re.compile(r'module DLL loaded successfully\s*\|\s*module="([^"]+)"')
-HOT_RELOAD_FINISHED_PATTERN = re.compile(
-    r"Hot reload finished\s*\|\s*duration=\(build=([0-9.]+)ms,\s*stage=([0-9.]+)ms,\s*"
-    r"load=([0-9.]+)ms,\s*init=([0-9.]+)ms,\s*migrate=([0-9.]+)ms\).*?\|\s*module=(\S+)"
+# The heading that opens a reload report: the transaction is over when it
+# prints, and its outcome is the word after the dash.
+HOT_RELOAD_FINISHED_PATTERN = re.compile(r"Hot reload finished - (Success|Failure)")
+# The first detail line of one event: the transaction's seconds, then the
+# phases inside the parentheses.
+RELOAD_DURATION_PATTERN = re.compile(
+    r"duration=([0-9.]+)s\s*\(build=([0-9.]+)ms,\s*stage=([0-9.]+)ms,\s*"
+    r"load=([0-9.]+)ms,\s*init=([0-9.]+)ms,\s*migrate=([0-9.]+)ms\)"
 )
+# One `key=value` detail line of an event, behind the block's gutter.
+RELOAD_FIELD_PATTERN = re.compile(r"^[│|]\s*(size|module|kind|number|route|copies)=(.+?)\s*$")
+# A cascade's closing line, which gives the whole transaction's seconds.
+RELOAD_TOTAL_PATTERN = re.compile(r"^[│|]\s*total duration=([0-9.]+)s\s*$")
 CRATES_REBUILT_PATTERN = re.compile(r"crates rebuilt by cargo:\s*(.*)$")
-TOTAL_RELOAD_PATTERN = re.compile(r"Total (cascaded )?reload duration:.*?\((\d+)ms\)")
 ANALYTICS_SUMMARY_PATTERN = re.compile(r"elapsed:\s*([0-9.]+)s\s+builds:\s*(\d+)\s+reloads:\s*(\d+)")
 HOST_MEMORY_PATTERN = re.compile(r"host RSS\s*([0-9.]+)MB")
-# The renderer's GPU profile block (`engine.gpu_profiling`): a heading, then one
-# `label : 1.234 ms` line per timed pass, each line led by the block's bar.
-GPU_TIMESTAMPS_HEADING_TOKEN = "GPU timestamps"
-GPU_PASS_LINE_PATTERN = re.compile(r"^[│|]\s*(.+?)\s*:\s*([0-9.]+)\s*ms$")
 # The renderer attaching to a window: the surface size frames are drawn at.
 SURFACE_ATTACHED_PATTERN = re.compile(r"attaching the engine renderer to the window surface\s*\|\s*width=(\d+)\s+height=(\d+)")
 # A duration as the analytics print it: `1.88s`, `2.4ms`, `370ms`, `1m 12s`.
@@ -78,28 +84,50 @@ def parse_duration_milliseconds(text: str) -> Optional[float]:
     return minutes * 60_000.0 + milliseconds
 
 
-def parse_heartbeat(text: str) -> Optional[Tuple[float, int]]:
-    """`(fps, entity_count)` from one Heartbeat line, or None."""
-    match = HEARTBEAT_PATTERN.search(text)
-    if not match:
-        return None
-    return float(match.group(1)), int(match.group(2))
+def parse_hot_reload_blocks(lines: Iterable[str]) -> List[Dict[str, Any]]:
+    """Every event of the hot reload blocks among `lines`, one dict per event.
 
-
-def parse_hot_reload_finished(text: str) -> Optional[Dict[str, Any]]:
-    """The phases of one `Hot reload finished` line, in milliseconds, plus the module."""
-    match = HOT_RELOAD_FINISHED_PATTERN.search(text)
-    if not match:
-        return None
-    build, stage, load, init, migrate, module = match.groups()
-    return {
-        "module": module,
-        "build_ms": float(build),
-        "stage_ms": float(stage),
-        "load_ms": float(load),
-        "init_ms": float(init),
-        "migrate_ms": float(migrate),
-    }
+    A block opens with its heading, which names the outcome for everything in
+    it, then carries one detail group per event: the duration line with its
+    phases, then `size`, `module`, `kind` and `number`, plus `route` and
+    `copies` for a function hot reload. A cascade closes with a `total
+    duration` line, which reports the whole transaction's seconds and is read
+    into the last event as `transaction_ms`.
+    """
+    events: List[Dict[str, Any]] = []
+    outcome: Optional[str] = None
+    current: Optional[Dict[str, Any]] = None
+    for raw_line in lines:
+        text = raw_line.strip()
+        heading = HOT_RELOAD_FINISHED_PATTERN.search(text)
+        if heading:
+            outcome = heading.group(1).lower()
+            current = None
+            continue
+        if outcome is None:
+            continue
+        duration = RELOAD_DURATION_PATTERN.search(text)
+        if duration:
+            current = {"outcome": outcome}
+            events.append(current)
+            current["duration_ms"] = float(duration.group(1)) * 1000.0
+            current["build_ms"] = float(duration.group(2))
+            current["stage_ms"] = float(duration.group(3))
+            current["load_ms"] = float(duration.group(4))
+            current["init_ms"] = float(duration.group(5))
+            current["migrate_ms"] = float(duration.group(6))
+            continue
+        if current is None:
+            continue
+        total = RELOAD_TOTAL_PATTERN.match(text)
+        if total:
+            current["transaction_ms"] = float(total.group(1)) * 1000.0
+            continue
+        field_match = RELOAD_FIELD_PATTERN.match(text)
+        if field_match:
+            key, field_value = field_match.group(1), field_match.group(2)
+            current[key] = int(field_value) if key in ("number", "copies") else field_value
+    return events
 
 
 def parse_crates_rebuilt(text: str) -> List[Tuple[str, float]]:
@@ -118,35 +146,6 @@ def parse_crates_rebuilt(text: str) -> List[Tuple[str, float]]:
     return crates
 
 
-def parse_total_reload_milliseconds(text: str) -> Optional[float]:
-    """The whole transaction's duration from a `Total ... reload duration` line."""
-    match = TOTAL_RELOAD_PATTERN.search(text)
-    return float(match.group(2)) if match else None
-
-
-def parse_gpu_timestamp_blocks(lines: Iterable[str]) -> List[Dict[str, float]]:
-    """Every `GPU timestamps` block among `lines`: one `{pass: milliseconds}` per report.
-
-    The renderer prints the block every 120 frames when `engine.gpu_profiling`
-    is set, one `label : 1.234 ms` line per timed pass under the heading.
-    """
-    reports: List[Dict[str, float]] = []
-    current: Optional[Dict[str, float]] = None
-    for raw_text in lines:
-        text = raw_text.strip()
-        if GPU_TIMESTAMPS_HEADING_TOKEN in text:
-            current = {}
-            reports.append(current)
-            continue
-        if current is None:
-            continue
-        # The block's lines follow the heading; anything else ends it.
-        match = GPU_PASS_LINE_PATTERN.match(text)
-        if not match:
-            current = None
-            continue
-        current[match.group(1).strip()] = float(match.group(2))
-    return [report for report in reports if report]
 
 
 def parse_surface_size(text: str) -> Optional[Tuple[int, int]]:

@@ -30,11 +30,12 @@ from core.editor_log_tokens import (
     SYSTEMS_DUMP_TOKEN,
     SYSTEM_EDIT_QUEUED_TOKEN,
     SYSTEM_ROW_PATTERN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     TRANSFORM_COMPONENT,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
+    find_repeated_system_names,
     print_ok,
     StepState,
     ROWS_HEARTBEAT_TIMEOUT_SECONDS,
@@ -107,11 +108,11 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     # Step 4b: the Systems tab's data and controls - the dump lists the
     # registered systems with the state the tab draws, a scripted toggle
     # is a recorded undo step, and the pause and step commands reach the
-    # engine (the rows heartbeat carries the pause state the tab's
-    # button reads).
+    # engine (the rows heartbeat carries the pause state the menu bar's
+    # play toolbar button reads).
 
-    def dump_systems_state() -> "tuple[dict[int, bool], bool]":
-        """One `dump systems` round-trip: index -> enabled, and the pause flag."""
+    def dump_systems_state() -> "tuple[dict[int, bool], bool, str]":
+        """One `dump systems` round-trip: index -> enabled, the pause flag and the dump text."""
         seen = occurrence_count(session, re.escape(SYSTEMS_DUMP_TOKEN))
         begin = session.length()
         session.send("dump systems")
@@ -126,10 +127,38 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
             int(match.group(1)): match.group(4) == "true"
             for match in re.finditer(SYSTEM_ROW_PATTERN, dump)
         }
-        return states, "paused=true" in dumped
+        return states, "paused=true" in dumped, dump
 
-    states, paused = dump_systems_state()
+    states, paused, dump = dump_systems_state()
     assert states, "the systems dump carried no rows"
+    # Each row carries where the system runs and what it touches: the phase
+    # and order it is listed by, the edit-mode gate the play mark reads, and
+    # the access lists the expanded row names.
+    assert re.search(
+        r'\s+phase="(?:pre_project|project|post_project)"\s+order=-?\d+'
+        r"\s+run_in_edit_mode=(?:true|false)\s+uses_commands=(?:true|false)"
+        r'\s+component_reads="[^"]*"\s+component_writes="[^"]*"'
+        r'\s+resource_reads="[^"]*"\s+resource_writes="[^"]*"',
+        dump,
+    ), "a system row lists its phase, order, edit mode and access lists"
+    assert any(
+        match.group(1)
+        for match in re.finditer(
+            r'\s+(?:component_reads|component_writes|resource_reads|resource_writes)="([^"]*)"',
+            dump,
+        )
+    ), "no system row names anything it touches"
+    # An extension's system names the module that owns it, never its place in
+    # the load order.
+    system_owner_names = set(re.findall(r'\s+owner="?([^"]+?)"?\s+enabled=', dump))
+    assert "pill_editor_shell" in system_owner_names, f"the shell's systems name no module: {system_owner_names}"
+    assert not any(
+        system_owner_name.startswith("extension ") for system_owner_name in system_owner_names
+    ), f"a system is listed under a load index: {system_owner_names}"
+    # A module's editor crate links its runtime crate, and the runtime's systems
+    # still have to run once a frame, so no name is listed twice.
+    repeated_system_names = find_repeated_system_names(dump)
+    assert not repeated_system_names, f"systems registered more than once: {repeated_system_names}"
     assert all(states.values()), f"a system started disabled: {states}"
     first_index = min(states)
     # The areas share one editor, and under some keymap presets a key pressed
@@ -147,7 +176,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
             "the engine resumed before the pause checks",
             begin,
         )
-        states, paused = dump_systems_state()
+        states, paused, _ = dump_systems_state()
         assert not paused, "the engine stayed paused after the resume"
     print_ok(f"systems dumped: {len(states)} rows, index {first_index} first")
 
@@ -170,7 +199,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
         begin,
     )
     wait_applied(session, applied_before, "system toggle applied")
-    states, _ = dump_systems_state()
+    states, _, _ = dump_systems_state()
     assert states.get(first_index) is False, "the system toggle did not reach the world"
     begin = session.length()
     applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
@@ -182,11 +211,11 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
         begin,
     )
     wait_applied(session, applied_before, "system undo applied")
-    states, _ = dump_systems_state()
+    states, _, _ = dump_systems_state()
     assert states.get(first_index) is True, "the undo did not restore the system"
 
-    # Pause, step and resume: the commands the tab's header row queues;
-    # the rows heartbeat reports the pause flag the button's label
+    # Pause, step and resume: the commands the menu bar's play toolbar queues;
+    # the rows heartbeat reports the pause flag that toolbar's button
     # reads.
     begin = session.length()
     session.send("command editor.pause_toggle")
@@ -261,7 +290,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
 
     # The viewport's menu opens on a real right-click over the scene:
     # the bottom-left of the viewport, clear of both the overlay chips
-    # (top-right) and the floating toolbox (top-left), which consumes
+    # (top-right) and the viewport toolbar (top edge), which consumes
     # whatever lands on it.
     begin = session.length()
     session.send(f"rclick {state.scene_x + 60} {state.scene_y + state.scene_height - 60}")
@@ -378,7 +407,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(ICON_DECLARED_TOKEN),
-            r'\s+type="pill_rendering::CameraComponent"\s+icon="monitor-play"\s+badge=true',
+            r'\s+type="pill_rendering::CameraComponent"\s+icon="camera"\s+badge=true',
         ),
         30,
         "the camera was declared as a viewport badge",
@@ -391,7 +420,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(ICON_RESOLVED_TOKEN),
-            r'\s+type="pill_rendering::CameraComponent"\s+icon="monitor-play"\s+declared=true',
+            r'\s+type="pill_rendering::CameraComponent"\s+icon="camera"\s+declared=true',
         ),
         30,
         "a declared type resolved to its declared icon",
@@ -415,10 +444,10 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     # been reported by an earlier area, and a second identical report never
     # comes.
     begin = session.length()
-    session.send("tab entities")
+    session.send("panel entities")
     session.wait(
         log_layout.message_then_fields_pattern(
-            re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="entities"'
+            re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="entities"'
         ),
         60,
         "the Entities tab came to the front",

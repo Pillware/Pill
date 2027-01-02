@@ -7,8 +7,6 @@
 //!   systems and their scheduler, the assets, the reflection and scene layers,
 //!   the hot-reload and persistence machinery, and the settings.
 //! - Re-exports the public types at the crate root.
-//! - Configures the Tracy profiled allocator when the `profiling-memory`
-//!   feature is active.
 //!
 //! # Design
 //!
@@ -30,30 +28,6 @@
 // `PillLayout` can be used here: the other derives submit into registries,
 // which live in the facade.
 extern crate self as pill_engine;
-
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// Tracy profiled allocator that reports every allocation in Tracy's memory
-/// view.
-///
-/// Only active with the opt-in `profiling-memory` feature. The sampling rate
-/// comes from
-/// [`crate::config::PROFILING_MEMORY_ALLOCATIONS_SAMPLING_FREQUENCY`].
-///
-/// It is declared here and not in the `profiling` module because it is
-/// generic. Every DLL that links it creates its own copy, and that copy calls
-/// Tracy's C entry points directly. Those entry points exist only inside
-/// `pill_core.dll`, which exports Rust symbols alone, so a separate extension
-/// DLL fails to link with "undefined symbol ___tracy_emit_memory_*".
-#[cfg(feature = "profiling-memory")]
-#[global_allocator]
-static PROFILED_ALLOCATOR: tracy_client::ProfiledAllocator<std::alloc::System> =
-    tracy_client::ProfiledAllocator::new(
-        std::alloc::System,
-        crate::config::PROFILING_MEMORY_ALLOCATIONS_SAMPLING_FREQUENCY,
-    );
 
 // =============================================================================
 // Public Modules
@@ -164,7 +138,7 @@ pub use assets::metadata::{
     MetadataSource, PendingReimport, ReimportOutcome, ReimportStart,
 };
 pub use assets::reference::AssetReference;
-pub use assets::standalone::{render_standalone, StandaloneAsset};
+pub use assets::standalone::{hash_file_content, render_standalone, StandaloneAsset};
 pub use assets::storage::{
     Asset, AssetBindingError, AssetBindingResult, AssetGuid, AssetLoadError, AssetLoadResult,
     AssetLoader, AssetManager, Handle,
@@ -189,7 +163,7 @@ pub use services::profiling_trace::{
     ProfilingChannel, ProfilingError, ProfilingFrame, ProfilingManager, ProfilingSample,
     ProfilingStorage, ProfilingTrace, TraceBuilder,
 };
-pub use services::{diagnostics, input, profiling, profiling_trace, time};
+pub use services::{cursor, diagnostics, input, profiling, profiling_trace, time};
 
 // The hot_reload group's modules, under the names callers have always used.
 pub use hot_reload::{hot_patch, persistence};
@@ -206,28 +180,36 @@ pub use ecs::resource::{
     KeptLayoutDeclaration, PlayState, ResHandle, Resource, ResourceId, RestoreEpoch,
 };
 pub use ecs::{archetype, commands, common_components, component, entity, query, resource, world};
-pub use engine::{Engine, PlayRefusal, RunMode, SystemOptions, SystemOwner, SystemSnapshot};
+pub use engine::{
+    Engine, PlayRefusal, RunMode, SystemDetail, SystemOptions, SystemOwner, SystemSnapshot,
+    UNNAMED_COMPONENT, UNNAMED_RESOURCE,
+};
 pub use error::{EngineError, SystemError, SystemFailure};
 pub use frame_breakdown::{
     phase_rows_overlap, FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep,
-    FrameStepTiming, SystemTiming,
+    FrameStepTiming, FrameSystemRegistration, SystemTiming,
 };
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
-pub use hot_reload::persistence::{PersistResourceManifestEntry, ResourceSnapshot};
+pub use hot_reload::persistence::{
+    PersistResourceManifestEntry, ResetComponentType, ResourceSnapshot,
+};
 pub use pill_core::DynamicBuffer;
 pub use reflection::component_field::{
     parse_enum_tag, ComponentFieldError, EnumFieldTag, FieldValue,
 };
 pub use reflection::component_fields::{ComponentFieldId, ComponentFields};
 pub use reflection::{component_field, component_fields, component_registry, type_names};
+pub use scene::field_encoding::{decode_field_value, encode_field_value, SavedReferenceReader};
 pub use scene::saved_references::{
     restore_asset_reference, saved_reference, SavedAssetReference, SavedEntityLink,
     SavedEntityLinks, SavedReference,
 };
 pub use scene::scene::{
     load_scene, save_scene, Scene, SceneDocument, SceneEntity, SceneLoad, SceneSave,
+    UnresolvedReference, SCENE_VERSION,
 };
 pub use scene::startup_scene::{apply_startup_scene, queue_startup_scene, StartupScene};
+pub use services::cursor::{CursorMode, CursorRequest};
 pub use services::input::{
     ButtonState, GamepadAxis, GamepadButton, Input, InputEvent, KeyCode, Modifiers, MouseButton,
     PlayerId, RumbleRequest, ScrollDelta,

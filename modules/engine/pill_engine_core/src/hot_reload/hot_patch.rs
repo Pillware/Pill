@@ -11,6 +11,8 @@
 //!   [`HotSlot::install`] compares before it accepts a patch.
 //! - Counts a patched system's panics and queues a [`FaultReport`] for the host,
 //!   which rolls the system back to its earlier code.
+//! - Names the loaded image an address belongs to ([`find_loaded_image`]), so a
+//!   registry several DLLs submit into can keep to one DLL's copies.
 //! - Rewrites a function's first bytes on Windows x86-64 ([`patch_prologue`] and
 //!   [`restore_prologue`]), and refuses to do so on every other target.
 //! - Provides [`verify_abi`], the self-check for the one platform assumption
@@ -584,6 +586,59 @@ impl Default for PlainSlot {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// =============================================================================
+// The loaded image an address belongs to
+// =============================================================================
+
+/// Returns the base address of the loaded image (the executable or a DLL)
+/// that holds `address`, code or static data alike.
+///
+/// A registry that more than one DLL submits into lists every copy of a
+/// function, one per DLL that links its crate. This is how a resolver keeps to
+/// the copy in its own image: it compares the image of a descriptor's slot or
+/// body with the image of its own code. `None` when the address lies in no
+/// loaded image, and always off Windows, where no DLL is reloaded and the
+/// question does not arise.
+#[cfg(windows)]
+pub fn find_loaded_image(address: usize) -> Option<usize> {
+    // Look the image up by an address inside it, and leave its reference
+    // count alone: the caller only compares the base and never frees it.
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(
+            flags: u32,
+            module_name: *const u16,
+            module: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let mut image_handle: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: with `FROM_ADDRESS` the name argument is read as an address and
+    // never dereferenced as a string, and the call writes only the
+    // `image_handle` local. `UNCHANGED_REFCOUNT` means there is no handle to close.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut image_handle,
+        )
+    };
+    if found == 0 || image_handle.is_null() {
+        return None;
+    }
+    Some(image_handle as usize)
+}
+
+/// Returns the base address of the loaded image that holds `address`.
+///
+/// Always `None` off Windows: no host there loads one crate into several
+/// reloadable images, so every caller keeps the first match it finds.
+#[cfg(not(windows))]
+pub fn find_loaded_image(_address: usize) -> Option<usize> {
+    None
 }
 
 // =============================================================================

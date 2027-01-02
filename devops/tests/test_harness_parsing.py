@@ -495,17 +495,25 @@ def check_editor_load_set_is_verified() -> None:
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         binary = root / "pill_editor.exe"
-        binary.write_bytes(b"")
+        binary.write_bytes(b"imports pill_editor_core.dll")
         # The binary must lead the newest editor source, or the source check
         # answers first and the load set is never consulted.
         rebuilt = time.time() + 3600.0
         os.utime(binary, (rebuilt, rebuilt))
-        # A shared dylib from the same build is older than the binary.
+        # The shared dylibs from the same build are older than the binary, which
+        # reaches `pill_core` only through `pill_editor_core`.
+        (root / "pill_editor_core.dll").write_bytes(b"imports pill_core.dll")
         shared = root / "pill_core.dll"
         shared.write_bytes(b"")
         if verify_editor_binary(binary) is not None:
             fail("a dylib older than the binary must pass the load-set check")
-        # Touching it afterwards leaves the two from different builds.
+        # A dylib the editor never imports may be newer: no launch loads it.
+        unrelated = root / "pill_unrelated.dll"
+        unrelated.write_bytes(b"")
+        os.utime(unrelated, (rebuilt + 60.0, rebuilt + 60.0))
+        if verify_editor_binary(binary) is not None:
+            fail("a newer dylib the editor does not import must be accepted")
+        # Touching an imported one afterwards leaves the two from different builds.
         touched = rebuilt + 60.0
         os.utime(shared, (touched, touched))
         refusal = verify_editor_binary(binary)
@@ -523,19 +531,19 @@ def check_editor_state_writers_share_one_path() -> None:
 
     session = EditorSession("probe-state-files")
     session.run_directory.mkdir(parents=True, exist_ok=True)
-    preferences = session.write_appdata_yaml("preferences.yaml", {"history_step_cap": 400})
+    editor_settings = session.write_appdata_yaml("editor_settings.yaml", {"history_step_cap": 400})
     keybindings = session.editor_state_directory / "keybindings.yaml"
     session.write_keybindings({"preset": "default"})
-    session.write_preferences({"history_step_cap": 200})
-    if preferences != session.editor_state_directory / "preferences.yaml":
+    session.write_editor_settings({"history_step_cap": 200})
+    if editor_settings != session.editor_state_directory / "editor_settings.yaml":
         fail(
             "write_appdata_yaml must write into editor_state_directory, "
-            f"not {preferences.parent}"
+            f"not {editor_settings.parent}"
         )
     if not keybindings.is_file():
         fail("write_keybindings must write into editor_state_directory")
     expected = {
-        "preferences.yaml": {"history_step_cap": 200},
+        "editor_settings.yaml": {"history_step_cap": 200},
         "keybindings.yaml": {"preset": "default"},
     }
     for name, document in expected.items():
@@ -674,6 +682,13 @@ def check_dependency_records_carry_kind_and_directory() -> None:
         linked_kinds = {dependency.kind for dependency in crate.linked()}
         if linked_kinds != {"normal", "build"}:
             fail(f"linked() must keep normal and build, not dev: {sorted(linked_kinds)}")
+        # A member listed by name is kept although `exclude` covers it, as cargo
+        # does; the same exclusion drops a member only a glob finds.
+        if [member.name for member in workspace_members(modules)] != ["a", "b"]:
+            fail("a member listed by name must be kept even when it is excluded")
+        (modules / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["*"]\nexclude = ["b"]\n', encoding="utf-8"
+        )
         if [member.name for member in workspace_members(modules)] != ["a"]:
             fail("the excluded member was kept by the expansion")
         broken = modules / "broken" / "Cargo.toml"
@@ -736,6 +751,10 @@ def check_hook_and_ci_lint_the_same_files() -> None:
         fail("git ls-files returned no Rust files")
     for name in tracked:
         path = REPOSITORY_ROOT / name
+        # Committed translator output and third-party forks are nobody's to
+        # restyle here, so neither side lints them.
+        if {"generated", "forks"}.intersection(path.parent.parts):
+            continue
         if not lint.is_linted(path):
             fail(f"a tracked Rust file is outside the lint's scope: {name}")
         if path.resolve() not in scanned:

@@ -55,9 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 // External crates
-#[cfg(feature = "development")]
-use pill_core::debug;
-use pill_core::{error, info, warn};
+use pill_core::{debug, error, warn};
 use serde::{de::DeserializeOwned, Serialize};
 
 // Current crate
@@ -774,7 +772,7 @@ mod tests {
 
         let retiring_glue_drop_count_before = RETIRING_GLUE_DROP_COUNT.load(Ordering::SeqCst);
         let arriving_glue_drop_count_before = ARRIVING_GLUE_DROP_COUNT.load(Ordering::SeqCst);
-        let migrated_entity_count = world
+        let migrated_rows = world
             .migrate_component_column_in_place(
                 component_id,
                 serialize_retiring_component,
@@ -784,7 +782,7 @@ mod tests {
                 None,
             )
             .expect("the in-place migration runs on a native column");
-        assert_eq!(migrated_entity_count, 1);
+        assert_eq!(migrated_rows.migrated_row_count, 1);
 
         assert_eq!(
             RETIRING_GLUE_DROP_COUNT.load(Ordering::SeqCst),
@@ -877,7 +875,7 @@ mod tests {
             let serialize_current_component = world.persist_serializers[&component_id];
             let deserialize_current_component = world.persist_deserializers[&type_name];
             let insert_current_component = world.persist_inserters[&component_id];
-            let migrated_entity_count = world
+            let migrated_rows = world
                 .migrate_component_column_in_place(
                     component_id,
                     serialize_retiring_component,
@@ -887,7 +885,8 @@ mod tests {
                     None,
                 )
                 .expect("the in-place migration runs on a native column");
-            assert_eq!(migrated_entity_count, 2);
+            assert_eq!(migrated_rows.migrated_row_count, 1);
+            assert_eq!(migrated_rows.reset_entities.len(), 1);
         }
 
         #[test]
@@ -938,7 +937,7 @@ mod tests {
             let deserialize_current_component = world.persist_deserializers[&type_name];
             let insert_current_component = world.persist_inserters[&current_component_id];
 
-            let migrated_entity_count = world
+            let migrated_rows = world
                 .migrate_component_across_archetypes(
                     retiring_component_id,
                     current_component_id,
@@ -947,7 +946,8 @@ mod tests {
                     insert_current_component,
                 )
                 .expect("the archetype move runs");
-            assert_eq!(migrated_entity_count, 2);
+            assert_eq!(migrated_rows.migrated_row_count, 1);
+            assert_eq!(migrated_rows.reset_entities.len(), 1);
 
             let decoded_after = ticks_of(&world, decoded, current_component_id);
             let reset_after = ticks_of(&world, reset, current_component_id);

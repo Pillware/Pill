@@ -5,8 +5,8 @@
 //!
 //! - [`editor_command`]: the wasm export the editor page calls with one
 //!   scripted line per call.
-//! - [`take_scripted_lines`]: the function a running runner calls once a
-//!   frame to take the queued lines.
+//! - [`take_scripted_lines`]: the function the web runner calls once a frame
+//!   to take the queued lines.
 //!
 //! # Design
 //!
@@ -28,8 +28,8 @@ thread_local! {
 /// Queues one scripted line for the next frame of whichever editor runner
 /// this build links.
 #[wasm_bindgen]
-pub fn editor_command(line: &str) {
-    SCRIPTED_LINES.with(|lines| lines.borrow_mut().push(line.to_owned()));
+pub fn editor_command(scripted_line: &str) {
+    SCRIPTED_LINES.with(|lines| lines.borrow_mut().push(scripted_line.to_owned()));
 }
 
 /// Takes the lines queued since the last frame, leaving the queue empty.

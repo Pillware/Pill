@@ -102,9 +102,9 @@ def percentile(values: Sequence[float], fraction: float) -> float:
     return ordered[min(len(ordered) - 1, int(fraction * (len(ordered) - 1)))]
 
 
-def nice_step(span: float, count: int) -> float:
-    """A 1, 2 or 5 times a power of ten step that cuts `span` into about `count` parts."""
-    raw = span / max(count, 1)
+def nice_step(time_range: float, count: int) -> float:
+    """A 1, 2 or 5 times a power of ten step that cuts `time_range` into about `count` parts."""
+    raw = time_range / max(count, 1)
     magnitude = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1.0
     for multiple in (1, 2, 5, 10):
         if multiple * magnitude >= raw:
@@ -180,7 +180,7 @@ def plot(
             out.append(f'<line class="grid" x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{top + PANEL_HEIGHT}"/>')
         out.append(f'<text class="t2" x="{x:.1f}" y="{plots_bottom + 16}" text-anchor="middle">{tick_text(tick)}</text>')
         tick += step
-    out.append(f'<text class="t2" x="{LEFT + plot_width}" y="{plots_bottom + 32}" text-anchor="end">seconds since the metrics export started</text>')
+    out.append(f'<text class="t2" x="{LEFT + plot_width}" y="{plots_bottom + 32}" text-anchor="end">seconds since the capture export started</text>')
 
     # Hitch bands over every panel, each with its frame's metrics as a tooltip.
     for row in hitches:
@@ -287,7 +287,8 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
         print(f"{options.frames}: no frames to plot", file=sys.stderr)
         return 1
     hitch_ms = options.hitch_ms if options.hitch_ms is not None else 1.5 * options.budget_ms
-    output.write_text(plot(frames, read_events(events), options.budget_ms, hitch_ms, options.title or options.frames.name))
+    drawing = plot(frames, read_events(events), options.budget_ms, hitch_ms, options.title or options.frames.name)
+    output.write_text(drawing, encoding="utf-8", newline="\n")
     print(output)
     return 0
 

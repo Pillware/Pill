@@ -30,6 +30,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 // External crates
+use pill_core::capture::{Channel, LabelledMetric, Metric, Unit};
 use pill_core::platform::Instant;
 use pill_core::rayon::prelude::*;
 use pill_core::telemetry::telemetry_target;
@@ -37,15 +38,65 @@ use pill_core::warn;
 
 // Current crate
 use crate::commands::{CommandError, CommandQueue};
-use crate::component::Tick;
+use crate::component::{ComponentId, Tick};
 use crate::config::ParallelProcessingConfig;
 use crate::error::{SystemError, SystemFailure};
 use crate::frame_breakdown::FrameStep;
+use crate::resource::ResourceId;
 use crate::scheduler::{RunPhase, SystemAccess, SystemScheduler};
 use crate::system::{IntoSystem, ReadOnlySystemParam, System, SystemParam};
 use crate::world::{
     set_per_thread_last_run_tick, set_per_thread_this_run_tick, ChangeOrigin, World,
 };
+
+// =============================================================================
+// Capture Metrics
+// =============================================================================
+
+static ECS_ENTITIES: Metric = Metric::gauge("ecs.entities")
+    .unit(Unit::Count)
+    .channel(Channel::ENTITY_COUNT)
+    .description("Entities in the world");
+static ECS_ARCHETYPES: Metric = Metric::gauge("ecs.storage.archetypes")
+    .unit(Unit::Count)
+    .channel(Channel::ARCHETYPE_COUNT)
+    .description("Archetypes the world stores");
+static ECS_SYSTEMS: Metric = Metric::gauge("ecs.systems")
+    .unit(Unit::Count)
+    .channel(Channel::SYSTEM_COUNT)
+    .description("Registered systems");
+static ECS_COMPONENTS: Metric = Metric::gauge("ecs.components")
+    .unit(Unit::Count)
+    .channel(Channel::COMPONENT_COUNT)
+    .description("Registered component types");
+static ECS_MEMORY_ESTIMATE: Metric = Metric::gauge("ecs.memory_estimate_kb")
+    .unit(Unit::Count)
+    .channel(Channel::MEMORY)
+    .description("Estimated world memory in kilobytes");
+static ECS_FRAME_TIME: Metric = Metric::histogram("ecs.frame_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Engine pass time from frame start to the end of systems");
+static ECS_SYSTEM_TIME: LabelledMetric = Metric::histogram("ecs.system_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::SYSTEM_DURATIONS)
+    .description("Time one system took")
+    .label("system");
+static FRAME_STEP_TIME: LabelledMetric = Metric::histogram("engine.frame_step_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time one frame step took")
+    .label("step");
+static FRAME_SECTION_TIME: LabelledMetric = Metric::histogram("engine.frame_section_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time a frontend spent outside the engine frame, by section")
+    .label("section");
+static FRAME_SUBSECTION_TIME: LabelledMetric = Metric::histogram("engine.frame_subsection_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time one part of a frontend frame section took")
+    .label("subsection");
 
 // =============================================================================
 // SystemOwner
@@ -130,7 +181,8 @@ impl SystemOwner {
 
 impl std::fmt::Display for SystemOwner {
     /// Writes `project`, `project editor`, `renderer`, `engine` or
-    /// `extension <n>`; this is the one place an owner becomes text.
+    /// `extension <n>`. [`Engine::describe_system_owner`] gives an extension's
+    /// module name instead.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.extension_index() {
             None if *self == Self::PROJECT => formatter.write_str("project"),
@@ -149,7 +201,7 @@ impl std::fmt::Display for SystemOwner {
 /// One registered system with its runtime bookkeeping.
 ///
 /// Holds the system's name, its boxed instance, its access pattern, whether
-/// it is enabled, and the per-frame timing data that the Tracy span and the
+/// it is enabled, and the per-frame timing data that the Tracy scope and the
 /// utilization metrics read.
 struct RegisteredSystem {
     /// The phase of the frame this system runs in.
@@ -178,7 +230,7 @@ struct RegisteredSystem {
     run_in_edit_mode: bool,
     /// Name used for registration, debugging, and profiling.
     name: String,
-    /// The zone name the system's profiling zones use, made once at
+    /// The scope name the system's profiling scopes use, made once at
     /// registration so a run formats nothing per frame.
     scope_name: crate::profiling::ScopeName,
     /// Who registered this system; a hot reload removes systems by owner.
@@ -202,19 +254,12 @@ struct RegisteredSystem {
     enabled: bool,
     /// Running average of this system's execution time in nanoseconds,
     /// smoothed over about the last 32 frames. It is shown in the system's
-    /// Tracy span as the splitting hint; the parallel iterators keep their own
+    /// Tracy scope as the splitting hint; the parallel iterators keep their own
     /// per-label timing.
     average_duration_nanos: u64,
     /// Execution time in nanoseconds from the most recent frame, used by the
     /// parallel-utilization metrics.
     last_duration_nanos: u64,
-    /// How many times this system ran in the frame-breakdown window.
-    ///
-    /// Reset every time a window is taken. The count keeps a run that costs
-    /// nothing visible apart from a system that never ran at all.
-    window_run_count: u32,
-    /// The system's total time in nanoseconds over the frame-breakdown window.
-    window_run_nanos: u64,
     /// The `run_if` conditions, in declaration order.
     ///
     /// Empty for a plain system. A skipped system keeps its place in the
@@ -238,12 +283,12 @@ struct BatchMember<'a> {
     last_run_tick: u32,
     /// Tick reserved for this member on the dispatching thread.
     this_run_tick: u32,
-    /// Registration name, for the Tracy span and the failure record.
+    /// Registration name, for the Tracy scope and the failure record.
     name: &'a str,
-    /// The zone name made at registration, shared with the sequential path.
+    /// The scope name made at registration, shared with the sequential path.
     scope_name: crate::profiling::ScopeName,
-    /// The Tracy zone color for this system, from its owner.
-    zone_color: u32,
+    /// The Tracy scope color for this system, from its owner.
+    scope_color: u32,
     /// Whether this member runs in this batch.
     runs_this_batch: bool,
 }
@@ -276,6 +321,48 @@ pub struct SystemSnapshot {
     /// True when another registered system shares this name, so the UI can
     /// warn instead of toggling an ambiguous target.
     pub name_is_ambiguous: bool,
+}
+
+// =============================================================================
+// SystemDetail
+// =============================================================================
+
+/// The name a system's component access reports when the component registry
+/// holds no name for it.
+pub const UNNAMED_COMPONENT: &str = "<unnamed component>";
+
+/// The name a system's resource access reports when the world holds no name
+/// for it.
+pub const UNNAMED_RESOURCE: &str = "<unnamed resource>";
+
+/// Where a registered system sits in the frame and what it touches, with its
+/// access pattern resolved to names.
+///
+/// [`SystemSnapshot`] is the cheap view the UI reads every frame;
+/// [`Engine::system_details`] builds this expensive companion, resolving every
+/// access id to a name, so a caller builds it when the system list changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemDetail {
+    /// Position in the registration vector; the same index as
+    /// [`SystemSnapshot::index`].
+    pub index: usize,
+    /// The phase of the frame this system runs in.
+    pub phase: RunPhase,
+    /// Sort key within the phase, as registered.
+    pub order: i32,
+    /// Whether the system also runs in edit mode, and while paused.
+    pub run_in_edit_mode: bool,
+    /// Whether the system uses [`Commands`](crate::Commands), and so needs
+    /// exclusive access to the world.
+    pub uses_commands: bool,
+    /// The names of the components the system reads, sorted and deduplicated.
+    pub component_reads: Vec<String>,
+    /// The names of the components the system writes, sorted and deduplicated.
+    pub component_writes: Vec<String>,
+    /// The names of the resources the system reads, sorted and deduplicated.
+    pub resource_reads: Vec<String>,
+    /// The names of the resources the system writes, sorted and deduplicated.
+    pub resource_writes: Vec<String>,
 }
 
 // =============================================================================
@@ -558,7 +645,7 @@ pub struct Engine {
     /// remaining budget after completing the frame's work.
     frame_budget: Option<Duration>,
     /// When true, the sleep that waits for the frame budget is wrapped in a
-    /// Tracy zone named `frame wait`; turn it off to keep the timeline tidy.
+    /// Tracy scope named `frame wait`; turn it off to keep the timeline tidy.
     ///
     /// [`Engine::set_trace_frame_wait`] changes it.
     should_trace_frame_wait: bool,
@@ -585,6 +672,10 @@ pub struct Engine {
     /// must not run before it is resumed. A `Vec` is enough because only a
     /// handful of owners ever exist.
     disabled_owners: Vec<SystemOwner>,
+    /// The package name of each module that loads on its own, by its owner, set
+    /// by [`Engine::set_system_owner_name`]. The names are owned copies, so
+    /// they stay valid after the module that had the name is unloaded.
+    system_owner_names: Vec<(SystemOwner, String)>,
     /// Dispatch slots for hot-patchable systems, keyed by registration name
     /// and, when that differs, by the function's qualified path. A slot holds
     /// the one function pointer a patch replaces.
@@ -620,8 +711,8 @@ impl Engine {
     /// the `Scene` asset type before any generation starts, so a reload cannot
     /// retire that registration.
     pub fn new() -> Self {
-        // Name the main thread before any zone runs on it. Tracy registers a
-        // thread the first time it sees a zone on it, and the thread list
+        // Name the main thread before any scope runs on it. Tracy registers a
+        // thread the first time it sees a scope on it, and the thread list
         // follows registration order, so naming the thread first keeps "main"
         // at the top.
         crate::profile_thread!("main");
@@ -657,6 +748,9 @@ impl Engine {
         let mut world = World::new();
         world.insert_resource(crate::time::Time::new());
         world.insert_resource(crate::input::Input::new());
+        // The cursor a game asks the host for; a host that applies it in a
+        // Game view reads the value after the frame.
+        world.insert_resource(crate::cursor::CursorRequest::default());
         world.insert_resource(crate::asset::AssetManager::new());
         // The world's restore counter, in the form a system can read. It
         // starts at zero and only a play session's Stop moves it.
@@ -691,6 +785,7 @@ impl Engine {
             frame_breakdown: crate::frame_breakdown::FrameBreakdownState::new(),
             active_owner: SystemOwner::PROJECT,
             disabled_owners: Vec::new(),
+            system_owner_names: Vec::new(),
             hot_patch_registry: crate::hot_patch::HotPatchRegistry::new(),
             module_settings: std::collections::BTreeMap::new(),
         };
@@ -720,40 +815,37 @@ impl Engine {
 
     /// Turns the console frame breakdown on or off; it starts off.
     ///
-    /// While it is on, the engine records how long each frame step took, how
-    /// long each system ran and how often, and the sections a frontend adds
-    /// through [`Engine::record_frame_section`]. A frontend asks for the result
-    /// with [`Engine::take_frame_breakdown`], as often as it likes.
+    /// While it is on, the engine records how long each frame step took
+    /// (`engine.frame_step_ms`) and the sections a frontend adds through
+    /// [`Engine::record_frame_section`] (`engine.frame_section_ms`). A
+    /// frontend builds the console block from captured frames with
+    /// [`Engine::frame_breakdown_from_capture`].
     ///
-    /// Turning it off discards the window in progress, so the next report never
-    /// covers frames from before the switch. A build that never turns it on
-    /// pays nothing: while it is off no step reads a clock and no system total
-    /// grows.
+    /// A build that never turns it on pays nothing: while it is off no step
+    /// reads a clock and no section sample is recorded.
     pub fn set_frame_breakdown(&mut self, enabled: bool) {
         self.frame_breakdown.set_enabled(enabled);
     }
 
-    /// Whether the frame breakdown is recording a window.
+    /// Whether the frame breakdown is recording.
     pub fn frame_breakdown_enabled(&self) -> bool {
         self.frame_breakdown.is_enabled()
     }
 
-    /// Adds time a frontend spent outside the engine frame to the breakdown,
-    /// under a name of its own.
+    /// Records time a frontend spent outside the engine frame, under a name of
+    /// its own.
     ///
     /// A display's draw, or a window's present, belongs to no frame step,
-    /// because both run between two [`Engine::process_frame`] calls. Repeated
-    /// calls with one name add up into one row. Does nothing while the
-    /// breakdown is off.
+    /// because both run between two [`Engine::process_frame`] calls. Does
+    /// nothing while the breakdown is off.
     pub fn record_frame_section(&mut self, section_name: &str, duration: Duration) {
-        self.frame_breakdown.record_section(
-            section_name,
-            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-        );
+        if !self.frame_breakdown.is_enabled() {
+            return;
+        }
+        FRAME_SECTION_TIME.record(section_name, duration.as_secs_f64() * 1000.0);
     }
 
-    /// Adds time a frontend spent inside one of its own sections to the
-    /// breakdown, under a name of its own.
+    /// Records time a frontend spent inside one of its own sections.
     ///
     /// A renderer that splits its draw reports the parts it timed this way. The
     /// block prints them under the section that holds the whole draw, and does
@@ -765,22 +857,35 @@ impl Engine {
         section_name: &str,
         duration: Duration,
     ) {
-        self.frame_breakdown.record_subsection(
-            parent_section_name,
-            section_name,
-            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-        );
+        if !self.frame_breakdown.is_enabled() {
+            return;
+        }
+        let label = format!("{parent_section_name}::{section_name}");
+        FRAME_SUBSECTION_TIME.record(&label, duration.as_secs_f64() * 1000.0);
     }
 
-    /// Hands out the frame breakdown of the window just finished and starts an
-    /// empty one.
+    /// Builds the console frame breakdown for one report window from the
+    /// captured frames that window holds.
     ///
-    /// The window names every system that ran, with its owner, phase, run count
-    /// and total time, and counts the registered systems that did not run.
-    /// Empty while the breakdown is off.
-    pub fn take_frame_breakdown(&mut self) -> crate::frame_breakdown::FrameBreakdown {
-        let recording = self.frame_breakdown.is_enabled();
-        let mut breakdown = self.frame_breakdown.take();
+    /// Every row comes from the capture metrics the engine records while the
+    /// breakdown is on; the engine adds each system's owner and phase and
+    /// marks the phases whose batches overlap.
+    pub fn frame_breakdown_from_capture(
+        &self,
+        frames: &[pill_core::capture::CapturedFrame],
+    ) -> crate::frame_breakdown::FrameBreakdown {
+        let systems: Vec<crate::frame_breakdown::FrameSystemRegistration> = self
+            .systems
+            .iter()
+            .map(
+                |registered_system| crate::frame_breakdown::FrameSystemRegistration {
+                    name: registered_system.name.clone(),
+                    system_owner: registered_system.system_owner.to_string(),
+                    phase: registered_system.phase,
+                },
+            )
+            .collect();
+        let mut breakdown = crate::frame_breakdown::FrameBreakdown::from_capture(frames, &systems);
         // An embedded device runs its batches on one core, one task after another, so its
         // rows never overlap however many systems a batch holds.
         let thread_count = pill_core::rayon::current_num_threads();
@@ -792,28 +897,10 @@ impl Engine {
                 breakdown.mark_phase_batches_overlapping(phase);
             }
         }
-        for registered_system in &mut self.systems {
-            let run_count = std::mem::take(&mut registered_system.window_run_count);
-            let total_nanos = std::mem::take(&mut registered_system.window_run_nanos);
-            // The per-system totals grow whether or not the breakdown is on, so
-            // a report taken while it is off drops them instead of presenting
-            // frames nobody asked to measure.
-            if !recording || run_count == 0 {
-                continue;
-            }
-            breakdown.push_system(crate::frame_breakdown::SystemTiming {
-                name: registered_system.name.clone(),
-                system_owner: registered_system.system_owner.to_string(),
-                phase: registered_system.phase,
-                run_count,
-                total_nanos,
-            });
-        }
-        breakdown.set_registered_system_count(self.systems.len());
         breakdown
     }
 
-    /// Adds one frame step's wall time to the breakdown.
+    /// Records one frame step's wall time as a metric.
     ///
     /// `started_at` comes from
     /// [`FrameBreakdownState::step_started_at`](crate::frame_breakdown::FrameBreakdownState::step_started_at)
@@ -825,9 +912,9 @@ impl Engine {
         started_at: Option<Instant>,
     ) {
         if let Some(started_at) = started_at {
-            self.frame_breakdown.record_step(
-                step,
-                u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            FRAME_STEP_TIME.record(
+                step.metric_label(),
+                started_at.elapsed().as_secs_f64() * 1000.0,
             );
         }
     }
@@ -1157,7 +1244,7 @@ impl Engine {
 
     /// Sets whether the frame-rate limiter's sleep is traced.
     ///
-    /// The zone is named `frame wait`; turn it off to keep the timeline tidy.
+    /// The scope is named `frame wait`; turn it off to keep the timeline tidy.
     pub fn set_trace_frame_wait(&mut self, should_trace_frame_wait: bool) {
         self.should_trace_frame_wait = should_trace_frame_wait;
     }
@@ -1258,6 +1345,71 @@ impl Engine {
                 }
             })
             .collect()
+    }
+
+    /// The run options and the named access of every registered system, in
+    /// registration order.
+    ///
+    /// This resolves every access id to a name, so it is the expensive
+    /// companion of [`Self::system_snapshots`]: a caller builds it when the
+    /// system list changes rather than every frame. `index` matches
+    /// [`SystemSnapshot::index`].
+    pub fn system_details(&self) -> Vec<SystemDetail> {
+        self.systems
+            .iter()
+            .enumerate()
+            .map(|(index, system)| {
+                let access = &system.system_access;
+                SystemDetail {
+                    index,
+                    phase: system.phase,
+                    order: system.order,
+                    run_in_edit_mode: system.run_in_edit_mode,
+                    uses_commands: access.uses_commands,
+                    component_reads: self.resolve_component_access_names(access.component_reads()),
+                    component_writes: self
+                        .resolve_component_access_names(access.component_writes()),
+                    resource_reads: self.resolve_resource_access_names(access.resource_reads()),
+                    resource_writes: self.resolve_resource_access_names(access.resource_writes()),
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves component access ids to their registered names, sorted and
+    /// deduplicated.
+    fn resolve_component_access_names(
+        &self,
+        ids: impl Iterator<Item = ComponentId>,
+    ) -> Vec<String> {
+        let mut component_names: Vec<String> = ids
+            .map(|component_id| {
+                self.world
+                    .component_registry
+                    .get_name(&component_id)
+                    .unwrap_or(UNNAMED_COMPONENT)
+                    .to_owned()
+            })
+            .collect();
+        component_names.sort_unstable();
+        component_names.dedup();
+        component_names
+    }
+
+    /// Resolves resource access ids to their display names, sorted and
+    /// deduplicated.
+    fn resolve_resource_access_names(&self, ids: impl Iterator<Item = ResourceId>) -> Vec<String> {
+        let mut resource_names: Vec<String> = ids
+            .map(|resource_id| {
+                self.world
+                    .resource_display_name(resource_id)
+                    .unwrap_or(UNNAMED_RESOURCE)
+                    .to_owned()
+            })
+            .collect();
+        resource_names.sort_unstable();
+        resource_names.dedup();
+        resource_names
     }
 
     /// Enables or disables the system at `index`.
@@ -1625,7 +1777,7 @@ impl Engine {
     ///
     /// The record is inserted where its `(phase, order)` belongs, not appended.
     /// The scheduler derives execution order from the list's positions, and the
-    /// list spans every artifact, so insertion is what makes an `order` number
+    /// list covers every artifact, so insertion is what makes an `order` number
     /// global. Equal pairs keep insertion order. A system an artifact's
     /// `register` half adds after its declarations therefore runs after them,
     /// and a reload that registers a module's systems again puts them back
@@ -1669,8 +1821,6 @@ impl Engine {
             last_run_tick: 0,
             average_duration_nanos: 0,
             last_duration_nanos: 0,
-            window_run_count: 0,
-            window_run_nanos: 0,
             conditions,
         };
         // Step 1: Find the first system that must run after this one - a later
@@ -1696,6 +1846,51 @@ impl Engine {
     /// name while the engine records which module each system came from.
     pub fn begin_module_registration(&mut self, system_owner: SystemOwner) {
         self.active_owner = system_owner;
+    }
+
+    /// Records the package name of the module that registers its systems under
+    /// `system_owner`, replacing the name the owner had.
+    ///
+    /// A host calls this before it loads the module. The name is what a person
+    /// reads for an extension ([`Self::describe_system_owner`]), and it stops
+    /// another image that links the same crate from registering the crate's
+    /// systems a second time ([`Self::find_owner_of_crate`]).
+    pub fn set_system_owner_name(&mut self, system_owner: SystemOwner, module_name: &str) {
+        self.system_owner_names
+            .retain(|(named_owner, _)| *named_owner != system_owner);
+        self.system_owner_names
+            .push((system_owner, module_name.to_string()));
+    }
+
+    /// Returns the owner of the module built from the crate `crate_name`, or
+    /// `None` when no module that loads on its own has that name.
+    ///
+    /// A package name may hold hyphens where its crate name has underscores,
+    /// and the two count as equal here.
+    pub fn find_owner_of_crate(&self, crate_name: &str) -> Option<SystemOwner> {
+        self.system_owner_names
+            .iter()
+            .find(|(_, module_name)| module_name.replace('-', "_") == crate_name)
+            .map(|(system_owner, _)| *system_owner)
+    }
+
+    /// The owner that systems registered now are recorded under.
+    pub fn active_system_owner(&self) -> SystemOwner {
+        self.active_owner
+    }
+
+    /// Returns the text that names `system_owner` to a person: an extension's
+    /// module name when [`Self::set_system_owner_name`] recorded one, and the
+    /// owner's own text otherwise.
+    pub fn describe_system_owner(&self, system_owner: SystemOwner) -> String {
+        self.system_owner_names
+            .iter()
+            .filter(|(named_owner, _)| named_owner.extension_index().is_some())
+            .find(|(named_owner, _)| *named_owner == system_owner)
+            .map_or_else(
+                || system_owner.to_string(),
+                |(_, module_name)| module_name.clone(),
+            )
     }
 
     /// Returns registration attribution to [`SystemOwner::PROJECT`].
@@ -1892,12 +2087,12 @@ impl Engine {
         let frame_started_at = Instant::now();
         // The scope recorder groups the frame's roots by thread kind, and the
         // thread that runs the frame is the one that marks it here.
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         crate::profiling::recorder::begin_frame();
         let mut deferred_command_flush: Result<(), Vec<CommandError>> = Ok(());
 
         {
-            // Tracy zone: frame = actual work, not including sleep
+            // Tracy scope: frame = actual work, not including sleep
             let _tracy_frame = crate::profile_scope!(
                 "frame",
                 [
@@ -1994,7 +2189,7 @@ impl Engine {
             self.record_step_since(FrameStep::Project, project_started_at);
 
             // Compute parallel-utilization metrics and emit Tracy plots.
-            #[cfg(feature = "profiling")]
+            #[cfg(feature = "profiling-tracy")]
             if !self.systems.is_empty() {
                 let last_run_durations_nanos: Vec<u64> =
                     self.systems.iter().map(|s| s.last_duration_nanos).collect();
@@ -2027,7 +2222,7 @@ impl Engine {
             // their meaning: a paused game runs neither.
             let scripts_started_at = self.frame_breakdown.step_started_at();
             if self.runs_every_system_this_frame || self.run_mode == RunMode::Editing {
-                let _zone = crate::profile_scope!("update scripts");
+                let _scope = crate::profile_scope!("update scripts");
                 self.world
                     .run_script_lifecycle_passes(&mut self.command_queue, self.run_mode);
                 self.world
@@ -2088,27 +2283,24 @@ impl Engine {
             crate::profile_frame_mark!();
 
             self.emit_frame_telemetry(frame_started_at);
-
-            // Step 12: Gather one frame of the profiling trace that is
-            // running, when one is. It runs after the frame's own telemetry,
-            // so the gathered frame holds this frame's values as well as what
-            // the frontend and the renderer recorded since the last gather.
-            crate::profiling_trace::gather_frame(&mut self.world);
-        } // <- frame zone ends here
+        } // <- frame scope ends here
 
         // The frame's work is over. What follows is the frontend's pacing, not
-        // part of the frame, so the breakdown counts the frame here.
-        if self.frame_breakdown.is_enabled() {
-            self.frame_breakdown.record_frame(
-                u64::try_from(frame_started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-        }
-        // The recorder's summary is taken after the `frame` zone closed, so
-        // that zone is part of the tree it reports.
-        #[cfg(feature = "metrics")]
+        // part of the frame, so the capture finishes the frame here.
+        // The recorder's summary is taken after the `frame` scope closed, so
+        // that scope is part of the tree it reports. Its end hook also hands
+        // the frame to the capture producer; a build without the recorder calls
+        // the producer directly.
+        #[cfg(feature = "profiling")]
         crate::profiling::recorder::end_frame();
+        #[cfg(not(feature = "profiling"))]
+        pill_core::capture::finish_frame();
 
-        // Wait out the rest of the frame budget outside the frame zone.
+        // Step 12: Gather one frame of the profiling trace that is running,
+        // after the capture producer finished the frame record.
+        crate::profiling_trace::gather_frame(&mut self.world);
+
+        // Wait out the rest of the frame budget outside the frame scope.
         self.wait_for_frame_budget(frame_started_at);
 
         deferred_command_flush
@@ -2134,7 +2326,7 @@ impl Engine {
     /// project phase with the scripts - so the profiling scope and the
     /// error-on-failure rule live here rather than at both call sites.
     fn execute_deferred_commands(&mut self) -> Result<(), Vec<CommandError>> {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "execute commands",
             [(
                 "Commands queued this frame: {}",
@@ -2179,33 +2371,29 @@ impl Engine {
         );
 
         // The same numbers also go through the shared capture module, which
-        // hands them to the `metrics` recorder when the build has one and
-        // keeps them for a running profiling trace in every build. The
-        // recorder keeps no copy, so a reader that wants these values reads
-        // Tracy, the logs or a trace.
+        // keeps them for a running profiling trace in every build and sends
+        // them to a Tracy plot while a profiler is connected in a
+        // `profiling-tracy` build. The capture keeps no copy a caller can read
+        // back, so a reader that wants these values reads Tracy, the logs or
+        // a trace.
         //
         // The time recorded here measures this pass only, which is why it sits
         // beside the world numbers instead of being named the frame time. The
         // frontend's frame (`engine.frame_time_ms`) runs from the start it
         // passed in to the end of this pass. The loop's period
-        // (`engine.loop_period_ms`) is the whole span between two frame starts,
+        // (`engine.loop_period_ms`) is the whole interval between two frame starts,
         // so it also covers the draw, the present and the wait for the next
         // redraw. The three numbers therefore differ.
-        crate::set_gauge("ecs.entities", self.world.entity_count() as f64);
-        crate::set_gauge(
-            "ecs.storage.archetypes",
-            self.world.storage.archetypes.len() as f64,
-        );
-        crate::set_gauge("ecs.systems", self.systems.len() as f64);
-        crate::set_gauge("ecs.components", self.world.component_registry.len() as f64);
-        crate::record_histogram(
-            "ecs.frame_time_ms",
-            frame_started_at.elapsed().as_secs_f64() * 1000.0,
-        );
+        ECS_ENTITIES.set(self.world.entity_count() as f64);
+        ECS_ARCHETYPES.set(self.world.storage.archetypes.len() as f64);
+        ECS_SYSTEMS.set(self.systems.len() as f64);
+        ECS_COMPONENTS.set(self.world.component_registry.len() as f64);
+        ECS_MEMORY_ESTIMATE.set(self.world.memory_estimate() as f64 / 1024.0);
+        ECS_FRAME_TIME.record(frame_started_at.elapsed().as_secs_f64() * 1000.0);
     }
 
     /// Emits one memory-breakdown block when the archetype set has changed.
-    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "profiling-tracy"), allow(unused_variables))]
     fn emit_archetype_memory_breakdown(&mut self) {
         let current_generation = self.world.storage.archetype_generation;
         if current_generation == self.last_archetype_generation {
@@ -2228,7 +2416,7 @@ impl Engine {
         );
     }
 
-    /// Waits out whatever remains of the frame budget, outside the frame zone.
+    /// Waits out whatever remains of the frame budget, outside the frame scope.
     fn wait_for_frame_budget(&self, frame_started_at: Instant) {
         let Some(budget) = self.frame_budget else {
             return;
@@ -2238,7 +2426,7 @@ impl Engine {
             return;
         }
         if self.should_trace_frame_wait {
-            let _zone = crate::profile_scope!(
+            let _scope = crate::profile_scope!(
                 "frame wait",
                 [
                     ("Frame budget (microseconds): {}", budget.as_micros()),
@@ -2260,7 +2448,7 @@ impl Engine {
     /// [`RunPhase::PostProject`], which always runs on the calling thread after
     /// the frame's last command flush.
     fn run_systems_sequential(&mut self, phase: RunPhase) {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "systems sequential",
             [
                 ("Phase: {}", phase.label()),
@@ -2308,7 +2496,7 @@ impl Engine {
     /// access disjoint state, command-using systems run alone, and every batch
     /// index stays within the `systems` vector.
     fn run_systems_parallel(&mut self, phase: RunPhase) {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "run systems parallel",
             [
                 ("Phase: {}", phase.label()),
@@ -2329,7 +2517,7 @@ impl Engine {
             self.scheduler.execution_graph_of(phase).iter().enumerate()
         {
             let batch_size = systems_batch.len();
-            let _zone: crate::profiling::TracyZone = crate::profile_scope!(
+            let _scope: crate::profiling::ScopeGuard = crate::profile_scope!(
                 "run systems batch";
                 [
                     ("Batch: {}/{}", batch_index + 1, batch_count),
@@ -2374,7 +2562,7 @@ impl Engine {
                 // pointer the workers need. The record keeps the member's
                 // index, its ticks, its name and whether it runs, so the
                 // worker never has to line up separate lists.
-                let _zone = crate::profile_scope!(
+                let _scope = crate::profile_scope!(
                     "setup systems batch",
                     [("Systems in this batch: {}", batch_size)]
                 );
@@ -2395,7 +2583,7 @@ impl Engine {
                         this_run_tick: self.world.increment_change_tick().get(),
                         name: registered_system.name.as_str(),
                         scope_name: registered_system.scope_name,
-                        zone_color: system_zone_color(registered_system.system_owner),
+                        scope_color: system_scope_color(registered_system.system_owner),
                         runs_this_batch: registered_system.enabled
                             && (self.runs_every_system_this_frame
                                 || registered_system.run_in_edit_mode),
@@ -2425,13 +2613,13 @@ impl Engine {
                     crate::query::ptr::SendPtrMut::new(std::ptr::addr_of_mut!(self.world));
                 let command_queue_ptr =
                     crate::query::ptr::SendPtrMut::new(std::ptr::addr_of_mut!(self.command_queue));
-                drop(_zone);
+                drop(_scope);
 
                 // Step 2: Run the batch's systems on Rayon worker threads. One
                 // indexed parallel iterator is used instead of chained `zip()`
                 // calls: deep iterator nesting makes Rayon spend more time
                 // splitting work than running it on small batches.
-                let _zone = crate::profile_scope!(
+                let _scope = crate::profile_scope!(
                     "dispatch systems batch",
                     [("Systems dispatched across rayon: {}", batch_size)]
                 );
@@ -2450,7 +2638,7 @@ impl Engine {
                     }
 
                     // A `run_if` condition decides whether the system runs at
-                    // all. It is evaluated before the zone and the ticks, so a
+                    // all. It is evaluated before the scope and the ticks, so a
                     // skipped member leaves the thread-locals untouched.
                     let conditions_all_hold = {
                         // SAFETY: the same three pointers the system body uses
@@ -2470,8 +2658,8 @@ impl Engine {
                         return;
                     }
 
-                    let _zone = crate::profile_scope!(
-                        color = member.zone_color,
+                    let _scope = crate::profile_scope!(
+                        color = member.scope_color,
                         name = member.scope_name;
                         [("System position in batch: {}", _position), ("Total systems in this batch: {}", batch_size)]
                     );
@@ -2527,7 +2715,7 @@ impl Engine {
                     batch_size,
                     batch_size,
                 );
-                drop(_zone);
+                drop(_scope);
 
                 // Step 3: Fold the batch's failures into the frame record and
                 // advance every system's last-run tick. The failure order follows
@@ -2543,7 +2731,7 @@ impl Engine {
 
                 // After the batch finishes, move every system's
                 // `last_run_tick` to the tick recorded when the batch started.
-                let _advance_zone = crate::profile_scope!(
+                let _advance_scope = crate::profile_scope!(
                     "batch advance ticks",
                     [("Systems advanced: {}", systems_batch.len())]
                 );
@@ -2635,15 +2823,15 @@ impl Default for Engine {
 // Free Functions
 // =============================================================================
 
-/// The Tracy zone color of a system with this owner.
+/// The Tracy scope color of a system with this owner.
 ///
 /// A project's systems are drawn in blue so they stand out from the engine's
 /// and the extensions' work, which keep the viewer's default color.
-fn system_zone_color(system_owner: SystemOwner) -> u32 {
+fn system_scope_color(system_owner: SystemOwner) -> u32 {
     if system_owner == SystemOwner::PROJECT {
-        crate::profiling::PROJECT_SYSTEM_ZONE_COLOR
+        crate::profiling::PROJECT_SYSTEM_SCOPE_COLOR
     } else {
-        crate::profiling::DEFAULT_ZONE_COLOR
+        crate::profiling::DEFAULT_SCOPE_COLOR
     }
 }
 
@@ -2664,13 +2852,13 @@ fn run_registered_system(
     registered_system: &mut RegisteredSystem,
 ) {
     // A condition decides whether the system runs at all, so it is evaluated
-    // before the zone, the change-detection baseline and the timing. A skipped
+    // before the scope, the change-detection baseline and the timing. A skipped
     // system leaves all of them untouched, as if the frame had not reached it.
     if !conditions_hold(registered_system, world, command_queue) {
         return;
     }
     let _tracy_sys = crate::profile_scope!(
-        color = system_zone_color(registered_system.system_owner),
+        color = system_scope_color(registered_system.system_owner),
         name = registered_system.scope_name;
         [("System last ran at tick: {}", registered_system.last_run_tick), ("System splitting hint execution time (ns): {}", registered_system.average_duration_nanos)]
     );
@@ -2731,23 +2919,13 @@ fn record_system_run(
         as u64;
     // Store instantaneous duration for utilization metric.
     registered_system.last_duration_nanos = elapsed_nanos;
-    // Add to the frame-breakdown window. Two additions always, rather than a
-    // switch the parallel batch closure would have to read on every member.
-    registered_system.window_run_count = registered_system.window_run_count.saturating_add(1);
-    registered_system.window_run_nanos = registered_system
-        .window_run_nanos
-        .saturating_add(elapsed_nanos);
+    // The one timing of this system run: the frame breakdown reads the same
+    // samples from the capture, so a run is not measured a second time for it.
     // Only the paths that ran a system reach here, so the series never carries
     // a stale duration for a system that was skipped. It is recorded through
-    // the shared capture module rather than with a `metrics` handle, so a
-    // build without the `metrics` feature still records it for a running
-    // profiling trace.
-    crate::record_histogram_labelled(
-        "ecs.system_time_ms",
-        "system",
-        &registered_system.name,
-        elapsed_nanos as f64 / 1_000_000.0,
-    );
+    // the shared capture module, so a build without a profiling feature still
+    // records it for a running profiling trace.
+    ECS_SYSTEM_TIME.record(&registered_system.name, elapsed_nanos as f64 / 1_000_000.0);
 }
 
 // =============================================================================
@@ -3286,6 +3464,48 @@ mod tests {
         assert_eq!(engine.is_system_enabled("owned_by_module"), None);
     }
 
+    /// A named owner is labelled with its module's name, the newest name wins,
+    /// and an owner without a name keeps its own text.
+    #[test]
+    fn an_owner_is_labelled_with_its_module_name() {
+        let mut engine = Engine::new();
+        let extension_owner = SystemOwner::extension(1);
+        assert_eq!(engine.describe_system_owner(extension_owner), "extension 1");
+
+        engine.set_system_owner_name(extension_owner, "first_sample_module");
+        engine.set_system_owner_name(extension_owner, "sample_module");
+        assert_eq!(
+            engine.describe_system_owner(extension_owner),
+            "sample_module"
+        );
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::extension(2)),
+            "extension 2"
+        );
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::PROJECT),
+            "project"
+        );
+    }
+
+    /// A crate is found by its module's package name whatever separator the name
+    /// uses, and the project keeps its own text when it is named too.
+    #[test]
+    fn a_crate_is_found_by_its_modules_name() {
+        let mut engine = Engine::new();
+        engine.set_system_owner_name(SystemOwner::PROJECT, "my-game");
+
+        assert_eq!(
+            engine.find_owner_of_crate("my_game"),
+            Some(SystemOwner::PROJECT)
+        );
+        assert_eq!(engine.find_owner_of_crate("unknown_module"), None);
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::PROJECT),
+            "project"
+        );
+    }
+
     /// Clearing an owner with no registered systems changes nothing, so a
     /// module that failed to register cannot disturb the rest of the schedule.
     #[test]
@@ -3476,6 +3696,39 @@ mod tests {
         );
     }
 
+    /// The cursor a game asks for is game state: the request a session wrote
+    /// is discarded at Stop, and the engine's default is back afterwards.
+    #[test]
+    fn a_play_session_restores_the_cursor_request() {
+        let mut engine = Engine::new();
+        engine.set_run_mode(crate::engine::RunMode::Editing);
+        assert_eq!(
+            engine
+                .world()
+                .get_resource::<crate::cursor::CursorRequest>(),
+            Some(&crate::cursor::CursorRequest::default()),
+            "the engine inserts the default request"
+        );
+
+        engine.enter_play().expect("a plain world copies");
+        if let Some(request) = engine
+            .world_mut()
+            .get_resource_mut::<crate::cursor::CursorRequest>()
+        {
+            request.mode = crate::cursor::CursorMode::Locked;
+            request.visible = false;
+        }
+
+        assert!(engine.exit_play());
+        assert_eq!(
+            engine
+                .world()
+                .get_resource::<crate::cursor::CursorRequest>(),
+            Some(&crate::cursor::CursorRequest::default()),
+            "Stop puts the edit world's request back"
+        );
+    }
+
     /// Checks that `system_snapshots` reports owners, enabled state and name
     /// ambiguity, and that `set_system_enabled_at` toggles exactly one of two
     /// same-named systems.
@@ -3510,6 +3763,90 @@ mod tests {
         assert!(after_toggle[1].enabled);
         // The name-keyed query sees the first (now disabled) registration.
         assert_eq!(engine.is_system_enabled("duplicate"), Some(false));
+    }
+
+    /// `system_details` carries each system's phase, order and edit-mode gate,
+    /// and resolves its access ids to names: components from the registry,
+    /// resources from the world's tables, and a fixed placeholder for an id the
+    /// world cannot name.
+    #[test]
+    fn system_details_name_the_run_options_and_access() {
+        struct Budget;
+        impl crate::Resource for Budget {}
+        struct Clock;
+        impl crate::Resource for Clock {}
+        struct NeverDeclared;
+        impl crate::Resource for NeverDeclared {}
+
+        let mut engine = Engine::new();
+        // The details indices below assume that no other system is registered.
+        engine.set_ecs_diagnostics_interval(None);
+        engine
+            .world_mut()
+            .register_component::<crate::test_fixtures::Position>();
+        engine
+            .world_mut()
+            .register_component::<crate::test_fixtures::Velocity>();
+        engine.world_mut().register_resource::<Budget>();
+        engine.world_mut().register_resource::<Clock>();
+
+        engine.register_system_with_options(
+            "move",
+            SystemOptions::new(RunPhase::PreProject, 40).with_run_in_edit_mode(true),
+            |_positions: crate::Query<(
+                &crate::test_fixtures::Position,
+                &mut crate::test_fixtures::Velocity,
+            )>,
+             _budget: crate::Res<Budget>,
+             _clock: crate::ResMut<Clock>,
+             _never: crate::Res<NeverDeclared>,
+             _commands: crate::Commands| {},
+        );
+        engine.register_system_with_options(
+            "idle",
+            SystemOptions::new(RunPhase::PostProject, -5),
+            || {},
+        );
+
+        let details = engine.system_details();
+        assert_eq!(details.len(), 2, "one detail per registered system");
+        let moved = &details[0];
+        assert_eq!(moved.index, 0);
+        assert_eq!(moved.phase, RunPhase::PreProject);
+        assert_eq!(moved.order, 40);
+        assert!(moved.run_in_edit_mode, "the system opted into edit mode");
+        assert!(moved.uses_commands, "the system takes Commands");
+        assert_eq!(
+            moved.component_reads,
+            [crate::type_names::stable_type_name::<
+                crate::test_fixtures::Position,
+            >()],
+            "the query's shared component is a read, named as the registry names it"
+        );
+        assert_eq!(
+            moved.component_writes,
+            [crate::type_names::stable_type_name::<
+                crate::test_fixtures::Velocity,
+            >()],
+            "the query's mutable component is a write"
+        );
+        assert_eq!(
+            moved.resource_reads,
+            [UNNAMED_RESOURCE, std::any::type_name::<Budget>()],
+            "a declared resource is named by its type, and no table names the other"
+        );
+        assert_eq!(moved.resource_writes, [std::any::type_name::<Clock>()]);
+
+        let idle = &details[1];
+        assert_eq!(idle.index, 1);
+        assert_eq!(idle.phase, RunPhase::PostProject);
+        assert_eq!(idle.order, -5);
+        assert!(!idle.run_in_edit_mode);
+        assert!(!idle.uses_commands);
+        assert!(idle.component_reads.is_empty());
+        assert!(idle.component_writes.is_empty());
+        assert!(idle.resource_reads.is_empty());
+        assert!(idle.resource_writes.is_empty());
     }
 
     /// The ECS report is opt-in. A fresh engine registers nothing, and the

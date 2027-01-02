@@ -10,13 +10,13 @@ REQUIREMENTS
 DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
-    sets, and records the ride as a **capture**: the engine's metrics export,
-    and with `--spans` also the span stream every zone of every frame.
+    sets, and records the ride as a **capture**: the engine's pill-capture
+    version 3 file, with the scopes channel included when `--scopes` is on.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
     sample per frame - and the engine contributes the frame time, the per-system
-    times, gauges and, with `--spans`, one span per zone. The frame time and the
+    times, gauges and, with `--scopes`, one record per scope. The frame time and the
     rail progress are two per-frame series in the same file, so "frame 812 of
     the ride" is one frame in both.
 
@@ -31,17 +31,22 @@ DESCRIPTION
       slow frames     frames of 1 ms or more
 
     The capture files stay beside the measurement, and `attachments.capture`
-    names them. `--spans` is off by default: a standard-level span stream is
-    about 16 KB per frame, so a 30 s ride at 60 fps is a 30 MB file, while the
-    metrics export of the same ride is well under a megabyte.
+    names them. `--scopes` is off by default: the scopes channel is about 16 KB
+    per frame, so a 30 s ride at 60 fps is a 30 MB file, while the frame metrics
+    of the same ride are well under a megabyte. `--render-graph` adds the
+    render graph detail channel to the windowed capture, so each stable graph
+    version carries a full per-pass record beside the structure records.
 
     The host is built with the renderer unless `--headless` is passed, and is
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
     so a frame is the work and not the display's refresh. A windowed run also
-    turns GPU profiling on (`PILL__ENGINE__GPU_PROFILING=1`), which records every
-    pass's GPU time as a per-frame series beside the frame time. Hot reload
-    watchers are off, so nothing polls the disk while frames are measured. The
-    capture stream is off: a benchmark file is the durable form.
+    names `gpu_pass_times` in `PILL_PROFILING_CHANNELS`, so the renderer records
+    every pass's GPU time as a per-frame series beside the frame time. The capture
+    export needs no profiling feature; only `--scopes` builds with `profiling`,
+    and every run records that build as the `profiling_feature` parameter so a
+    comparison across builds is flagged. Hot reload watchers are off, so nothing
+    polls the disk while frames are measured. The live stream is off: a
+    benchmark file is the durable form.
 
     `--present-mode fifo` waits for the display instead, as a player sees it.
     `--profile release|release-fast` builds the shipping binary (`pill.py
@@ -59,13 +64,15 @@ DESCRIPTION
 USAGE
     python devops/benchmarks/scenarios/flythrough.py [shared options]
         [--project DIR] [--ride-seconds S] [--profile dev|development-optimized|release|release-fast]
-        [--present-mode immediate|fifo] [--headless] [--spans] [--skip-build] [--isolated-host] [--no-warmup]
+        [--present-mode immediate|fifo] [--headless] [--scopes] [--render-graph]
+        [--skip-build] [--isolated-host] [--no-warmup]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/flythrough.py
     python devops/benchmarks/scenarios/flythrough.py --isolated-host
     python devops/benchmarks/scenarios/flythrough.py --ride-seconds 12 --repetitions 6
-    python devops/benchmarks/scenarios/flythrough.py --spans --repetitions 2
+    python devops/benchmarks/scenarios/flythrough.py --scopes --repetitions 2
+    python devops/benchmarks/scenarios/flythrough.py --render-graph --repetitions 2
     python devops/benchmarks/pill-mark.py run flythrough --compare-to previous
 
 --- SCRIPT ---
@@ -90,10 +97,8 @@ from core.host_logs import (  # noqa: E402
     HOT_RELOAD_FINISHED_PATTERN,
     LOAD_READY_PATTERN,
     STARTUP_TOKEN,
-    TOTAL_RELOAD_PATTERN,
     UPLOADS_DRAINED_TOKEN,
-    parse_hot_reload_finished,
-    parse_total_reload_milliseconds,
+    parse_hot_reload_blocks,
 )
 from core.host_runs import (  # noqa: E402
     OPTIMIZED_DEVELOPMENT_PROFILE,
@@ -110,11 +115,14 @@ from core.host_runs import (  # noqa: E402
 )
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.metrics_export import (  # noqa: E402
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
-    SCOPE_PROFILING_ENVIRONMENT_VARIABLE,
-    SPAN_EXPORT_ENVIRONMENT_VARIABLE,
+    SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
+    add_channels,
+    add_render_graph_detail_channel,
 )
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
 from core.statistics import percentile_of_sorted  # noqa: E402
@@ -130,14 +138,13 @@ DEFAULT_RIDE_SECONDS = 30.0
 PROGRESS_METRIC = "open_world.rail.progress"
 # The project's line for the frame that reaches the end of the rail.
 RIDE_COMPLETE_TOKEN = "[open_world] rail complete"
-SCOPE_LEVEL = "standard"
 # The first launch compiles the project and its modules.
 STARTUP_TIMEOUT_SECONDS = 900.0
 # Long enough for a stall to be reported rather than waited out.
 RIDE_TIMEOUT_MARGIN_SECONDS = 120.0
 # An engine frame this long is slow.
 SLOW_FRAME_MS = 1.0
-# The renderer's per-frame GPU series (`engine.gpu_profiling`): one per pass,
+# The renderer's per-frame GPU series (`gpu_pass_times`): one per pass,
 # labelled `{pass=...}`, and the frame's total.
 GPU_PASS_METRIC_PREFIX = "renderer.gpu_pass_ms{pass="
 GPU_TOTAL_METRIC = "renderer.gpu_ms"
@@ -157,18 +164,21 @@ DEFAULT_BUDGET_MS = 16.7
 OVER_BUDGET_PATTERN = re.compile(r"main thread over budget.*?ms=([0-9.]+).*?frame=(\d+)")
 WINDOW_SHOWN_PATTERN = re.compile(r"[Ww]indow shown")
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
-# A reload's window for over-budget lines runs this long past its total line.
+# A reload's window for over-budget lines runs this long past its report.
 RELOAD_BUDGET_TAIL_SECONDS = 0.5
-# A reload can queue more, each with its own total line (a data crate edit
+# A reload can queue more, each with its own report (a data crate edit
 # rebuilds the project, then the renderer). An edit is done once every reload
 # that started after it has ended, and none starts within this long after.
 RELOAD_TRIGGERED_PATTERN = re.compile(r"reload triggered")
-RELOAD_ENDED_PATTERN = re.compile(rf"(?:{TOTAL_RELOAD_PATTERN.pattern})|reload failed")
+RELOAD_ENDED_PATTERN = re.compile(rf"(?:{HOT_RELOAD_FINISHED_PATTERN.pattern})|reload failed")
 RELOAD_CASCADE_SETTLE_SECONDS = 1.0
 # Shipping builds, one folder per project, profile and baked settings.
 SHIPPING_ARTIFACTS = SCRATCH_ROOT / "flythrough" / "artifacts"
 # The renderer's time from one submitted surface frame to the next.
 FRAME_INTERVAL_METRIC = "renderer.frame_interval_ms"
+# The metrics read here that no channel carries: a capture that names its
+# channels records them only when it names them too.
+UNDECLARED_METRICS = (PROGRESS_METRIC, FRAME_INTERVAL_METRIC)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -194,9 +204,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--headless", action="store_true", help="run without the renderer and measure the update only")
     parser.add_argument(
-        "--spans",
+        "--scopes",
         action="store_true",
-        help="also record every zone as a span (about 16 KB per frame)",
+        help="also record every scope (about 16 KB per frame)",
+    )
+    parser.add_argument(
+        "--render-graph",
+        action="store_true",
+        help="also capture full per-pass render graph detail records (windowed runs only)",
     )
     parser.add_argument("--skip-build", action="store_true", help="launch the existing binary without building it")
     parser.add_argument(
@@ -255,7 +270,7 @@ def _ride_frames(window) -> Tuple[List[float], List[int]]:
     if not frame_times or not progress:
         raise BenchmarkFailure(
             f"the capture holds no {FRAME_TIME_METRIC} or {PROGRESS_METRIC} samples; "
-            "is the host built with the `metrics` feature?"
+            "was the capture export active for the host?"
         )
     shared = sorted(set(frame_times) & set(progress))
     if not shared:
@@ -383,26 +398,26 @@ def _over_budget(
     end_seconds: float = float("inf"),
     before_frame: Optional[int] = None,
 ) -> List[float]:
-    """The over-budget spans, in milliseconds, the host logged between two moments,
+    """The over-budget times, in milliseconds, the host logged between two moments,
     and before a frame when `before_frame` is given."""
-    spans = []
+    over_budget_milliseconds = []
     for line in process.lines(0):
         match = OVER_BUDGET_PATTERN.search(line.text)
         if not match or not start_seconds <= line.seconds <= end_seconds:
             continue
         if before_frame is not None and int(match.group(2)) >= before_frame:
             continue
-        spans.append(float(match.group(1)))
-    return spans
+        over_budget_milliseconds.append(float(match.group(1)))
+    return over_budget_milliseconds
 
 
 def _record_budget(
-    context: runner.BenchmarkContext, group: str, prefix: str, label: str, spans: List[float]
+    context: runner.BenchmarkContext, group: str, prefix: str, label: str, over_budget_milliseconds: List[float]
 ) -> None:
-    """Records how many main-thread spans in a window went over budget, and the longest."""
+    """Records how many main-thread steps in a window went over budget, and the longest."""
     context.recorder.add_sample(
         f"{prefix}.over_budget",
-        float(len(spans)),
+        float(len(over_budget_milliseconds)),
         label=f"{label}: iterations over budget",
         unit="count",
         better="lower",
@@ -411,19 +426,19 @@ def _record_budget(
     )
     context.recorder.add_sample(
         f"{prefix}.longest_over_budget",
-        max(spans, default=0.0),
+        max(over_budget_milliseconds, default=0.0),
         label=f"{label}: longest over budget",
         unit="ms",
         better="lower",
         group=group,
-        description="The longest main-thread span over budget; 0 when none was.",
+        description="The longest main-thread step over budget; 0 when none was.",
     )
 
 
 def _record_main_thread(
     context: runner.BenchmarkContext, process: TimedProcess, window, frames: List[int], budget_ms: float
 ) -> None:
-    """Records when the window was shown and the scene was ready, the over-budget spans
+    """Records when the window was shown and the scene was ready, the over-budget times
     before the ride's first frame, and the ride's loop periods over budget."""
     group = "Main-thread budget (startup, then the ride)"
     lines = process.lines(0)
@@ -526,8 +541,10 @@ def _measure_reloads(
         "PILL__HOST__FUNCTION_HOT_PATCHING": "0",
         "OPEN_WORLD_RIDE_SECONDS": f"{ride_seconds + edits * RELOAD_TIMEOUT_SECONDS:.0f}",
         BUDGET_ENVIRONMENT_VARIABLE: f"{budget_ms:g}",
-        EXPORT_ENVIRONMENT_VARIABLE: str(metrics_path),
+        PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(metrics_path),
     }
+    if windowed:
+        extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
     edit_events: List[Tuple[float, str]] = []
     environment = _launch_environment(host_project, binary, quiet=False, extra=extra)
     group = f"Hot reload ({edit_label} edited, save to swap)"
@@ -542,13 +559,13 @@ def _measure_reloads(
                 anchor = process.line_count
                 written = process.elapsed_seconds
                 edit_point.apply()
-                total_line = process.wait_for(
-                    TOTAL_RELOAD_PATTERN,
+                report_line = process.wait_for(
+                    HOT_RELOAD_FINISHED_PATTERN,
                     context.timeout(RELOAD_TIMEOUT_SECONDS),
                     start_index=anchor,
-                    description="the reload's total line",
+                    description="the reload's report heading",
                 )
-                ended_line = total_line
+                ended_line = report_line
                 while True:
                     time.sleep(RELOAD_CASCADE_SETTLE_SECONDS)
                     lines = process.lines(anchor)
@@ -562,21 +579,19 @@ def _measure_reloads(
                         start_index=ended_line.index + 1,
                         description="the queued reload's end",
                     )
-                    if TOTAL_RELOAD_PATTERN.search(ended_line.text):
-                        total_line = ended_line
-                wall = (total_line.seconds - written) * 1000.0
+                    if HOT_RELOAD_FINISHED_PATTERN.search(ended_line.text):
+                        report_line = ended_line
+                wall = (report_line.seconds - written) * 1000.0
                 edit_name = f"edit {edit_index}" if edit_index else "warm-up edit"
-                edit_events.extend([(written, f"{edit_name} saved"), (total_line.seconds, f"{edit_name} reloaded")])
+                edit_events.extend([(written, f"{edit_name} saved"), (report_line.seconds, f"{edit_name} reloaded")])
                 if edit_index == 0:
                     context.log(f"  [warm-up] reload {wall:.0f} ms, not recorded")
                     continue
-                phases = next(
-                    (parse_hot_reload_finished(line.text) for line in process.lines(anchor) if HOT_RELOAD_FINISHED_PATTERN.search(line.text)),
-                    None,
-                ) or {}
+                events = parse_hot_reload_blocks(line.text for line in process.lines(anchor))
+                phases = events[0] if events else {}
                 rows = [
-                    ("reload.wall", "save to reload done", wall, "From the file write to the reload's total line, the watcher included."),
-                    ("reload.total", "host reload total", parse_total_reload_milliseconds(total_line.text), "The host's own total for the reload transaction."),
+                    ("reload.wall", "save to reload done", wall, "From the file write to the reload's report, the watcher included."),
+                    ("reload.total", "host reload total", phases.get("duration_ms"), "The host's own total for the reload transaction."),
                     ("reload.build", "build", phases.get("build_ms"), "The project crate's cargo build."),
                     ("reload.load", "load", phases.get("load_ms"), "Loading the new image."),
                     ("reload.init", "init", phases.get("init_ms"), "The new image's registration (its init, when it has no registration entry point)."),
@@ -585,8 +600,8 @@ def _measure_reloads(
                     if value is not None:
                         context.recorder.add_sample(identifier, value, label=label, unit="ms", better="lower", group=group, description=description)
                 time.sleep(RELOAD_BUDGET_TAIL_SECONDS)
-                spans = _over_budget(process, written, total_line.seconds + RELOAD_BUDGET_TAIL_SECONDS)
-                _record_budget(context, group, "reload.main", "reload", spans)
+                over_budget_milliseconds = _over_budget(process, written, report_line.seconds + RELOAD_BUDGET_TAIL_SECONDS)
+                _record_budget(context, group, "reload.main", "reload", over_budget_milliseconds)
                 context.progress(edit_index, f"reload {wall:.0f} ms (host {phases.get('build_ms', 0):.0f} ms build)")
         return frame_timeline.write(
             metrics_path,
@@ -613,7 +628,7 @@ def _shipping_stub(generated: bool) -> Iterator[None]:
 def _shipping_binary(context: runner.BenchmarkContext, project: Path, features: Tuple[str, str], settings: Dict[str, str]) -> Path:
     """Builds the project's shipping binary, or with --skip-build finds the last one built with the same settings."""
     arguments = context.arguments
-    artifacts = SHIPPING_ARTIFACTS / project.name / f"{arguments.profile}-{arguments.present_mode}{'-spans' if arguments.spans else ''}"
+    artifacts = SHIPPING_ARTIFACTS / project.name / f"{arguments.profile}-{arguments.present_mode}{'-scopes' if arguments.scopes else ''}"
     if arguments.skip_build:
         binary = shipping_artifact(artifacts, arguments.profile)
         if binary is None or not binary.is_relative_to(artifacts):
@@ -633,13 +648,27 @@ def run(context: runner.BenchmarkContext) -> None:
     if ride_seconds <= 0.0:
         raise BenchmarkFailure("--ride-seconds must be greater than zero")
     windowed = not arguments.headless
-    features = ("--features", "rendering,metrics" if windowed else "metrics")
+    if arguments.render_graph and arguments.headless:
+        raise BenchmarkFailure("--render-graph needs a windowed run; remove --headless")
+    host_features: List[str] = ["rendering"] if windowed else []
+    if arguments.scopes:
+        host_features.append("profiling")
+    features = ("--features", ",".join(host_features)) if host_features else ()
+    selected_channels = (
+        SCOPE_CAPTURE_CHANNELS if arguments.scopes else FRAME_CAPTURE_CHANNELS if windowed else None
+    )
+    if selected_channels is not None:
+        selected_channels = add_channels(selected_channels, UNDECLARED_METRICS)
+    if arguments.render_graph and selected_channels is not None:
+        selected_channels = add_render_graph_detail_channel(selected_channels)
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("ride_seconds", ride_seconds)
     recorder.parameter("windowed", windowed)
-    recorder.parameter("spans", arguments.spans)
+    recorder.parameter("scopes", arguments.scopes)
+    recorder.parameter("render_graph", arguments.render_graph)
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("isolated_host", arguments.isolated_host)
+    recorder.parameter("profiling_feature", "on" if arguments.scopes else "off")
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.parameter("reload_edits", arguments.reload_edits)
     recorder.parameter("budget_ms", arguments.budget_ms)
@@ -647,16 +676,15 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("swap_at_s", arguments.swap_at_s)
     recorder.parameter("max_texture", arguments.max_texture)
     recorder.note(
-        "The capture is the engine's metrics export: one frame time and one rail progress sample per frame, "
-        "with the zone spans beside it when --spans is on."
+        "The capture is the engine's pill-capture version 3 file: one frame time and one rail progress "
+        "sample per frame, with the scopes channel in the same file when --scopes is on. Capture export "
+        "needs no profiling feature; --scopes builds the host with the profiling feature."
     )
     shipping = arguments.profile in SHIPPING_PROFILES
     if shipping and (arguments.isolated_host or arguments.reload_edits > 0 or arguments.headless):
         raise BenchmarkFailure("a shipping profile is windowed with no development host: --isolated-host, --reload-edits and --headless need dev")
     # Baked in at build time for a shipping binary; read at launch by a development host.
     settings = {**WINDOWED_SETTINGS_OVERRIDES, "PILL__ENGINE__PRESENT_MODE": arguments.present_mode} if windowed else {}
-    if arguments.spans:
-        settings[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = SCOPE_LEVEL
 
     with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace, _shipping_stub(shipping and not arguments.skip_build):
         modules_root = host_workspace.modules_root if host_workspace is not None else MODULES_ROOT
@@ -679,9 +707,8 @@ def run(context: runner.BenchmarkContext) -> None:
         timelines: List[Tuple[Optional[Path], str]] = []
         for launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
             metrics_path = output_directory / f"ride_{launch_index + 1}.metrics.jsonl"
-            spans_path = output_directory / f"ride_{launch_index + 1}.spans.jsonl"
             extra = {
-                EXPORT_ENVIRONMENT_VARIABLE: str(metrics_path),
+                PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(metrics_path),
                 "OPEN_WORLD_RIDE_SECONDS": repr(ride_seconds),
                 BUDGET_ENVIRONMENT_VARIABLE: f"{arguments.budget_ms:g}",
             }
@@ -689,8 +716,8 @@ def run(context: runner.BenchmarkContext) -> None:
                 extra["PILL_BISTRO_SWAP_AT_S"] = f"{arguments.swap_at_s:g}"
             if arguments.max_texture > 0:
                 extra["PILL_BISTRO_MAX_TEXTURE"] = str(arguments.max_texture)
-            if arguments.spans:
-                extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(spans_path)
+            if selected_channels is not None:
+                extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = selected_channels
             if shipping:
                 environment = shipping_environment(extra)
             else:
@@ -719,7 +746,6 @@ def run(context: runner.BenchmarkContext) -> None:
             if is_warmup:
                 context.log(f"  [warm-up] {len(frame_times)} frames, not recorded")
                 metrics_path.unlink(missing_ok=True)
-                spans_path.unlink(missing_ok=True)
                 continue
             summary = _record_ride(context, frame_times)
             _record_gpu_passes(context, window, frames)
@@ -738,8 +764,6 @@ def run(context: runner.BenchmarkContext) -> None:
             )
             context.progress(repetition, summary)
             capture_files.append(metrics_path.name)
-            if arguments.spans:
-                capture_files.append(spans_path.name)
 
         if arguments.reload_edits > 0:
             timelines.append(_measure_reloads(
@@ -760,14 +784,14 @@ def run(context: runner.BenchmarkContext) -> None:
         "capture",
         {
             "files": capture_files,
-            "spans": arguments.spans,
-            "scope_level": SCOPE_LEVEL if arguments.spans else None,
+            "scopes": arguments.scopes,
+            "profiling_channels": selected_channels,
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (
-                "One metrics export per recorded ride (and, with --spans, one span stream beside it), in this "
-                "run's folder. The frame time, the rail progress and - in a windowed run - every GPU pass's time "
-                "are per-frame series in the metrics export, each naming the frame of its first value."
+                "One capture per recorded ride in this run's folder; with --scopes the scopes channel is in the "
+                "same pill-capture version 3 file. The frame time, the rail progress and - in a windowed run - "
+                "every GPU pass's time are per-frame series naming the frame they belong to."
             ),
         },
     )
@@ -777,7 +801,8 @@ DEFINITION = runner.BenchmarkDefinition(
     name="flythrough",
     title="Flythrough",
     description=(
-        "A camera ride over the open world project, recorded as a capture of metrics and, optionally, spans."
+        "A camera ride over the open world project, recorded as a capture of metrics "
+        "and, optionally, the `scopes` channel."
     ),
     run=run,
     add_arguments=add_arguments,
@@ -786,9 +811,8 @@ DEFINITION = runner.BenchmarkDefinition(
         "python devops/benchmarks/scenarios/flythrough.py",
         "python devops/benchmarks/scenarios/flythrough.py --isolated-host",
         "python devops/benchmarks/scenarios/flythrough.py --ride-seconds 12 --repetitions 6",
-        "python devops/benchmarks/scenarios/flythrough.py --spans --repetitions 2",
+        "python devops/benchmarks/scenarios/flythrough.py --scopes --repetitions 2",
     ),
-    former_names=("camera_flythrough",),
 )
 
 

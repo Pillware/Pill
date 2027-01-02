@@ -10,12 +10,21 @@
 //! - Provide the bridge from the shell's window events to egui's input
 //!   ([`input`]), the editor's egui style ([`style`]) and Phosphor's vendored
 //!   icon fonts with the icons the chrome paints ([`icons`]).
+//! - Provide the switch ([`switch`]) for an on/off setting and the tag
+//!   ([`tag`]) for a short state word.
+//! - Provide the combo button ([`combo_button`]): an action's icon button with
+//!   the chevron that opens its menu joined to its right edge, no gap between.
+//! - Provide the value slider ([`slider`]): one track filled up to the value,
+//!   with a grip at the fill's right edge and the value text at the right end.
+//! - Provide the reference field ([`reference_field`]): the row every panel
+//!   picks an asset, an entity or a settings reference with, its buttons and
+//!   its dropdown, which floats in the shared popup ([`popup`]).
 //! - Own the dock layout: the tab set, the default layout and versioned
 //!   persistence through `egui_dock`'s state ([`layout`]).
 //! - Own the editor's snapshots of the engine and the commands it applies to
 //!   it ([`editor_state`]).
 //! - Own the clipboard documents ([`clipboard`]), the transform gizmos
-//!   ([`gizmo`]) and the floating viewport toolbox ([`toolbox`]).
+//!   ([`gizmo`]) and the shared gizmo controls ([`gizmo_controls`]).
 //! - Own the editor API's callbacks ([`hooks`]): the callbacks an `_editor`
 //!   crate registers, their payloads, the context they run with - the world,
 //!   the editor state ([`viewport`]), the commands they queue and their
@@ -66,7 +75,7 @@
 //! crate: the shell's [`session::EditorShellState`], which a newly loaded shell
 //! generation finds in the world and keeps using. The shell clears egui's data
 //! map on the first frame of every generation
-//! (`pill_editor_shell::shell::claim`), because a value left there
+//! (`pill_editor_shell::shell::pass::claim`), because a value left there
 //! by a previous generation would be read through the vtable of an image that
 //! is no longer loaded.
 
@@ -79,13 +88,23 @@ pub use pill_renderer_api::editor::GBufferDebugView;
 /// so the shell and the executable never name the rlib directly.
 pub use pill_ui_kit as kit;
 
-/// The Assets pipeline: the dialogs' state and the file-command batches the
-/// toolbar, the dialogs and the scripted channel queue.
+/// The theme tokens: the `Theme` the executable merges and the shell
+/// installs, and its value types. Re-exported so the shell names them without
+/// depending on the theme crate itself.
+pub use pill_ui_theme as theme;
+
+/// Whether this build carries egui's own callstack for the editor UI debugger.
+///
+/// The `editor_ui_debugger_callstack` feature turns it on; the default build
+/// leaves it out, so egui's features stay the same for every crate that uses it.
+pub const CALLSTACK_AVAILABLE: bool = cfg!(feature = "editor_ui_debugger_callstack");
+
+/// The Assets pipeline: the create and rename dialogs' state and the recorded
+/// file batches the menus, the dialogs and the scripted channel queue.
 pub mod assets;
 /// The plain data crossing the frontend/shell boundary.
 pub mod boundary;
-/// The editor's brand mark: the pill logotype stored as a precomputed coverage
-/// mask.
+/// The editor's brand mark: the Pill logo as a font with one glyph.
 pub mod brand;
 /// The Assets tab's project browser: the open folder and the listing rules the
 /// tree and the grid share.
@@ -94,8 +113,15 @@ pub mod browser;
 pub mod cadence;
 /// The scene viewports' orbit cameras and their navigation gestures.
 pub mod camera;
+/// Smoothing for the scene viewports' cameras.
+pub mod camera_smoothing;
+/// The check box: an on/off value drawn as a box with a tick.
+pub mod check_box;
 /// The clipboard documents that the copy and paste commands share.
 pub mod clipboard;
+/// The combo button: an icon button with a chevron button joined to its
+/// right edge.
+pub mod combo_button;
 /// The command registry: named actions, menus and rebindable shortcuts.
 pub mod commands;
 /// The Console tab's history, channels and filters.
@@ -109,6 +135,9 @@ pub mod editor_files;
 /// The icon a component, resource or asset type declares the editor shows for
 /// it, and the one lookup every icon surface asks.
 pub mod editor_icons;
+/// The Editor Settings tab's shared vocabulary: the file's editable keys and their
+/// parsing.
+pub mod editor_settings;
 /// The editor's snapshots of the engine and the commands it applies to it.
 pub mod editor_state;
 /// The Entities tab's shared actions: the create and delete commands, queued
@@ -116,11 +145,13 @@ pub mod editor_state;
 pub mod entities;
 /// Layout persistence failures.
 pub mod error;
-/// Undoable edits whose state only an editor extension understands, and the
-/// inbox that hands replayed states back to that extension.
-pub mod extension_edits;
+/// The floating viewport panel: its geometry, its per-panel anchor state and
+/// the draw that paints it.
+pub mod floating_panel;
 /// Transform gizmos: handle geometry, the drag calculations and snapping.
 pub mod gizmo;
+/// The gizmo's shared controls: the tool and space rows, snapping and the scene grid's switch.
+pub mod gizmo_controls;
 /// The undo and redo history of editor edits.
 pub mod history;
 /// The editor API an `_editor` crate registers against: callbacks for the
@@ -135,8 +166,13 @@ pub mod icons;
 pub mod input;
 /// The Inspector's editing helpers: field edits and asset settings rows.
 pub mod inspector;
+/// The text a label paints: an identifier turned into capitalized words.
+pub mod labels;
 /// The `egui_dock` layout: tab set, default layout and persistence.
 pub mod layout;
+/// The row every menu draws: a slot for an icon or a check, the label and the
+/// command's shortcut.
+pub mod menu_row;
 /// The editor's menu bar: its titles, metrics and the items each menu holds.
 pub mod menubar;
 /// The viewport navigation gizmo: its geometry, what a click names and what it
@@ -145,6 +181,12 @@ pub mod navigation;
 /// What the host and the editor did, as plain data: toast events and Problems
 /// rows.
 pub mod notices;
+/// The number field: a value that is dragged or typed, with an optional axis
+/// tab inside its left edge.
+pub mod number_field;
+/// The dashed outline of a read-only field and a drop strip, and the border of
+/// a field an item is dragged over.
+pub mod outline;
 /// The editor panels a module registers: their ids, draw functions, a marker
 /// that says whether their module is still loaded, and the dock tab slot they
 /// fill.
@@ -155,10 +197,13 @@ pub mod panels;
 pub mod placements;
 /// The editor state a play session keeps aside and puts back at Stop.
 pub mod play_session;
-/// The Preferences tab's shared vocabulary: the file's editable keys and their
-/// parsing.
-pub mod preferences;
-/// Asset previews: the preference that turns them on and the tiles worth
+/// The floating popup a control opens under itself: a picker, a dropdown or a
+/// colour chooser, with the close rule every one of them shares.
+pub mod popup;
+/// Fixed preview states for the widgets gallery: the states a cell draws a
+/// widget in and the response flags each one stands for.
+pub mod preview;
+/// Asset previews: the editor setting that turns them on and the tiles worth
 /// drawing one for.
 pub mod previews;
 /// Build diagnostics: the problems the Problems panel shows.
@@ -168,17 +213,30 @@ pub mod problems;
 pub mod project_settings;
 /// The comment-preserving line editor the settings tab writes with.
 pub mod project_settings_file;
+/// The reference field every panel picks an asset, an entity or a settings
+/// reference with: its row, its dropdown and the buttons beside it.
+pub mod reference_field;
 /// The requests one shell pass raises for the editor executable.
 pub mod requests;
 /// The world resources the Inspector can show and edit.
 pub mod resources;
+/// Which state of the open scene the world shows and which the file holds.
+pub mod scene_file;
+pub mod scene_recovery;
+pub mod scene_revision;
 /// The open scene: its path, guid and unsaved marker, and the file operations
 /// behind New, Open, Save and Save As.
 pub mod scene_workflow;
 /// The scripted test channel's grammar: one typed parse of a command line.
 pub mod scripted;
+/// The collapsible sections every panel groups its rows in: a header with a
+/// caret, an icon and a title, and the fold state they keep.
+pub mod section;
 /// The egui shell's long-lived session state.
 pub mod session;
+/// The value slider: a rounded track filled up to the value, with a grip at
+/// the fill's right edge and the value text at the right end.
+pub mod slider;
 /// The start-up and quit splash: spinner, one section per module, and the line
 /// naming the module being worked on.
 pub mod splash;
@@ -186,18 +244,33 @@ pub mod splash;
 pub mod state_watch;
 /// The editor's egui theme.
 pub mod style;
-/// The Systems tab's shared logic: row labels, system toggles and the pause
-/// control.
+/// The switch: an on/off setting drawn as a knob sliding in a track.
+pub mod switch;
+/// The Systems tab's shared logic: its sections and phases, row labels, system
+/// toggles and the pause control.
 pub mod systems;
-/// The floating viewport toolbox: rows, geometry and the edits its rows queue.
-pub mod toolbox;
+/// The tag: a short state word in a rounded pill.
+pub mod tag;
 /// The tool layer: the modes a scene view can be in, the registry that holds
 /// them and which one is active.
 pub mod tools;
-/// The work modules hold unsaved in memory, and the quit prompt about it.
-pub mod unsaved_work;
+/// The editor's tooltips, in its own padding and text size.
+pub mod tooltip;
+/// How a module's declared type name matches a stored type name.
+pub(crate) mod type_names;
+/// The editor UI debugger: its state, the elements the shell's helpers record
+/// and the source line that drew each one.
+pub mod ui_debugger;
+/// The value fields every panel edits a value with: checkbox, number, text,
+/// choice and colour, and a stored value's row with its reset button.
+pub mod value_field;
+/// The link between a vector row's components: one edit written to all of them.
+pub mod vector_link;
 /// The viewport state a callback reads.
 pub mod viewport;
+/// The widgets gallery's content: every shared editor widget in the order the
+/// gallery shows it, with the states each one is previewed in.
+pub mod widgets_gallery;
 /// The pointer-driven resize of the editor's main window.
 pub mod window_resize;
 
@@ -211,7 +284,7 @@ pub(crate) mod test_support {
     /// The mounted asset directory is process-wide, so the tests that mount one
     /// take this lock in turn. They live in several modules, which is why the
     /// lock sits here and not in one module's private test module.
-    pub(crate) fn asset_mount_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_asset_mount() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }

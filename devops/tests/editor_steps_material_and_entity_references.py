@@ -19,6 +19,7 @@ from core.editor_log_tokens import (
     HIERARCHY_ROW_RECT_TOKEN,
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
+    INSPECTOR_BODY_RECT_TOKEN,
     INSPECTOR_SECTION_RECT_PATTERN,
     INSPECTOR_SECTION_TOKEN,
     NEW_ENTITY_TOKEN,
@@ -43,6 +44,35 @@ from editor_step_support import (
     wait_for_frame_advance,
     wait_inspector_relayout,
 )
+
+
+# How far below the Inspector's visible body the drag is pressed: the splitter
+# under the Inspector sits on that edge and catches a press a few points from
+# it.
+INSPECTOR_SPLITTER_OFFSET = 2.0
+# How far the splitter under the Inspector is dragged down to make it taller.
+INSPECTOR_GROW_DISTANCE = 160.0
+
+
+# Drags the splitter under the Inspector down, so its body shows more rows,
+# and waits until the Inspector logs its taller body.
+def grow_inspector_body(session) -> None:
+    body_pattern = re.escape(INSPECTOR_BODY_RECT_TOKEN) + r"[^\n]*"
+    x, y, width, height = logged_rect_bounds(last_log_match(session, body_pattern).group(0))
+    splitter_x = x + width / 2.0
+    splitter_y = y + height + INSPECTOR_SPLITTER_OFFSET
+    begin = session.length()
+    session.send(
+        "drag {:.0f} {:.0f} {:.0f} {:.0f}".format(
+            splitter_x, splitter_y, splitter_x, splitter_y + INSPECTOR_GROW_DISTANCE
+        )
+    )
+    session.wait(body_pattern, 30, "the Inspector's taller body", begin)
+    grown_height = logged_rect_bounds(last_log_match(session, body_pattern, begin).group(0))[3]
+    assert grown_height > height, (
+        "the splitter drag under the Inspector left its body {:.0f} tall".format(grown_height)
+    )
+    print_ok("the Inspector grew from {:.0f} to {:.0f} points".format(height, grown_height))
 
 
 def run_material_and_entity_references_steps(state: StepState) -> None:
@@ -91,7 +121,7 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     # material row. The Assets tab is brought to the front first: the grid
     # only draws - and so only logs its tiles - while it is visible.
     begin = session.length()
-    session.send("tab assets")
+    session.send("panel assets")
     session.send("browser materials")
     tile_pattern = (
         re.escape(REFERENCE_TILE_RECT_TOKEN)
@@ -105,13 +135,17 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     # first, as a person collapsing a header does, until its material row's
     # rectangle - logged only while the row's centre is visible - comes on
     # screen. Which sections those are is read from the log rather than
-    # listed here, so a component the project adds moves nothing.
+    # listed here, so a component the project adds moves nothing. When every
+    # other section is folded and the row is still below the Inspector's
+    # visible body, the splitter under the Inspector is dragged down once,
+    # as a person makes a short panel taller.
     row_rect_pattern = (
         re.escape(REFERENCE_ROW_RECT_TOKEN)
         + r'(?=[^\n]*MeshRendererComponent\.material")[^\n]*'
     )
     visible_from = session.length()
     collapsed_sections = []
+    inspector_grown = False
     toggled_at = None
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
@@ -141,9 +175,13 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
             ),
             key=lambda entry: entry[1],
         )
+        if not above and not inspector_grown:
+            grow_inspector_body(session)
+            inspector_grown = True
+            continue
         assert above, (
-            "every Inspector section is collapsed and the material row's "
-            "rectangle never came on screen"
+            "every Inspector section is collapsed, the Inspector was made "
+            "taller and the material row's rectangle never came on screen"
         )
         component = above[0][0]
         begin = session.length()
@@ -349,7 +387,7 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     # from the logs. The rows log their rectangles the first time they are
     # drawn, and the tab body keeps drawing while another tab is in front,
     # so the dragged row's rectangle is already there.
-    session.send("tab entities")
+    session.send("panel entities")
     hierarchy_row_pattern = (
         log_layout.message_then_fields_pattern(re.escape(HIERARCHY_ROW_RECT_TOKEN), r"\s+entity=")
         + re.escape(picked_target)
@@ -566,7 +604,7 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
             "the {} section expanded".format(component.rsplit("::", 1)[-1]),
             begin,
         )
-    session.send("tab assets")
+    session.send("panel assets")
     wait_for_frame_advance(session, "a frame drawn after the tab switch")
     print_ok("an entity reference was picked, cleared, dropped and went missing")
 

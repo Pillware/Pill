@@ -158,7 +158,7 @@ class Step:
     # pick up.
     cleanup: List[List[str]] = field(default_factory=list)
     # With `--changed`, the step runs only when a changed path matches one of
-    # these globs (fnmatch, `*` spans folders); empty means it always runs.
+    # these globs (fnmatch, `*` covers folders); empty means it always runs.
     paths: List[str] = field(default_factory=list)
 
 
@@ -330,20 +330,20 @@ STEPS: List[Step] = [
         [["cargo", "test", "-p", "pill_engine_core"]],
     ),
     Step(
-        "test-metrics",
-        "Unit tests (metrics posture)",
-        # The metrics feature is off everywhere by default, so the per-frame
-        # measurements - and the recorder tests that count them - are compiled
-        # by no other step. `pill_core` holds the recorder and the export
-        # writer, the engine emits from its own pass, and the runtime records
-        # the frontend's frame.
+        "test-profiling",
+        "Unit tests (profiling posture)",
+        # The profiling feature is off everywhere by default, so the scope
+        # recorder tests - and the recorder tests that count the per-frame
+        # measurements - are compiled by no other step. `pill_core` holds the
+        # recorder and the export writer, the engine emits from its own pass,
+        # and the runtime records the frontend's frame.
         [
             [
                 "cargo", "test",
                 "-p", "pill_core",
                 "-p", "pill_engine_core",
                 "-p", "pill_player",
-                "--features", "metrics",
+                "--features", "profiling",
             ],
         ],
     ),
@@ -626,7 +626,7 @@ def assert_default_lane_features() -> int:
     command = ["cargo", "tree", "--offline", "-e", "features", *DEFAULT_LANE, "-i", "pill_engine_core"]
     print(f"$ {format_command(command)}", flush=True)
     try:
-        result = subprocess.run(command, cwd=MODULES_ROOT, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=MODULES_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -730,7 +730,7 @@ def changed_paths() -> List[str]:
     """Repository paths changed in the working tree (tracked edits and untracked files)."""
     paths: List[str] = []
     for arguments in (["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
-        result = subprocess.run(["git", *arguments], cwd=REPOSITORY_ROOT, capture_output=True, text=True)
+        result = subprocess.run(["git", *arguments], cwd=REPOSITORY_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if result.returncode == 0:
             paths.extend(line for line in result.stdout.splitlines() if line)
     return paths

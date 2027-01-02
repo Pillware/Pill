@@ -213,7 +213,7 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
         "{:?}",
         load_report.skipped_fields
     );
-    assert_eq!(load_report.unresolved_references, 0);
+    assert_eq!(load_report.unresolved_references, []);
 
     // Step 3: read the saved values back through the components.
     let world = engine.world_mut();

@@ -498,7 +498,7 @@ struct ValueTypeLayoutScope {
     ///
     /// A raw pointer because the entry point calls back into the engine between
     /// construction and drop, so the scope cannot keep a reference to the world
-    /// for that whole span.
+    /// for that whole time.
     world: *mut World,
     /// Resolvers the world held before this scope installed its own.
     previous_resolvers: PreviousLayoutResolvers,
@@ -578,7 +578,7 @@ pub fn run_artifact_entry(
     let mut entry_status = match register_all_components(engine.world_mut()) {
         Ok(()) => {
             crate::declarations::register_all_systems(engine);
-            crate::declarations::register_all_scripts(engine.world_mut());
+            crate::declarations::register_all_scripts(engine);
             crate::declarations::register_all_resources(engine.world_mut());
             crate::declarations::register_all_assets(engine.world_mut());
             before_init(engine);
@@ -627,7 +627,7 @@ pub fn run_artifact_registration(engine: &mut Engine, register: fn(&mut Engine) 
     let mut entry_status = match register_all_components(engine.world_mut()) {
         Ok(()) => {
             crate::declarations::register_all_systems(engine);
-            crate::declarations::register_all_scripts(engine.world_mut());
+            crate::declarations::register_all_scripts(engine);
             crate::declarations::register_all_resources(engine.world_mut());
             crate::declarations::register_all_assets(engine.world_mut());
             register(engine)

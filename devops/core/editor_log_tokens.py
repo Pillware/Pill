@@ -24,15 +24,26 @@ from core.paths import executable_name
 # applied, a shortcut ran (or had no action yet), and a scripted line the editor
 # refused.
 EDITOR_WINDOW_CREATED_TOKEN = "window created"
+EDITOR_INTERRUPTED_TOKEN = "interrupted from the terminal"
 # The start-up and quit splash: drawn while the host builds and loads the
 # project, and again while it releases the modules on the way out. The first
 # line carries the posture (`loading` or `closing`) and the bar's section count.
 SPLASH_SHOWN_TOKEN = "splash shown"
 SPLASH_HIDDEN_TOKEN = "splash hidden"
+# The system title bar went away with the first editor frame. `moved` and `resized`
+# say whether the window's visible edges changed with it.
+SYSTEM_FRAME_REMOVED_TOKEN = "system frame removed"
+# Logged when closing the window ended the start instead of the splash.
+START_CANCELLED_TOKEN = "start cancelled"
+# The startup batch's crate plan: the total the host precalculated, and on the
+# finish line how many crates cargo had reported.
+STARTUP_BATCH_CRATES_TOKEN = "startup batch crates"
 # The command registry's report after a keybindings file lands: the preset it
 # activated, how many overrides it resolved, and one line per chord two
 # commands answer to.
 EDITOR_KEYBINDINGS_APPLIED_TOKEN = "keybindings applied"
+# The editor settings and keybindings files were put aside; `files` counts them.
+FACTORY_SETTINGS_RESTORED_TOKEN = "factory settings restored"
 EDITOR_KEYBINDING_CONFLICT_TOKEN = "keybinding conflict"
 # A chord the registry resolved, and the same chord when the command it named
 # has no action in the executable yet.
@@ -54,7 +65,7 @@ EDITOR_SHELL_LOADED_TOKEN = "pill_editor_shell loaded"
 SHELL_CONTEXT_CLAIMED_TOKEN = "shell context claimed"
 EGUI_ROWS_TOKEN = "egui shell rows"
 EGUI_DOCK_DUMP_TOKEN = "egui dock dump"
-EGUI_TAB_UNDOCKED_TOKEN = "tab undocked"
+EGUI_PANEL_UNDOCKED_TOKEN = "panel undocked"
 SCENE_SURFACE_TOKEN = "scene surface attached"
 SCENE_VIEW_ADDED_TOKEN = "scene view added"
 SCENE_VIEW_OPENED_TOKEN = "scene view opened"
@@ -94,6 +105,10 @@ OUTLINE_CLEARED_TOKEN = "outline cleared"
 # knows the grab reached the geometry a click would reach.
 SCENE_PICK_HANDLE_TOKEN = "scene pick handle"
 GIZMO_ANCHOR_TOKEN = "gizmo anchor"
+GIZMO_DRAG_LABEL_TOKEN = "gizmo drag label"
+CAMERA_SMOOTHING_TOKEN = "camera smoothing"
+CAMERA_SPEEDS_TOKEN = "camera speeds"
+GIZMO_SCALE_TOKEN = "gizmo scale"
 GIZMO_TOOL_TOKEN = "gizmo tool"
 GIZMO_DRAG_PRESS_TOKEN = "gizmo drag press"
 GIZMO_DRAG_STARTED_TOKEN = "gizmo drag started"
@@ -111,9 +126,8 @@ PLAY_REFUSED_TOKEN = "[engine] play refused"
 PLAY_TOGGLED_TOKEN = "play toggled"
 PLAY_TOOLBAR_RECT_TOKEN = "play toolbar rect"
 PLAY_CONTROL_TOKEN = "play control"
-PLAY_FOCUSED_GAME_TAB_TOKEN = "play focused the game tab"
-PLAY_RESTORED_TAB_TOKEN = "play restored the tab"
-PLAY_RESTORED_CAMERAS_TOKEN = "play restored the cameras"
+PLAY_FOCUSED_GAME_PANEL_TOKEN = "play focused the game panel"
+PLAY_RESTORED_PANEL_TOKEN = "play restored the panel"
 PLAY_DUMP_TOKEN = "[test] play"
 
 # The editor API: the module's registration, one line per event a callback
@@ -176,7 +190,7 @@ PROBLEMS_DUMP_TOKEN = "[test] problems"
 PROBLEM_ROW_TOKEN = "[test] problem row"
 PROBLEM_OPENED_TOKEN = "problem opened"
 STATS_DUMP_TOKEN = "[test] stats"
-STATS_TAB_TOKEN = "[test] stats tab"
+STATS_PANEL_TOKEN = "[test] stats panel"
 CADENCE_DUMP_TOKEN = "[test] cadence"
 REDRAW_ON_DEMAND_TOKEN = "redraw on demand"
 NO_OVERLAY_TOKEN = "no overlay posture"
@@ -264,26 +278,50 @@ WINDOWS_DUMP_TOKEN = "[test] windows"
 WINDOW_ROW_TOKEN = "[test] window"
 SAFE_MODE_TOKEN = "safe mode"
 SAFE_MODE_RETRY_TOKEN = "safe mode retry requested"
+SAFE_MODE_RETRY_BUTTON_TOKEN = "safe mode retry button"
 CONSOLE_FILTER_TOKEN = "console filter"
+CONSOLE_LEVELS_TOKEN = "console levels"
+CONSOLE_CHANNELS_TOKEN = "console channels"
+CONSOLE_CLEAR_TOKEN = "console clear"
 CONSOLE_SEARCH_TOKEN = "console search"
 
 # One console dump: the filters in force, the counts and the first row the
-# filters left.
+# filters left - then the filter sets as lists, the size of the line selection
+# and whether the rows wrap.
 CONSOLE_DUMP_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(CONSOLE_DUMP_TOKEN), r'\s+level="(?P<level>\w+)"\s+channel="(?P<channel>\w+)"')
     + r'\s+search="(?P<search>(?:[^"\\]|\\.)*)"'
     + r"\s+total=(?P<total>\d+)\s+visible=(?P<visible>\d+)"
     + r"\s+engine=(?P<engine>\d+)\s+game=(?P<game>\d+)"
+    + r'\s+first="(?P<first>(?:[^"\\]|\\.)*)"'
+    + r'\s+levels="(?P<levels>[^"]*)"'
+    + r'\s+channels="(?P<channels>[^"]*)"'
+    + r"\s+selected=(?P<selected>\d+)"
+    + r"\s+wrap=(?P<wrap>true|false)"
 )
 QUIT_REQUESTED_TOKEN = "quit requested"
+SCENE_FILE_CHANGED_TOKEN = "scene file changed on disk"
+SCENE_FILE_MISSING_TOKEN = "scene file missing"
+SCENE_FILE_MOVED_TOKEN = "scene file moved"
+SCENE_KEPT_TOKEN = "scene kept open"
 SCENE_NEW_TOKEN = "scene new"
 SCENE_OPENED_TOKEN = "scene opened"
+SCENE_RECOVERED_TOKEN = "unsaved scene recovered"
+SCENE_RECOVERY_DISCARDED_TOKEN = "scene recovery discarded"
+SCENE_RECOVERY_OFFERED_TOKEN = "unsaved scene offered for recovery"
+SCENE_RECOVERY_WRITTEN_TOKEN = "scene recovery copy written"
 SCENE_SAVED_TOKEN = "scene saved"
 SCENE_TITLE_TOKEN = "scene title"
 LAYOUT_SAVED_TOKEN = "layout saved"
+SYSTEM_FRAME_REMOVED_TOKEN = "system frame removed"
 LAYOUT_LEAF_TOKEN = "egui dock leaf"
 INSPECTOR_SECTION_TOKEN = "inspector section"
 INSPECTOR_SECTION_RECT_TOKEN = "inspector section rect"
+# A section of an asset's settings: its fold state after a click, and its
+# header's rectangle. `section` is `<asset type>@<settings key>`, with no key for
+# the asset's own values.
+SETTINGS_SECTION_TOKEN = "inspector settings section"
+SETTINGS_SECTION_RECT_TOKEN = "inspector settings section rect"
 INSPECTOR_ADD_RECT_TOKEN = "inspector add rect"
 INSPECTOR_ADD_OPENED_TOKEN = "inspector add opened"
 INSPECTOR_ADD_ENTRY_TOKEN = "inspector add entry"
@@ -291,6 +329,36 @@ INSPECTOR_ADD_ENTRY_TOKEN = "inspector add entry"
 # font size the theme's heading style gave the name.
 INSPECTOR_HEADER_TOKEN = "inspector header"
 INSPECTOR_ROW_TOKEN = "inspector row"
+# The Inspector's one subject: the state it drew (`none`, `entity`, `asset`
+# or `resource`) and the subject's name or entity handle (`none` when nothing).
+INSPECTOR_STATE_TOKEN = "inspector state"
+# The editor UI debugger: the state line every control that flips it logs
+# (on, off, picking), the pin line with the element a click pinned, and the
+# scripted dump's header and one row per parent container.
+UI_DEBUGGER_STATE_TOKEN = "editor ui debugger"
+UI_DEBUGGER_PINNED_TOKEN = "ui debugger pinned"
+UI_DEBUGGER_DUMP_TOKEN = "[test] editor ui debugger"
+UI_DEBUGGER_PARENT_TOKEN = "[test] ui debugger parent"
+# The pin's fields in the order the shell logs them: the element's role and
+# label, the shell file and line that drew it, its parent count and the helper
+# that drew it.
+UI_DEBUGGER_PINNED_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(UI_DEBUGGER_PINNED_TOKEN),
+    r'\s+role="?([a-z-]+)"?\s+label="([^"]*)"\s+file="([^"]*)"\s+line=(\d+)\s+parents=(\d+)\s+drawn_by="([a-z_]*)"',
+)
+# The dump's fields: whether it is on, whether it is picking, the pinned
+# element and its rectangle, the selected entry, the parent count and the
+# helper that drew the element.
+UI_DEBUGGER_DUMP_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(UI_DEBUGGER_DUMP_TOKEN),
+    r'\s+enabled=(true|false)\s+picking=(true|false)\s+role="?([a-z-]+)"?\s+label="([^"]*)"\s+source="([^"]*)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)\s+selected=(\d+)\s+parents=(\d+)\s+drawn_by="([a-z_]*)"',
+)
+# One dumped parent container of the pinned element: its index, role, name,
+# source line, rectangle and the helper that drew it.
+UI_DEBUGGER_PARENT_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(UI_DEBUGGER_PARENT_TOKEN),
+    r'\s+index=(\d+)\s+role="?([a-z-]+)"?\s+name="([^"]*)"\s+source="([^"]*)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)\s+drawn_by="([a-z_]*)"',
+)
 ACTIVE_VIEWPORT_TOKEN = "active viewport"
 CAMERA_GESTURE_TOKEN = "camera gesture applied"
 CAMERA_ZOOM_TOKEN = "camera zoom"
@@ -313,6 +381,9 @@ REFERENCE_ROW_TOKEN = "inspector row kind=asset"
 REFERENCE_SET_TOKEN = "asset reference set"
 REFERENCE_TILE_RECT_TOKEN = "assets tile rect"
 REFERENCE_ROW_RECT_TOKEN = "inspector asset row rect"
+# The visible part of the Inspector's body, logged once per placement: its
+# bottom edge is the splitter between the Inspector and the panel below it.
+INSPECTOR_BODY_RECT_TOKEN = "inspector body rect"
 # An entity reference row and what it names: the row logs each
 # distinct reference once, the applied edit once, and the scene-pick arming
 # once per request.
@@ -351,6 +422,14 @@ ICON_RESOLVED_TOKEN = "[test] icon resolved"
 # carries, in the order its archetype holds them.
 ENTITY_ROW_ICONS_TOKEN = "entity row icons"
 PAUSE_TOGGLED_TOKEN = "pause toggled"
+# The game viewport holding the keyboard and mouse during a session, and the
+# release that hands them back to the editor. The capture line carries how it
+# started (`via=click` or `via=script`), the release line why it ended.
+GAME_INPUT_CAPTURED_TOKEN = "game input captured"
+GAME_INPUT_RELEASED_TOKEN = "game input released"
+# The cursor the editor applied to the game view's window: its mode and whether
+# it is drawn, logged when the applied cursor changes.
+GAME_CURSOR_TOKEN = "game cursor"
 STEP_QUEUED_TOKEN = "step queued"
 SYSTEM_EDIT_QUEUED_TOKEN = "system edit queued"
 CONTEXT_MENU_TOKEN = "context menu"
@@ -360,38 +439,52 @@ SELECTION_FOLLOWED_TOKEN = "selection followed the move"
 SELECTION_FOLLOWED_CREATE_TOKEN = "selection followed the create"
 SELECTION_CLEARED_TOKEN = "selection cleared with the delete"
 COMMAND_FAILED_TOKEN = "command failed"
-PREFERENCES_DUMP_TOKEN = "[test] preferences"
-PREFERENCES_APPLIED_TOKEN = "preferences applied"
-PREFERENCES_SAVED_TOKEN = "preferences saved"
-PREFERENCE_EDIT_QUEUED_TOKEN = "preference edit queued"
-# The editor's theme layers: the executable logs each
+EDITOR_SETTINGS_DUMP_TOKEN = "[test] editor settings"
+EDITOR_SETTINGS_APPLIED_TOKEN = "editor settings applied"
+EDITOR_SETTINGS_SAVED_TOKEN = "editor settings saved"
+EDITOR_SETTING_EDIT_QUEUED_TOKEN = "editor setting edit queued"
+# The Editor Settings tab's live preview: the scripted line queued one, the
+# executable logged the preview when it changed, and the flight tokens the
+# scene viewport's RMB free-fly gesture reports.
+EDITOR_SETTING_PREVIEW_QUEUED_TOKEN = "editor setting preview queued"
+EDITOR_SETTING_PREVIEW_TOKEN = "editor setting preview"
+CAMERA_FLIGHT_PRESS_TOKEN = "camera flight press"
+CAMERA_FLIGHT_STARTED_TOKEN = "camera flight started"
+CAMERA_FLIGHT_ENDED_TOKEN = "camera flight ended"
+CAMERA_FLIGHT_SPEED_TOKEN = "camera flight speed"
+CAMERA_FLIGHT_SPEED_SAVED_TOKEN = "camera flight speed saved"
+# The editor's theme: the executable logs each
 # resolution, the shell logs each install, the dump reports what the shell
-# would install, and a refused or legacy layer says so. The refusal token
+# would install, and a refused layer says so. The refusal token
 # stops where a `layer=` value starts inside the message, so the patterns
 # that use it append that value directly; it is message text, not a formatter
 # field, and is not built through `log_layout`.
 EDITOR_THEME_RESOLVED_TOKEN = "theme resolved"
 EDITOR_THEME_APPLIED_TOKEN = "theme applied"
 EDITOR_THEME_DUMP_TOKEN = "[test] theme"
+# The editor section's tokens `dump theme` reports after the theme line.
+EDITOR_TOKENS_DUMP_TOKEN = "[test] editor tokens"
 EDITOR_THEME_REFUSED_TOKEN = "theme refused layer="
-EDITOR_THEME_LEGACY_TOKEN = "theme name"
-# The fonts a theme layer names: an install, a refusal.
+# The fonts a theme file names: an install, a refusal.
 EDITOR_FONTS_INSTALLED_TOKEN = "fonts installed"
 EDITOR_FONT_REFUSED_TOKEN = "font refused"
-GIZMO_PREFERENCES_WRITTEN_TOKEN = "gizmo preferences written"
+GIZMO_SETTINGS_WRITTEN_TOKEN = "gizmo settings written"
 HISTORY_TRIMMED_TOKEN = "history trimmed"
 GAME_VIEW_RECT_TOKEN = "game view rect"
-TAB_ACTIVATED_TOKEN = "tab activated"
+PANEL_ACTIVATED_TOKEN = "panel activated"
+# A panel the dock did not hold yet joins the focused leaf: the scripted `panel
+# <name>` command and the Window menu put a tab such as the Widgets Gallery
+# there, and report this line instead of the activation one.
+PANEL_DOCKED_TOKEN = "panel docked"
 POPOUT_MOVED_TOKEN = "popout moved"
 POPOUT_OPENED_TOKEN = "popout opened"
 POPOUT_CLOSED_TOKEN = "popout closed"
 POPOUT_PRESENTED_TOKEN = "popout presented"
 DOCK_POPOUT_TOKEN = "egui dock popout"
 SCENE_VIEW_REBOUND_TOKEN = "scene view rebound"
-TOOLBOX_RECT_TOKEN = "toolbox rect"
-TOOLBOX_ITEM_TOKEN = "toolbox item"
-TOOLBOX_CLICK_TOKEN = "toolbox click"
-TOOLBOX_MOVED_TOKEN = "toolbox moved"
+VIEWPORT_TOOLBAR_RECT_TOKEN = "viewport toolbar rect"
+VIEWPORT_TOOLBAR_ITEM_TOKEN = "viewport toolbar item"
+VIEWPORT_TOOLBAR_CLICK_TOKEN = "viewport toolbar click"
 POINTER_DRAG_TOKEN = "pointer drag injected"
 SCENE_GRID_TOKEN = "[test] scene grid"
 RENDER_GRAPH_TOKEN = "[test] render graph"
@@ -409,7 +502,6 @@ NAVIGATION_SNAP_FINISHED_TOKEN = "navigation snap finished"
 NAVIGATION_PROJECTION_TOKEN = "navigation projection"
 NAVIGATION_ZOOM_TOKEN = "navigation zoom"
 NAVIGATION_PAN_TOKEN = "navigation pan"
-NAVIGATION_AUTO_PERSPECTIVE_TOKEN = "navigation auto perspective"
 CAMERAS_TOKEN = "[test] cameras"
 CAMERA_TOKEN = "[test] camera"
 GIZMOS_STATE_TOKEN = "gizmos"
@@ -421,13 +513,14 @@ KEY_INJECTED_TOKEN = "key injected"
 TOAST_TOKEN = "toast"
 
 # One toast line as the shell logs it, cut after the opening quote of the
-# text: the level (a quoted string field), the notice id and the text the
-# executable produced, whose own pattern each check appends inside the
-# quotes.
+# title: the level (success, info, warning or failure, a quoted string
+# field), the notice id and the title the executable produced, whose own
+# pattern each check appends inside the quotes. The smaller detail text is
+# the line's last field, after the card's rectangle.
 TOAST_PREAMBLE = log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="{}"\s+seq=\d+\s+text="')
 
-# A whole toast line, rectangle included: the level, the id, the text and
-# where the row landed, so a check can click the toast itself.
+# A whole toast line, rectangle included: the level, the id, the title and
+# where the card landed, so a check can click the toast itself.
 TOAST_LINE_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="(\w+)"\s+seq=\d+\s+text="((?:[^"\\]|\\.)*)"')
     + r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)"
@@ -444,9 +537,9 @@ TRANSFORM_COMPONENT = "TransformComponent"
 # not a prefix line, so its spaces belong to the message and it is not built
 # through `log_layout`.
 HOT_PATCH_LIVE_PATTERN = (
-    # The shell is split file-per-tab, so a body's path
-    # carries its module: `...::shell::tab_entities::entities_tab`.
-    re.escape(HOT_PATCH_TOKEN) + r" \S*::shell::(?:\w+::)?{} LIVE \d+ ms"
+    # The shell is split into folders, so a body's path carries its module
+    # chain: `...::shell::panels::entities_panel::entities_panel`.
+    re.escape(HOT_PATCH_TOKEN) + r" \S*::shell::(?:\w+::)*{} LIVE \d+ ms"
 )
 
 # The rows heartbeat's runtime values, in the field order the shell logs them.
@@ -455,9 +548,10 @@ ROWS_PATTERN = (
 )
 DOCK_DUMP_PATTERN = log_layout.message_then_fields_pattern(re.escape(EGUI_DOCK_DUMP_TOKEN), r"\s+surfaces=(\d+)")
 # One leaf of the dock dump: the surface and node that hold it, the tab in
-# front and every tab it holds, in draw order.
+# front and every tab it holds, in draw order. A panel name can carry
+# underscores (`editor_ui_debugger`, `project_settings`).
 DOCK_LEAF_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(LAYOUT_LEAF_TOKEN), r"\s+surface=(\d+)\s+node=(\d+)\s+active=([a-z0-9]*)\s+tabs=([a-z0-9,]*)")
+    log_layout.message_then_fields_pattern(re.escape(LAYOUT_LEAF_TOKEN), r"\s+surface=(\d+)\s+node=(\d+)\s+active=([a-z0-9_]*)\s+panels=([a-z0-9_,]*)")
 )
 # The scene view rect's runtime values, in the field order the frontend logs
 # them: view, x, y, width, height, visible.
@@ -472,22 +566,29 @@ GAME_RECT_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(GAME_VIEW_RECT_TOKEN), r"\s+x=(-?\d+)\s+y=(-?\d+)\s+width=(\d+)\s+height=(\d+)")
     + r"\s+visible=(true|false)"
 )
-# The floating toolbox's runtime values, in the field order the shell logs
-# them: the panel's rectangle, and one row's - both in logical points, which
-# are the physical pixels of the click injections while the suite runs at a
-# scale factor of 1.
-TOOLBOX_RECT_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(TOOLBOX_RECT_TOKEN), r"\s+view=(\d+)\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)")
+# The viewport toolbar's runtime values, in the field order the shell logs
+# them: one group's rectangle (named by its side), and one cell's - both in
+# logical points, which are the physical pixels of the click injections while
+# the suite runs at a scale factor of 1.
+VIEWPORT_TOOLBAR_RECT_PATTERN = (
+    log_layout.message_then_fields_pattern(
+        re.escape(VIEWPORT_TOOLBAR_RECT_TOKEN),
+        r'\s+view=(\d+)\s+group="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)',
+    )
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
-TOOLBOX_ITEM_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(TOOLBOX_ITEM_TOKEN), r'\s+view=(\d+)\s+item="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)')
+VIEWPORT_TOOLBAR_ITEM_PATTERN = (
+    log_layout.message_then_fields_pattern(
+        re.escape(VIEWPORT_TOOLBAR_ITEM_TOKEN),
+        r'\s+view=(\d+)\s+item="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)',
+    )
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 # The menu bar's runtime values, in the field order the shell logs them: the
 # strip's rectangle, each title's, and each open menu entry's - all in logical
 # points, the physical pixels of the click injections while the suite runs at a
-# scale factor of 1.
+# scale factor of 1. A submenu's rows name the menus that lead to them
+# (`menu="file/help"`).
 MENU_BAR_RECT_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(MENU_BAR_RECT_TOKEN), r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)")
 )
@@ -496,7 +597,7 @@ MENU_TITLE_RECT_PATTERN = (
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 MENU_ENTRY_RECT_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(MENU_ENTRY_RECT_TOKEN), r'\s+menu="([a-z]+)"\s+label="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)')
+    log_layout.message_then_fields_pattern(re.escape(MENU_ENTRY_RECT_TOKEN), r'\s+menu="([a-z/]+)"\s+label="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)')
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 # The Inspector's runtime values: a section header's rectangle (keyed by the
@@ -521,6 +622,12 @@ INSPECTOR_ADD_ENTRY_PATTERN = (
 INSPECTOR_ROW_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(INSPECTOR_ROW_TOKEN) + r' kind="?([a-z-]+)"?',
     r'\s+component="([^"]+)"([^\n]*)',
+)
+# One Inspector state line, logged once per change of subject: the state and
+# the subject's name or handle.
+INSPECTOR_STATE_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(INSPECTOR_STATE_TOKEN),
+    r'\s+state="(none|entity|asset|resource)"\s+subject="([^"]*)"',
 )
 # The scene grid's state, in the field order the frontend logs it: the
 # switch, the cell size, and the surfaces the renderer draws it on (empty
@@ -561,10 +668,20 @@ NAVIGATION_ITEM_PATTERN = log_layout.message_then_fields_pattern(
 NAVIGATION_CLICK_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(NAVIGATION_CLICK_TOKEN), r'\s+view=(\d+)\s+request="([^"]*)"'
 )
+# One widgets gallery cell, in the field order the shell logs it: the widget
+# and the state the cell shows, then the cell's rectangle in logical points.
+WIDGETS_GALLERY_CELL_TOKEN = "widgets gallery cell"
+WIDGETS_GALLERY_CELL_PATTERN = (
+    log_layout.message_then_fields_pattern(
+        re.escape(WIDGETS_GALLERY_CELL_TOKEN),
+        r'\s+widget="([^"]+)"\s+state="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)',
+    )
+    + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
+)
 # One scene view's camera as `dump cameras` reports it.
 CAMERA_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(CAMERA_TOKEN),
-    r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)',
+    r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)\s+settled=(true|false)',
 )
 # The passes an owner appended after a surface's rendering chain, by the surface the
 # renderer drew them on: an editor's own view, or the game's surface. The list
@@ -579,9 +696,18 @@ PICK_ENTITY_PATTERN = log_layout.message_then_fields_pattern(re.escape(SCENE_PIC
 PICK_NOTHING_PATTERN = re.escape(SCENE_PICK_NOTHING_TOKEN)
 # How long one probe click waits for either answer. An answer arrives within a
 # frame or two, so the only way to wait this long is a click the shell took
-# itself - a badge, a chip or the toolbox - which is a reason to try the next
+# itself - a badge, a chip or the viewport toolbar - which is a reason to try the next
 # point, not to fail the step.
 PICK_PROBE_TIMEOUT = 15
+# The points above the scene's bottom edge the splitter hover tries, nearest
+# first. The dock's grab band reaches eight points either side of the line,
+# but the bottom row's tab bar takes the lower part of it, and how much depends
+# on the tabs the default layout docks there.
+SPLITTER_PROBE_OFFSETS = (4, 6, 8, 10, 12, 14, 16)
+# How long one splitter hover waits for the resize cursor. The cursor is logged
+# on the frame after the hover, so a point that stays silent this long got some
+# other cursor and the next point is tried.
+SPLITTER_PROBE_TIMEOUT = 3
 # One row of a `dump systems`: index, name, owner, state, then the markers.
 SYSTEM_ROW_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(SYSTEM_ROW_TOKEN), r'\s+index=(\d+)\s+name="([^"]+)"\s+owner="([^"]+)"\s+enabled=(true|false)')

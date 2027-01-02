@@ -4,6 +4,11 @@
 //! Transcode only: the base level is unpacked to RGBA8 and nothing is
 //! encoded, so the result uploads on every backend, WebGPU included, with no
 //! compressed-texture feature. Mips are left to the caller.
+//!
+//! # Responsibilities
+//!
+//! - Recognise a KTX2 file by its identifier and read its size.
+//! - Transcode its base level to RGBA8.
 
 //! # Responsibilities: detect KTX2 bytes, read their size, transcode them to RGBA8.
 

@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
+use pill_engine::ResetComponentType;
 
 // =============================================================================
 // Constants
@@ -78,6 +79,15 @@ pub enum HostNotice {
         /// did not build.
         build_ms: u64,
     },
+    /// A reload changed the layout of component types so that the values their
+    /// entities held no longer fit, and those entities now hold the defaults.
+    ComponentValuesReset {
+        /// The module whose reload changed the layout.
+        module: String,
+        /// The component types, each with the number of entities that lost
+        /// their values.
+        reset_types: Vec<ResetComponentType>,
+    },
     /// A function's body was replaced in the running game without a reload.
     PatchApplied {
         /// The patched functions' qualified names, comma-separated when one
@@ -114,9 +124,10 @@ pub enum HostNotice {
 /// Queues one notice for the frontend to take on its next frame, dropping the
 /// oldest when the queue is full.
 pub(crate) fn push(notice: HostNotice) {
-    // Step 1: Log the notice. When no editor drains the queue, this line is
-    // the only record of what the host did.
-    pill_core::info!(
+    // Step 1: Log the notice, so the log records it when no editor drains the
+    // queue. The line is `debug`: every notice comes with a reload report or a
+    // warning that already tells a person what happened.
+    pill_core::debug!(
         target: telemetry_target::ENGINE,
         kind = notice_kind_log_name(&notice),
         "host notice"
@@ -136,10 +147,11 @@ pub(crate) fn push(notice: HostNotice) {
 fn notice_kind_log_name(notice: &HostNotice) -> &'static str {
     match notice {
         HostNotice::ModuleFailed { .. } => "module_failed",
-        HostNotice::Reloaded { .. } => "reloaded",
-        HostNotice::PatchApplied { .. } => "patch_applied",
-        HostNotice::PatchFailed { .. } => "patch_failed",
-        HostNotice::RolledBack { .. } => "rolled_back",
+        HostNotice::Reloaded { .. } => "module_reloaded",
+        HostNotice::ComponentValuesReset { .. } => "component_values_reset",
+        HostNotice::PatchApplied { .. } => "function_patch_applied",
+        HostNotice::PatchFailed { .. } => "function_patch_failed",
+        HostNotice::RolledBack { .. } => "function_rolled_back",
     }
 }
 

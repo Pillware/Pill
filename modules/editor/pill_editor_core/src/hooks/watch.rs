@@ -2,24 +2,24 @@
 //!
 //! # Responsibilities
 //!
-//! - Hold the selection, active tool and element slot as they were when the
-//!   last drain reported them ([`HookWatch`]).
+//! - Hold the selection and active tool as they were when the last drain
+//!   reported them ([`HookWatch`]).
 //! - Compare the world against them and answer the changes
-//!   ([`HookWatch::apply`]).
+//!   ([`HookWatch::record_and_diff`]).
 //! - Build the snapshots from the editor's own state ([`snapshot`],
-//!   [`element_watch`], [`active_tool`]).
+//!   [`active_tool_name`]).
 //!
 //! # Design
 //!
 //! Selection and tool changes happen in many places - the shell's rows and
 //! tiles, the scene picks, the scripted channel, an undo - so they cannot be
 //! reported from one command. The drain compares the live state with this
-//! record at the frame boundary instead: every source is caught, and a click
-//! stays a click rather than becoming a history step. The record is a `Keep`
+//! record at the frame boundary instead, so every source is caught and a
+//! selection change does not become a history step. The record is a `Keep`
 //! resource, so a play session leaves it alone.
 
 // External crates
-use pill_engine::{Entity, Resource, World};
+use pill_engine::{Resource, World};
 
 // Current crate
 use crate::editor_state::EditorSelection;
@@ -32,17 +32,6 @@ use crate::tools::ToolRegistry;
 // Types
 // =============================================================================
 
-/// The element slot as the last drain reported it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ElementWatch {
-    /// The entity the elements belong to.
-    pub(crate) entity: Option<Entity>,
-    /// The elements' kind.
-    pub(crate) kind: String,
-    /// The selected element ids.
-    pub(crate) ids: Vec<u64>,
-}
-
 /// The changes one comparison found.
 #[derive(Debug, Default)]
 pub(crate) struct WatchChanges {
@@ -51,7 +40,7 @@ pub(crate) struct WatchChanges {
     /// An active-tool change, when one happened.
     pub(crate) tool: Option<ToolActivatedEdit>,
     /// An element-selection change, when one happened.
-    pub(crate) elements: Option<ElementSelectionChanged>,
+    pub(crate) element_selection: Option<ElementSelectionChanged>,
 }
 
 /// The selection and tool state the last drain reported.
@@ -60,9 +49,7 @@ pub struct HookWatch {
     /// The selection, once a drain has seen one.
     selection: Option<SelectionSnapshot>,
     /// The active tool, once a drain has seen one.
-    active_tool: Option<Option<String>>,
-    /// The element slot, once a drain has seen one.
-    elements: Option<ElementWatch>,
+    active_tool_name: Option<Option<String>>,
 }
 
 impl HookWatch {
@@ -71,11 +58,10 @@ impl HookWatch {
     ///
     /// The first observation records silently: a session that starts with an
     /// entity selected must not report a change nobody made.
-    pub(crate) fn apply(
+    pub(crate) fn record_and_diff(
         &mut self,
         selection: SelectionSnapshot,
-        active_tool: Option<String>,
-        elements: ElementWatch,
+        active_tool_name: Option<String>,
     ) -> WatchChanges {
         let changes = WatchChanges {
             selection: self
@@ -83,41 +69,41 @@ impl HookWatch {
                 .as_ref()
                 .filter(|previous| **previous != selection)
                 .map(|previous| SelectionChanged {
-                    previous: previous.clone(),
-                    current: selection.clone(),
+                    previous_selection: previous.clone(),
+                    current_selection: selection.clone(),
                 }),
             tool: self
-                .active_tool
+                .active_tool_name
                 .as_ref()
-                .filter(|previous| **previous != active_tool)
+                .filter(|previous| **previous != active_tool_name)
                 .map(|previous| ToolActivatedEdit {
-                    previous: previous.clone(),
-                    current: active_tool.clone(),
+                    previous_tool_name: previous.clone(),
+                    current_tool_name: active_tool_name.clone(),
                 }),
-            elements: self
-                .elements
+            element_selection: self
+                .selection
                 .as_ref()
-                .filter(|previous| **previous != elements)
+                .filter(|previous| {
+                    previous.element_owner != selection.element_owner
+                        || previous.element_kind != selection.element_kind
+                        || previous.element_ids != selection.element_ids
+                })
                 .map(|previous| ElementSelectionChanged {
-                    entity: elements.entity,
-                    kind: elements.kind.clone(),
-                    previous: previous.ids.clone(),
-                    current: elements.ids.clone(),
+                    element_owner: selection.element_owner,
+                    element_kind: selection.element_kind.clone(),
+                    previous_element_ids: previous.element_ids.clone(),
+                    current_element_ids: selection.element_ids.clone(),
                 }),
         };
         self.selection = Some(selection);
-        self.active_tool = Some(active_tool);
-        self.elements = Some(elements);
+        self.active_tool_name = Some(active_tool_name);
         changes
     }
 
     /// Registers the resource, inserting a default only when the world has
     /// none.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 
@@ -141,25 +127,11 @@ impl Resource for HookWatch {
 pub(crate) fn snapshot(selection: &EditorSelection) -> SelectionSnapshot {
     SelectionSnapshot {
         entities: selection.entities().to_vec(),
-        asset: selection.asset.clone(),
-        resource: selection.resource.clone(),
+        asset_path: selection.asset_path().map(str::to_string),
+        resource_name: selection.resource_name().map(str::to_string),
         element_kind: selection.elements().kind().to_string(),
-        element_owner: selection.elements().owner(),
-        elements: selection
-            .elements()
-            .elements()
-            .iter()
-            .map(|element| element.id)
-            .collect(),
-    }
-}
-
-/// The element slot as one comparable value.
-pub(crate) fn element_watch(selection: &EditorSelection) -> ElementWatch {
-    ElementWatch {
-        entity: selection.elements().owner(),
-        kind: selection.elements().kind().to_string(),
-        ids: selection
+        element_owner: selection.elements().element_owner(),
+        element_ids: selection
             .elements()
             .elements()
             .iter()
@@ -169,8 +141,8 @@ pub(crate) fn element_watch(selection: &EditorSelection) -> ElementWatch {
 }
 
 /// The active tool's name, when a registry and an active tool exist.
-pub(crate) fn active_tool(world: &World) -> Option<String> {
+pub(crate) fn active_tool_name(world: &World) -> Option<String> {
     world
         .get_resource::<ToolRegistry>()
-        .and_then(|registry| registry.active().map(str::to_string))
+        .and_then(|registry| registry.active_tool_name().map(str::to_string))
 }

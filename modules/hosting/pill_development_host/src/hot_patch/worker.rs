@@ -60,9 +60,21 @@ pub(crate) struct PatchAttempt {
     pub(super) stages: PatchStages,
     /// When the attempt began. The reported total is measured from here, so it
     /// covers preparation, the build and the wait for the next frame boundary.
-    /// The frame that collects the attempt cannot time that whole span itself,
+    /// The frame that collects the attempt cannot time that whole interval itself,
     /// because the build happens between frames.
     pub(crate) started: Instant,
+}
+
+impl PatchAttempt {
+    /// Joins the qualified names of the functions this attempt replaces, for a
+    /// log line.
+    pub(crate) fn join_function_names(&self) -> String {
+        self.bodies
+            .iter()
+            .map(|body| body.qualified.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// A changed body, ready to compile.

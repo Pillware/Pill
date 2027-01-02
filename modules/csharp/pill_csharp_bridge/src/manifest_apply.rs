@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 // External crates
 use pill_core::error::CSharpError;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{error, info};
+use pill_core::{debug, error};
 use pill_engine::Engine;
 
 // Current crate
@@ -354,7 +354,7 @@ where
         for identity in &vanished_identities {
             table.remove(identity);
         }
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             kind = subject.kind,
             entries = retired.len(),

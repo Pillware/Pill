@@ -8,7 +8,7 @@ use std::fmt::Display;
 use pill_renderer_api::gpu::{BufferId, DepthUse, TextureId};
 use pill_renderer_api::pass::View;
 use pill_renderer_api::pipeline::HeldResource;
-use pill_renderer_api::{CullMode, GBUFFER_DEPTH};
+use pill_renderer_api::{CullMode, GBUFFER_DEPTH, RENDER_GRAPH_SCHEMA_VERSION};
 
 // Current crate
 use super::gpu_interface::{DrawState, Part, PassDetail, RecordedPass};
@@ -24,6 +24,16 @@ pub(super) struct DrawnSurface {
     pub(super) size: (u32, u32),
     pub(super) passes: Vec<RecordedPass>,
     pub(super) context: Option<String>,
+}
+
+impl DrawnSurface {
+    /// Drops what only a captured frame notes.
+    pub(super) fn forget_details(&mut self) {
+        self.context = None;
+        for pass in &mut self.passes {
+            pass.detail = None;
+        }
+    }
 }
 
 impl Part {
@@ -160,16 +170,28 @@ impl Renderer {
         if self.drawn_surfaces.is_empty() {
             return None;
         }
-        let surfaces = self.drawn_surfaces.iter();
+        Some(self.write_document(self.drawn_surfaces.iter()))
+    }
+
+    /// The document of one surface's last frame, or `None` when it was not drawn.
+    pub(super) fn surface_document(&self, surface: u32) -> Option<String> {
+        let drawn = self.drawn_surfaces.get_key_value(&surface)?;
+        Some(self.write_document(std::iter::once(drawn)))
+    }
+
+    fn write_document<'a>(
+        &self,
+        surfaces: impl Iterator<Item = (&'a u32, &'a DrawnSurface)>,
+    ) -> String {
         let surfaces = surfaces.map(|(id, drawn)| self.surface_json(SurfaceId(*id), drawn));
-        Some(object([
-            ("schema_version", "1".to_owned()),
+        object([
+            ("schema_version", RENDER_GRAPH_SCHEMA_VERSION.to_string()),
             (
                 "timings",
                 object([("frame_sequence", optional(self.timed_frame()))]),
             ),
             ("surfaces", array(surfaces)),
-        ]))
+        ])
     }
 
     /// The frame the GPU times belong to; they arrive a few frames late.

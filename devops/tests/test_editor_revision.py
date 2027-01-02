@@ -56,17 +56,19 @@ MODULE_LIB_RS = MODULES_ROOT / "extensions" / "pill_spline" / "modules" / "runti
 
 # The host reads extensions from the project settings file, so the test
 # backs up and installs its own minimal list, exactly like the auto-reload
-# suite does.
+# suite does. The session shows every log, so the suite reads the host's lines
+# whatever their level and target.
 TEST_PROJECT_SETTINGS = """\
 name: "Editor Revision Test"
 build_binary_name: "EditorRevisionTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 PROBE_PREFIX = "midpoint ("
@@ -81,7 +83,7 @@ PROBE_UPDATE_TIMEOUT = 60
 REVISION_BUMP_TIMEOUT = 60
 
 # The probe's baseline midpoint at t = 0.5 (one decimal): the project's
-# reference spline spans the ball spawn points, and the middle spawn point
+# reference spline covers the ball spawn points, and the middle spawn point
 # sits at (390, 120). The vertical position moves with the module's sample
 # offset; the horizontal one does not.
 BASE_PROBE_MIDPOINT_X = 390.0
@@ -159,7 +161,7 @@ def run_suite(expected_midpoint: str) -> bool:
         return False
 
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Standalone did not start in time.")
             return False
         print("  [OK] Standalone started.")

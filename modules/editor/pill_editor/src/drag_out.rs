@@ -19,8 +19,8 @@
 //! identifier list). `SHCreateDataObject` then wraps that list in a data object
 //! which offers the file under `CF_HDROP`, the format a file drop target reads.
 //!
-//! The drop source always ends the drag instead of keeping it running. It drops
-//! the file as soon as the left button is not held, and cancels on Escape.
+//! The drop source only tells OLE to continue while the left button is held.
+//! It drops the file as soon as the button is up, and cancels on Escape.
 //! Answering "continue" for a button it could not read would keep OLE's loop
 //! running and leave the editor frozen.
 //!
@@ -131,8 +131,9 @@ pub enum DragOutOutcome {
 
 /// The effect a drop target reported, without naming the platform's own type.
 ///
-/// `Ole`'s `DROPEFFECT` exists only where the `windows` crate does, and the
-/// outcome has to be nameable everywhere the runner matches on it.
+/// `DROPEFFECT` (from `windows::Win32::System::Ole`) exists only where the
+/// `windows` crate does, and the outcome has to be nameable everywhere the
+/// runner matches on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum DropEffect {
@@ -241,7 +242,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
     // Step 4: run the drag while the button is held, then free the item list.
     let drag_outcome = match data_object {
         Ok(data_object) => {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 path = absolute_path,
                 "drag out prepared"
@@ -271,7 +272,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
     drag_outcome
 }
 
-/// Hands `absolute_path` to the platform as a file drag.
+/// Hands the path to the platform as a file drag.
 ///
 /// Only Windows gives the editor a drag source it can drive (see the module
 /// docs), so this starts nothing and returns
@@ -324,8 +325,8 @@ fn run_modal_drag(data_object: windows::Win32::System::Com::IDataObject) -> Drag
 #[cfg(windows)]
 fn initialize_ole() -> bool {
     use std::sync::OnceLock;
-    static INITIALISED: OnceLock<bool> = OnceLock::new();
-    *INITIALISED.get_or_init(|| {
+    static OLE_INITIALISED: OnceLock<bool> = OnceLock::new();
+    *OLE_INITIALISED.get_or_init(|| {
         // SAFETY: `OleInitialize` takes a reserved pointer that must be null.
         match unsafe { OleInitialize(None) } {
             Ok(()) => true,

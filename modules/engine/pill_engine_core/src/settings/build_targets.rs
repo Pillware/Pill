@@ -16,8 +16,8 @@
 //! # Design
 //!
 //! An overlay is a settings document that sets only some of its keys, so it is
-//! a [`SettingsDocument`] like any other file. `host:`, `engine:`, `editor:`
-//! and `modules:` mean under an overlay what they mean in the base file, and
+//! a [`SettingsDocument`] like any other file. `host:`, `engine:` and
+//! `modules:` mean under an overlay what they mean in the base file, and
 //! the resolution merges the two key by key.
 //!
 //! What this module adds is the structure around those documents: which

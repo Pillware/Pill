@@ -68,10 +68,15 @@ PROJECT_LIB_RS = NATIVE_PROJECT_LIB_RS
 # while extension modules are loaded overflows the host's stack - the module
 # artifacts bring their own component registries into the same reload - so this
 # suite runs the test project module-free and restores its settings afterwards. The
-# reload suites, which never change a schema, keep the usual module list.
+# reload suites, which never change a schema, keep the usual module list. The
+# session shows every log, so the scenarios read the host's lines whatever their
+# level and target.
 MODULE_FREE_SETTINGS = """name: "Native Test Project"
 build_binary_name: "NativeTestProject"
 modules: []
+host:
+  logging:
+    force_all_logs: true
 """
 PROJECT_SETTINGS_PATH = TEST_PROJECT_ROOT / "project_settings.yaml"
 
@@ -88,6 +93,8 @@ SPATIAL_POSITION_MIGRATE_LOG_TOKEN = "'native::SpatialPosition' -> migrating"
 LINEAR_VELOCITY_MIGRATE_LOG_TOKEN = "'native::LinearVelocity' -> migrating"
 MARKER_TRAIL_MIGRATE_LOG_TOKEN = "'native::MarkerTrail' -> migrating"
 DESERIALIZE_FAILED_TOKEN = "[persistence] Failed to deserialize"
+# The host's warning about rows whose stored values did not fit a new layout.
+VALUES_RESET_TOKEN = "layout change reset component values to their defaults"
 
 # Value witnesses: the test project prints its components once per module generation
 # (see the witness systems in project/src/lib.rs), so a scenario can assert that
@@ -430,7 +437,8 @@ def migration_scenario(
     that scenario waits for the rollback marker instead. The counter-tick wait
     runs from an index taken after the reload outcome, which is what makes it
     proof of life for the generation the reload produced rather than a report
-    from the one it replaced.
+    from the one it replaced. A scenario that does not require the warning about
+    reset values must not print it.
     """
     return Scenario(
         name=name,
@@ -441,7 +449,11 @@ def migration_scenario(
                     ROLLBACK_TOKEN if expect_rejected_reload else RELOAD_COMPLETE_TOKEN
                 ),
                 required_tokens=required_tokens,
-                forbidden_tokens=forbidden_tokens,
+                forbidden_tokens=(
+                    forbidden_tokens
+                    if VALUES_RESET_TOKEN in required_tokens
+                    else [*forbidden_tokens, VALUES_RESET_TOKEN]
+                ),
                 alive_tokens=[(COUNTER_TICK_TOKEN, COUNTER_TICK_TIMEOUT)],
             )
         ],
@@ -792,12 +804,15 @@ def build_scenarios() -> List[Scenario]:
                 SELECTIVE_FINISHED_TOKEN,
                 MARKER_TRAIL_MIGRATE_LOG_TOKEN,
                 DESERIALIZE_FAILED_TOKEN,
+                VALUES_RESET_TOKEN,
+                'component="native::MarkerTrail" entities=2',
             ],
             forbidden_tokens=[
                 FRAMECOUNTER_MIGRATE_LOG_TOKEN,
                 SPATIAL_POSITION_MIGRATE_LOG_TOKEN,
             ],
-            expected_migration_entity_counts=[("native::MarkerTrail", 2)],
+            # Neither row keeps its values, so none counts as migrated.
+            expected_migration_entity_counts=[("native::MarkerTrail", 0)],
             # The stored floats cannot become u32, so the snapshot fails to
             # parse and the fallback resets the WHOLE component on migrated
             # rows (name reverts too, visible as the empty string) while the
@@ -861,7 +876,7 @@ def run_suite(cycles: int) -> bool:
         cycle_passed = True
 
         try:
-            if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+            if not wait_for_startup(monitor, STARTUP_TIMEOUT):
                 print("  [FAIL] Standalone did not start in time.")
                 return False
             print("  [OK] Standalone started.")

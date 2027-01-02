@@ -143,7 +143,7 @@ impl AssetManager {
     ) -> Result<ImportOutcome<T>, AssetImportError> {
         // Step 1: Name the file and read the guid and document it holds.
         let asset_name = asset_name_of(path)?;
-        let (guid, document) = read_standalone::<T>(&asset_name)?;
+        let (guid, document, content_hash) = read_standalone::<T>(&asset_name)?;
 
         // Step 2: A path loaded under this guid is the same asset. A path bound
         // to another guid, or a guid another asset holds, is refused.
@@ -176,6 +176,7 @@ impl AssetManager {
         let asset_handle = self
             .add_named_with_guid(asset_name, guid, asset)
             .expect("the path was checked to be unloaded before building");
+        self.record_standalone_source(asset_handle, guid, content_hash);
         Ok(ImportOutcome {
             handle: asset_handle,
             guid: Some(guid),
@@ -212,7 +213,7 @@ impl AssetManager {
         };
 
         // Step 2: Read the file again and refuse a header whose guid changed.
-        let (guid, document) = read_standalone::<T>(&asset_name)?;
+        let (guid, document, content_hash) = read_standalone::<T>(&asset_name)?;
         let loaded_guid = self.guid_of(asset_handle);
         if loaded_guid != Some(guid) {
             return Err(AssetImportError::PathBoundToOtherGuid {
@@ -228,6 +229,7 @@ impl AssetManager {
         *self
             .get_mut(asset_handle)
             .expect("the handle was looked up by name just above") = asset;
+        self.record_standalone_source(asset_handle, guid, content_hash);
         Ok(ReimportOutcome {
             handle: asset_handle,
             guid: Some(guid),
@@ -253,7 +255,7 @@ impl AssetManager {
         if self.handle_by_name::<T>(&asset_name).is_some() {
             return Ok(None);
         }
-        let (guid, _) = match read_standalone::<T>(&asset_name) {
+        let (guid, _, _) = match read_standalone::<T>(&asset_name) {
             Ok(read) => read,
             Err(AssetLoadError::PathNotFound { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -289,9 +291,23 @@ pub fn render_standalone<T: StandaloneAsset>(
     })
 }
 
-/// Returns the guid and document of the standalone file at the normalized
-/// asset name `name`.
-fn read_standalone<T: StandaloneAsset>(name: &str) -> AssetLoadResult<(AssetGuid, T::Document)> {
+/// Returns the hash that stands for a file's content (64-bit FNV-1a).
+///
+/// Two files with the same hash are treated as the same content. The value is
+/// the same in every build, so it can be stored and compared by a later run.
+pub fn hash_file_content(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
+}
+
+/// Returns the guid, the document and the content hash of the standalone file
+/// at the normalized asset name `name`.
+fn read_standalone<T: StandaloneAsset>(
+    name: &str,
+) -> AssetLoadResult<(AssetGuid, T::Document, u64)> {
     let path = Path::new(name);
     let bytes = asset_store::read(path)?;
     let (guid, body) = parse_header(
@@ -308,7 +324,7 @@ fn read_standalone<T: StandaloneAsset>(name: &str) -> AssetLoadResult<(AssetGuid
             detail: format!("`{STANDALONE_BODY_FIELD}` does not fit this asset type: {error}"),
         })?,
     };
-    Ok((guid, document))
+    Ok((guid, document, hash_file_content(&bytes)))
 }
 
 /// Returns `path` as an asset name, or the error an import reports for a path
@@ -329,7 +345,7 @@ pub fn standalone_document_json<T: StandaloneAsset>(
     path: &Path,
 ) -> AssetLoadResult<serde_json::Value> {
     let asset_name = asset_name_of(path)?;
-    let (_, document) = read_standalone::<T>(&asset_name)?;
+    let (_, document, _) = read_standalone::<T>(&asset_name)?;
     document_to_json::<T>(path, &document)
 }
 
@@ -601,6 +617,12 @@ mod tests {
         assert_eq!(outcome.handle, first.handle);
         assert_eq!(assets.get(first.handle).unwrap().tint, 2);
         assert!(assets.content_version(first.handle).unwrap() > version);
+        assert_eq!(
+            assets.find_standalone_content_hash(first.guid.unwrap()),
+            Some(hash_file_content(
+                &asset_store::read(Path::new("a.swatch")).unwrap()
+            )),
+        );
 
         scratch_res.write_swatch("a.swatch", SWATCH_GUID, r#"{"tint": 500}"#);
         assert!(assets

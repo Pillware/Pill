@@ -28,7 +28,7 @@
 //! stops a rollback from writing over code nothing calls.
 
 // External crates
-use pill_core::info;
+use pill_core::debug;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::Engine;
@@ -202,7 +202,7 @@ impl HotPatchSession {
         // Logged at INFO because the reload replaces any prologue patch without
         // saying so: without this line, a developer who had just rolled a patch
         // back would see it come undone with no reason in the log.
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             functions = function_names.join(", ").as_str(),
             "reload rebuilt from source; live-patch history reset (the reloaded \
@@ -336,7 +336,7 @@ impl HotPatchSession {
         // Step 3: Record what is running now, and report it.
         self.active_generations
             .insert(qualified.to_string(), generation_number);
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             function = qualified,
             generation = generation_number,

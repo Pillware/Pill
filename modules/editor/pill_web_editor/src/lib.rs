@@ -6,9 +6,10 @@
 //! - [`run`]: put the scene on one canvas and the shell's tessellated draw
 //!   lists on the canvas above it, and feed the shell's plain-data boundary
 //!   (`EditorShellInput`/`EditorShellFrame`) the way the native executable does.
-//! - Run one update per redraw, in this order: engine input, the queued command
-//!   batches and scripted lines, the boundary input and snapshot, the world
-//!   update (the shell's egui pass runs inside it), then the UI draw.
+//! - Run one update per redraw, in this order: engine input, the scripted
+//!   lines and the queued command batches, the boundary input and snapshot,
+//!   the world update (the shell's egui pass runs inside it), then the UI
+//!   draw.
 //! - [`scripted::editor_command`]: the scripted channel, the web counterpart of
 //!   `PILL_EDITOR_TEST_COMMANDS`.
 //!
@@ -46,7 +47,10 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{error, info, warn};
 use pill_editor_core::boundary::{EditorShellFrame, EditorShellInput};
-use pill_editor_core::commands::{ensure_command_resources, PendingEditorCommands};
+use pill_editor_core::cadence::compute_smoothed_fps;
+use pill_editor_core::commands::{
+    ensure_command_resources, ensure_resource, PendingEditorCommands,
+};
 use pill_editor_core::drain::{self, HistoryDirection};
 use pill_editor_core::editor_state::{EditorCommand, EditorSelection, EditorSnapshot};
 use pill_editor_core::gizmo::{GizmoMode, GizmoSettings, GizmoSpace, GizmoState};
@@ -78,12 +82,8 @@ use crate::scripted::take_scripted_lines;
 // Constants
 // =============================================================================
 
-/// How much of each new frame's rate goes into the displayed FPS; the rest
-/// keeps the running average. The native runner smooths the same way.
-const FPS_SMOOTHING: f32 = 0.1;
-
 /// Frames between console heartbeats, for the person reading the log.
-const FRAME_HEARTBEAT_FRAMES: u64 = 60;
+const FRAME_HEARTBEAT_FRAME_COUNT: u64 = 60;
 
 // =============================================================================
 // Types
@@ -94,7 +94,7 @@ struct EditorUiSurface {
     /// The surface the UI frame is presented on.
     surface: wgpu::Surface<'static>,
     /// The surface's configuration, kept so a resize can update it.
-    configuration: wgpu::SurfaceConfiguration,
+    surface_configuration: wgpu::SurfaceConfiguration,
     /// Draws egui's meshes through the device and queue below.
     renderer: egui_wgpu::Renderer,
     /// The device the surface and renderer were created on.
@@ -109,12 +109,14 @@ impl EditorUiSurface {
     fn resize(&mut self, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
-        if self.configuration.width == width && self.configuration.height == height {
+        if self.surface_configuration.width == width && self.surface_configuration.height == height
+        {
             return;
         }
-        self.configuration.width = width;
-        self.configuration.height = height;
-        self.surface.configure(&self.device, &self.configuration);
+        self.surface_configuration.width = width;
+        self.surface_configuration.height = height;
+        self.surface
+            .configure(&self.device, &self.surface_configuration);
     }
 }
 
@@ -132,7 +134,7 @@ struct WebEditorApplication {
     ui_window: Option<Arc<Window>>,
     /// The scene's rendering driver, filled in when the renderer attach
     /// resolves.
-    driver: Rc<RefCell<Option<RenderingRuntime>>>,
+    rendering_runtime: Rc<RefCell<Option<RenderingRuntime>>>,
     /// The UI canvas's device, surface and renderer, filled in when the UI
     /// attach resolves.
     ui_surface: Rc<RefCell<Option<EditorUiSurface>>>,
@@ -145,7 +147,7 @@ struct WebEditorApplication {
     /// The scene's smoothed frame rate, for the shell's input and overlays.
     frames_per_second: f32,
     /// When the previous frame ran, for the frame-rate smoothing.
-    last_frame_time: Option<Instant>,
+    last_frame_started_at: Option<Instant>,
     /// Frames run since startup.
     frame_index: u64,
     /// The liveness marker of every editor API callback the linked modules
@@ -225,7 +227,7 @@ impl ApplicationHandler for WebEditorApplication {
         } else {
             laid_out_size
         };
-        let driver = Rc::clone(&self.driver);
+        let rendering_runtime = Rc::clone(&self.rendering_runtime);
         pill_core::platform::futures::spawn(async move {
             let attach =
                 pill_player::attach_renderer(runtime, Arc::clone(&scene_window), width, height);
@@ -246,7 +248,7 @@ impl ApplicationHandler for WebEditorApplication {
                     attached
                         .engine_mut()
                         .set_run_mode(pill_engine_core::RunMode::Editing);
-                    *driver.borrow_mut() = Some(attached);
+                    *rendering_runtime.borrow_mut() = Some(attached);
                     info!(target: telemetry_target::EDITOR, "renderer attached to the scene canvas");
                     scene_window.request_redraw();
                 }
@@ -287,27 +289,27 @@ impl ApplicationHandler for WebEditorApplication {
                         ui_surface.resize(size.width, size.height);
                     }
                 }
-                WindowEvent::RedrawRequested => self.frame(),
+                WindowEvent::RedrawRequested => self.run_frame(),
                 other => {
-                    for input in translate_window_event(&other) {
-                        self.pending_events.push(input);
+                    for input_event in translate_window_event(&other) {
+                        self.pending_events.push(input_event);
                     }
                 }
             }
             return;
         }
-        for input in translate_window_event(&event) {
-            if let Some(driver) = self.driver.borrow_mut().as_mut() {
-                driver.push_input(input);
+        for input_event in translate_window_event(&event) {
+            if let Some(rendering_runtime) = self.rendering_runtime.borrow_mut().as_mut() {
+                rendering_runtime.push_input(input_event);
             }
         }
         match event {
             WindowEvent::Resized(size) => {
-                if let Some(driver) = self.driver.borrow_mut().as_mut() {
-                    driver.resize_surface(SurfaceId::PRIMARY, size.width, size.height);
+                if let Some(rendering_runtime) = self.rendering_runtime.borrow_mut().as_mut() {
+                    rendering_runtime.resize_surface(SurfaceId::PRIMARY, size.width, size.height);
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::RedrawRequested => self.run_frame(),
             _ => {}
         }
     }
@@ -325,7 +327,7 @@ impl WebEditorApplication {
     /// Run one editor frame: take in the input, apply the queued commands,
     /// publish the boundary input and the snapshot, run the world frame (the
     /// shell's egui pass runs inside it), then draw the UI.
-    fn frame(&mut self) {
+    fn run_frame(&mut self) {
         let Some(scene_window) = self.scene_window.clone() else {
             return;
         };
@@ -333,43 +335,32 @@ impl WebEditorApplication {
 
         // Step 1: measure this frame's rate and smooth it for the shell.
         let now = Instant::now();
-        if let Some(last) = self.last_frame_time {
+        if let Some(last) = self.last_frame_started_at {
             let delta_time = now.duration_since(last).as_secs_f32();
-            if delta_time > 0.0 {
-                let instant_frames_per_second = 1.0 / delta_time;
-                self.frames_per_second = if self.frames_per_second > 0.0 {
-                    self.frames_per_second * (1.0 - FPS_SMOOTHING)
-                        + instant_frames_per_second * FPS_SMOOTHING
-                } else {
-                    instant_frames_per_second
-                };
-            }
+            self.frames_per_second = compute_smoothed_fps(self.frames_per_second, delta_time);
         }
-        self.last_frame_time = Some(now);
+        self.last_frame_started_at = Some(now);
 
         // Step 2: pass the UI window's events on as engine input. The shell's
         // egui pass reads the same events.
         let events: Vec<InputEvent> = std::mem::take(&mut self.pending_events);
         let scripted_lines = take_scripted_lines();
         let ui_surface = Rc::clone(&self.ui_surface);
-        let mut driver_slot = self.driver.borrow_mut();
-        let Some(driver) = driver_slot.as_mut() else {
+        let mut rendering_runtime_slot = self.rendering_runtime.borrow_mut();
+        let Some(rendering_runtime) = rendering_runtime_slot.as_mut() else {
             return;
         };
         for event in &events {
-            driver.push_input(event.clone());
+            rendering_runtime.push_input(event.clone());
         }
 
         // Step 3: create the resources the shell expects to find (the gizmo
         // state and the command registry, inbox and pending batches) before
         // its first pass reads them.
         {
-            let world = driver.engine_mut().world_mut();
+            let world = rendering_runtime.engine_mut().world_mut();
             ensure_command_resources(world);
-            world.register_resource::<GizmoState>();
-            if world.get_resource::<GizmoState>().is_none() {
-                world.insert_resource(GizmoState::default());
-            }
+            ensure_resource::<GizmoState>(world);
             // The page has one canvas and no scene viewport, so a callback
             // reads the documented empty posture instead of an absent
             // resource.
@@ -379,13 +370,16 @@ impl WebEditorApplication {
         }
 
         // Step 4: bind the callbacks the linked modules registered, then apply
-        // the batches the shell queued in the previous frame and the lines the
-        // page scripted. The marker is permanent: a static build never unloads
-        // an image, so there is nothing to invalidate.
-        sync_hooks(driver.engine_mut().world_mut(), &self.hook_liveness);
-        let render_graph_json = driver.render_graph_json();
+        // the lines the page scripted and the batches the shell queued in the
+        // previous frame. One liveness marker covers every callback: a static
+        // build never unloads an image, so nothing ever needs invalidating.
+        sync_hooks(
+            rendering_runtime.engine_mut().world_mut(),
+            &self.hook_liveness,
+        );
+        let render_graph_json = rendering_runtime.render_graph_json();
         apply_pending_commands(
-            driver.engine_mut(),
+            rendering_runtime.engine_mut(),
             now.duration_since(self.started_at),
             &scripted_lines,
             render_graph_json.as_deref(),
@@ -404,13 +398,13 @@ impl WebEditorApplication {
                         / scale_factor
                 });
         {
-            let world = driver.engine_mut().world_mut();
+            let world = rendering_runtime.engine_mut().world_mut();
             if let Some(input) = world.get_resource_mut::<EditorShellInput>() {
                 // The pointer position is this frame's newest move, or the one
                 // the previous frame left: a release can arrive with no move
                 // in front of it and still needs a position.
-                let carried_cursor = input.cursor;
-                let cursor = events
+                let carried_cursor = input.cursor_position;
+                let cursor_position = events
                     .iter()
                     .rev()
                     .find_map(|event| match event {
@@ -419,22 +413,22 @@ impl WebEditorApplication {
                     })
                     .or(carried_cursor);
                 *input = EditorShellInput {
-                    screen_size: logical_size,
+                    window_size: logical_size,
                     scale_factor,
                     focused: self.focused,
                     // The browser's window is the browser's own: the page
-                    // never draws a title strip, so the shell draws none of
+                    // never draws a title strip. So the shell draws none of
                     // the window buttons or the resize bands, and there is no
                     // title to name a project in.
                     maximized: false,
                     has_caption: false,
                     project_name: std::sync::Arc::from(""),
-                    time: now.duration_since(self.started_at).as_secs_f64(),
+                    elapsed_seconds: now.duration_since(self.started_at).as_secs_f64(),
                     frames_per_second: self.frames_per_second,
                     // The browser's window is the whole editor, so every event
                     // belongs to the shell as well as to the game.
-                    events: events.clone(),
-                    cursor,
+                    input_events: events.clone(),
+                    cursor_position,
                     // This posture never reads or writes the OS clipboard, so
                     // paste text stays empty; the clipboard verbs only exist
                     // in the native editor (see the dispatch below).
@@ -447,20 +441,26 @@ impl WebEditorApplication {
                     // reason: the browser editor does not run a scene
                     // viewport's own pointer gestures yet.
                     marquee: None,
+                    // The drag value label belongs to the same desktop scene
+                    // gestures, so the browser leaves it empty too.
+                    gizmo_label: None,
+                    // The browser build captures no game input, so the Game
+                    // view shows no release hint.
+                    game_capture: None,
                     // The page drives the editor through
                     // `window.pillEditor.command`, so the shell's row
                     // rectangles are logged for a suite to read.
-                    scripted: true,
+                    is_scripted_run: true,
                 };
             }
         }
-        publish_snapshot(driver.engine_mut(), self.frame_index);
+        publish_snapshot(rendering_runtime.engine_mut(), self.frame_index);
 
         // Step 5: run the world frame. The shell's egui pass runs inside it and
         // leaves `EditorShellFrame` for Step 6.
-        match driver.run_frame() {
+        match rendering_runtime.run_frame() {
             Ok(()) => {
-                self.frames_per_second = driver.frames_per_second() as f32;
+                self.frames_per_second = rendering_runtime.frames_per_second() as f32;
             }
             Err(error) => {
                 report_failure("frame render", &error);
@@ -469,9 +469,9 @@ impl WebEditorApplication {
         }
 
         // Step 6: draw the shell's frame into the UI canvas.
-        draw_ui(&ui_surface, driver.engine_mut());
-        if self.frame_index.is_multiple_of(FRAME_HEARTBEAT_FRAMES) {
-            let (entities, systems) = driver
+        draw_ui(&ui_surface, rendering_runtime.engine_mut());
+        if self.frame_index.is_multiple_of(FRAME_HEARTBEAT_FRAME_COUNT) {
+            let (entities, systems) = rendering_runtime
                 .engine()
                 .world()
                 .get_resource::<EditorSnapshot>()
@@ -525,29 +525,29 @@ pub fn run(project: StaticProject, scene_canvas_id: &str, ui_canvas_id: &str) {
             runtime: Some(runtime),
             scene_window: None,
             ui_window: None,
-            driver: Rc::new(RefCell::new(None)),
+            rendering_runtime: Rc::new(RefCell::new(None)),
             ui_surface: Rc::new(RefCell::new(None)),
             pending_events: Vec::new(),
             focused: true,
             started_at: Instant::now(),
             frames_per_second: 0.0,
-            last_frame_time: None,
+            last_frame_started_at: None,
             frame_index: 0,
             hook_liveness: ModuleLiveness::new(),
         });
     });
 }
 
-/// Apply the batches the shell queued in the previous frame and the lines the
-/// page scripted.
+/// Applies the lines the page scripted and the batches the shell queued in the
+/// previous frame.
 ///
-/// Scripted lines go through the shared grammar
-/// ([`pill_editor_core::scripted`]) and then the shared core drain, so a line
-/// this posture supports parses, applies and is recorded exactly as it is in
-/// the desktop editor: the history step, the remap of undo entries to an
-/// entity's new handle, and the selection following a move. The drain's
-/// `files_changed` flag needs nothing here, because the browser has no asset
-/// panel to refresh.
+/// A scripted line parses with the shared grammar
+/// ([`pill_editor_core::scripted`]) and then goes through the shared core
+/// drain. So a line this posture supports is applied and recorded as it is in
+/// the desktop editor. A recorded batch becomes one history step, history
+/// entries are remapped to an entity's new handle, and the selection follows a
+/// move. The drain's `files_changed` flag needs nothing here, because the
+/// browser has no asset panel to refresh.
 fn apply_pending_commands(
     engine: &mut pill_engine_core::Engine,
     elapsed_since_start: std::time::Duration,
@@ -559,7 +559,7 @@ fn apply_pending_commands(
     // Step 2: apply everything the shell queued, recording history the way
     // the desktop editor does.
     let now_millis = elapsed_since_start.as_millis() as u64;
-    let _ = drain::apply_pending(engine, now_millis);
+    let _ = drain::apply_pending_batches(engine, now_millis);
     // Step 3: hand the notices the callbacks posted to the editor's own list.
     // The browser has no executable republishing that resource, so it is
     // written directly.
@@ -569,25 +569,25 @@ fn apply_pending_commands(
 /// Binds every callback request the linked modules queued.
 ///
 /// A browser build links its modules into one image, so one permanent marker
-/// is the whole liveness story; the registry still filters by it, exactly as
-/// the desktop editor filters by each module's own marker.
-fn sync_hooks(world: &mut pill_engine_core::World, liveness: &Arc<ModuleLiveness>) {
-    let requests = world
+/// covers every callback. The registry still checks that marker, just as the
+/// desktop editor checks each module's own marker.
+fn sync_hooks(world: &mut pill_engine_core::World, hook_liveness: &Arc<ModuleLiveness>) {
+    let hook_requests = world
         .get_resource_mut::<EditorHookRequests>()
-        .map(|requests| requests.drain())
+        .map(|hook_requests| hook_requests.drain())
         .unwrap_or_default();
-    if requests.is_empty() {
+    if hook_requests.is_empty() {
         return;
     }
-    let Some(registry) = world.get_resource_mut::<EditorHookRegistry>() else {
+    let Some(hook_registry) = world.get_resource_mut::<EditorHookRegistry>() else {
         return;
     };
-    for request in requests {
-        registry.register(
-            request.source(),
+    for request in hook_requests {
+        hook_registry.register(
+            request.callback_source(),
             request.event(),
             request.callback(),
-            liveness,
+            hook_liveness,
         );
     }
 }
@@ -603,13 +603,9 @@ fn publish_hook_notices(engine: &mut pill_engine_core::Engine) {
         return;
     }
     let world = engine.world_mut();
-    if world.get_resource::<EditorNotices>().is_none() {
-        world.insert_resource(EditorNotices::default());
-    }
-    if let Some(editor_notices) = world.get_resource_mut::<EditorNotices>() {
-        for notice in notices {
-            editor_notices.push_event(notice.level, notice.text);
-        }
+    let editor_notices = ensure_resource::<EditorNotices>(world);
+    for notification in notices {
+        editor_notices.push(notification);
     }
 }
 
@@ -620,15 +616,15 @@ fn publish_hook_notices(engine: &mut pill_engine_core::Engine) {
 /// drives the page sees a refusal at once instead of waiting for an answer.
 fn run_scripted_lines(
     engine: &mut pill_engine_core::Engine,
-    lines: &[String],
+    scripted_lines: &[String],
     render_graph_json: Option<&str>,
 ) {
-    for line in lines {
-        match ScriptedCommand::parse(line) {
-            Ok(command) => run_scripted_command(engine, line, command, render_graph_json),
+    for scripted_line in scripted_lines {
+        match ScriptedCommand::parse(scripted_line) {
+            Ok(command) => run_scripted_command(engine, scripted_line, command, render_graph_json),
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
-                command = line.as_str(),
+                command = scripted_line.as_str(),
                 reason = error.reason.as_str(),
                 "scripted command rejected"
             ),
@@ -643,7 +639,7 @@ fn run_scripted_lines(
 /// ignores a line is worse than one that says which verb is missing.
 fn run_scripted_command(
     engine: &mut pill_engine_core::Engine,
-    line: &str,
+    scripted_line: &str,
     command: ScriptedCommand,
     render_graph_json: Option<&str>,
 ) {
@@ -660,7 +656,7 @@ fn run_scripted_command(
                 .world_mut()
                 .get_resource_mut::<PendingEditorCommands>()
             {
-                pending_commands.push(vec![systems::pause_toggle_command(paused)]);
+                pending_commands.push(vec![systems::build_pause_toggle_command(paused)]);
             }
             info!(
                 target: telemetry_target::EDITOR,
@@ -680,19 +676,19 @@ fn run_scripted_command(
         ScriptedCommand::Play => queue_play_command(engine, EditorCommand::EnterPlay),
         ScriptedCommand::Stop => queue_play_command(engine, EditorCommand::ExitPlay),
         ScriptedCommand::PlayToggle => {
-            let command = match engine.run_mode() {
+            let play_command = match engine.run_mode() {
                 pill_engine_core::RunMode::Editing => EditorCommand::EnterPlay,
                 pill_engine_core::RunMode::Playing => EditorCommand::ExitPlay,
             };
-            queue_play_command(engine, command);
+            queue_play_command(engine, play_command);
         }
         ScriptedCommand::EntityCreate => {
-            let (command, label) = entities::entity_create();
+            let (create_command, label) = entities::build_entity_create_step();
             if let Some(pending_commands) = engine
                 .world_mut()
                 .get_resource_mut::<PendingEditorCommands>()
             {
-                pending_commands.push_recorded(vec![command], label, None);
+                pending_commands.push_recorded(vec![create_command], label, None);
             }
             info!(target: telemetry_target::EDITOR, "new entity queued");
         }
@@ -700,7 +696,12 @@ fn run_scripted_command(
             let (entity, asset) = engine
                 .world()
                 .get_resource::<EditorSelection>()
-                .map(|selection| (selection.primary(), selection.asset.clone()))
+                .map(|selection| {
+                    (
+                        selection.primary_entity(),
+                        selection.asset_path().map(str::to_string),
+                    )
+                })
                 .unwrap_or((None, None));
             let Some(entity) = entity else {
                 info!(
@@ -709,7 +710,7 @@ fn run_scripted_command(
                 );
                 return;
             };
-            let (commands, label) = entities::entity_delete(entity, asset);
+            let (commands, label) = entities::build_entity_delete_step(entity, asset);
             if let Some(pending_commands) = engine
                 .world_mut()
                 .get_resource_mut::<PendingEditorCommands>()
@@ -723,23 +724,24 @@ fn run_scripted_command(
             );
         }
         ScriptedCommand::GizmoTool(mode) => {
-            queue_gizmo_tool(engine, Some(mode), None, None);
+            queue_gizmo_tool(engine, Some(mode), None, None, None);
         }
         ScriptedCommand::SnapToggle => {
-            let snap = gizmo_settings(engine).snap;
-            queue_gizmo_tool(engine, None, None, Some(!snap));
+            let gizmo = gizmo_settings(engine);
+            let next_snap = !gizmo.is_snapping(gizmo.mode);
+            queue_gizmo_tool(engine, None, None, Some(next_snap), Some(next_snap));
         }
         ScriptedCommand::SpaceToggle => {
             let space = match gizmo_settings(engine).space {
                 GizmoSpace::World => GizmoSpace::Local,
                 GizmoSpace::Local => GizmoSpace::World,
             };
-            queue_gizmo_tool(engine, None, Some(space), None);
+            queue_gizmo_tool(engine, None, Some(space), None, None);
         }
-        // The run mode, the pause flag and the world's restore epoch. The
-        // browser has no hot reload, so nothing there moves the epoch; the
-        // line still reports it, so a page and the desktop editor are read the
-        // same way.
+        // The run mode, the pause flag, the world's restore epoch and the undo
+        // and redo depths. The browser has no hot reload; Stop's restore is what
+        // moves the epoch. The line reports it anyway, so a page and the desktop
+        // editor are read the same way.
         ScriptedCommand::Dump(Dump::Play) => {
             let mode = match engine.run_mode() {
                 pill_engine_core::RunMode::Editing => "editing",
@@ -760,8 +762,7 @@ fn run_scripted_command(
                 "[test] play"
             );
         }
-        // The page's data channel: the entity and system counts that the
-        // shell's tabs list.
+        // The render graph JSON, logged for the page's test suite to read.
         ScriptedCommand::Dump(Dump::RenderGraph) => {
             info!(
                 target: telemetry_target::EDITOR,
@@ -769,7 +770,8 @@ fn run_scripted_command(
                 render_graph_json.unwrap_or("null")
             );
         }
-        ScriptedCommand::Dump(Dump::Tabs) => {
+        // The entity and system counts that the shell's tabs list.
+        ScriptedCommand::Dump(Dump::Dock) => {
             let (entities, systems) = engine
                 .world()
                 .get_resource::<EditorSnapshot>()
@@ -783,14 +785,14 @@ fn run_scripted_command(
                 "web rows"
             );
         }
-        other => refuse_in_browser(line, &other),
+        _ => refuse_command_in_browser(scripted_line),
     }
 }
 
 /// Queues one play command for the frame boundary's drain, unrecorded.
 ///
-/// The same command the desktop editor's toolbar, its View menu row and its
-/// scripted channel queue, so a session is never an undo step in either
+/// The same command the desktop editor's toolbar and its scripted channel
+/// queue, so a session is never an undo step in either
 /// posture.
 fn queue_play_command(engine: &mut pill_engine_core::Engine, command: EditorCommand) {
     if let Some(pending_commands) = engine
@@ -804,115 +806,18 @@ fn queue_play_command(engine: &mut pill_engine_core::Engine, command: EditorComm
 
 /// Refuse a command this posture cannot run, naming the line and its verb so
 /// the gap is visible in the page's console.
-fn refuse_in_browser(line: &str, command: &ScriptedCommand) {
-    let reason = format!(
-        "'{}' is not available in the browser editor yet",
-        scripted_name(command)
-    );
+fn refuse_command_in_browser(scripted_line: &str) {
+    let verb = scripted_line
+        .split_whitespace()
+        .next()
+        .unwrap_or(scripted_line);
+    let reason = format!("'{verb}' is not available in the browser editor yet");
     warn!(
         target: telemetry_target::EDITOR,
-        command = line,
+        command = scripted_line,
         reason = reason.as_str(),
         "scripted command rejected"
     );
-}
-
-/// The name one parsed command is written with, for a refusal line.
-fn scripted_name(command: &ScriptedCommand) -> &'static str {
-    match command {
-        ScriptedCommand::Quit => "quit",
-        ScriptedCommand::Palette(_) => "palette",
-        ScriptedCommand::ConsoleFilter(_) => "console filter",
-        ScriptedCommand::ConsoleSearch(_) => "console search",
-        ScriptedCommand::ProblemOpen(_) => "problem open",
-        ScriptedCommand::SafeModeRetry => "safe_mode retry",
-        ScriptedCommand::PanelUnload(_) => "panel unload",
-        ScriptedCommand::PanelRestore(_) => "panel restore",
-        ScriptedCommand::PanelWindow { .. } => "panel window",
-        ScriptedCommand::PanelField { .. } => "panel field",
-        ScriptedCommand::Command { .. } => "command",
-        ScriptedCommand::Undock(_) => "undock",
-        ScriptedCommand::ActivateTab(_) => "tab",
-        ScriptedCommand::Click { .. } => "click",
-        ScriptedCommand::RightClick { .. } => "rclick",
-        ScriptedCommand::Drag { .. } => "drag",
-        ScriptedCommand::GizmoDrag { .. } => "gizmo drag",
-        ScriptedCommand::GizmoPress { .. } => "gizmo press",
-        ScriptedCommand::GizmoRelease => "gizmo release",
-        ScriptedCommand::GizmoTool(_) => "gizmo",
-        ScriptedCommand::GBuffer(_) => "gbuffer",
-        // The page drives the gizmo from its own rows and loads no tool
-        // layer, so a named tool has nothing to activate here.
-        ScriptedCommand::Tool(_) => "tool",
-        ScriptedCommand::Extensions { .. } => "extensions",
-        ScriptedCommand::Key(_) => "key",
-        ScriptedCommand::Dump(_) => "dump",
-        ScriptedCommand::Browser(_) => "browser",
-        ScriptedCommand::Camera { .. } => "camera",
-        ScriptedCommand::CameraZoom(_) => "camera zoom",
-        ScriptedCommand::Hover { .. } => "hover",
-        ScriptedCommand::HoverUi { .. } => "hover ui",
-        ScriptedCommand::SelectAsset(_) => "select asset",
-        ScriptedCommand::SelectEntity(_) => "select entity",
-        ScriptedCommand::SelectAdd(_) => "select add",
-        ScriptedCommand::SelectRange(_) => "select range",
-        ScriptedCommand::SelectResource(_) => "select resource",
-        // Element ids are the tool layer's own, and the page has no tool layer
-        // to hand them out.
-        ScriptedCommand::SelectElement { .. } => "select element",
-        ScriptedCommand::EditResource { .. } => "edit resource",
-        ScriptedCommand::EditSelection { .. } => "edit selection",
-        ScriptedCommand::Toolbar(_) => "toolbar",
-        ScriptedCommand::SceneNew => "scene new",
-        ScriptedCommand::SceneOpen(_) => "scene open",
-        ScriptedCommand::SceneSave(_) => "scene save",
-        ScriptedCommand::DialogSetName(_) => "dialog set name",
-        ScriptedCommand::DialogSetType(_) => "dialog set type",
-        ScriptedCommand::DialogSubmit => "dialog submit",
-        ScriptedCommand::EditAsset(_) => "edit asset",
-        ScriptedCommand::PickEntity { .. } => "pick entity",
-        ScriptedCommand::EditSet { .. } => "edit set",
-        ScriptedCommand::EditArray { .. } => "edit array",
-        ScriptedCommand::EditAssetSettings { .. } => "edit asset-settings",
-        ScriptedCommand::EditSystem { .. } => "edit system",
-        ScriptedCommand::EditPreference { .. } => "edit preference",
-        ScriptedCommand::EditComponent { .. } => "edit add/remove",
-        ScriptedCommand::Undo => "command editor.undo",
-        ScriptedCommand::Redo => "command editor.redo",
-        ScriptedCommand::PauseToggle => "command editor.pause_toggle",
-        ScriptedCommand::Play => "command editor.play",
-        ScriptedCommand::Stop => "command editor.stop",
-        ScriptedCommand::PlayToggle => "command editor.play_toggle",
-        ScriptedCommand::Step => "command editor.step",
-        ScriptedCommand::EntityCreate => "command editor.entity_create",
-        ScriptedCommand::EntityDelete => "command editor.entity_delete",
-        ScriptedCommand::SnapToggle => "command editor.tool_snap_toggle",
-        ScriptedCommand::SpaceToggle => "command editor.tool_space_toggle",
-        // The element verbs run in the desktop editor only: a page draws no
-        // element handles, so there is nothing to nudge and no tool menu to
-        // open here yet.
-        ScriptedCommand::DragElement { .. } => "drag element",
-        ScriptedCommand::ElementMenu { .. } => "element menu",
-        // The native-only verbs: a page has no OS clipboard, no OLE drag, a
-        // single fixed scene view and no second OS window to move a tab into,
-        // so these parse but cannot run here.
-        ScriptedCommand::Copy => "command editor.copy",
-        ScriptedCommand::Cut => "command editor.cut",
-        ScriptedCommand::Paste => "command editor.paste",
-        ScriptedCommand::NewSceneView => "command editor.scene_new_view",
-        ScriptedCommand::Popout { .. } => "popout",
-        ScriptedCommand::Drop(_) => "drop",
-        ScriptedCommand::HoverFile(_) => "hover file",
-        ScriptedCommand::DragOut(_) => "drag out",
-        // The browser has no file manager to reveal a file in and no asset
-        // picker for a settings row, so neither verb has anything to open.
-        ScriptedCommand::Reveal(_) => "reveal",
-        ScriptedCommand::PickReference { .. } => "pick reference",
-        // A page writes no project settings file: its project is a bundle it
-        // reads, so both settings verbs parse and are refused here.
-        ScriptedCommand::EditProjectSetting { .. } => "edit setting",
-        ScriptedCommand::ResetProjectSetting { .. } => "reset setting",
-    }
 }
 
 /// The gizmo settings held by the world, or the defaults when no state
@@ -921,51 +826,47 @@ fn gizmo_settings(engine: &pill_engine_core::Engine) -> GizmoSettings {
     engine
         .world()
         .get_resource::<GizmoState>()
-        .map(|state| state.settings)
+        .map(|gizmo_state| gizmo_state.settings)
         .unwrap_or_default()
 }
 
-/// Queue one `SetGizmoTool` edit: the same edit the desktop editor's menus,
+/// Queue one `SetGizmoSettings` edit: the same edit the desktop editor's menus,
 /// shortcuts and scripted channel queue.
 fn queue_gizmo_tool(
     engine: &mut pill_engine_core::Engine,
     mode: Option<GizmoMode>,
     space: Option<GizmoSpace>,
-    snap: Option<bool>,
+    snap_translation_and_scale: Option<bool>,
+    snap_angle: Option<bool>,
 ) {
     if let Some(pending_commands) = engine
         .world_mut()
         .get_resource_mut::<PendingEditorCommands>()
     {
-        pending_commands.push(vec![EditorCommand::SetGizmoTool { mode, space, snap }]);
+        pending_commands.push(vec![EditorCommand::SetGizmoSettings {
+            mode,
+            space,
+            snap_translation_and_scale,
+            snap_angle,
+        }]);
     }
 }
 
 /// Capture the snapshot the shell's tabs read.
 ///
 /// The entity, system and component tiers come from the world. The asset rows,
-/// the standalone types and the preferences document keep their defaults.
+/// the standalone types and the editor settings document keep their defaults.
 fn publish_snapshot(engine: &mut pill_engine_core::Engine, revision: u64) {
-    // Step 1: read the entity selection the detail rows come from.
-    let selected_entity = engine
+    // Step 1: capture the engine-owned tiers and the selected entities' rows.
+    let (detail, selected_details) = engine
         .world()
         .get_resource::<EditorSelection>()
-        .and_then(|selection| selection.primary());
-    let selected_entities: Vec<pill_engine_core::Entity> = engine
-        .world()
-        .get_resource::<EditorSelection>()
-        .map(|selection| selection.entities().to_vec())
+        .map(|selection| EditorSnapshot::capture_selection_details(engine, selection))
         .unwrap_or_default();
-    // Step 2: capture the engine-owned tiers and the selected entities' rows.
-    let mut snapshot = EditorSnapshot::capture_engine_tiers(engine, revision, &[], Vec::new());
-    snapshot.detail =
-        selected_entity.and_then(|entity| EditorSnapshot::capture_detail(engine, entity));
-    snapshot.selected_details = selected_entities
-        .iter()
-        .take(pill_editor_core::editor_state::SELECTED_DETAILS_MAX)
-        .filter_map(|entity| EditorSnapshot::capture_detail(engine, *entity))
-        .collect();
-    // Step 3: publish the snapshot for the shell.
+    let mut snapshot = EditorSnapshot::capture_engine_tiers(engine, revision);
+    snapshot.primary_entity_detail = detail;
+    snapshot.selected_details = selected_details;
+    // Step 2: publish the snapshot for the shell.
     if let Some(resource) = engine.world_mut().get_resource_mut::<EditorSnapshot>() {
         *resource = snapshot;
     }
@@ -985,7 +886,7 @@ fn draw_ui(
         return;
     };
     draw_ui_frame(ui_surface, shell_frame);
-    shell_frame.textures.clear();
+    shell_frame.textures_delta.clear();
 }
 
 /// The drawing half of [`draw_ui`]. `draw_ui` owns the delta's lifetime.
@@ -1012,14 +913,14 @@ fn draw_ui_frame(
         .create_view(&wgpu::TextureViewDescriptor::default());
     let screen_descriptor = egui_wgpu::ScreenDescriptor {
         size_in_pixels: [
-            editor_ui_surface.configuration.width,
-            editor_ui_surface.configuration.height,
+            editor_ui_surface.surface_configuration.width,
+            editor_ui_surface.surface_configuration.height,
         ],
         pixels_per_point: shell_frame.pixels_per_point.max(0.01),
     };
     // Step 1: apply the texture updates before anything samples them. One
     // texture can carry several deltas in one frame.
-    for (texture_id, deltas) in &shell_frame.textures.set {
+    for (texture_id, deltas) in &shell_frame.textures_delta.set {
         for image_delta in deltas {
             editor_ui_surface.renderer.update_texture(
                 &editor_ui_surface.device,
@@ -1072,7 +973,7 @@ fn draw_ui_frame(
             .render(&mut pass, &shell_frame.meshes, &screen_descriptor);
     }
     // Step 3: release the textures the shell asked to free, then submit.
-    for texture_id in &shell_frame.textures.free {
+    for texture_id in &shell_frame.textures_delta.free {
         editor_ui_surface.renderer.free_texture(texture_id);
     }
     editor_ui_surface
@@ -1087,7 +988,7 @@ fn draw_ui_frame(
 ///
 /// Returns a message naming the step that failed: the canvas refused a
 /// surface, no adapter accepted it, the device request was refused, or the
-/// adapter offered no surface configuration.
+/// surface has no default configuration for the adapter.
 async fn attach_ui_surface(
     canvas: HtmlCanvasElement,
     laid_out_size: (u32, u32),
@@ -1132,23 +1033,23 @@ async fn attach_ui_surface(
         .copied()
         .find(wgpu::TextureFormat::is_srgb)
         .unwrap_or(capabilities.formats[0]);
-    let mut configuration = surface
+    let mut surface_configuration = surface
         .get_default_config(&adapter, laid_out_size.0.max(1), laid_out_size.1.max(1))
         .ok_or("the UI canvas offers no surface configuration")?;
-    configuration.format = surface_format;
+    surface_configuration.format = surface_format;
     // egui's colours are premultiplied, and the page draws this canvas over
     // the scene one, so the canvas must composite with alpha. wgpu's web
     // backend draws that mode but lists only `Opaque` in the surface
     // capabilities (the list is hard-coded there), so the mode is set directly
     // instead of being picked from the list.
-    configuration.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+    surface_configuration.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
     info!(
         target: telemetry_target::EDITOR,
         format = ?surface_format,
-        alpha_mode = ?configuration.alpha_mode,
+        alpha_mode = ?surface_configuration.alpha_mode,
         "UI canvas configured"
     );
-    surface.configure(&device, &configuration);
+    surface.configure(&device, &surface_configuration);
     let renderer = egui_wgpu::Renderer::new(
         &device,
         surface_format,
@@ -1156,7 +1057,7 @@ async fn attach_ui_surface(
     );
     Ok(EditorUiSurface {
         surface,
-        configuration,
+        surface_configuration,
         renderer,
         device,
         queue,

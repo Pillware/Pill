@@ -13,8 +13,8 @@
 //! writes the lines, so renaming a verb or swapping two arguments breaks a
 //! suite. Both editors parse with this module and run only the commands their
 //! build supports. A command a build cannot run is refused with the same
-//! `[editor] scripted command rejected` line the Python side raises on. This
-//! module names model types only, so the browser build can link it.
+//! `[editor] scripted command rejected` line the Python editor session waits
+//! for. This module names model types only, so the browser build can link it.
 //!
 //! Arguments are whitespace-separated words. A trailing free-text value
 //! (`edit set`, a path, a name) takes the rest of the line and keeps its
@@ -35,7 +35,7 @@ use pill_engine::KeyCode;
 // Current crate
 use crate::camera::CameraNavigation;
 use crate::gizmo::GizmoMode;
-use crate::layout::EditorTab;
+use crate::layout::EditorPanel;
 
 // =============================================================================
 // The command
@@ -64,8 +64,17 @@ pub enum ScriptedCommand {
     /// `palette [<query>]`, `palette run`, `palette close` - open the command
     /// palette, run its selected row, or close it.
     Palette(PaletteRequest),
-    /// `console filter <level>` - the lowest level the Console tab shows.
+    /// `console filter <level>` - the Console tab's level toggles set to that
+    /// level and every level above it.
     ConsoleFilter(String),
+    /// `console levels <list>` - the Console tab's level toggles, one per name
+    /// in the comma-separated list.
+    ConsoleLevels(String),
+    /// `console channels <list>` - the Console tab's channel toggles, one per
+    /// name in the comma-separated list.
+    ConsoleChannels(String),
+    /// `console clear` - ask for the console's history to be emptied.
+    ConsoleClear,
     /// `console search <text>` - the Console tab's substring filter.
     ConsoleSearch(String),
     /// `problem open <index>` - open a Problems row, as a click would.
@@ -96,10 +105,10 @@ pub enum ScriptedCommand {
         /// The window id the panel chooses.
         id: String,
     },
-    /// `undock <tab>` - float a dock tab into its own window.
-    Undock(EditorTab),
-    /// `tab <tab>` - bring a dock tab to the front.
-    ActivateTab(EditorTab),
+    /// `undock <panel>` - float a dock panel into its own window.
+    Undock(EditorPanel),
+    /// `panel <panel>` - bring a dock panel to the front.
+    ActivatePanel(EditorPanel),
     /// `click <x> <y>` - a left press and release at a point.
     Click {
         /// The point's x in physical pixels.
@@ -122,6 +131,16 @@ pub enum ScriptedCommand {
         /// The point the release happens at.
         to: (f32, f32),
     },
+    /// `drag hold <x1> <y1> <x2> <y2>` - the same drag without its release, so
+    /// a run can look at the editor in the middle of a drag.
+    DragHold {
+        /// The point the press starts at.
+        from: (f32, f32),
+        /// The point the pointer is held at.
+        to: (f32, f32),
+    },
+    /// `drag release` - release the button a `drag hold` keeps down.
+    DragRelease,
     /// `gizmo drag <axis|plane> <dx> <dy>` - press a handle and drag it.
     GizmoDrag {
         /// The axis (`x`, `y`, `z`) or plane (`xy`, `xz`, `yz`) name.
@@ -138,8 +157,10 @@ pub enum ScriptedCommand {
     GizmoRelease,
     /// `gizmo <translate|rotate|scale>` - switch the active tool.
     GizmoTool(GizmoMode),
-    /// `gbuffer <depth|normals|motion|instance|off>` - select the G-buffer
-    /// channel the editor's scene views show.
+    /// `gbuffer <channel|off>` - select the G-buffer debug channel the
+    /// editor's scene views show. The channels are `depth`, `normals`,
+    /// `motion`, `instance`, `shadow`, `reflection`, `indirect`, `occlusion`,
+    /// `history` and `graph`; `off` (or `none`) turns the view off.
     GBuffer(Option<pill_renderer_api::editor::GBufferDebugView>),
     /// `extensions <on|off>` - register or drop the tool extensions the
     /// executable carries for the suites, so an area can drive the plain tool
@@ -181,6 +202,12 @@ pub enum ScriptedCommand {
     },
     /// `camera zoom <lines>` - wheel the active view.
     CameraZoom(f32),
+    /// `camera fly press|move|release|wheel|keys ...` - drive a scene view's
+    /// RMB free-fly gesture through the executable's own entry points.
+    CameraFlight {
+        /// The flight action to drive.
+        action: CameraFlightAction,
+    },
     /// `hover <view> <x> <y>` - move a view's scripted pointer.
     Hover {
         /// The scene view index.
@@ -212,18 +239,21 @@ pub enum ScriptedCommand {
     ///
     /// Reserved: the native runner answers it, the browser editor refuses it
     /// by name, and no suite drives it, so the parser's test table is the only
-    /// code that runs it.
+    /// test that runs it.
     SelectRange(String),
     /// `select resource <name>` - move the shared selection onto an editable
     /// world resource.
     SelectResource(String),
+    /// `editor_ui_debugger on|off|pick` - turn the editor UI debugger on or
+    /// off, or arm its picker.
+    UiDebugger(UiDebuggerRequest),
     /// `select element <id>[,<id>…]` / `select element add <id>` - select
     /// elements of the primary entity, replacing the element selection or
     /// extending it.
     ///
     /// The ids are the tool's own. When the active tool reports no elements,
-    /// the editor records them under the `element` kind, so the "one kind per
-    /// selection" rule has something to hold.
+    /// the editor records them under the `element` kind, because an element
+    /// selection always names one kind.
     SelectElement {
         /// The element ids to select, in selection order.
         ids: Vec<u64>,
@@ -261,11 +291,18 @@ pub enum ScriptedCommand {
     /// `scene save [<path>]` - write the world to the open scene, or to
     /// `path` when one is given.
     SceneSave(Option<String>),
+    /// `scene replace` - save over a file that changed outside the editor, the
+    /// scripted stand-in for the prompt's Replace button.
+    SceneReplaceFile,
+    /// `scene keep` - close the question about a changed scene file, the
+    /// scripted stand-in for the prompt's Keep and Cancel buttons.
+    SceneKeepOpen,
+    /// `scene recover` - open the unsaved scene a previous run left.
+    SceneRecover,
+    /// `scene discard_recovery` - decline that scene and delete its copy.
+    SceneDiscardRecovery,
     /// `dialog set name <text>` - type into the open asset dialog's name field.
     DialogSetName(String),
-    /// `dialog set type <type_name>` - choose the open create dialog's asset
-    /// type, as a click on its row does.
-    DialogSetType(String),
     /// `dialog submit` - press the open asset dialog's confirm button.
     DialogSubmit,
     /// `edit asset <action> ...` - queue one recorded asset-file edit.
@@ -273,8 +310,9 @@ pub enum ScriptedCommand {
     /// `pick entity <entity> <component> <field>` - arm an entity reference
     /// row, so the next scene press names its reference.
     ///
-    /// Reserved: no suite drives it, so the parser's test table is the only
-    /// code that runs it.
+    /// Reserved: the native runner answers it, the browser editor refuses it
+    /// by name, and no suite drives it, so the parser's test table is the only
+    /// test that runs it.
     PickEntity {
         /// The entity the field belongs to.
         entity: String,
@@ -334,11 +372,19 @@ pub enum ScriptedCommand {
         /// Whether the system should end up enabled.
         enabled: bool,
     },
-    /// `edit preference <key> <value>` - one preferences row.
-    EditPreference {
-        /// The preference's dotted key.
+    /// `edit editor_setting <key> <value>` - one editor settings row.
+    EditEditorSetting {
+        /// The editor setting's dotted key.
         key: String,
         /// The new value, written as text.
+        value: String,
+    },
+    /// `preview editor_setting <key> <value>` - one live setting preview,
+    /// queued without writing the editor settings file.
+    PreviewEditorSetting {
+        /// The editor setting's dotted key.
+        key: String,
+        /// The previewed value, written as text.
         value: String,
     },
     /// `edit setting <path> <value> [local]` - one project setting, written to
@@ -373,26 +419,16 @@ pub enum ScriptedCommand {
     Redo,
     /// `command editor.scene_new_view` - dock one more scene view.
     NewSceneView,
-    /// `reveal <path>` - ask the file manager to show one asset's file, the way
-    /// the Assets panel's row menu does. The path is the row's key, so a
-    /// module's resource carries its `extensions/<module>/` prefix.
-    Reveal(String),
-    /// `pick reference <asset> <key> <candidate>` - choose an asset in the
-    /// picker of one settings row, by the candidate's path, and queue the same
-    /// recorded edit the row's click queues.
-    PickReference {
-        /// The owning asset's path below the asset directory.
-        asset: String,
-        /// The settings key the row edits, such as `textures.color`.
-        key: String,
-        /// The candidate's path, as the Assets panel lists it.
-        candidate: String,
-    },
-    /// `popout <tab>` - move a tab into its own OS window. Add `redock` to put
-    /// the tab back in the dock instead.
+    /// `command editor.reset_layout` - put the default dock layout back.
+    ResetLayout,
+    /// `command editor.reset_factory_settings` - reset the editor's settings
+    /// files without the question the menu row asks first.
+    ResetFactorySettings,
+    /// `popout <panel>` - move a panel into its own OS window. Add `redock` to
+    /// put the panel back in the dock instead.
     Popout {
-        /// The tab to move.
-        tab: EditorTab,
+        /// The panel to move.
+        panel: EditorPanel,
         /// Whether to put the tab back in the dock instead of floating it.
         redock: bool,
     },
@@ -404,6 +440,12 @@ pub enum ScriptedCommand {
     Stop,
     /// `command editor.play_toggle` - Play when editing, Stop when playing.
     PlayToggle,
+    /// `command editor.game_input_capture` - give the game the keyboard and
+    /// mouse, as a click in the Game view does.
+    GameInputCapture,
+    /// `command editor.game_input_release` - give the keyboard and mouse back
+    /// to the editor.
+    GameInputRelease,
     /// `command editor.step` - run one frame while paused.
     Step,
     /// `command editor.entity_create` - the recorded New Entity edit.
@@ -430,6 +472,51 @@ pub enum ScriptedCommand {
     DragOut(String),
 }
 
+/// One action of the scripted `camera fly` command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CameraFlightAction {
+    /// `press <x> <y>` - an RMB press at a main-window point in physical
+    /// pixels.
+    Press {
+        /// The point's x in physical pixels.
+        x: f32,
+        /// The point's y in physical pixels.
+        y: f32,
+    },
+    /// `move <x> <y>` - a pointer move to a main-window point in physical
+    /// pixels.
+    Move {
+        /// The point's x in physical pixels.
+        x: f32,
+        /// The point's y in physical pixels.
+        y: f32,
+    },
+    /// `release` - release the flight's RMB.
+    Release,
+    /// `wheel <lines>` - tune the flight's speed by wheel lines.
+    Wheel {
+        /// The wheel's line count.
+        lines: f32,
+    },
+    /// `keys <forward> <right> <up>` - hold the movement axes, each -1, 0 or 1.
+    Keys {
+        /// The axes in forward, right, up order.
+        axes: [f32; 3],
+    },
+}
+
+/// What an `editor_ui_debugger` line asks of the editor UI debugger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiDebuggerRequest {
+    /// Turn the debugger on.
+    TurnOn,
+    /// Turn the debugger off, forgetting the pinned element.
+    TurnOff,
+    /// Turn the debugger on with the picker armed: the next click pins an
+    /// element.
+    Pick,
+}
+
 /// What a `palette` line asks of the command palette.
 ///
 /// The command changes the palette's state, not its pixels. The popup's own
@@ -447,8 +534,8 @@ pub enum PaletteRequest {
 /// Which piece of editor state a `dump` logs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dump {
-    /// `dump tabs` - the dock's surfaces and their tabs.
-    Tabs,
+    /// `dump dock` - the dock's surfaces and their panels.
+    Dock,
     /// `dump scenes` - the scene view rectangles and the game view's.
     Scenes,
     /// `dump viewport` - the active view, the interaction state, the hovered
@@ -478,9 +565,6 @@ pub enum Dump {
     Play,
     /// `dump assets` - the asset listing's rows.
     Assets,
-    /// `dump engine-assets` - the assets the store holds that no file backs,
-    /// which a picker offers beside the listing's rows.
-    EngineAssets,
     /// `dump browser` - the project browser's open folder and open rows.
     Browser,
     /// `dump standalone-types` - the types the create dialog offers.
@@ -492,8 +576,8 @@ pub enum Dump {
     /// `dump elements` - the active tool's report for the selected entity, as
     /// the editor draws and picks it.
     Elements,
-    /// `dump preferences` - the preferences document and the live halves.
-    Preferences,
+    /// `dump editor_settings` - the editor settings document and the live halves.
+    EditorSettings,
     /// `dump settings` - every declared project setting with the value it holds
     /// and where that value comes from.
     ProjectSettings,
@@ -518,6 +602,9 @@ pub enum Dump {
     Entities,
     /// `dump selection` - the selected entities, primary last.
     Selection,
+    /// `dump editor_ui_debugger` - whether the debugger is on or picking, and
+    /// the pinned element with its parent containers and source lines.
+    EditorUiDebugger,
     /// `dump resources` - the editable world resources and their values.
     Resources,
     /// `dump field <entity> <component> <field>` - one component field's value.
@@ -581,34 +668,34 @@ pub struct KeyChord {
     /// The key itself.
     pub key: KeyCode,
     /// Whether Control is held.
-    pub control: bool,
+    pub has_control_key: bool,
     /// Whether Shift is held.
-    pub shift: bool,
+    pub has_shift_key: bool,
     /// Whether Alt is held.
-    pub alt: bool,
+    pub has_alt_key: bool,
     /// Whether the platform's Super key (Windows, Command) is held.
-    pub super_key: bool,
+    pub has_super_key: bool,
 }
 
 impl KeyChord {
     /// The chord written out, as the log line and a suite read it:
     /// `ctrl+shift+z`, `w`.
     pub fn label(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        if self.control {
-            parts.push("ctrl");
+        let mut label_parts: Vec<&str> = Vec::new();
+        if self.has_control_key {
+            label_parts.push("ctrl");
         }
-        if self.shift {
-            parts.push("shift");
+        if self.has_shift_key {
+            label_parts.push("shift");
         }
-        if self.alt {
-            parts.push("alt");
+        if self.has_alt_key {
+            label_parts.push("alt");
         }
-        if self.super_key {
-            parts.push("super");
+        if self.has_super_key {
+            label_parts.push("super");
         }
-        parts.push(key_code_name(self.key));
-        parts.join("+")
+        label_parts.push(key_code_name(self.key));
+        label_parts.join("+")
     }
 
     /// The character the chord types into a text field, when it types one.
@@ -620,15 +707,19 @@ impl KeyChord {
     /// digit also types nothing: the number row's symbols are not in the
     /// key-name table, and the unshifted digit would be the wrong character.
     pub fn typed_character(&self) -> Option<char> {
-        if self.control || self.alt || self.super_key {
+        if self.has_control_key || self.has_alt_key || self.has_super_key {
             return None;
         }
-        let name = key_code_name(self.key);
-        if let Some(character) = name.chars().next().filter(|_| name.len() == 1) {
+        let key_name = key_code_name(self.key);
+        if let Some(character) = key_name.chars().next().filter(|_| key_name.len() == 1) {
             if character.is_ascii_digit() {
-                return if self.shift { None } else { Some(character) };
+                return if self.has_shift_key {
+                    None
+                } else {
+                    Some(character)
+                };
             }
-            return Some(if self.shift {
+            return Some(if self.has_shift_key {
                 character.to_ascii_uppercase()
             } else {
                 character
@@ -792,32 +883,27 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Quit)
             }
             "undock" => {
-                let editor_tab = tab(&mut cursor, "undock needs a tab")?;
+                let editor_panel = panel(&mut cursor, "undock needs a panel")?;
                 cursor.finish(verb)?;
-                Ok(ScriptedCommand::Undock(editor_tab))
+                Ok(ScriptedCommand::Undock(editor_panel))
             }
-            "tab" => {
-                let editor_tab = tab(&mut cursor, "tab needs a tab name")?;
-                cursor.finish(verb)?;
-                Ok(ScriptedCommand::ActivateTab(editor_tab))
-            }
-            // `popout <tab>` moves a tab into its own OS window, and
+            // `popout <panel>` moves a panel into its own OS window, and
             // `popout <tab> redock` moves it back into the dock.
             "popout" => {
-                let editor_tab = tab(&mut cursor, "popout needs a tab name")?;
-                let redock = match cursor.word() {
+                let editor_panel = panel(&mut cursor, "popout needs a panel name")?;
+                let should_redock = match cursor.word() {
                     Some("redock") => true,
                     Some(other) => {
                         return Err(ParseError::new(format!(
-                            "popout takes a tab name and optionally 'redock', not '{other}'"
+                            "popout takes a panel name and optionally 'redock', not '{other}'"
                         )))
                     }
                     None => false,
                 };
                 cursor.finish(verb)?;
                 Ok(ScriptedCommand::Popout {
-                    tab: editor_tab,
-                    redock,
+                    panel: editor_panel,
+                    redock: should_redock,
                 })
             }
             "click" => {
@@ -836,7 +922,11 @@ impl ScriptedCommand {
             // one file to the OS drag. No mouse button is held there, so the
             // drag ends at once and is safe to drive from the file.
             // `drag element <id> <dx> <dy> <dz>` nudges one element instead.
+            // `drag hold x1 y1 x2 y2` keeps the button down until
+            // `drag release`.
             "drag" => {
+                let is_drag_hold = cursor.rest().starts_with("hold ");
+                let is_drag_release = cursor.rest() == "release";
                 let is_drag_out = {
                     let rest = cursor.rest();
                     rest == "out" || rest.starts_with("out ")
@@ -857,6 +947,14 @@ impl ScriptedCommand {
                     let z = number(&mut cursor, "drag element needs three deltas")?;
                     cursor.finish(verb)?;
                     Ok(ScriptedCommand::DragElement { id, delta: [x, y, z] })
+                } else if is_drag_hold {
+                    cursor.word();
+                    let from = point(&mut cursor, "drag hold needs x1 y1 x2 y2")?;
+                    let to = point(&mut cursor, "drag hold needs x1 y1 x2 y2")?;
+                    cursor.finish(verb)?;
+                    Ok(ScriptedCommand::DragHold { from, to })
+                } else if is_drag_release {
+                    Ok(ScriptedCommand::DragRelease)
                 } else {
                     let from = point(&mut cursor, "drag needs x1 y1 x2 y2")?;
                     let to = point(&mut cursor, "drag needs x1 y1 x2 y2")?;
@@ -868,19 +966,21 @@ impl ScriptedCommand {
             // context menu by its id.
             "element" => match cursor.word() {
                 Some("menu") => {
-                    let item = cursor
+                    let element_menu_item_id = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("element menu needs an item id"))?;
                     cursor.finish("element menu")?;
                     Ok(ScriptedCommand::ElementMenu {
-                        item: item.to_string(),
+                        item: element_menu_item_id.to_string(),
                     })
                 }
                 _ => Err(ParseError::new("element needs `menu <item>`")),
             },
             "gizmo" => gizmo(&mut cursor),
-            // `console filter <level>` and `console search <text>` set the
-            // Console tab's filters. The executable applies them next frame.
+            // `console filter <level>`, `console levels <list>`,
+            // `console channels <list>`, `console search <text>` and
+            // `console clear` set the Console tab's filters or ask for its
+            // history to be emptied. The tab applies them on the next frame.
             "console" => match cursor.word() {
                 Some("filter") => {
                     let level = cursor
@@ -889,12 +989,30 @@ impl ScriptedCommand {
                     cursor.finish("console filter")?;
                     Ok(ScriptedCommand::ConsoleFilter(level.to_string()))
                 }
+                Some("levels") => {
+                    let levels_list = cursor
+                        .word()
+                        .ok_or_else(|| ParseError::new("console levels needs a list"))?;
+                    cursor.finish("console levels")?;
+                    Ok(ScriptedCommand::ConsoleLevels(levels_list.to_string()))
+                }
+                Some("channels") => {
+                    let channels_list = cursor
+                        .word()
+                        .ok_or_else(|| ParseError::new("console channels needs a list"))?;
+                    cursor.finish("console channels")?;
+                    Ok(ScriptedCommand::ConsoleChannels(channels_list.to_string()))
+                }
+                Some("clear") => {
+                    cursor.finish("console clear")?;
+                    Ok(ScriptedCommand::ConsoleClear)
+                }
                 Some("search") => {
                     let text = cursor.text("console search needs text")?;
                     Ok(ScriptedCommand::ConsoleSearch(text))
                 }
                 _ => Err(ParseError::new(
-                    "console needs `filter <level>` or `search <text>`",
+                    "console needs `filter <level>`, `levels <list>`, `channels <list>`, `search <text>` or `clear`",
                 )),
             },
             // `problem open <index>` opens a Problems row the way a click
@@ -916,13 +1034,6 @@ impl ScriptedCommand {
                 }
                 _ => Err(ParseError::new("problem needs `open <index>`")),
             },
-            // `reveal <path>` is the row menu's show-in-file-manager action,
-            // driven from the channel. The executable looks the file up and
-            // opens the file manager on it.
-            "reveal" => {
-                let path = cursor.text("reveal needs a path")?;
-                Ok(ScriptedCommand::Reveal(path))
-            }
             "panel" => match cursor.word() {
                 Some("unload") => {
                     let source = cursor
@@ -955,16 +1066,22 @@ impl ScriptedCommand {
                     let reason = "panel field needs a component, a field and a value";
                     let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
                     let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-                    let value = cursor.text("panel field needs a value")?;
+                    let field_value = cursor.text("panel field needs a value")?;
                     Ok(ScriptedCommand::PanelField {
                         component: component.to_string(),
                         field: field.to_string(),
-                        value,
+                        value: field_value,
                     })
                 }
-                _ => Err(ParseError::new(
-                    "panel needs `unload <module>`, `restore <module>`, `window <slot> <id>` or `field <component> <field> <value>`",
-                )),
+                other => match other.and_then(panel_by_name) {
+                    Some(editor_panel) => {
+                        cursor.finish("panel")?;
+                        Ok(ScriptedCommand::ActivatePanel(editor_panel))
+                    }
+                    None => Err(ParseError::new(
+                        "panel needs a dock panel name or `unload <module>`, `restore <module>`, `window <slot> <id>` or `field <component> <field> <value>`",
+                    )),
+                },
             },
             // `palette <query>` opens the palette with the query typed in,
             // and `palette run` and `palette close` drive the open palette.
@@ -1029,14 +1146,44 @@ impl ScriptedCommand {
                 }
             },
             "dump" => {
-                let dump = dump(&mut cursor)?;
-                Ok(ScriptedCommand::Dump(dump))
+                let requested_dump = dump(&mut cursor)?;
+                Ok(ScriptedCommand::Dump(requested_dump))
+            }
+            "editor_ui_debugger" => {
+                let action = cursor.word().ok_or_else(|| {
+                    ParseError::new("editor_ui_debugger needs on, off or pick")
+                })?;
+                cursor.finish(verb)?;
+                let request = match action {
+                    "on" => UiDebuggerRequest::TurnOn,
+                    "off" => UiDebuggerRequest::TurnOff,
+                    "pick" => UiDebuggerRequest::Pick,
+                    other => {
+                        return Err(ParseError::new(format!(
+                            "editor_ui_debugger needs on, off or pick, got '{other}'"
+                        )));
+                    }
+                };
+                Ok(ScriptedCommand::UiDebugger(request))
             }
             "browser" => {
-                let folder = cursor.text("browser needs a folder path or root")?;
-                Ok(ScriptedCommand::Browser(folder))
+                let folder_path = cursor.text("browser needs a folder path or root")?;
+                Ok(ScriptedCommand::Browser(folder_path))
             }
             "camera" => camera(&mut cursor),
+            "preview" => {
+                let preview_reason = "preview editor_setting needs a key and a value";
+                match cursor.word() {
+                    Some("editor_setting") => {
+                        let preview_key = cursor.word().ok_or_else(|| ParseError::new(preview_reason))?;
+                        let preview_text = cursor.text(preview_reason)?;
+                        Ok(ScriptedCommand::PreviewEditorSetting {
+                            key: preview_key.to_string(), value: preview_text,
+                        })
+                    }
+                    _ => Err(ParseError::new(preview_reason)),
+                }
+            }
             "select" => match cursor.word() {
                 Some("asset") => {
                     let path = cursor.text("select asset needs a path")?;
@@ -1064,17 +1211,17 @@ impl ScriptedCommand {
                     Ok(ScriptedCommand::SelectRange(entity_handle.to_string()))
                 }
                 Some("resource") => {
-                    let name = cursor
+                    let resource_name = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select resource needs a resource name"))?;
                     cursor.finish(verb)?;
-                    Ok(ScriptedCommand::SelectResource(name.to_string()))
+                    Ok(ScriptedCommand::SelectResource(resource_name.to_string()))
                 }
                 Some("element") => {
-                    let next = cursor
+                    let next_word = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select element needs ids"))?;
-                    let (add, id_list_text) = if next == "add" {
+                    let (extends_selection, id_list_text) = if next_word == "add" {
                         (
                             true,
                             cursor.word().ok_or_else(|| {
@@ -1082,7 +1229,7 @@ impl ScriptedCommand {
                             })?,
                         )
                     } else {
-                        (false, next)
+                        (false, next_word)
                     };
                     cursor.finish(verb)?;
                     let ids = id_list_text
@@ -1093,7 +1240,7 @@ impl ScriptedCommand {
                             })
                         })
                         .collect::<Result<Vec<u64>, ParseError>>()?;
-                    Ok(ScriptedCommand::SelectElement { ids, add })
+                    Ok(ScriptedCommand::SelectElement { ids, add: extends_selection })
                 }
                 _ => Err(ParseError::new("unknown select target")),
             },
@@ -1103,14 +1250,14 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Toolbar(action))
             }
             "tool" => {
-                let name = cursor.word().ok_or_else(|| {
+                let tool_name = cursor.word().ok_or_else(|| {
                     ParseError::new("tool needs a name, or `none` to clear it")
                 })?;
                 cursor.finish(verb)?;
-                let target = if name.eq_ignore_ascii_case("none") {
+                let target = if tool_name.eq_ignore_ascii_case("none") {
                     None
                 } else {
-                    Some(name.to_string())
+                    Some(tool_name.to_string())
                 };
                 Ok(ScriptedCommand::Tool(target))
             }
@@ -1130,18 +1277,18 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Extensions { enabled })
             }
             "gbuffer" => {
-                let name = cursor
+                let channel_name = cursor
                     .word()
                     .ok_or_else(|| ParseError::new("gbuffer needs a channel name or `off`"))?;
-                let view = if name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("none")
+                let view = if channel_name.eq_ignore_ascii_case("off") || channel_name.eq_ignore_ascii_case("none")
                 {
                     None
                 } else {
                     Some(
-                        pill_renderer_api::editor::GBufferDebugView::from_name(name).ok_or_else(
+                        pill_renderer_api::editor::GBufferDebugView::from_name(channel_name).ok_or_else(
                             || {
                                 ParseError::new(format!(
-                                    "unknown debug view '{name}'; expected depth, normals, motion, instance, shadow, reflection, indirect, occlusion, history, graph or off"
+                                    "unknown debug view '{channel_name}'; expected depth, normals, motion, instance, shadow, reflection, indirect, occlusion, history, graph or off"
                                 ))
                             },
                         )?,
@@ -1154,7 +1301,7 @@ impl ScriptedCommand {
             "edit" => edit(&mut cursor),
             "reset" => reset(&mut cursor),
             "pick" => pick(&mut cursor),
-            "scene" => scene_action(&mut cursor),
+            "scene" => scene(&mut cursor),
             "command" => command(&mut cursor),
             other => Err(ParseError::new(format!("unknown verb '{other}'"))),
         }
@@ -1181,38 +1328,46 @@ fn reset(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     }
 }
 
-/// `scene new|open <path>|save [<path>]`.
+/// `scene new|open <path>|save [<path>]|replace|keep|recover|discard_recovery`.
 ///
 /// # Errors
 ///
 /// Returns an error when the action is missing or unknown, and when `open`
 /// names no path.
-fn scene_action(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
-    let parsed_command = match cursor.word() {
-        Some("new") => ScriptedCommand::SceneNew,
-        Some("open") => {
-            // Take the rest of the line, so a path with spaces in it parses.
-            // The header promises as much, and `save` below reads a path the
-            // same way.
-            let path = cursor.text("scene open needs a .scene path")?;
-            ScriptedCommand::SceneOpen(path)
-        }
-        // Save with no path writes the open scene; one argument is a save-as.
-        Some("save") => {
-            let path = if cursor.rest().is_empty() {
-                None
-            } else {
-                Some(cursor.text("scene save takes at most one path")?)
-            };
-            ScriptedCommand::SceneSave(path)
-        }
-        Some(other) => {
-            return Err(ParseError::new(format!(
-                "unknown scene action '{other}' (new, open, save)"
-            )))
-        }
-        None => return Err(ParseError::new("scene needs an action (new, open, save)")),
-    };
+fn scene(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
+    let parsed_command =
+        match cursor.word() {
+            Some("new") => ScriptedCommand::SceneNew,
+            Some("replace") => ScriptedCommand::SceneReplaceFile,
+            Some("keep") => ScriptedCommand::SceneKeepOpen,
+            Some("recover") => ScriptedCommand::SceneRecover,
+            Some("discard_recovery") => ScriptedCommand::SceneDiscardRecovery,
+            Some("open") => {
+                // Take the rest of the line, so a path with spaces in it parses.
+                // The header promises as much, and `save` below reads a path the
+                // same way.
+                let path = cursor.text("scene open needs a .scene path")?;
+                ScriptedCommand::SceneOpen(path)
+            }
+            // Save with no path writes the open scene; one argument is a save-as.
+            Some("save") => {
+                let path = if cursor.rest().is_empty() {
+                    None
+                } else {
+                    Some(cursor.text("scene save takes at most one path")?)
+                };
+                ScriptedCommand::SceneSave(path)
+            }
+            Some(other) => {
+                return Err(ParseError::new(format!(
+                    "unknown scene action '{other}' (new, open, save, replace, keep, \
+                 recover, discard_recovery)"
+                )))
+            }
+            None => return Err(ParseError::new(
+                "scene needs an action (new, open, save, replace, keep, recover, discard_recovery)",
+            )),
+        };
     cursor.finish("scene")?;
     Ok(parsed_command)
 }
@@ -1221,9 +1376,10 @@ fn scene_action(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> 
 ///
 /// # Errors
 ///
-/// Returns an error when the action or the target is missing, and when the
-/// target is not a tool, an axis or a plane. A drag also fails when its two
-/// deltas are missing or not numbers.
+/// Returns an error when the action is missing or is not a tool, `drag`,
+/// `press` or `release`, when `drag` or `press` names no target word, and when
+/// a drag's two pixel deltas are missing or not numbers. The axis or plane
+/// name itself is checked by the executable, not here.
 fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("drag") => {
@@ -1233,12 +1389,15 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                     ParseError::new("gizmo drag needs an axis or plane and two pixel deltas")
                 })?
                 .to_string();
-            let delta = point(
+            let delta_pixels = point(
                 cursor,
                 "gizmo drag needs an axis or plane and two pixel deltas",
             )?;
             cursor.finish("gizmo drag")?;
-            Ok(ScriptedCommand::GizmoDrag { target, delta })
+            Ok(ScriptedCommand::GizmoDrag {
+                target,
+                delta: delta_pixels,
+            })
         }
         Some("press") => {
             let target = cursor
@@ -1263,7 +1422,8 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     }
 }
 
-/// `camera orbit|pan <dx> <dy>`, `camera dolly <dy>`, `camera zoom <lines>`.
+/// `camera orbit|pan <dx> <dy>`, `camera dolly <dy>`, `camera zoom <lines>`,
+/// `camera fly press|move|release|wheel|keys ...`.
 ///
 /// # Errors
 ///
@@ -1272,10 +1432,10 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     let gesture_name = cursor
         .word()
-        .ok_or_else(|| ParseError::new("camera needs orbit, pan, dolly or zoom"))?;
+        .ok_or_else(|| ParseError::new("camera needs orbit, pan, dolly, zoom or fly"))?;
     match gesture_name {
         "orbit" | "pan" => {
-            let delta = point(cursor, "camera orbit and pan need two pixel deltas")?;
+            let delta_pixels = point(cursor, "camera orbit and pan need two pixel deltas")?;
             cursor.finish("camera")?;
             Ok(ScriptedCommand::Camera {
                 navigation: if gesture_name == "orbit" {
@@ -1283,23 +1443,65 @@ fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 } else {
                     CameraNavigation::Pan
                 },
-                delta,
+                delta: delta_pixels,
             })
         }
         "dolly" => {
-            let delta_y = number(cursor, "camera dolly needs a pixel delta")?;
+            let delta_y_pixels = number(cursor, "camera dolly needs a pixel delta")?;
             cursor.finish("camera dolly")?;
             Ok(ScriptedCommand::Camera {
                 navigation: CameraNavigation::Dolly,
-                delta: (0.0, delta_y),
+                delta: (0.0, delta_y_pixels),
             })
         }
         "zoom" => {
-            let lines = number(cursor, "camera zoom needs a line count")?;
+            let line_count = number(cursor, "camera zoom needs a line count")?;
             cursor.finish("camera zoom")?;
-            Ok(ScriptedCommand::CameraZoom(lines))
+            Ok(ScriptedCommand::CameraZoom(line_count))
         }
-        _ => Err(ParseError::new("camera needs orbit, pan, dolly or zoom")),
+        "fly" => {
+            let action_word = cursor.word().ok_or_else(|| {
+                ParseError::new("camera fly needs press, move, release, wheel or keys")
+            })?;
+            let action = match action_word {
+                "press" => {
+                    let (press_x, press_y) = point(cursor, "camera fly press needs an x and a y")?;
+                    CameraFlightAction::Press {
+                        x: press_x,
+                        y: press_y,
+                    }
+                }
+                "move" => {
+                    let (move_x, move_y) = point(cursor, "camera fly move needs an x and a y")?;
+                    CameraFlightAction::Move {
+                        x: move_x,
+                        y: move_y,
+                    }
+                }
+                "release" => CameraFlightAction::Release,
+                "wheel" => CameraFlightAction::Wheel {
+                    lines: number(cursor, "camera fly wheel needs a line count")?,
+                },
+                "keys" => {
+                    let axes = [
+                        number(cursor, "camera fly keys needs forward, right and up")?,
+                        number(cursor, "camera fly keys needs forward, right and up")?,
+                        number(cursor, "camera fly keys needs forward, right and up")?,
+                    ];
+                    CameraFlightAction::Keys { axes }
+                }
+                other => {
+                    return Err(ParseError::new(format!(
+                        "unknown camera fly action '{other}'"
+                    )));
+                }
+            };
+            cursor.finish("camera fly")?;
+            Ok(ScriptedCommand::CameraFlight { action })
+        }
+        _ => Err(ParseError::new(
+            "camera needs orbit, pan, dolly, zoom or fly",
+        )),
     }
 }
 
@@ -1314,7 +1516,7 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         .word()
         .ok_or_else(|| ParseError::new("unknown dump target"))?;
     let requested_dump = match target {
-        "tabs" => Dump::Tabs,
+        "dock" => Dump::Dock,
         "scenes" => Dump::Scenes,
         "viewport" => Dump::Viewport,
         "grid" => Dump::Grid,
@@ -1325,21 +1527,22 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
             // A bare `dump icons` lists the declarations. A line that also
             // names a type resolves that type, which lets a suite prove a
             // declared icon is the one a surface draws.
-            let probe = cursor.word().map(str::to_string);
-            let requested_dump = Dump::Icons { probe };
+            let probe_type_name = cursor.word().map(str::to_string);
+            let requested_dump = Dump::Icons {
+                probe: probe_type_name,
+            };
             cursor.finish("dump icons")?;
             return Ok(requested_dump);
         }
         "cameras" => Dump::Cameras,
         "play" => Dump::Play,
         "assets" => Dump::Assets,
-        "engine-assets" => Dump::EngineAssets,
         "browser" => Dump::Browser,
         "standalone-types" => Dump::StandaloneTypes,
         "systems" => Dump::Systems,
         "tools" => Dump::Tools,
         "elements" => Dump::Elements,
-        "preferences" => Dump::Preferences,
+        "editor_settings" => Dump::EditorSettings,
         "settings" => Dump::ProjectSettings,
         "theme" => Dump::Theme,
         "console" => Dump::Console,
@@ -1351,6 +1554,7 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "resources" => Dump::Resources,
         "entities" => Dump::Entities,
         "selection" => Dump::Selection,
+        "editor_ui_debugger" => Dump::EditorUiDebugger,
         "field" => {
             let reason = "dump field needs an entity, a component and a field";
             let entity = cursor.word().ok_or_else(|| ParseError::new(reason))?;
@@ -1370,12 +1574,12 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
     Ok(requested_dump)
 }
 
-/// `dialog set name <text>`, `dialog set type <type_name>` and `dialog submit`.
+/// `dialog set name <text>` and `dialog submit`.
 ///
 /// # Errors
 ///
 /// Returns an error when the action is neither `set` nor `submit`, when `set`
-/// names neither `name` nor `type`, and when the text after it is missing.
+/// does not name `name`, and when the text after it is missing.
 fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("set") => match cursor.word() {
@@ -1383,17 +1587,13 @@ fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 let text = cursor.text("dialog set name needs the text")?;
                 Ok(ScriptedCommand::DialogSetName(text))
             }
-            Some("type") => {
-                let text = cursor.text("dialog set type needs the type name")?;
-                Ok(ScriptedCommand::DialogSetType(text))
-            }
-            _ => Err(ParseError::new("dialog set needs name or type")),
+            _ => Err(ParseError::new("dialog set needs `name`")),
         },
         Some("submit") => {
             cursor.finish("dialog submit")?;
             Ok(ScriptedCommand::DialogSubmit)
         }
-        _ => Err(ParseError::new("dialog needs open, set, submit or cancel")),
+        _ => Err(ParseError::new("dialog needs `set name` or `submit`")),
     }
 }
 
@@ -1402,8 +1602,8 @@ fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 ///
 /// # Errors
 ///
-/// Returns an error when the target is neither `entity` nor `reference`, and
-/// when one of the three arguments that follow is missing.
+/// Returns an error when the target is not `entity`, and when one of the three
+/// arguments that follow is missing.
 fn pick(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("entity") => {
@@ -1418,20 +1618,7 @@ fn pick(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 field: field.to_string(),
             })
         }
-        // `pick reference <asset> <key> <candidate>` - the choice a picker row
-        // makes, by candidate path instead of by click.
-        Some("reference") => {
-            let reason = "pick reference needs an asset, a key and a candidate";
-            let asset = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let candidate = cursor.text("pick reference needs a candidate")?;
-            Ok(ScriptedCommand::PickReference {
-                asset: asset.to_string(),
-                key: key.to_string(),
-                candidate,
-            })
-        }
-        _ => Err(ParseError::new("pick needs entity or reference")),
+        _ => Err(ParseError::new("pick needs `entity`")),
     }
 }
 
@@ -1452,12 +1639,12 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             let entity = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit set needs a value")?;
+            let field_value = cursor.text("edit set needs a value")?;
             Ok(ScriptedCommand::EditSet {
                 entity: entity.to_string(),
                 component: component.to_string(),
                 field: field.to_string(),
-                value,
+                value: field_value,
             })
         }
         Some("array") => {
@@ -1471,35 +1658,35 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                     "edit array needs a numeric index, got '{index_text}'"
                 ))
             })?;
-            let value = cursor.text("edit array needs a value")?;
+            let field_value = cursor.text("edit array needs a value")?;
             Ok(ScriptedCommand::EditArray {
                 entity: entity.to_string(),
                 component: component.to_string(),
                 field: field.to_string(),
                 index,
-                value,
+                value: field_value,
             })
         }
         Some("selection") => {
             let reason = "edit selection needs a component, a field and a value";
             let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit selection needs a value")?;
+            let field_value = cursor.text("edit selection needs a value")?;
             Ok(ScriptedCommand::EditSelection {
                 component: component.to_string(),
                 field: field.to_string(),
-                value,
+                value: field_value,
             })
         }
         Some("asset-settings") => {
             let reason = "edit asset-settings needs a path, a key and a value";
             let path = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit asset-settings needs a value")?;
+            let setting_value = cursor.text("edit asset-settings needs a value")?;
             Ok(ScriptedCommand::EditAssetSettings {
                 path: path.to_string(),
                 key: key.to_string(),
-                value,
+                value: setting_value,
             })
         }
         Some("system") => {
@@ -1516,13 +1703,14 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             cursor.finish("edit system")?;
             Ok(ScriptedCommand::EditSystem { index, enabled })
         }
-        Some("preference") => {
-            let reason = "edit preference needs a key and a value";
+        Some("editor_setting") => {
+            let reason = "edit editor_setting needs a key and a value";
             let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text("edit preference needs a key and a value")?;
-            Ok(ScriptedCommand::EditPreference {
+            let editor_setting_value =
+                cursor.text("edit editor_setting needs a key and a value")?;
+            Ok(ScriptedCommand::EditEditorSetting {
                 key: key.to_string(),
-                value,
+                value: editor_setting_value,
             })
         }
         Some("setting") => {
@@ -1530,14 +1718,14 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             // that sends the write to `project_settings.local.yaml`.
             let reason = "edit setting needs a dotted path and a value";
             let path = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let value = cursor.text(reason)?;
-            let (value, local) = match value.strip_suffix(" local") {
+            let raw_setting_value = cursor.text(reason)?;
+            let (setting_value, local) = match raw_setting_value.strip_suffix(" local") {
                 Some(value) => (value.trim_end().to_string(), true),
-                None => (value, false),
+                None => (raw_setting_value, false),
             };
             Ok(ScriptedCommand::EditProjectSetting {
                 path: path.to_string(),
-                value,
+                value: setting_value,
                 local,
             })
         }
@@ -1548,11 +1736,11 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             let field = cursor
                 .word()
                 .ok_or_else(|| ParseError::new("edit resource needs a field"))?;
-            let value = cursor.text("edit resource needs a value")?;
+            let field_value = cursor.text("edit resource needs a value")?;
             Ok(ScriptedCommand::EditResource {
                 resource: resource.to_string(),
                 field: field.to_string(),
-                value,
+                value: field_value,
             })
         }
         Some(action @ ("add" | "remove")) => {
@@ -1586,12 +1774,12 @@ fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
     match asset_action.as_str() {
         "create" => {
             let type_name = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let folder = cursor.path("edit asset create needs a folder")?;
-            let name = cursor.text("edit asset create needs a name")?;
+            let folder_path = cursor.path("edit asset create needs a folder")?;
+            let asset_name = cursor.text("edit asset create needs a name")?;
             Ok(AssetEdit::Create {
                 type_name: type_name.to_string(),
-                folder,
-                name,
+                folder: folder_path,
+                name: asset_name,
             })
         }
         "delete" => {
@@ -1599,9 +1787,12 @@ fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
             Ok(AssetEdit::Delete { path })
         }
         "move" => {
-            let from = cursor.path("edit asset move needs a source")?;
-            let to = cursor.text("edit asset move needs a destination")?;
-            Ok(AssetEdit::Move { from, to })
+            let source_path = cursor.path("edit asset move needs a source")?;
+            let destination_path = cursor.text("edit asset move needs a destination")?;
+            Ok(AssetEdit::Move {
+                from: source_path,
+                to: destination_path,
+            })
         }
         "meta" => {
             let path = cursor.text("edit asset meta needs a path")?;
@@ -1632,6 +1823,8 @@ fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         "editor.play" => ScriptedCommand::Play,
         "editor.stop" => ScriptedCommand::Stop,
         "editor.play_toggle" => ScriptedCommand::PlayToggle,
+        "editor.game_input_capture" => ScriptedCommand::GameInputCapture,
+        "editor.game_input_release" => ScriptedCommand::GameInputRelease,
         "editor.step" => ScriptedCommand::Step,
         "editor.entity_create" => ScriptedCommand::EntityCreate,
         "editor.entity_delete" => ScriptedCommand::EntityDelete,
@@ -1645,6 +1838,8 @@ fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         "editor.paste" => ScriptedCommand::Paste,
         // One more scene view, the Window menu's own row.
         "editor.scene_new_view" => ScriptedCommand::NewSceneView,
+        "editor.reset_layout" => ScriptedCommand::ResetLayout,
+        "editor.reset_factory_settings" => ScriptedCommand::ResetFactorySettings,
         other => ScriptedCommand::Command {
             id: other.to_string(),
             target: scripted_target(cursor)?,
@@ -1709,15 +1904,15 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
     // last one names the key.
     let mut chord = KeyChord {
         key: KeyCode::Escape,
-        control: false,
-        shift: false,
-        alt: false,
-        super_key: false,
+        has_control_key: false,
+        has_shift_key: false,
+        has_alt_key: false,
+        has_super_key: false,
     };
-    let mut parts = text.split('+').peekable();
+    let mut chord_text_parts = text.split('+').peekable();
     let mut key = None;
-    while let Some(part) = parts.next() {
-        let is_last = parts.peek().is_none();
+    while let Some(part) = chord_text_parts.next() {
+        let is_last = chord_text_parts.peek().is_none();
         if is_last {
             // A trailing `+` leaves no key part. That is a malformed chord
             // rather than an unknown key name, so it gets the general reason.
@@ -1733,10 +1928,10 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
             break;
         }
         match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => chord.control = true,
-            "shift" => chord.shift = true,
-            "alt" => chord.alt = true,
-            "super" | "win" | "cmd" => chord.super_key = true,
+            "ctrl" | "control" => chord.has_control_key = true,
+            "shift" => chord.has_shift_key = true,
+            "alt" => chord.has_alt_key = true,
+            "super" | "win" | "cmd" => chord.has_super_key = true,
             _ => {
                 return Err(ParseError::new(format!(
                     "key chord modifier '{part}' is not ctrl, shift, alt or super"
@@ -1751,8 +1946,8 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
 }
 
 /// One key name: a single letter or digit, `f1`..`f24`, or a named key.
-fn key_code(name: &str) -> Option<KeyCode> {
-    let lowercase_key_name = name.to_ascii_lowercase();
+fn key_code(key_name: &str) -> Option<KeyCode> {
+    let lowercase_key_name = key_name.to_ascii_lowercase();
     if lowercase_key_name.len() == 1 {
         let character = lowercase_key_name.chars().next()?;
         return match character {
@@ -1971,10 +2166,10 @@ fn unquote(text: &str) -> String {
 /// # Errors
 ///
 /// Returns `reason` when the next word is missing or is not a tab name.
-fn tab(cursor: &mut Cursor<'_>, reason: &str) -> Result<EditorTab, ParseError> {
+fn panel(cursor: &mut Cursor<'_>, reason: &str) -> Result<EditorPanel, ParseError> {
     cursor
         .word()
-        .and_then(tab_by_name)
+        .and_then(panel_by_name)
         .ok_or_else(|| ParseError::new(reason))
 }
 
@@ -2005,16 +2200,16 @@ fn point(cursor: &mut Cursor<'_>, reason: &str) -> Result<(f32, f32), ParseError
 
 /// The tab a scripted name selects.
 ///
-/// It reads the name with [`EditorTab::from_wire`], the parser every side of
-/// the editor shares. A name this channel accepts is therefore a name the
+/// It reads the name with [`EditorPanel::from_wire_name`], the same parser the
+/// popout windows use. A name this channel accepts is therefore a name the
 /// dock and the popout map accept.
-fn tab_by_name(name: &str) -> Option<EditorTab> {
-    EditorTab::from_wire(name)
+fn panel_by_name(panel_name: &str) -> Option<EditorPanel> {
+    EditorPanel::from_wire_name(panel_name)
 }
 
 /// The tool a scripted name selects.
-fn gizmo_mode(name: &str) -> Option<GizmoMode> {
-    match name {
+fn gizmo_mode(mode_name: &str) -> Option<GizmoMode> {
+    match mode_name {
         "translate" => Some(GizmoMode::Translate),
         "rotate" => Some(GizmoMode::Rotate),
         "scale" => Some(GizmoMode::Scale),
@@ -2050,67 +2245,63 @@ mod tests {
     fn unmodified_chord(key: KeyCode) -> KeyChord {
         KeyChord {
             key,
-            control: false,
-            shift: false,
-            alt: false,
-            super_key: false,
+            has_control_key: false,
+            has_shift_key: false,
+            has_alt_key: false,
+            has_super_key: false,
         }
     }
 
     #[test]
     fn every_verb_parses() {
-        let accepted = vec![
+        let accepted_cases = vec![
             Accept {
                 line: "quit",
                 command: ScriptedCommand::Quit,
             },
             Accept {
                 line: "undock entities",
-                command: ScriptedCommand::Undock(EditorTab::Entities),
+                command: ScriptedCommand::Undock(EditorPanel::Entities),
             },
             Accept {
-                line: "tab inspector",
-                command: ScriptedCommand::ActivateTab(EditorTab::Inspector),
+                line: "panel inspector",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Inspector),
             },
             Accept {
-                line: "tab scene",
-                command: ScriptedCommand::ActivateTab(EditorTab::Scene(0)),
+                line: "panel scene",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Scene(0)),
             },
             Accept {
-                line: "tab scene2",
-                command: ScriptedCommand::ActivateTab(EditorTab::Scene(1)),
+                line: "panel scene2",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Scene(1)),
             },
             Accept {
-                line: "tab scene3",
-                command: ScriptedCommand::ActivateTab(EditorTab::Scene(2)),
+                line: "panel scene3",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Scene(2)),
             },
             Accept {
                 line: "command editor.scene_new_view",
                 command: ScriptedCommand::NewSceneView,
             },
             Accept {
-                line: "reveal models/cube.obj",
-                command: ScriptedCommand::Reveal("models/cube.obj".to_string()),
+                line: "command editor.reset_layout",
+                command: ScriptedCommand::ResetLayout,
             },
             Accept {
-                line: "pick reference materials/a.material textures.color textures/rock.png",
-                command: ScriptedCommand::PickReference {
-                    asset: "materials/a.material".to_string(),
-                    key: "textures.color".to_string(),
-                    candidate: "textures/rock.png".to_string(),
-                },
+                line: "command editor.reset_factory_settings",
+                command: ScriptedCommand::ResetFactorySettings,
             },
             Accept {
                 line: "popout inspector",
                 command: ScriptedCommand::Popout {
-                    tab: EditorTab::Inspector,
+                    panel: EditorPanel::Inspector,
                     redock: false,
                 },
             },
             Accept {
                 line: "popout inspector redock",
                 command: ScriptedCommand::Popout {
-                    tab: EditorTab::Inspector,
+                    panel: EditorPanel::Inspector,
                     redock: true,
                 },
             },
@@ -2156,6 +2347,17 @@ mod tests {
                 },
             },
             Accept {
+                line: "drag hold 10 20 40 60",
+                command: ScriptedCommand::DragHold {
+                    from: (10.0, 20.0),
+                    to: (40.0, 60.0),
+                },
+            },
+            Accept {
+                line: "drag release",
+                command: ScriptedCommand::DragRelease,
+            },
+            Accept {
                 line: "drag out local/temp/shot.png",
                 command: ScriptedCommand::DragOut("local/temp/shot.png".to_string()),
             },
@@ -2187,22 +2389,22 @@ mod tests {
             Accept {
                 line: "key ctrl+z",
                 command: ScriptedCommand::Key(KeyChord {
-                    control: true,
+                    has_control_key: true,
                     ..unmodified_chord(KeyCode::KeyZ)
                 }),
             },
             Accept {
                 line: "key ctrl+shift+s",
                 command: ScriptedCommand::Key(KeyChord {
-                    control: true,
-                    shift: true,
+                    has_control_key: true,
+                    has_shift_key: true,
                     ..unmodified_chord(KeyCode::KeyS)
                 }),
             },
             Accept {
                 line: "key alt+enter",
                 command: ScriptedCommand::Key(KeyChord {
-                    alt: true,
+                    has_alt_key: true,
                     ..unmodified_chord(KeyCode::Enter)
                 }),
             },
@@ -2215,8 +2417,8 @@ mod tests {
                 command: ScriptedCommand::Key(unmodified_chord(KeyCode::Delete)),
             },
             Accept {
-                line: "dump tabs",
-                command: ScriptedCommand::Dump(Dump::Tabs),
+                line: "dump dock",
+                command: ScriptedCommand::Dump(Dump::Dock),
             },
             Accept {
                 line: "dump scenes",
@@ -2263,12 +2465,24 @@ mod tests {
                 command: ScriptedCommand::Dump(Dump::Resources),
             },
             Accept {
-                line: "dump browser",
-                command: ScriptedCommand::Dump(Dump::Browser),
+                line: "dump editor_ui_debugger",
+                command: ScriptedCommand::Dump(Dump::EditorUiDebugger),
             },
             Accept {
-                line: "dump engine-assets",
-                command: ScriptedCommand::Dump(Dump::EngineAssets),
+                line: "editor_ui_debugger on",
+                command: ScriptedCommand::UiDebugger(UiDebuggerRequest::TurnOn),
+            },
+            Accept {
+                line: "editor_ui_debugger off",
+                command: ScriptedCommand::UiDebugger(UiDebuggerRequest::TurnOff),
+            },
+            Accept {
+                line: "editor_ui_debugger pick",
+                command: ScriptedCommand::UiDebugger(UiDebuggerRequest::Pick),
+            },
+            Accept {
+                line: "dump browser",
+                command: ScriptedCommand::Dump(Dump::Browser),
             },
             Accept {
                 line: "dump standalone-types",
@@ -2279,8 +2493,8 @@ mod tests {
                 command: ScriptedCommand::Dump(Dump::Systems),
             },
             Accept {
-                line: "dump preferences",
-                command: ScriptedCommand::Dump(Dump::Preferences),
+                line: "dump editor_settings",
+                command: ScriptedCommand::Dump(Dump::EditorSettings),
             },
             Accept {
                 line: "dump theme",
@@ -2342,6 +2556,18 @@ mod tests {
                 command: ScriptedCommand::ConsoleFilter("warn".to_string()),
             },
             Accept {
+                line: "console levels error,warn",
+                command: ScriptedCommand::ConsoleLevels("error,warn".to_string()),
+            },
+            Accept {
+                line: "console channels engine,game",
+                command: ScriptedCommand::ConsoleChannels("engine,game".to_string()),
+            },
+            Accept {
+                line: "console clear",
+                command: ScriptedCommand::ConsoleClear,
+            },
+            Accept {
                 line: "console search frame heartbeat",
                 command: ScriptedCommand::ConsoleSearch("frame heartbeat".to_string()),
             },
@@ -2387,6 +2613,38 @@ mod tests {
                 command: ScriptedCommand::CameraZoom(2.5),
             },
             Accept {
+                line: "camera fly press 320 240",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Press { x: 320.0, y: 240.0 },
+                },
+            },
+            Accept {
+                line: "camera fly move 360 250",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Move { x: 360.0, y: 250.0 },
+                },
+            },
+            Accept {
+                line: "camera fly release",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Release,
+                },
+            },
+            Accept {
+                line: "camera fly wheel 2",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Wheel { lines: 2.0 },
+                },
+            },
+            Accept {
+                line: "camera fly keys 1 0 -1",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Keys {
+                        axes: [1.0, 0.0, -1.0],
+                    },
+                },
+            },
+            Accept {
                 line: "hover 0 320 240",
                 command: ScriptedCommand::Hover {
                     view: 0,
@@ -2401,7 +2659,7 @@ mod tests {
             Accept {
                 // Reserved for the shell's reference rows: the line arms the
                 // row, and the next scene press names it. No suite drives it,
-                // so this test table is the only code that runs it.
+                // so this test table is the only test that runs it.
                 line: "pick entity 3v1 ShowcaseComponent note",
                 command: ScriptedCommand::PickEntity {
                     entity: "3v1".to_string(),
@@ -2442,7 +2700,7 @@ mod tests {
             Accept {
                 // Reserved for the shell's Entities list. The native runner
                 // answers it, the browser editor refuses it by name, and no
-                // suite drives it, so this test table is the only code that
+                // suite drives it, so this test table is the only test that
                 // runs it.
                 line: "select range 3v4",
                 command: ScriptedCommand::SelectRange("3v4".to_string()),
@@ -2478,10 +2736,6 @@ mod tests {
             Accept {
                 line: "dialog set name two words",
                 command: ScriptedCommand::DialogSetName("two words".to_string()),
-            },
-            Accept {
-                line: "dialog set type pill_rendering::Material",
-                command: ScriptedCommand::DialogSetType("pill_rendering::Material".to_string()),
             },
             Accept {
                 line: "dialog submit",
@@ -2528,6 +2782,22 @@ mod tests {
             Accept {
                 line: "scene open \"res/my scene.scene\"",
                 command: ScriptedCommand::SceneOpen("res/my scene.scene".to_string()),
+            },
+            Accept {
+                line: "scene replace",
+                command: ScriptedCommand::SceneReplaceFile,
+            },
+            Accept {
+                line: "scene keep",
+                command: ScriptedCommand::SceneKeepOpen,
+            },
+            Accept {
+                line: "scene recover",
+                command: ScriptedCommand::SceneRecover,
+            },
+            Accept {
+                line: "scene discard_recovery",
+                command: ScriptedCommand::SceneDiscardRecovery,
             },
             Accept {
                 line: "edit asset meta textures/s16_stage.png",
@@ -2595,10 +2865,17 @@ mod tests {
                 },
             },
             Accept {
-                line: "edit preference keymap blender",
-                command: ScriptedCommand::EditPreference {
+                line: "edit editor_setting keymap blender",
+                command: ScriptedCommand::EditEditorSetting {
                     key: "keymap".to_string(),
                     value: "blender".to_string(),
+                },
+            },
+            Accept {
+                line: "preview editor_setting editor.gizmo_scale 2",
+                command: ScriptedCommand::PreviewEditorSetting {
+                    key: "editor.gizmo_scale".to_string(),
+                    value: "2".to_string(),
                 },
             },
             Accept {
@@ -2640,6 +2917,14 @@ mod tests {
             Accept {
                 line: "command editor.play_toggle",
                 command: ScriptedCommand::PlayToggle,
+            },
+            Accept {
+                line: "command editor.game_input_capture",
+                command: ScriptedCommand::GameInputCapture,
+            },
+            Accept {
+                line: "command editor.game_input_release",
+                command: ScriptedCommand::GameInputRelease,
             },
             Accept {
                 line: "command editor.step",
@@ -2694,7 +2979,7 @@ mod tests {
                 command: ScriptedCommand::SpaceToggle,
             },
         ];
-        for case in accepted {
+        for case in accepted_cases {
             assert_eq!(
                 ScriptedCommand::parse(case.line),
                 Ok(case.command),
@@ -2707,7 +2992,8 @@ mod tests {
     #[test]
     fn quoted_and_padded_values_keep_their_text() {
         // One surrounding pair of quotes is removed, escapes are applied and
-        // the value's own spaces survive. That is why `Cursor::text` exists.
+        // the value's own spaces survive because `Cursor::text` takes the rest
+        // of the line.
         assert_eq!(
             ScriptedCommand::parse("edit set 3v1 C f \"  padded  \""),
             Ok(ScriptedCommand::EditSet {
@@ -2718,8 +3004,8 @@ mod tests {
             })
         );
         assert_eq!(
-            ScriptedCommand::parse(r#"edit preference note "say \"hi\"""#),
-            Ok(ScriptedCommand::EditPreference {
+            ScriptedCommand::parse(r#"edit editor_setting note "say \"hi\"""#),
+            Ok(ScriptedCommand::EditEditorSetting {
                 key: "note".to_string(),
                 value: "say \"hi\"".to_string(),
             })
@@ -2728,7 +3014,7 @@ mod tests {
 
     #[test]
     fn malformed_lines_are_refused_with_a_reason() {
-        let refused = vec![
+        let refused_cases = vec![
             Refuse {
                 line: "",
                 reason: "the line is empty",
@@ -2739,7 +3025,7 @@ mod tests {
             },
             Refuse {
                 line: "undock nowhere",
-                reason: "undock needs a tab",
+                reason: "undock needs a panel",
             },
             Refuse {
                 line: "click 10",
@@ -2787,7 +3073,23 @@ mod tests {
             },
             Refuse {
                 line: "dialog open create",
-                reason: "dialog needs open, set, submit or cancel",
+                reason: "dialog needs `set name` or `submit`",
+            },
+            Refuse {
+                line: "dialog set type pill_rendering::Material",
+                reason: "dialog set needs `name`",
+            },
+            Refuse {
+                line: "pick reference materials/a.material textures.color textures/rock.png",
+                reason: "pick needs `entity`",
+            },
+            Refuse {
+                line: "dump engine-assets",
+                reason: "unknown dump target",
+            },
+            Refuse {
+                line: "reveal models/cube.obj",
+                reason: "unknown verb 'reveal'",
             },
             Refuse {
                 line: "edit nothing",
@@ -2819,7 +3121,7 @@ mod tests {
             },
             Refuse {
                 line: "camera spin 1",
-                reason: "camera needs orbit, pan, dolly or zoom",
+                reason: "camera needs orbit, pan, dolly, zoom or fly",
             },
             Refuse {
                 line: "scene open",
@@ -2829,8 +3131,16 @@ mod tests {
                 line: "edit asset move \"res/my file.mat",
                 reason: "path opens a quote it never closes",
             },
+            Refuse {
+                line: "editor_ui_debugger",
+                reason: "editor_ui_debugger needs on, off or pick",
+            },
+            Refuse {
+                line: "editor_ui_debugger toggle",
+                reason: "editor_ui_debugger needs on, off or pick, got 'toggle'",
+            },
         ];
-        for case in refused {
+        for case in refused_cases {
             let error = ScriptedCommand::parse(case.line)
                 .expect_err(&format!("{:?} should be refused", case.line));
             assert_eq!(error.reason, case.reason, "refusing {:?}", case.line);
@@ -2889,7 +3199,7 @@ mod tests {
         assert_eq!(unmodified_chord(KeyCode::KeyW).typed_character(), Some('w'));
         assert_eq!(
             KeyChord {
-                control: true,
+                has_control_key: true,
                 ..unmodified_chord(KeyCode::KeyW)
             }
             .typed_character(),

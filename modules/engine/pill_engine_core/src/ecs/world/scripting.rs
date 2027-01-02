@@ -167,7 +167,7 @@ impl World {
     where
         T: ScriptComponent,
     {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "register script component",
             [(
                 "Script component type being registered: {}",
@@ -301,7 +301,7 @@ impl World {
     /// `run_mode` decides which types take part. While the editor edits, only a
     /// script whose declaration opted in to edit mode runs.
     pub(crate) fn update_scripts(&mut self, commands: &mut CommandQueue, run_mode: RunMode) {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "update scripts",
             [(
                 "Script component types in world: {}",

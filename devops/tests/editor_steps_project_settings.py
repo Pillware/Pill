@@ -9,7 +9,7 @@ reset puts the file back.
 
 The area runs on the scene test project, which declares no module runtime
 settings (`pill_test`, `pill_audio` and `pill_physics` do, and live in other
-fixtures), so the rows it reads are the `host`, `engine` and `editor` ones. A
+fixtures), so the rows it reads are the `host` and `engine` ones. A
 module's rows are the same view built from the schema a loaded module
 registered, which `test_manager_settings.py` drives end to end.
 """
@@ -22,7 +22,7 @@ from core.editor_log_tokens import (
     EDITOR_WINDOW_CREATED_TOKEN,
     EDITOR_SHELL_LOADED_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
 )
 from core.editor_session import EditorSession
 from editor_step_areas import StepArea, StepContext
@@ -34,13 +34,14 @@ from editor_step_support import (
 )
 
 # The setting these steps write and reset. It is a flag the project can carry
-# without changing how the rest of the suite runs: the value these steps write
-# is gone again by the reset below, and nothing between the two reads it.
-SETTING_PATH = "editor.focus_game_on_play"
+# without changing how the rest of the suite runs: only a shipping or web build
+# reads it, and the value these steps write is gone again by the reset below.
+SETTING_PATH = "engine.debug_draw"
+SETTING_KEY = "debug_draw:"
 
 # The values the project file and the local override are given.
-PROJECT_VALUE = "false"
-LOCAL_VALUE = "true"
+PROJECT_VALUE = "true"
+LOCAL_VALUE = "false"
 
 # The settings rows the tab dumps, one line per setting and one line for the
 # dump's own header.
@@ -94,7 +95,7 @@ def run_project_settings_steps(context: "StepContext") -> None:
         test_seconds=420,
         binary=context.binary,
     )
-    session.start(preferences={"editor.continuous_redraw": True})
+    session.start(editor_settings={"editor.continuous_redraw": True})
     try:
         session.wait_for_match(
             re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "settings startup"
@@ -112,21 +113,21 @@ def _drive_settings(state: "StepState", session) -> None:
     settings_path = Path(state.project_settings_path)
     local_path = settings_path.with_name("project_settings.local.yaml")
     original = settings_path.read_text(encoding="utf-8")
-    assert SETTING_PATH not in original, (
-        "the theme key has to be absent before this area writes it: {}".format(original)
+    assert SETTING_KEY not in original, (
+        "the setting has to be absent before this area writes it: {}".format(original)
     )
     try:
         # 1. The tab opens from its own name. The first wait of a standalone
         # area carries the editor's own startup, which takes about half a
         # minute on a cold build.
         begin = session.length()
-        session.send("tab project_settings")
+        session.send("panel project_settings")
         session.wait(
             log_layout.message_then_fields_pattern(
-                re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="project_settings"'
+                re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="project_settings"'
             ),
             90,
-            "the Project Settings tab activated",
+            "the Project Settings panel activated",
             begin,
         )
         print_ok("the Project Settings tab opens")
@@ -135,7 +136,7 @@ def _drive_settings(state: "StepState", session) -> None:
         # timing.
         row = row_of(dump_settings(session, "the first settings dump"), SETTING_PATH)
         assert field_of(row, "source") == "default", row
-        assert field_of(row, "entry") == "editor", row
+        assert field_of(row, "entry") == "engine", row
         assert field_of(row, "default") == field_of(row, "value"), (
             "an unset row shows its declared default: {}".format(row)
         )
@@ -147,7 +148,7 @@ def _drive_settings(state: "StepState", session) -> None:
         session.send(f"edit setting {SETTING_PATH} {PROJECT_VALUE}")
         wait_applied(session, before, "the settings write applied")
         written = settings_path.read_text(encoding="utf-8")
-        assert "focus_game_on_play: false" in written, written
+        assert "debug_draw: true" in written, written
         assert written.startswith(original.rstrip("\n")), (
             "the writer rewrote bytes the file already had:\n{}".format(written)
         )
@@ -161,8 +162,8 @@ def _drive_settings(state: "StepState", session) -> None:
         session.send(f"edit setting {SETTING_PATH} {LOCAL_VALUE} local")
         wait_applied(session, before, "the local settings write applied")
         local = local_path.read_text(encoding="utf-8")
-        assert "focus_game_on_play: true" in local, local
-        assert "focus_game_on_play: false" in settings_path.read_text(encoding="utf-8"), (
+        assert "debug_draw: false" in local, local
+        assert "debug_draw: true" in settings_path.read_text(encoding="utf-8"), (
             "a local write touched the project file"
         )
         row = row_of(dump_settings(session, "the local settings dump"), SETTING_PATH)
@@ -175,12 +176,12 @@ def _drive_settings(state: "StepState", session) -> None:
         session.send(f"reset setting {SETTING_PATH}")
         wait_applied(session, before, "the settings reset applied")
         cleared = settings_path.read_text(encoding="utf-8")
-        assert "focus_game_on_play:" not in cleared, cleared
+        assert "debug_draw:" not in cleared, cleared
         assert cleared.rstrip("\n") == original.rstrip("\n"), (
             "the reset did not put the project file back:\n{}".format(cleared)
         )
         local_after = local_path.read_text(encoding="utf-8") if local_path.is_file() else ""
-        assert "focus_game_on_play:" not in local_after, local_after
+        assert "debug_draw:" not in local_after, local_after
         row = row_of(dump_settings(session, "the reset settings dump"), SETTING_PATH)
         assert field_of(row, "source") == "default", row
         assert field_of(row, "project") == "-", row
@@ -189,9 +190,9 @@ def _drive_settings(state: "StepState", session) -> None:
 
         # 6. The view still names every entry the run declares.
         dumped = dump_settings(session, "the settled settings dump")
-        for entry in ("host", "engine", "editor"):
-            assert 'entry="{}"'.format(entry) in dumped, (
-                "the dump lost the {} entry:\n{}".format(entry, dumped)
+        for entry_name in ("host", "engine"):
+            assert 'entry="{}"'.format(entry_name) in dumped, (
+                "the dump lost the {} entry:\n{}".format(entry_name, dumped)
             )
         print_ok("the settings view names every declared entry")
     finally:

@@ -146,7 +146,7 @@ impl World {
         resource: T,
         resource_ops: ErasedResourceOps,
     ) {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "insert resource",
             [(
                 "Resource type being inserted: {}",
@@ -178,7 +178,7 @@ impl World {
     /// Returns a shared reference to the resource, or `None` when nothing is
     /// stored under its id or the stored value cannot be read as `T`.
     pub fn get_resource<T: Resource>(&self) -> Option<&T> {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "get resource",
             [(
                 "Resource type being accessed (immutable): {}",
@@ -216,7 +216,7 @@ impl World {
     /// writes the value and its ticks together, so that state means the two
     /// maps have gone out of sync.
     pub fn get_resource_mut_tracked<T: Resource>(&mut self) -> Option<Mut<'_, T>> {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "get resource mut tracked",
             [(
                 "Resource type being accessed (mutable, tracked): {}",
@@ -778,6 +778,27 @@ impl World {
         shared_names.sort_unstable();
         shared_names.dedup();
         shared_names
+    }
+
+    /// A name for the resource identified by `id`, when the world has one.
+    ///
+    /// The Rust type path recorded with the resource's table wins, because it
+    /// is the name the declaring type is known by. A foreign declaration has
+    /// no Rust type, so its declared shared name is next, and a persistable
+    /// resource recorded under a persist name keeps that name. An id no table
+    /// names has no display name.
+    pub(crate) fn resource_display_name(&self, id: ResourceId) -> Option<&str> {
+        if let Some(declaring_type_name) = self
+            .resource_factories
+            .get(&id)
+            .and_then(|resource_ops| resource_ops.declaring_type_name)
+        {
+            return Some(declaring_type_name);
+        }
+        if let Some(claim) = self.shared_resource_claims.get(&id) {
+            return Some(claim.shared_name.as_str());
+        }
+        self.persist_resource_names.get(&id).map(String::as_str)
     }
 
     /// Checks and records which type owns a shared resource name.

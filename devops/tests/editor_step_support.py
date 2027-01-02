@@ -13,6 +13,8 @@ import yaml
 
 from core import log_layout
 from core.editor_log_tokens import (
+    CAMERA_PATTERN,
+    CAMERAS_TOKEN,
     CONSOLE_DUMP_PATTERN,
     EDITOR_THEME_DUMP_TOKEN,
     EDITOR_WINDOW_CREATED_TOKEN,
@@ -25,16 +27,18 @@ from core.editor_log_tokens import (
     INSPECTOR_SECTION_RECT_PATTERN,
     MENU_ACTION_TOKEN,
     MENU_ENTRY_RECT_PATTERN,
+    MENU_ENTRY_RECT_TOKEN,
     MENU_OPENED_TOKEN,
     MENU_TITLE_RECT_PATTERN,
     REFERENCE_ROW_TOKEN,
     SCENE_BADGE_RECT_TOKEN,
     SCENE_RECT_PATTERN,
-    TOOLBOX_CLICK_TOKEN,
-    TOOLBOX_ITEM_PATTERN,
-    TOOLBOX_RECT_PATTERN,
+    SYSTEM_ROW_PATTERN,
     TRANSFORM_COMPONENT,
     VIEWPORT_DUMP_TOKEN,
+    VIEWPORT_TOOLBAR_CLICK_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_PATTERN,
+    VIEWPORT_TOOLBAR_RECT_PATTERN,
 )
 from core.editor_session import EditorSession, print_step_ok
 
@@ -56,30 +60,6 @@ def print_ok(label: str) -> None:
     print_step_ok(label)
 
 
-def write_editor_theme(project_settings_path: Path, theme) -> None:
-    """Sets or removes `editor.theme` in a project's settings file.
-
-    `theme=None` removes the key, and the `editor:` entry with it when nothing
-    else is left. Every other key is kept, so a step changes one value and the
-    project keeps the module list it runs with.
-    """
-    data = yaml.safe_load(project_settings_path.read_text(encoding="utf-8")) or {}
-    editor = data.get("editor")
-    if not isinstance(editor, dict):
-        editor = {}
-    if theme is None:
-        editor.pop("theme", None)
-    else:
-        editor["theme"] = theme
-    if editor:
-        data["editor"] = editor
-    else:
-        data.pop("editor", None)
-    project_settings_path.write_text(
-        yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
-    )
-
-
 def read_budget_exceeded(session: EditorSession) -> bool:
     """Whether this run read far more log text than the log itself holds.
 
@@ -94,6 +74,17 @@ def read_budget_exceeded(session: EditorSession) -> bool:
 def occurrence_count(session: EditorSession, pattern: str) -> int:
     """How many times `pattern` appears in the log so far."""
     return len(re.findall(pattern, session.text()))
+
+
+def find_repeated_system_names(systems_dump: str) -> "list[str]":
+    """The system names a `dump systems` text lists more than once.
+
+    An editor crate that links its runtime crate holds the runtime's system
+    declarations too, so a system registered by both would run twice a frame.
+    """
+    system_names = [match.group(2) for match in re.finditer(SYSTEM_ROW_PATTERN, systems_dump)]
+    assert system_names, f"the systems dump carried no rows: {systems_dump[-500:]}"
+    return sorted({name for name in system_names if system_names.count(name) > 1})
 
 
 def newest_log_match(
@@ -126,24 +117,29 @@ def latest_log_match(session: EditorSession, pattern: str, view: int, label: str
     )
 
 
-def toolbox_panel(session: EditorSession, view: int) -> tuple:
-    """The toolbox panel's last logged rectangle: (x, y, width, height)."""
-    match = latest_log_match(session, TOOLBOX_RECT_PATTERN, view, "toolbox rect")
+def read_toolbar_group(session: EditorSession, view: int, group: str) -> tuple:
+    """One viewport toolbar group's last logged rectangle: (x, y, width, height)."""
+    last = newest_log_match(
+        session,
+        VIEWPORT_TOOLBAR_RECT_PATTERN,
+        ((1, str(view)), (2, group)),
+        label=f"no viewport toolbar {group!r} group rect for view {view} in the log",
+    )
     return (
-        float(match.group(2)),
-        float(match.group(3)),
-        float(match.group(4)),
-        float(match.group(5)),
+        float(last.group(3)),
+        float(last.group(4)),
+        float(last.group(5)),
+        float(last.group(6)),
     )
 
 
-def toolbox_row(session: EditorSession, view: int, item: str) -> tuple:
-    """One toolbox row's last logged rectangle, looked up by its name."""
+def read_toolbar_cell(session: EditorSession, view: int, cell_name: str) -> tuple:
+    """One viewport toolbar cell's last logged rectangle, looked up by its name."""
     last = newest_log_match(
         session,
-        TOOLBOX_ITEM_PATTERN,
-        ((1, str(view)), (2, item)),
-        label=f"no toolbox row {item!r} for view {view} in the log",
+        VIEWPORT_TOOLBAR_ITEM_PATTERN,
+        ((1, str(view)), (2, cell_name)),
+        label=f"no viewport toolbar cell {cell_name!r} for view {view} in the log",
     )
     return (
         float(last.group(3)),
@@ -161,19 +157,21 @@ def window_scale_factor(session: EditorSession) -> float:
     return float(session.find(pattern).group(1))
 
 
-def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> None:
-    """Clicks one toolbox row at its logged center and waits for its token.
+def send_toolbar_cell_click(session: EditorSession, view: int, cell_name: str, label: str) -> None:
+    """Clicks one viewport toolbar cell at its logged center and waits for its token.
 
-    Like a menu item, a toolbox row's click is delivered on one frame and can
-    be swallowed while the panel is moving or the pointer is settling, so a
-    miss is retried once with the row's rectangle read again.
+    Like a menu item, a toolbar cell's click is delivered on one frame and can
+    be swallowed while the pointer is settling, so a miss is retried once with
+    the cell's rectangle read again.
     """
-    pattern = log_layout.message_then_fields_pattern(re.escape(TOOLBOX_CLICK_TOKEN), rf'\s+view={view}\s+item="{item}"')
-    # The row is logged in points and a click takes pixels. macOS has no switch
+    pattern = log_layout.message_then_fields_pattern(
+        re.escape(VIEWPORT_TOOLBAR_CLICK_TOKEN), rf'\s+view={view}\s+item="{cell_name}"'
+    )
+    # The cell is logged in points and a click takes pixels. macOS has no switch
     # that pins the scale to 1, so a Retina display needs the conversion.
     scale_factor = window_scale_factor(session)
     for attempt in (1, 2):
-        x, y = (value * scale_factor for value in rect_center(toolbox_row(session, view, item)))
+        x, y = (value * scale_factor for value in rect_center(read_toolbar_cell(session, view, cell_name)))
         begin = session.length()
         session.send(f"click {x:.0f} {y:.0f}")
         try:
@@ -182,7 +180,11 @@ def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> N
         except TimeoutError:
             if attempt == 2:
                 raise
-            print("  [RETRY] the toolbox row {!r} click missed; retrying once".format(item))
+            print(
+                "  [RETRY] the viewport toolbar cell {!r} click missed; retrying once".format(
+                    cell_name
+                )
+            )
 
 
 def menu_title_rect(session: EditorSession, name: str) -> tuple:
@@ -201,8 +203,24 @@ def menu_title_rect(session: EditorSession, name: str) -> tuple:
     )
 
 
-def menu_click(session: EditorSession, menu: str, label: str, action_label: str) -> None:
+def read_menu_entry_center(session: EditorSession, menu: str, label: str) -> tuple:
+    """The centre of one menu row, from the last rectangle it logged."""
+    row_match = newest_log_match(
+        session,
+        MENU_ENTRY_RECT_PATTERN,
+        ((1, menu), (2, label)),
+        label=f"the {menu} menu did not list {label!r}",
+    )
+    return rect_center(tuple(float(row_match.group(group)) for group in (3, 4, 5, 6)))
+
+
+def menu_click(
+    session: EditorSession, menu: str, label: str, action_label: str, submenu: str = ""
+) -> None:
     """Opens `menu`, clicks the `label` item and waits for its action's log line.
+
+    With `submenu`, the row of that name is clicked first and `label` is an
+    item of the menu it opens.
 
     Every menu is opened fresh: a click on an item closes its menu, so a
     recorded rectangle from an earlier opening would address a closed popup.
@@ -211,6 +229,7 @@ def menu_click(session: EditorSession, menu: str, label: str, action_label: str)
     laying the popup out swallows it: the click is retried once, with the
     rectangle read again, before the absence counts as a failure.
     """
+    item_menu = f"{menu}/{submenu.lower()}" if submenu else menu
     for attempt in (1, 2):
         center = rect_center(menu_title_rect(session, menu))
         session.request(
@@ -219,22 +238,24 @@ def menu_click(session: EditorSession, menu: str, label: str, action_label: str)
             30,
             f"the {menu} menu opened",
         )
-        found = [
-            match
-            for match in re.finditer(MENU_ENTRY_RECT_PATTERN, session.text())
-            if match.group(1) == menu and match.group(2) == label
-        ]
-        assert found, f"the {menu} menu did not list {label!r}: " + session.text()[-600:]
-        entry = found[-1]
-        x = float(entry.group(3)) + float(entry.group(5)) / 2.0
-        y = float(entry.group(4)) + float(entry.group(6)) / 2.0
+        if submenu:
+            x, y = read_menu_entry_center(session, menu, submenu)
+            session.send(f"click {x:.0f} {y:.0f}")
+            # A row logs its rectangle when it moves, so a submenu opened
+            # before is found in the log at once.
+            session.wait(
+                log_layout.message_then_fields_pattern(re.escape(MENU_ENTRY_RECT_TOKEN), rf'\s+menu="{item_menu}"\s+label="{re.escape(label)}"'),
+                30,
+                f"the {submenu} submenu opened",
+            )
+        x, y = read_menu_entry_center(session, item_menu, label)
         begin = session.length()
         session.send(f"click {x:.0f} {y:.0f}")
         try:
             session.wait(
-                log_layout.message_then_fields_pattern(re.escape(MENU_ACTION_TOKEN), rf'\s+menu="{menu}"\s+label="{re.escape(action_label)}"'),
+                log_layout.message_then_fields_pattern(re.escape(MENU_ACTION_TOKEN), rf'\s+menu="{item_menu}"\s+label="{re.escape(action_label)}"'),
                 30,
-                f"the {menu} menu ran {action_label!r}",
+                f"the {item_menu} menu ran {action_label!r}",
                 begin,
             )
             return
@@ -243,7 +264,7 @@ def menu_click(session: EditorSession, menu: str, label: str, action_label: str)
                 raise
             print(
                 "  [RETRY] the {} menu's {!r} click missed; retrying once".format(
-                    menu, label
+                    item_menu, label
                 )
             )
 
@@ -405,21 +426,6 @@ def write_preview_material(
         yaml.safe_dump(
             {"format_version": 1, **asset}, sort_keys=False, default_flow_style=False
         ),
-        encoding="utf-8",
-    )
-
-
-def write_theme_file(path: Path, guid: str, body) -> None:
-    """Writes one standalone `.theme` document, the shape the loader reads."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    document = {
-        "format_version": 1,
-        "asset_type": "pill_ui_theme::ThemeOverrides",
-        "guid": guid,
-        "asset": body,
-    }
-    path.write_text(
-        yaml.safe_dump(document, sort_keys=False, default_flow_style=False),
         encoding="utf-8",
     )
 
@@ -802,9 +808,36 @@ def shell_frame(session: EditorSession) -> int:
     return int(match.group(1))
 
 
+# How many camera dumps a gesture's easing may take to settle. The easing ends
+# within a second, so a camera still moving after this many is stuck.
+SETTLE_DUMP_LIMIT = 200
+
+
 def wait_for_frame_advance(session: EditorSession, label: str) -> int:
     """Waits until the shell's frame counter advances past its current value."""
     return wait_for_frames_past(session, shell_frame(session), 60, label)
+
+
+def read_settled_camera(session: EditorSession, view: int) -> dict:
+    """One scene view's camera, as `dump cameras` reports it once it stopped easing."""
+    for _ in range(SETTLE_DUMP_LIMIT):
+        dump = session.request("dump cameras", re.escape(CAMERAS_TOKEN), 30, "the camera dump")
+        matches = [
+            match for match in re.finditer(CAMERA_PATTERN, dump) if int(match.group(1)) == view
+        ]
+        assert matches, "the camera dump carried no view {}: {}".format(view, dump[-500:])
+        match = matches[-1]
+        if match.group(10) == "true":
+            return {
+                "yaw": float(match.group(2)),
+                "pitch": float(match.group(3)),
+                "distance": float(match.group(4)),
+                "orthographic": match.group(5) == "true",
+                "height": float(match.group(6)),
+                "pivot": (float(match.group(7)), float(match.group(8)), float(match.group(9))),
+            }
+        wait_for_frame_advance(session, "a frame of view {}'s camera easing".format(view))
+    raise AssertionError("view {}'s camera never settled: {}".format(view, dump[-500:]))
 
 
 class StepState:
@@ -838,8 +871,8 @@ class StepState:
         self.flip_before = None
         self.count_before = None
         self.project_settings_path = None
-        self.theme_root = None
         self.font_generation = None
+        self.third_scene_surface = None
         self.showcase_rows = None
         self.slider = None
         self.highest = None
@@ -848,7 +881,7 @@ class StepState:
         self.original_tab_source = None
         self.shell_source = None
         self.survived = None
-        self.tab_entities_source = None
-        self.tab_systems_source = None
+        self.entities_panel_source = None
+        self.systems_panel_source = None
         self.project_source = None
 

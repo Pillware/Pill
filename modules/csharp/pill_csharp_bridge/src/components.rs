@@ -34,8 +34,8 @@ use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // External crates
+use pill_core::debug;
 use pill_core::error::{CSharpError, EngineMessage};
-use pill_core::info;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::archetype::{Blittability, FieldPlan, LayoutField};
 use pill_engine::component_registry::ComponentFieldDescriptor;
@@ -425,7 +425,7 @@ pub(super) fn register_component_manifest(
         // `#[derive(PillComponent)]` produces, so a C# component shows named,
         // editable fields instead of none. Registering the component again on
         // an assembly swap replaces the layout.
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             component = %component.full_name,
             fields = %format_field_layout_line(&field_layout),
@@ -795,7 +795,7 @@ fn register_component_entry(
     component: &ManagedManifestEntry,
 ) -> Result<(ComponentBinding, Option<ComponentUndo>), CSharpError> {
     let (component_id, _) = register_managed_storage(engine, stable_id, component)?;
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         component = %component.full_name,
         "managed component registered on reload"
@@ -868,7 +868,7 @@ fn reshape_component_entry(
             message: error.to_string(),
         })?;
     record_managed_asset_fields(engine, component_id, component);
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         component = %component.full_name,
         rows = migrated_row_count,
@@ -938,7 +938,7 @@ fn rename_component_entry(
         .map_err(|error| CSharpError::ManifestInvalid {
             message: error.to_plain_message(),
         })?;
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         component = %component.full_name,
         predecessor = %predecessor_name,
@@ -976,7 +976,7 @@ fn undo_component_entry(engine: &mut Engine, undo: ComponentUndo) {
             // added-then-refused component has to give back.
             let retired_component_count =
                 engine.world_mut().retire_component_storage(&[component_id]);
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 dropped = retired_component_count,
                 "rolled back a managed component registered by a refused manifest"
@@ -1019,7 +1019,7 @@ fn undo_component_entry(engine: &mut Engine, undo: ComponentUndo) {
                             "could not restore the component's field layout during rollback"
                         );
                     }
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         rows = restored_row_count,
                         "rolled back a managed component layout migration"
@@ -1096,7 +1096,7 @@ fn undo_component_entry(engine: &mut Engine, undo: ComponentUndo) {
                             "could not restore the renamed component's field layout during rollback"
                         );
                     }
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         component = %predecessor_name,
                         rows = restored_row_count,
@@ -1203,7 +1203,7 @@ fn report_retyped_fields(component_name: &str, field_plan: &FieldPlan) {
     if field_plan.retyped_fields().is_empty() {
         return;
     }
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         component = %component_name,
         fields = %field_plan.retyped_fields().join(", "),

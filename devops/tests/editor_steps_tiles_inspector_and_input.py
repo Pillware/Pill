@@ -10,8 +10,11 @@ from core import log_layout
 from core.editor_log_tokens import (
     BADGE_STATE_TOKEN,
     COMMAND_NO_ACTION_TOKEN,
+    CONSOLE_CHANNELS_TOKEN,
+    CONSOLE_CLEAR_TOKEN,
     CONSOLE_DUMP_TOKEN,
     CONSOLE_FILTER_TOKEN,
+    CONSOLE_LEVELS_TOKEN,
     CONSOLE_SEARCH_TOKEN,
     EDITOR_KEYBINDINGS_APPLIED_TOKEN,
     EDITOR_KEYBINDING_CONFLICT_TOKEN,
@@ -29,6 +32,7 @@ from core.editor_log_tokens import (
     HISTORY_UNDO_TOKEN,
     ICON_QUADS_TOKEN,
     INSPECTOR_HEADER_TOKEN,
+    INSPECTOR_STATE_TOKEN,
     KEY_INJECTED_TOKEN,
     MENU_ACTION_TOKEN,
     OUTLINE_CLEARED_TOKEN,
@@ -48,6 +52,9 @@ from core.editor_log_tokens import (
     SCENE_PICK_NOTHING_TOKEN,
     SCENE_RECT_PATTERN,
     SELECTION_CHANGED_TOKEN,
+    SELECTION_DUMP_TOKEN,
+    SETTINGS_SECTION_RECT_TOKEN,
+    SETTINGS_SECTION_TOKEN,
     TOAST_LINE_PATTERN,
     TOAST_TOKEN,
     TRANSFORM_COMPONENT,
@@ -98,8 +105,8 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         )
     )
     print_ok(
-        "a splitter drag {}px off the line moved the split {}".format(
-            4, moved
+        "a splitter drag {:.0f} points above the scene's edge moved the split {}".format(
+            state.scene_y + state.scene_height - state.splitter_y, moved
         )
     )
 
@@ -219,7 +226,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     )
 
     # The pointer's answer on a mark: a hover brightens an icon and a press
-    # brightens it further, while a selected entity keeps the selection's colour
+    # darkens it, while a selected entity keeps the selection's colour
     # whatever the pointer does - so this drives a badge whose entity is not the
     # one the selection holds. The state reaches the marks a frame later (the
     # renderer builds the picture before the shell reports the pointer), so each
@@ -284,19 +291,18 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     pressed = re.search(press_pattern, session.read_since(press_begin))
     assert pressed, "the press's line carried no brightness"
     pressed_brightness = float(pressed.group(1))
-    assert pressed_brightness > hovered_brightness, (
-        "a press has to read stronger than a hover: {} -> {}".format(
+    assert pressed_brightness < hovered_brightness, (
+        "a press has to read darker than a hover: {} -> {}".format(
             hovered_brightness, pressed_brightness
         )
     )
     print_ok(
-        "pressing badge {} brightened it further, to {:.2f}".format(
+        "pressing badge {} darkened it to {:.2f}".format(
             pointer_entity, pressed_brightness
         )
     )
 
-    # The pointer leaving returns the mark to its idle style, the quietest a
-    # badge is ever drawn.
+    # The pointer leaving returns the mark to its idle style.
     clear_begin = session.length()
     session.send("hover ui 5 5")
     session.wait(
@@ -320,13 +326,13 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         pressed_begin,
     )
 
-    # The asset previews: the preference turns them on,
+    # The asset previews: the editor setting turns them on,
     # the grid queues only the tiles it drew, and the texture's rendered
     # pixels come back as an image the tile draws. One request per frame,
     # so the assertions are the request line and then the finished image.
-    session.send("edit preference editor.render_asset_previews true")
+    session.send("edit editor_setting editor.render_asset_previews true")
     session.send("browser textures")
-    session.send("tab assets")
+    session.send("panel assets")
     preview_begin = session.length()
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(PREVIEW_REQUESTED_TOKEN), r'\s+path="[^"]+\.png"'),
@@ -429,8 +435,92 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # Off again, so the rest of the run costs no preview work, and the
     # Inspector goes back on top of the column the grid shared, whose rows
     # the steps below read.
-    session.send("edit preference editor.render_asset_previews false")
-    session.send("tab inspector")
+    session.send("edit editor_setting editor.render_asset_previews false")
+    session.send("panel inspector")
+
+    # The Inspector draws one subject at a time: the editor opens with none,
+    # an asset pick replaces the entity, and the entity pick replaces the
+    # asset. The state line is logged once per change of subject.
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN), r'\s+state="none"\s+subject="none"'
+        ),
+        60,
+        "the Inspector opened with no selection",
+    )
+    print_ok("the Inspector opened with no selection")
+    begin = session.length()
+    session.send("select asset models/cube.obj")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN),
+            r'\s+state="asset"\s+subject="models/cube\.obj"',
+        ),
+        60,
+        "the Inspector drew the picked asset",
+        begin,
+    )
+    # The asset's settings are a section named after its type. A click on the
+    # header folds it, and a second click opens it again.
+    mesh_section_field = r'\s+section="pill_rendering::Mesh@"'
+    section_rect_pattern = log_layout.message_then_fields_pattern(
+        re.escape(SETTINGS_SECTION_RECT_TOKEN),
+        mesh_section_field
+        + r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)",
+    )
+    session.wait(section_rect_pattern, 60, "the asset's own settings section", begin)
+    section_x, section_y, section_width, section_height = (
+        float(coordinate) for coordinate in session.find(section_rect_pattern, begin).groups()
+    )
+    for expected_collapsed in ("true", "false"):
+        click_begin = session.length()
+        session.send(
+            f"click {section_x + section_width / 2:.0f} {section_y + section_height / 2:.0f}"
+        )
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(SETTINGS_SECTION_TOKEN),
+                mesh_section_field + rf"\s+collapsed={expected_collapsed}",
+            ),
+            30,
+            f"the asset section's click, collapsed={expected_collapsed}",
+            click_begin,
+        )
+    print_ok("an asset's settings section folds and opens")
+    begin = session.length()
+    session.send("dump selection")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SELECTION_DUMP_TOKEN),
+            r'\s+count=0\s+asset="models/cube\.obj"\s+primary="none"',
+        ),
+        30,
+        "the asset pick left no entity selected",
+        begin,
+    )
+    begin = session.length()
+    session.send(f"select entity {state.picked_entity}")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN),
+            rf'\s+state="entity"\s+subject="{re.escape(state.picked_entity)}"',
+        ),
+        60,
+        "the Inspector drew the picked entity",
+        begin,
+    )
+    begin = session.length()
+    session.send("dump selection")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SELECTION_DUMP_TOKEN),
+            r'\s+count=1\s+asset="none"\s+primary="[^"]+"',
+        ),
+        30,
+        "the entity pick cleared the asset",
+        begin,
+    )
+    print_ok("the Inspector switched none -> asset -> entity with an exclusive selection")
 
     # The Inspector's data follows the selection: the rows heartbeat
     # reports the detail tier (the selected entity and its component
@@ -447,9 +537,10 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     )
     print_ok(f"inspector detail {state.picked_entity} components={match.group(2)}")
 
-    # The Inspector's top row is its subject: a circle icon at the heading's
-    # size beside the entity's name, which is drawn larger than a body row.
-    # The shell reports the row's geometry and both sizes once per placement.
+    # The Inspector's top row is its subject: an icon on a tile beside the
+    # entity's name, which is drawn larger than a body row. The shell reports
+    # the rectangle around the tile and the name, and both sizes, once per
+    # placement.
     header_pattern = (
         log_layout.message_then_fields_pattern(
             re.escape(INSPECTOR_HEADER_TOKEN),
@@ -461,16 +552,17 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # from an earlier frame: search the whole log rather than from `begin`.
     header_line = session.wait(header_pattern, 60, "the inspector header")
     header = session.find(header_pattern, 0)
+    header_height = float(header.group(4))
     icon_size = float(header.group(5))
     font_size = float(header.group(6))
-    assert icon_size > 0.0, f"the header drew no circle: {header.group(0)}"
-    assert icon_size == font_size, (
-        "the circle is not the heading's size: {}".format(header.group(0))
+    assert icon_size > 0.0, f"the header drew no icon: {header.group(0)}"
+    assert icon_size < header_height, (
+        "the icon does not fit the header's tile: {}".format(header.group(0))
     )
     assert font_size > BODY_TEXT_SIZE, (
         "the entity's name is not larger than a body row: {}".format(header.group(0))
     )
-    print_ok(f"inspector header circle={icon_size} name={font_size}")
+    print_ok(f"inspector header icon={icon_size} name={font_size}")
 
     # The Inspector's rows are editable: a scripted `edit
     # array` mirrors a DragValue edit on the entity's component fields.
@@ -508,11 +600,21 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     )
     print_ok("inspector edit and undo round-trip")
 
-    # The corner of the view holds nothing, which clears both.
+    # The corner of the view body holds nothing, which clears both. The point
+    # sits past the grown-window margin the shell claims around a docked view
+    # and away from the frame counter at the bottom-right and the badges.
     begin = session.length()
-    session.send(f"click {state.scene_x + 6} {state.scene_y + 6}")
+    session.send(f"click {moved[0] + 24} {moved[1] + moved[3] - 24}")
     session.wait_token(SCENE_PICK_NOTHING_TOKEN, 120, "the corner hits nothing", begin)
     session.wait_token(OUTLINE_CLEARED_TOKEN, 60, "the outline cleared with it", begin)
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN), r'\s+state="none"\s+subject="none"'
+        ),
+        60,
+        "the Inspector went back to no selection",
+        begin,
+    )
     print_ok("selection and outline cleared")
 
     # Step 3: the gizmo - the selection grows translate handles, and
@@ -521,8 +623,8 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # `dump field`.
     #
     # What the suite drags first is a translate handle, so the tool is set
-    # rather than assumed: the steps above click the toolbox's own rows, which
-    # switch the gizmo to another tool and leave it there. No token is waited
+    # rather than assumed: the steps above click the viewport toolbar's cells,
+    # which switch the gizmo to another tool and leave it there. No token is waited
     # for on the switch itself - the editor logs a tool change only when the
     # mode actually moves, and a run that arrives already on translate prints
     # nothing - so the anchor wait below is what proves it took. The point is
@@ -748,7 +850,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # that toast never reaches the scene: the row's rectangle joins the
     # frame's overlay regions.
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="warning"[^\n]*text="Keybinding conflict:[^"]*'),
+        log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="warning"[^\n]*text="Keybinding conflict"'),
         30,
         "the conflict raised a warning toast",
         begin,
@@ -850,7 +952,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # Step 3a4: the Console panel. The tab reads the
     # telemetry capture ring, so the project's own log line is in the game
     # channel; the filters narrow what it draws.
-    session.send("tab console")
+    session.send("panel console")
     begin = session.length()
     session.send("dump console")
     session.wait(re.escape(CONSOLE_DUMP_TOKEN), 30, "the console dump", begin)
@@ -909,7 +1011,95 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     session.send('console search ""')
     session.send("console filter info")
     session.wait(re.escape(CONSOLE_FILTER_TOKEN), 30, "the console filter reset", begin)
-    print_ok("the console listed, searched and filtered the log")
+    # The level toggles: `console levels error,warn` turns the other toggles
+    # off, which the dump reads as the custom set beside the list.
+    begin = session.length()
+    session.send("console levels error,warn")
+    session.wait(
+        re.escape(CONSOLE_LEVELS_TOKEN), 30, "the console levels applied", begin
+    )
+    wait_for_frame_advance(session, "a frame applied the level toggles")
+    begin = session.length()
+    session.send("dump console")
+    session.wait(
+        re.escape(CONSOLE_DUMP_TOKEN), 30, "the toggled console dump", begin
+    )
+    toggled = console_dump(session, begin)
+    assert toggled, "the toggled console dump did not parse"
+    assert toggled.group("levels") == "error,warn", (
+        "the level toggles did not reach the console: " + toggled.group(0)
+    )
+    assert toggled.group("level") == "warn", (
+        "error and warn is the shorthand for warn and above: " + toggled.group(0)
+    )
+    # Every toggle back on, so the reset dump reads the wide-open set.
+    begin = session.length()
+    session.send("console levels error,warn,info,debug")
+    session.wait(
+        re.escape(CONSOLE_LEVELS_TOKEN), 30, "the console levels reset", begin
+    )
+    wait_for_frame_advance(session, "a frame applied all four levels")
+    # The channel toggles: `console channels game` keeps the project's lines,
+    # and the dump names the game channel both as its word and as its list.
+    begin = session.length()
+    session.send("console channels game")
+    session.wait(
+        re.escape(CONSOLE_CHANNELS_TOKEN), 30, "the console channels applied", begin
+    )
+    wait_for_frame_advance(session, "a frame applied the channel toggles")
+    begin = session.length()
+    session.send("dump console")
+    session.wait(
+        re.escape(CONSOLE_DUMP_TOKEN), 30, "the channelled console dump", begin
+    )
+    channelled = console_dump(session, begin)
+    assert channelled, "the channelled console dump did not parse"
+    assert channelled.group("channels") == "game", (
+        "the channel toggle did not reach the console: " + channelled.group(0)
+    )
+    assert channelled.group("channel") == "game", (
+        "the channel word names the game channel: " + channelled.group(0)
+    )
+    assert channelled.group("levels") == "error,warn,info,debug", (
+        "the reset turned every level toggle on: " + channelled.group(0)
+    )
+    assert int(channelled.group("selected")) == 0, (
+        "nothing is selected yet: " + channelled.group(0)
+    )
+    assert channelled.group("wrap") == "true", (
+        "the rows wrap until the wrap button is pressed: " + channelled.group(0)
+    )
+    begin = session.length()
+    session.send("console channels engine,game")
+    session.wait(
+        re.escape(CONSOLE_CHANNELS_TOKEN), 30, "the console channels reset", begin
+    )
+    wait_for_frame_advance(session, "a frame applied both channels")
+    # Clearing empties the history. The lines the editor logs after the
+    # request still arrive, so the dump reads a history that starts again
+    # rather than staying empty.
+    begin = session.length()
+    session.send("console clear")
+    session.wait(re.escape(CONSOLE_CLEAR_TOKEN), 30, "the console clear applied", begin)
+    wait_for_frame_advance(session, "a frame applied the clear")
+    begin = session.length()
+    session.send("dump console")
+    session.wait(
+        re.escape(CONSOLE_DUMP_TOKEN), 30, "the cleared console dump", begin
+    )
+    cleared = console_dump(session, begin)
+    assert cleared, "the cleared console dump did not parse"
+    assert int(cleared.group("total")) < int(channelled.group("total")), (
+        "the clear dropped the history the dump before it held: "
+        + cleared.group(0)
+    )
+    assert "console clear" in cleared.group("first"), (
+        "the cleared history starts at the clear line: " + cleared.group(0)
+    )
+    assert int(cleared.group("visible")) >= 1, (
+        "the feed kept delivering after the clear: " + cleared.group(0)
+    )
+    print_ok("the console listed, searched, filtered, toggled and cleared its log")
 
     state.applied_before = applied_before
     state.begin = begin
@@ -925,6 +1115,6 @@ AREA = StepArea(
     name="tiles_inspector_and_input",
     order=2,
     run=_area_entry,
-    needs=("badge_begin", "picked_entity", "scene_rect", "scene_x", "scene_y", "splitter_x", "splitter_y",),
+    needs=("badge_begin", "picked_entity", "scene_height", "scene_rect", "scene_x", "scene_y", "splitter_x", "splitter_y",),
     provides=("gizmo_entity",),
 )

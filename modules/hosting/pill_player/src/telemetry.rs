@@ -8,7 +8,6 @@
 //! - Apply a project's logging settings - the `logging:` section of its
 //!   `project_settings.yaml` - over those defaults once the project is known
 //!   ([`apply_logging_settings`]).
-//! - Install the shared metrics recorder when the `metrics` feature is on.
 //! - Report a frontend failure with its whole cause chain ([`report_failure`]).
 //! - Run the start-up every game frontend shares: the report handler, the
 //!   telemetry stack with the `ECS_LOG_DIR` file lane
@@ -21,8 +20,8 @@
 //! that all frontends share.
 //!
 //! Terminal and file verbosity are set independently of Tracy. `profile::*`
-//! spans reach Tracy only when the `profiling` feature is active, and the
-//! Tracy filter never looks at a terminal log level.
+//! scopes reach Tracy only when the `profiling-tracy` feature is active, and
+//! the Tracy filter never looks at a terminal log level.
 //!
 //! Telemetry starts before the project's settings are read, so nothing logged
 //! while finding the project is lost. The settings are applied afterwards and
@@ -74,6 +73,7 @@ static TELEMETRY_HANDLES: OnceLock<TelemetryHandles> = OnceLock::new();
 ///   level: info                 # every target, replacing the engine's defaults
 ///   timestamp: date_time        # time (default) or date_time
 ///   source_location: true       # end lines with file:line (default false)
+///   force_all_logs: true        # every line, whatever its level (default false)
 ///   targets:                    # per target, applied last
 ///     engine::rendering: info
 ///     wgpu: error
@@ -93,6 +93,11 @@ pub struct LoggingSettings {
     /// Whether each line ends with the `file:line` that emitted it, in dark
     /// gray. Off unless the settings turn it on.
     pub source_location: Option<bool>,
+    /// Whether every log is shown, at every level, on every target. On, it
+    /// replaces the whole filter: [`Self::level`], [`Self::targets`] and the
+    /// engine's own levels are ignored. Lines a dependency writes through the
+    /// `log` bridge stay at warnings either way.
+    pub force_all_logs: bool,
     /// Per-target levels, applied after [`Self::level`], in the order given.
     /// Each target is a `tracing` target or the start of one, so `engine`
     /// also matches `engine::rendering`.
@@ -163,6 +168,7 @@ impl LoggingSettings {
         level: Option<&str>,
         timestamp: Option<&str>,
         source_location: Option<bool>,
+        force_all_logs: bool,
         targets: &[(&str, &str)],
     ) -> Result<Self, String> {
         let level = level.map(Self::parse_level).transpose()?;
@@ -180,24 +186,18 @@ impl LoggingSettings {
             level,
             timestamp,
             source_location,
+            force_all_logs,
             targets,
         })
     }
 
-    /// Returns the terminal filter these settings ask for, over the engine's
-    /// defaults.
-    pub fn terminal_logging_config(&self) -> LoggingConfig {
-        self.apply_to(terminal_defaults())
-    }
-
-    /// Returns the file filter these settings ask for, over the file lane's
-    /// defaults.
-    pub fn file_logging_config(&self) -> LoggingConfig {
-        self.apply_to(file_defaults())
-    }
-
     /// Layers these settings over `defaults`.
     fn apply_to(&self, defaults: LoggingConfig) -> LoggingConfig {
+        // Nothing is filtered, so every level the engine's own directives and
+        // the crate levels of a run would drop is shown too.
+        if self.force_all_logs {
+            return LoggingConfig::unfiltered();
+        }
         let mut logging_config = match self.level {
             // One level for everything. The project is replacing the engine's
             // per-target defaults, so they are dropped. The dependency filters
@@ -233,6 +233,28 @@ fn file_defaults() -> LoggingConfig {
         .with_directive(telemetry_target::RENDERING, LevelFilter::DEBUG)
 }
 
+/// Adds the levels of the crates a run loads to `defaults`: every module at
+/// `warn`, and the project's own crate at `info`.
+///
+/// A line that names no target is logged under its crate's module path, so a
+/// crate's name selects it. The project's directive comes last because a
+/// directive matches by prefix: a module named `track` would otherwise also
+/// quiet a project named `track_racer`, and the longer name wins.
+fn add_crate_levels(
+    defaults: LoggingConfig,
+    module_names: &[&str],
+    project_name: &str,
+) -> LoggingConfig {
+    // A crate's module path spells the `-` of its package name as `_`.
+    let build_crate_target = |package_name: &str| package_name.trim().replace('-', "_");
+    module_names
+        .iter()
+        .fold(defaults, |logging_config, module_name| {
+            logging_config.with_directive(build_crate_target(module_name), LevelFilter::WARN)
+        })
+        .with_directive(build_crate_target(project_name), LevelFilter::INFO)
+}
+
 // =============================================================================
 // Free Functions
 // =============================================================================
@@ -245,8 +267,9 @@ fn file_defaults() -> LoggingConfig {
 /// (`engine::dev`) off and the rendering target at `debug`. Both lanes can be
 /// given a new filter while the process runs, through the returned handles.
 ///
-/// With the `profiling` feature on, `profile::*` spans go to Tracy through a
-/// filter of their own. `profiling-fine` also sends the fine-grained zones.
+/// With the `profiling-tracy` feature on, `profile::*` scopes go to Tracy
+/// through a filter of their own. `profiling-fine` also sends the
+/// fine-grained scopes when Tracy is compiled in.
 ///
 /// The stack installs once per process. A later call returns the first
 /// install's handles instead of installing a second subscriber.
@@ -277,15 +300,15 @@ pub fn init_telemetry_with_capture(
     let mut builder = TelemetryBuilder::new().with_logging_config(terminal_defaults());
 
     // Step 1: add the console's capture ring when one was supplied, a rolling
-    // file lane when a log directory was given, and Tracy when the `profiling`
-    // feature is active.
+    // file lane when a log directory was given, and Tracy when the
+    // `profiling-tracy` feature is active.
     if let Some(buffer) = capture {
         builder = builder.with_capture(buffer);
     }
     if let Some(directory) = file_log_directory {
         builder = builder.with_file_output(file_defaults(), directory);
     }
-    #[cfg(feature = "profiling")]
+    #[cfg(feature = "profiling-tracy")]
     {
         builder = builder.with_tracy(true);
         #[cfg(feature = "profiling-fine")]
@@ -299,29 +322,30 @@ pub fn init_telemetry_with_capture(
     let handles = builder.init()?;
     let _ = TELEMETRY_HANDLES.set(handles.clone());
 
-    // Step 3: install the shared metrics recorder when the feature is on.
-    #[cfg(feature = "metrics")]
-    {
-        // The recorder is process-wide, so the engine and host share one
-        // store. The result is ignored because a foreign recorder that is
-        // already installed wins by design.
-        let _ = pill_core::metrics::install_metrics();
-    }
+    // Step 3: start the environment capture sinks in every build.
+    let _ = pill_core::capture::install_from_environment();
 
     Ok(handles)
 }
 
 /// Applies a project's logging settings to the installed stack, both lanes.
 ///
-/// Called once the project is known, after [`init_telemetry`]. Settings that
-/// name no level and no target leave the filters as they are. Without an
-/// installed stack there is nothing to reload, which is not an error.
+/// Called once the project is known, after [`init_telemetry`].
+/// `module_names` are the packages of the modules the run loads: they log
+/// warnings by default, while `project_name`, the project's own package, logs
+/// at `info`. The settings' level and targets apply over those defaults.
+/// Without an installed stack there is nothing to reload, which is not an
+/// error.
 ///
 /// # Errors
 ///
 /// Returns [`TelemetryError::Reload`] when a filter cannot be replaced; the
 /// previous filter stays active.
-pub fn apply_logging_settings(logging_settings: &LoggingSettings) -> Result<(), TelemetryError> {
+pub fn apply_logging_settings(
+    logging_settings: &LoggingSettings,
+    module_names: &[&str],
+    project_name: &str,
+) -> Result<(), TelemetryError> {
     // Step 1: apply the process-wide settings - the timestamp format and the
     // source location. They live in `pill_core` rather than in a filter, so
     // they take effect even without an installed stack.
@@ -332,16 +356,16 @@ pub fn apply_logging_settings(logging_settings: &LoggingSettings) -> Result<(), 
         set_show_source_location(show);
     }
 
-    // Step 2: reload both lanes. There is nothing to do when the settings
-    // change no filter, or when no stack is installed.
-    if logging_settings.level.is_none() && logging_settings.targets.is_empty() {
-        return Ok(());
-    }
+    // Step 2: reload both lanes. There is nothing to do when no stack is
+    // installed.
     let Some(handles) = TELEMETRY_HANDLES.get() else {
         return Ok(());
     };
-    handles.reload_logging_config(&logging_settings.terminal_logging_config())?;
-    handles.reload_file_config(&logging_settings.file_logging_config())
+    let build_lane_config = |defaults: LoggingConfig| {
+        logging_settings.apply_to(add_crate_levels(defaults, module_names, project_name))
+    };
+    handles.reload_logging_config(&build_lane_config(terminal_defaults()))?;
+    handles.reload_file_config(&build_lane_config(file_defaults()))
 }
 
 /// Reports a frontend failure to the engine's log, with its whole cause chain.
@@ -391,7 +415,7 @@ pub fn install_report_handler() {
 /// Reports the failure that ended a run, and turns it into the one styled
 /// report.
 ///
-/// The failure is logged first, so it appears inside whatever spans were
+/// The failure is logged first, so it appears inside whatever scopes were
 /// active and in the log files next to the run's other messages. The returned
 /// report keeps the error's own code, help, labels and cause chain.
 pub fn run_failure_report<E>(error: E) -> miette::Report
@@ -438,12 +462,14 @@ mod tests {
     #[test]
     fn a_target_override_replaces_the_engine_default() {
         let logging_settings =
-            LoggingSettings::from_text(None, None, None, &[("engine::rendering", "debug")])
+            LoggingSettings::from_text(None, None, None, false, &[("engine::rendering", "debug")])
                 .unwrap();
 
         let rendered_targets = format!(
             "{}",
-            logging_settings.terminal_logging_config().build_targets()
+            logging_settings
+                .apply_to(terminal_defaults())
+                .build_targets()
         );
 
         assert!(
@@ -451,47 +477,103 @@ mod tests {
             "{rendered_targets}"
         );
         assert!(
-            !rendered_targets.contains("engine::rendering=info"),
+            !rendered_targets.contains("engine::rendering=warn"),
             "{rendered_targets}"
         );
         assert!(
             rendered_targets.contains("engine::hot_reload=info"),
             "{rendered_targets}"
         );
-        // The statically linked startup lines have their own target, which the
-        // defaults also set.
-        assert!(
-            rendered_targets.contains("engine::link=info"),
-            "{rendered_targets}"
-        );
+    }
+
+    /// A loaded module logs warnings, the project logs at `info` even when a
+    /// module's name starts its own, and a target override wins over both.
+    #[test]
+    fn modules_log_warnings_and_the_project_logs_info() {
+        let build_filter = |logging_settings: &LoggingSettings| {
+            logging_settings
+                .apply_to(add_crate_levels(
+                    terminal_defaults(),
+                    &["pill-audio", "track"],
+                    "track_racer",
+                ))
+                .build_targets()
+        };
+
+        let default_filter = build_filter(&LoggingSettings::default());
+        for module_target in ["pill_audio::mixer", "track::rail"] {
+            assert!(default_filter.would_enable(module_target, &tracing::Level::WARN));
+            assert!(!default_filter.would_enable(module_target, &tracing::Level::INFO));
+        }
+        assert!(default_filter.would_enable("track_racer::car", &tracing::Level::INFO));
+
+        let logging_settings =
+            LoggingSettings::from_text(None, None, None, false, &[("pill_audio", "debug")])
+                .unwrap();
+        assert!(build_filter(&logging_settings)
+            .would_enable("pill_audio::mixer", &tracing::Level::DEBUG));
     }
 
     /// One level replaces every per-target default, but keeps the dependencies
     /// at `warn`.
     #[test]
     fn a_level_replaces_every_engine_default() {
-        let logging_settings = LoggingSettings::from_text(Some("debug"), None, None, &[]).unwrap();
+        let logging_settings =
+            LoggingSettings::from_text(Some("debug"), None, None, false, &[]).unwrap();
 
-        let terminal_filter = logging_settings.terminal_logging_config().build_targets();
+        let terminal_filter = logging_settings
+            .apply_to(terminal_defaults())
+            .build_targets();
 
         assert!(terminal_filter.would_enable("engine::rendering", &tracing::Level::DEBUG));
         assert!(!terminal_filter.would_enable("wgpu", &tracing::Level::INFO));
         assert!(terminal_filter.would_enable("wgpu", &tracing::Level::WARN));
     }
 
+    /// `force_all_logs` drops every level: the engine's defaults, the loaded
+    /// crates' levels and the settings' own `level` and `targets`.
+    #[test]
+    fn force_all_logs_shows_every_level_on_every_target() {
+        let logging_settings =
+            LoggingSettings::from_text(Some("warn"), None, None, true, &[("wgpu", "off")]).unwrap();
+
+        let terminal_filter = logging_settings
+            .apply_to(add_crate_levels(
+                terminal_defaults(),
+                &["pill-audio"],
+                "track_racer",
+            ))
+            .build_targets();
+
+        for target in [
+            telemetry_target::EDITOR,
+            telemetry_target::HOT_RELOAD,
+            "pill_audio::mixer",
+            "track_racer::car",
+            "wgpu",
+        ] {
+            assert!(
+                terminal_filter.would_enable(target, &tracing::Level::TRACE),
+                "{target}"
+            );
+        }
+    }
+
     #[test]
     fn bundle_text_with_a_bad_level_is_refused() {
-        assert!(LoggingSettings::from_text(Some("loud"), None, None, &[]).is_err());
+        assert!(LoggingSettings::from_text(Some("loud"), None, None, false, &[]).is_err());
         // The message names the target whose level could not be read.
-        let error_message = LoggingSettings::from_text(None, None, None, &[("wgpu", "loud")])
-            .expect_err("a bad target level is refused");
+        let error_message =
+            LoggingSettings::from_text(None, None, None, false, &[("wgpu", "loud")])
+                .expect_err("a bad target level is refused");
         assert!(error_message.starts_with("wgpu: "), "{error_message}");
-        assert!(LoggingSettings::from_text(None, Some("unix"), None, &[]).is_err());
+        assert!(LoggingSettings::from_text(None, Some("unix"), None, false, &[]).is_err());
     }
 
     #[test]
     fn bundle_text_reads_the_timestamp_format() {
-        let logging_settings = LoggingSettings::from_text(None, Some("time"), None, &[]).unwrap();
+        let logging_settings =
+            LoggingSettings::from_text(None, Some("time"), None, false, &[]).unwrap();
 
         assert_eq!(logging_settings.timestamp, Some(TimestampFormat::Time));
     }

@@ -42,7 +42,7 @@ mod loaded {
     use pill_core::error::{HostError, LibraryError};
     use pill_core::platform::Instant;
     use pill_core::telemetry::telemetry_target;
-    use pill_core::{error, info};
+    use pill_core::{debug, error};
     use pill_engine::{Engine, EngineApi, SystemOwner};
 
     // Current crate
@@ -195,6 +195,7 @@ mod loaded {
                     // Native build outputs cannot be loaded in place on Windows:
                     // the OS locks a mapped DLL. Load a uniquely named copy so the
                     // next compilation remains free to replace the original.
+                    crate::startup_progress::mark_loading(&project_module_config.name);
                     let native_library = {
                         let workspace_root = workspace_root.to_path_buf();
                         let module_name = project_module_config.name.clone();
@@ -225,6 +226,7 @@ mod loaded {
                         }
                         .into());
                     }
+                    crate::startup_progress::mark_loaded(&project_module_config.name);
                     // Write down what each claimed resource's layout is built
                     // from, so the next reload can tell a kept value from one
                     // the edit invalidated.
@@ -251,13 +253,16 @@ mod loaded {
                 // The managed runtime performs assembly discovery, component
                 // registration, startup commands, and system registration itself.
                 ProjectModuleBackend::CSharp(csharp_module_config) => {
-                    Ok(Self::CSharp(CSharpProject::start(
+                    crate::startup_progress::mark_loading(&project_module_config.name);
+                    let project = CSharpProject::start(
                         engine,
                         workspace_root,
                         csharp_module_config,
                         module_exposed_components,
                         mirror_methods,
-                    )?))
+                    )?;
+                    crate::startup_progress::mark_loaded(&project_module_config.name);
+                    Ok(Self::CSharp(project))
                 }
             }
         }
@@ -521,7 +526,7 @@ mod loaded {
                 }
                 FastCompileOutcome::Failed { diagnostics } => BuildOutcome::Failed { diagnostics },
                 FastCompileOutcome::Unavailable { reason } => {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         reason = reason.as_str(),
                         "falling back to a full C# build"
@@ -534,7 +539,7 @@ mod loaded {
                 }
             },
             None => {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     reason = "no in-process compiler is loaded",
                     "falling back to a full C# build"

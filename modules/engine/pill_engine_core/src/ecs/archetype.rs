@@ -991,6 +991,27 @@ impl ComponentColumn {
     /// describe the next allocation.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), WorldError> {
         self.require_plain_data()?;
+        // SAFETY: the rows are plain data (checked above), so a copy of the
+        // bytes owns nothing.
+        unsafe { self.push_owned_bytes(bytes) }
+    }
+
+    /// Appends a row whose value is moved in as bytes.
+    ///
+    /// Unlike [`Self::push_bytes`] it accepts a column whose rows own
+    /// resources, because the caller gives up what the bytes own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push_bytes`], without the plain-data refusal. The caller
+    /// still owns the value when it fails.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be a valid value of this column's element type. After a
+    /// success the column owns it, so the caller must neither drop it nor use
+    /// what it owns.
+    pub(crate) unsafe fn push_owned_bytes(&mut self, bytes: &[u8]) -> Result<(), WorldError> {
         if bytes.len() != self.element_layout.size {
             return Err(WorldError::DescriptorSizeMismatch);
         }
@@ -1879,7 +1900,7 @@ impl Archetype {
     ) -> Self {
         // Step 1: Pre-size the storage maps for the component count.
         let component_count = component_types.len();
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "archetype new",
             [("Component types in this archetype: {}", component_count)]
         );

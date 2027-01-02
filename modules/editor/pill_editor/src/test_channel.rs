@@ -5,23 +5,46 @@
 //!
 //! - [`TestChannel`]: reads the file named by `PILL_EDITOR_TEST_COMMANDS` and
 //!   returns only the lines appended since the last poll.
-//! - [`seconds_from_environment`]: the `PILL_EDITOR_TEST_SECONDS` auto-quit
-//!   delay, so a run that gets stuck still ends.
+//! - [`auto_quit_seconds_from_environment`]: the `PILL_EDITOR_TEST_SECONDS`
+//!   auto-quit delay, so a run that gets stuck still ends.
+//! - [`scripted_channel_is_open`]: whether a suite drives this run, which the
+//!   runner asks so a scripted run opens its windows without taking the focus.
 //!
 //! # Design
 //!
-//! The channel only reads the file. A suite appends one command per line, and
-//! the runner executes the lines it has not seen yet.
+//! The channel only reads the file: a suite appends one command per line, and
+//! the runner executes the lines it has not seen yet, quit and dock
+//! rearrangement included, so this module needs no window or engine type.
+//! A `#` line is a comment the channel skips, so a suite can annotate its
+//! command file.
 //!
 //! Only complete lines are handed over. A line whose newline has not arrived
 //! yet waits for the next poll, so a write that arrives in two pieces never
-//! runs half a command. A `#` line is a comment the channel skips, so a suite
-//! can annotate its command file. The runner executes the commands itself,
-//! quit and dock rearrangement included, so this module does not need any
-//! window or engine type.
+//! runs half a command.
 
 // Standard library
 use std::path::PathBuf;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// The environment variable naming the commands file a suite appends to.
+const COMMANDS_VARIABLE: &str = "PILL_EDITOR_TEST_COMMANDS";
+
+// =============================================================================
+// Scripted Run
+// =============================================================================
+
+/// Whether a suite is driving this run through the scripted channel.
+///
+/// A scripted run opens the editor's windows without activating them, so a
+/// suite started in the background never takes the focus from the person at
+/// the machine. The channel is open when [`COMMANDS_VARIABLE`] is set, which
+/// is the variable [`TestChannel::from_environment`] reads.
+pub fn scripted_channel_is_open() -> bool {
+    std::env::var_os(COMMANDS_VARIABLE).is_some()
+}
 
 // =============================================================================
 // TestChannel
@@ -30,7 +53,7 @@ use std::path::PathBuf;
 /// Reads the command lines a test suite appends to a file.
 pub struct TestChannel {
     /// Path of the file the test suites append to.
-    file_path: PathBuf,
+    commands_file_path: PathBuf,
     /// Number of bytes of the file whose lines have already been handed over.
     consumed_byte_count: usize,
 }
@@ -39,9 +62,9 @@ impl TestChannel {
     /// Opens the channel when `PILL_EDITOR_TEST_COMMANDS` is set, and returns
     /// `None` when it is not.
     pub fn from_environment() -> Option<TestChannel> {
-        let commands_file_path = std::env::var_os("PILL_EDITOR_TEST_COMMANDS")?;
+        let commands_file_path = std::env::var_os(COMMANDS_VARIABLE)?;
         Some(TestChannel {
-            file_path: PathBuf::from(commands_file_path),
+            commands_file_path: PathBuf::from(commands_file_path),
             consumed_byte_count: 0,
         })
     }
@@ -57,7 +80,7 @@ impl TestChannel {
     pub fn poll(&mut self) -> Vec<String> {
         // Step 1: read the whole file. If the file cannot be read, there are
         // no new commands; the next poll tries again.
-        let file_text = match std::fs::read_to_string(&self.file_path) {
+        let file_text = match std::fs::read_to_string(&self.commands_file_path) {
             Ok(file_text) => file_text,
             Err(_) => return Vec::new(),
         };
@@ -93,7 +116,7 @@ impl TestChannel {
 
 /// Returns how many seconds the editor runs before quitting gracefully, when
 /// `PILL_EDITOR_TEST_SECONDS` holds a number.
-pub fn seconds_from_environment() -> Option<f64> {
+pub fn auto_quit_seconds_from_environment() -> Option<f64> {
     std::env::var("PILL_EDITOR_TEST_SECONDS")
         .ok()
         .and_then(|seconds_text| seconds_text.trim().parse().ok())
@@ -116,35 +139,35 @@ mod tests {
     /// parallel in one process.
     static NEXT_FILE_INDEX: AtomicU64 = AtomicU64::new(0);
 
-    fn unique_temporary_file_path(name_prefix: &str) -> PathBuf {
+    fn build_unique_temporary_file_path(file_name_prefix: &str) -> PathBuf {
         let index = NEXT_FILE_INDEX.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "pill_test_channel_{name_prefix}_{}_{index}.txt",
+            "pill_test_channel_{file_name_prefix}_{}_{index}.txt",
             std::process::id()
         ))
     }
 
-    fn open_channel(path: &Path) -> TestChannel {
+    fn open_channel(commands_file_path: &Path) -> TestChannel {
         TestChannel {
-            file_path: path.to_path_buf(),
+            commands_file_path: commands_file_path.to_path_buf(),
             consumed_byte_count: 0,
         }
     }
 
-    fn append_to_file(path: &Path, text: &str) {
+    fn append_to_file(commands_file_path: &Path, appended_text: &str) {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)
+            .open(commands_file_path)
             .expect("the test channel file opens");
-        file.write_all(text.as_bytes())
+        file.write_all(appended_text.as_bytes())
             .expect("the test channel write succeeds");
     }
 
     #[test]
     fn a_partial_line_waits_for_its_newline() {
-        let path = unique_temporary_file_path("partial");
+        let path = build_unique_temporary_file_path("partial");
         let mut channel = open_channel(&path);
         append_to_file(&path, "clic");
         assert!(
@@ -158,7 +181,7 @@ mod tests {
 
     #[test]
     fn comments_and_blank_lines_are_not_commands() {
-        let path = unique_temporary_file_path("comments");
+        let path = build_unique_temporary_file_path("comments");
         let mut channel = open_channel(&path);
         append_to_file(&path, "# the scene step\n\n   \nclick 1 2\n");
         assert_eq!(channel.poll(), vec!["click 1 2".to_string()]);
@@ -167,24 +190,24 @@ mod tests {
 
     #[test]
     fn only_appended_lines_run() {
-        let path = unique_temporary_file_path("appended");
+        let path = build_unique_temporary_file_path("appended");
         let mut channel = open_channel(&path);
         append_to_file(&path, "quit\n");
         assert_eq!(channel.poll(), vec!["quit".to_string()]);
         assert!(channel.poll().is_empty(), "a handled line runs once");
-        append_to_file(&path, "tab scene\n");
-        assert_eq!(channel.poll(), vec!["tab scene".to_string()]);
+        append_to_file(&path, "panel scene\n");
+        assert_eq!(channel.poll(), vec!["panel scene".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_truncated_file_restarts_from_the_top() {
-        let path = unique_temporary_file_path("truncated");
+        let path = build_unique_temporary_file_path("truncated");
         let mut channel = open_channel(&path);
         append_to_file(&path, "click 1 2\nquit\n");
         assert_eq!(channel.poll().len(), 2);
-        std::fs::write(&path, "tab scene\n").expect("the test channel file rewrites");
-        assert_eq!(channel.poll(), vec!["tab scene".to_string()]);
+        std::fs::write(&path, "panel scene\n").expect("the test channel file rewrites");
+        assert_eq!(channel.poll(), vec!["panel scene".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -3,14 +3,17 @@
 //!
 //! # Responsibilities
 //!
-//! - Index each asset in a project's `res` directory by guid and by path, and
-//!   record the type its header names and whether it is standalone
-//!   ([`AssetRecord`]). The index is built from a directory
-//!   ([`AssetDatabase::from_directory`]) or from a shipping pack
+//! - Index each asset in a project's `res` directory, and in the resource
+//!   directories its modules ship, by guid and by path. A record holds the
+//!   type the asset's header names and whether it is standalone
+//!   ([`AssetRecord`]). The index is built from those directories
+//!   ([`AssetDatabase::from_directories`]) or from a shipping pack
 //!   ([`AssetDatabase::from_pack`]).
 //! - Follow edits on disk one path at a time
 //!   ([`AssetDatabase::refresh`]): a new file, a deleted one, and a file
 //!   moved together with its `.meta`.
+//! - Follow the modules' directories when a module reload changes them
+//!   ([`AssetDatabase::follow_module_directories`]).
 //! - Report a guid that two files claim, instead of indexing the asset twice
 //!   ([`AssetDatabase::conflicts`]).
 //!
@@ -25,7 +28,16 @@
 //! The identity rules are the importer's (`metadata.rs`): one path is
 //! one asset, and the guid is the one its `.meta` holds (or, for a standalone
 //! file, the one in its own header). A guid that a second path claims is
-//! refused, not moved. The index reads only the identity out of a header -
+//! refused, not moved.
+//!
+//! Several directories answer one path the way the asset store does: the first
+//! directory that holds a file wins, and the project's comes before the
+//! modules'. The source and its `.meta` are looked up separately, so a project
+//! file that replaces a module's file and has no `.meta` keeps the guid the
+//! module gave it. A pack holds the same merged tree, so both forms of the
+//! index resolve a guid to the same path.
+//!
+//! The index reads only the identity out of a header -
 //! `format_version`, `asset_type` and `guid` - and never decodes an asset's
 //! settings. Indexing a large project therefore costs one small YAML read per
 //! asset. A source with no `.meta` has no guid yet and is not indexed; the
@@ -34,8 +46,8 @@
 //! [`ImportRegistry::load_by_guid`]: crate::ImportRegistry::load_by_guid
 
 // Standard library
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 // Current crate
 use crate::asset::AssetGuid;
@@ -94,6 +106,12 @@ pub struct GuidConflict {
 /// assets, and whatever resolves an asset by guid reads it from there.
 #[derive(Debug, Default, Clone)]
 pub struct AssetDatabase {
+    /// The directories the index reads, in lookup order: the project's first,
+    /// then the modules'. Empty for an index built from a pack.
+    directories: Vec<PathBuf>,
+    /// Every file found under a module's directory when it was last read,
+    /// whether or not it is an asset.
+    module_file_paths: BTreeSet<String>,
     /// Every indexed asset, keyed by path and kept sorted so listings are
     /// stable.
     records: BTreeMap<String, AssetRecord>,
@@ -118,16 +136,30 @@ impl AssetDatabase {
         Self::default()
     }
 
-    /// Indexes every asset under `root`, which is a project's `res` directory.
+    /// Indexes every asset under `project_directory`, a project's `res`
+    /// directory. [`Self::from_directories`] with no module directories.
+    pub fn from_directory(project_directory: &Path, registry: &ImportRegistry) -> Self {
+        Self::from_directories(&[project_directory.to_owned()], registry)
+    }
+
+    /// Indexes every asset under `directories`, in lookup order: the project's
+    /// `res` directory first, then each module's resource directory. When two
+    /// directories hold one relative path, the first one answers it.
     ///
     /// `registry` says which file extensions belong to standalone types, where
     /// the file itself holds the header. Every other file is indexed through
     /// its `.meta`, when it has one. Files are visited in path order, so when
     /// two paths claim one guid, the first path keeps it on every machine.
-    pub fn from_directory(root: &Path, registry: &ImportRegistry) -> Self {
+    pub fn from_directories(directories: &[PathBuf], registry: &ImportRegistry) -> Self {
         let mut database = Self::new();
-        for relative_path in files_under(root) {
-            database.index_path_from_disk(root, &relative_path, registry);
+        database.directories = directories.to_vec();
+        database.module_file_paths = collect_module_file_paths(directories);
+        let mut relative_paths = database.module_file_paths.clone();
+        if let Some(project_directory) = directories.first() {
+            relative_paths.extend(files_under(project_directory));
+        }
+        for relative_path in relative_paths {
+            database.index_path_from_disk(&relative_path, registry);
         }
         database
     }
@@ -173,38 +205,82 @@ impl AssetDatabase {
         database
     }
 
-    /// Re-reads one path under `root` after the file changed on disk.
+    /// Re-reads one path after the file changed on disk.
     ///
-    /// `relative_path` is the source's path relative to `root`. The watcher
+    /// `relative_path` is the source's path relative to its directory. The watcher
     /// reports a change to a `.meta` file under its source's path. A file that
     /// is gone, or that no longer has a header, leaves the index.
     ///
     /// A file moved together with its `.meta` looks like this: the new path
     /// claims a guid that the old path still holds. When the old path is gone
     /// from disk, the new path takes the guid over. While the old path still
-    /// exists, the new one is refused as a conflict.
-    pub fn refresh(&mut self, root: &Path, relative_path: &str, registry: &ImportRegistry) {
+    /// exists, the new one is refused as a conflict. A path refused in favour
+    /// of one that gave its guid up is indexed in its place.
+    pub fn refresh(&mut self, relative_path: &str, registry: &ImportRegistry) {
         // Step 1: Remove whatever this path added to the index before.
         let path = to_slash_path(relative_path);
         self.remove_path(&path);
         self.conflicts.retain(|conflict| conflict.refused != path);
-        if !root.join(&path).is_file() {
-            return;
-        }
+        let mut released_paths = vec![path.clone()];
         // Step 2: Read the path again, and follow the guid to its new path
         // when the old one is gone.
-        let Some(record) = read_record(root, &path, registry) else {
-            return;
-        };
-        // When a file is moved together with its `.meta`, the guid it carries
-        // still belongs to the old path. If that path is gone from disk, its
-        // record is dropped here so this record can take the guid over.
-        if let Some(owner_path) = self.paths_by_guid.get(&record.guid).cloned() {
-            if !root.join(&owner_path).is_file() {
-                self.remove_path(&owner_path);
+        if let Some(record) = self.read_record(&path, registry) {
+            // When a file is moved together with its `.meta`, the guid it
+            // carries still belongs to the old path. If that path is gone from
+            // disk, its record is dropped here so this record can take the
+            // guid over.
+            if let Some(owner_path) = self.paths_by_guid.get(&record.guid).cloned() {
+                if self.find_file(&owner_path).is_none() {
+                    self.remove_path(&owner_path);
+                    released_paths.push(owner_path);
+                }
             }
+            self.insert(record);
         }
-        self.insert(record);
+        // Step 3: Read again the paths refused in favour of a path removed
+        // above. Each one takes the guid, or is refused again when the guid is
+        // still held.
+        let (released_conflicts, remaining_conflicts) = std::mem::take(&mut self.conflicts)
+            .into_iter()
+            .partition::<Vec<_>, _>(|conflict| {
+                released_paths.contains(&conflict.kept) && conflict.refused != path
+            });
+        self.conflicts = remaining_conflicts;
+        for conflict in released_conflicts {
+            self.index_path_from_disk(&conflict.refused, registry);
+        }
+    }
+
+    /// Reads the modules' directories again after a module reload.
+    ///
+    /// `directories` is the new list in lookup order, the project's first, as
+    /// [`Self::from_directories`] takes it. Only the paths a module's directory
+    /// held before or holds now are read, so the cost does not grow with the
+    /// project's own assets.
+    pub fn follow_module_directories(
+        &mut self,
+        directories: &[PathBuf],
+        registry: &ImportRegistry,
+    ) {
+        let current_file_paths = collect_module_file_paths(directories);
+        self.directories = directories.to_vec();
+        let previous_file_paths =
+            std::mem::replace(&mut self.module_file_paths, current_file_paths.clone());
+        for relative_path in previous_file_paths.union(&current_file_paths) {
+            self.refresh(relative_path, registry);
+        }
+    }
+
+    /// The path that holds the guid the file at `relative_path` claims, when
+    /// that is another file which still exists.
+    ///
+    /// The file is read from disk, so this answers for one the index has not
+    /// seen yet. `None` means the file may take its guid, or has none.
+    pub fn find_guid_owner(&self, relative_path: &str, registry: &ImportRegistry) -> Option<&str> {
+        let path = to_slash_path(relative_path);
+        let record = self.read_record(&path, registry)?;
+        let owner_path = self.paths_by_guid.get(&record.guid)?;
+        (*owner_path != path && self.find_file(owner_path).is_some()).then_some(owner_path.as_str())
     }
 
     /// The asset with `guid`, if one is indexed.
@@ -251,17 +327,44 @@ impl AssetDatabase {
         self.records.is_empty()
     }
 
-    /// Reads `relative_path` from disk under `root` and indexes it, when it
-    /// carries a header.
-    fn index_path_from_disk(
-        &mut self,
-        root: &Path,
-        relative_path: &str,
-        registry: &ImportRegistry,
-    ) {
-        if let Some(record) = read_record(root, relative_path, registry) {
+    /// Reads `relative_path` from disk and indexes it, when it carries a
+    /// header.
+    fn index_path_from_disk(&mut self, relative_path: &str, registry: &ImportRegistry) {
+        if let Some(record) = self.read_record(relative_path, registry) {
             self.insert(record);
         }
+    }
+
+    /// The file that answers `relative_path`: the one in the first directory
+    /// that holds it.
+    fn find_file(&self, relative_path: &str) -> Option<PathBuf> {
+        self.directories
+            .iter()
+            .map(|directory| directory.join(relative_path))
+            .find(|file_path| file_path.is_file())
+    }
+
+    /// Builds the record for `relative_path`, or returns `None` when no
+    /// directory holds the file or it has no readable header.
+    ///
+    /// The header is read from the file itself when its type is standalone, and
+    /// from its `.meta` otherwise.
+    fn read_record(&self, relative_path: &str, registry: &ImportRegistry) -> Option<AssetRecord> {
+        let source_path = self.find_file(relative_path)?;
+        let standalone = is_standalone(relative_path, registry);
+        let header_path = if standalone {
+            source_path
+        } else {
+            self.find_file(&format!("{relative_path}.{METADATA_EXTENSION}"))?
+        };
+        let bytes = std::fs::read(header_path).ok()?;
+        let (asset_type, guid) = read_identity(&bytes, Some(registry))?;
+        Some(AssetRecord {
+            guid,
+            path: to_slash_path(relative_path),
+            asset_type,
+            standalone,
+        })
     }
 
     /// Adds `record`. When another path already holds its guid, records a
@@ -300,26 +403,14 @@ impl AssetDatabase {
 // Free Functions
 // =============================================================================
 
-/// Builds the record for `relative_path` under `root`, or returns `None` when
-/// it has no readable header.
-///
-/// The header is read from the file itself when its type is standalone, and
-/// from its `.meta` otherwise.
-fn read_record(root: &Path, relative_path: &str, registry: &ImportRegistry) -> Option<AssetRecord> {
-    let standalone = is_standalone(relative_path, registry);
-    let header_path = if standalone {
-        root.join(relative_path)
-    } else {
-        root.join(format!("{relative_path}.{METADATA_EXTENSION}"))
-    };
-    let bytes = std::fs::read(header_path).ok()?;
-    let (asset_type, guid) = read_identity(&bytes, Some(registry))?;
-    Some(AssetRecord {
-        guid,
-        path: to_slash_path(relative_path),
-        asset_type,
-        standalone,
-    })
+/// Returns the path of every file under the modules' directories, which are
+/// all of `directories` but the first.
+fn collect_module_file_paths(directories: &[PathBuf]) -> BTreeSet<String> {
+    directories
+        .iter()
+        .skip(1)
+        .flat_map(|directory| files_under(directory))
+        .collect()
 }
 
 /// Returns the `asset_type` and the `guid` of a header that this engine can
@@ -658,7 +749,7 @@ mod tests {
 
         // New: a note and its `.meta` appear.
         scratch.write_note("a.note", NOTE_GUID);
-        database.refresh(&scratch.root, "a.note", &registry);
+        database.refresh("a.note", &registry);
         assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
 
         // Moved with its `.meta`: the watcher reports the new path first. It
@@ -674,8 +765,8 @@ mod tests {
             scratch.root.join("moved/a.note.meta"),
         )
         .unwrap();
-        database.refresh(&scratch.root, "moved/a.note", &registry);
-        database.refresh(&scratch.root, "a.note", &registry);
+        database.refresh("moved/a.note", &registry);
+        database.refresh("a.note", &registry);
         assert_eq!(
             database.by_guid(guid(NOTE_GUID)).unwrap().path,
             "moved/a.note"
@@ -685,7 +776,7 @@ mod tests {
 
         // Deleted: it leaves the index.
         std::fs::remove_file(scratch.root.join("moved/a.note")).unwrap();
-        database.refresh(&scratch.root, "moved/a.note", &registry);
+        database.refresh("moved/a.note", &registry);
         assert!(database.by_guid(guid(NOTE_GUID)).is_none());
     }
 
@@ -696,7 +787,12 @@ mod tests {
         scratch.write_note("a.note", NOTE_GUID);
         let mut database = AssetDatabase::from_directory(&scratch.root, &registry);
         scratch.write_note("copy.note", NOTE_GUID);
-        database.refresh(&scratch.root, "copy.note", &registry);
+        assert_eq!(
+            database.find_guid_owner("copy.note", &registry),
+            Some("a.note")
+        );
+        assert_eq!(database.find_guid_owner("a.note", &registry), None);
+        database.refresh("copy.note", &registry);
         assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
         assert_eq!(database.conflicts().len(), 1);
     }
@@ -856,6 +952,85 @@ mod tests {
             database.conflicts().is_empty(),
             "the temp file must not claim the guid first"
         );
+    }
+
+    /// The path that kept a guid is deleted, so the copy it had refused takes
+    /// the guid over.
+    #[test]
+    fn a_refused_copy_takes_the_guid_when_the_original_is_deleted() {
+        let scratch = Scratch::new("released");
+        let registry = scratch.registry();
+        scratch.write_note("a.note", NOTE_GUID);
+        scratch.write_note("copy.note", NOTE_GUID);
+        let mut database = AssetDatabase::from_directory(&scratch.root, &registry);
+        assert_eq!(database.conflicts().len(), 1);
+
+        std::fs::remove_file(scratch.root.join("a.note")).unwrap();
+        database.refresh("a.note", &registry);
+
+        assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "copy.note");
+        assert!(database.conflicts().is_empty());
+    }
+
+    /// A module's asset resolves by guid, and a project file at the same path
+    /// answers it with the guid the module gave the asset.
+    #[test]
+    fn module_directories_are_indexed_after_the_projects() {
+        let scratch = Scratch::new("module-directories");
+        let project_directory = scratch.root.join("project");
+        let module_directory = scratch.root.join("module");
+        scratch.write_note("module/a.note", NOTE_GUID);
+        scratch.write(
+            "module/b.card",
+            &build_header(Card::metadata_type_name(), CARD_GUID, "asset"),
+        );
+        scratch.write("project/a.note", "the project's own text");
+
+        let database = AssetDatabase::from_directories(
+            &[project_directory, module_directory],
+            &scratch.registry(),
+        );
+
+        assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
+        assert_eq!(database.by_guid(guid(CARD_GUID)).unwrap().path, "b.card");
+        assert!(database.conflicts().is_empty());
+    }
+
+    /// A module reload that adds, moves or removes files, or adds a directory,
+    /// shows up in the index, and the project's own assets stay in it.
+    #[test]
+    fn the_index_follows_the_modules_directories() {
+        const PROJECT_GUID: &str = "000000000000000000000000000000d1";
+        const ADDED_GUID: &str = "000000000000000000000000000000e1";
+        let scratch = Scratch::new("module-reload");
+        let registry = scratch.registry();
+        let mut directories = vec![scratch.root.join("project"), scratch.root.join("module")];
+        scratch.write_note("project/own.note", PROJECT_GUID);
+        scratch.write_note("module/a.note", NOTE_GUID);
+        let mut database = AssetDatabase::from_directories(&directories, &registry);
+
+        // Moved within the module, while a second module brings a directory.
+        std::fs::remove_dir_all(scratch.root.join("module")).unwrap();
+        scratch.write_note("module/z.note", NOTE_GUID);
+        scratch.write_note("second/added.note", ADDED_GUID);
+        directories.push(scratch.root.join("second"));
+        database.follow_module_directories(&directories, &registry);
+        assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "z.note");
+        assert_eq!(
+            database.by_guid(guid(ADDED_GUID)).unwrap().path,
+            "added.note"
+        );
+        assert!(database.conflicts().is_empty());
+
+        // Both modules' directories are gone.
+        directories.truncate(1);
+        database.follow_module_directories(&directories, &registry);
+        assert!(database.by_guid(guid(NOTE_GUID)).is_none());
+        assert_eq!(
+            database.by_guid(guid(PROJECT_GUID)).unwrap().path,
+            "own.note"
+        );
+        assert_eq!(database.len(), 1);
     }
 
     /// Builds the bytes of a version-1 pack that holds `files`, laid out the

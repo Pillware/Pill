@@ -120,9 +120,9 @@ def suite_check(name: str, reason: str, steps: str = "") -> Check:
 # shared session, an unmapped file - keeps the full suite, because the change
 # can reach steps no single area owns.
 EDITOR_AREA_TAB_BODIES = {
-    "modules/editor/pill_editor_shell/src/shell/tab_preferences*": "preferences_and_theme",
-    "modules/editor/pill_editor_shell/src/shell/tab_assets*": "assets_browser_and_pipeline",
-    "modules/editor/pill_editor_shell/src/shell/tab_systems*": "systems_components_and_entities",
+    "modules/editor/pill_editor_shell/src/shell/panels/editor_settings_panel*": "editor_settings_and_theme",
+    "modules/editor/pill_editor_shell/src/shell/panels/assets/assets_panel*": "assets_browser_and_pipeline",
+    "modules/editor/pill_editor_shell/src/shell/panels/systems_panel*": "systems_components_and_entities",
 }
 
 
@@ -535,6 +535,8 @@ def run_git(arguments: Sequence[str]) -> str:
         cwd=REPOSITORY_ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"git {' '.join(arguments)} failed")

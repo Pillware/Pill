@@ -99,7 +99,7 @@ pub use engine_settings::EngineSettings;
 /// camera bindings a frame reads, and the frame driver - [`FrameDriver`] and,
 /// windowed, [`WindowedFrameDriver`].
 pub use runtime::{
-    insert_debug_resources, mount_asset_pack, report_main_thread_span, set_surface_camera, setup,
+    insert_debug_resources, mount_asset_pack, report_main_thread_time, set_surface_camera, setup,
     setup_with_asset_database, FrameDriver, PackSource, Runtime,
 };
 

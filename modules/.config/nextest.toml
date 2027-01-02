@@ -7,6 +7,11 @@
 # duration, which `cargo test` cannot report. nextest does not run doctests, so
 # the same step runs `cargo test --doc` beside it.
 
+# Windows has one clipboard for every process, and nextest gives each test a
+# process of its own, so a lock inside the tests cannot keep two of them apart.
+[test-groups]
+windows-clipboard = { max-threads = 1 }
+
 [profile.default]
 # Report every failing test, not only the first. `cargo test` ran them all, and
 # stopping early hides a second, unrelated breakage behind the first.
@@ -27,3 +32,9 @@ retries = 0
 # Tighter than the default profile: in CI the job timeout is the real limit,
 # and a test past half a minute is worth seeing in the summary.
 slow-timeout = { period = "30s" }
+
+# Applies to the `ci` profile as well: nextest adds the default profile's
+# overrides to every other profile.
+[[profile.default.overrides]]
+filter = 'package(pill_editor) and test(/^clipboard::tests::/)'
+test-group = "windows-clipboard"

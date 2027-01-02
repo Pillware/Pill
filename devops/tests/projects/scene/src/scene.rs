@@ -25,7 +25,7 @@ use crate::{
     ShowcaseReferenceComponent, TagAlphaComponent,
 };
 
-/// Scale every model draws at: the bundled mesh spans six world units, and the
+/// Scale every model draws at: the bundled mesh covers six world units, and the
 /// scene is sized so its models stay clickable in the editor's default view,
 /// which looks at the origin from sixteen units away.
 const MODEL_SCALE: f32 = 0.6;

@@ -8,22 +8,25 @@ import re
 
 from core import log_layout
 from core.editor_log_tokens import (
-    GIZMO_PREFERENCES_WRITTEN_TOKEN,
+    ENTITY_ROW_TOKEN,
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
     INSPECTOR_ADD_ENTRY_PATTERN,
     INSPECTOR_ADD_OPENED_TOKEN,
+    INSPECTOR_BODY_RECT_TOKEN,
     INSPECTOR_SECTION_RECT_PATTERN,
     INSPECTOR_SECTION_TOKEN,
     MENU_BAR_RECT_PATTERN,
+    PALETTE_QUERY_TOKEN,
     SCENE_GRID_PATTERN,
     SCENE_GRID_STATE_TOKEN,
     SCENE_GRID_TOKEN,
     SCENE_RECT_PATTERN,
     SELECTION_CHANGED_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     VIEWPORT_DUMP_TOKEN,
 )
+from core.editor_session import EditorSession
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     print_ok,
@@ -33,16 +36,34 @@ from editor_step_support import (
     inspector_rows,
     inspector_section_rect,
     latest_detail_components,
+    last_log_match,
     latest_detail_entity,
+    logged_rect_bounds,
     menu_click,
     menu_title_rect,
     rect_center,
-    toolbox_click,
     visible_scene_rect,
     wait_for_detail_components,
     wait_for_current_rows,
     wait_for_entity_count,
 )
+
+
+# Runs the command titled `title` from the palette, once the palette has
+# filtered to it: the run takes the selected row, so an earlier run would take
+# another command.
+def run_palette_command(session: EditorSession, title: str) -> None:
+    begin = session.length()
+    session.send(f"palette {title}")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PALETTE_QUERY_TOKEN), rf'\s+query="{title}"\s+matches=1\s+first="{title}"'
+        ),
+        30,
+        f"the palette filtered to {title}",
+        begin,
+    )
+    session.send("palette run")
 
 
 def run_menus_and_dock_steps(state: StepState) -> None:
@@ -53,16 +74,16 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     # Back to the first viewport's tab: the steps below read the primary
     # scene's viewport and its dock.
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene"'),
         30,
         "the scene tab back again",
         begin,
     )
 
     # Step 4g: the infinite scene grid - the view-bound scene
-    # viewports draw it under the world; the toolbox's grid row flips the
+    # viewports draw it under the world; the palette's Grid command flips the
     # renderer's one switch, and the resolution names only the scene
     # surfaces (the game viewport never draws it).
     step_begin = session.length()
@@ -70,10 +91,11 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     session.wait(re.escape(SCENE_GRID_TOKEN), 30, "the grid dumped", step_begin)
     on_line = session.find(SCENE_GRID_PATTERN, step_begin)
     assert on_line, session.read_since(begin)[-400:]
-    assert on_line.group(1) == "true" and on_line.group(3) == "1,2,3", on_line.group(0)
+    scene_surfaces = f"1,2,{state.third_scene_surface}"
+    assert on_line.group(1) == "true" and on_line.group(3) == scene_surfaces, on_line.group(0)
     print_ok(f"the grid is on over the scene viewports ({on_line.group(3)})")
     begin = session.length()
-    toolbox_click(session, 0, "grid", "the toolbox turned the grid off")
+    run_palette_command(session, "Grid")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(SCENE_GRID_STATE_TOKEN), r"\s+enabled=false"),
         30,
@@ -91,7 +113,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
     print_ok("the grid switched off and stopped naming surfaces")
     begin = session.length()
-    toolbox_click(session, 0, "grid", "the toolbox turned the grid back on")
+    run_palette_command(session, "Grid")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(SCENE_GRID_STATE_TOKEN), r"\s+enabled=true"),
         30,
@@ -100,25 +122,26 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
     picks = session.read_since(step_begin)
     assert "scene pick" not in picks, (
-        "a grid row click reached the scene: {}".format(picks[-500:])
+        "a palette run reached the scene: {}".format(picks[-500:])
     )
-    print_ok("the grid toggles through the toolbox row")
+    print_ok("the grid toggles through the palette's Grid command")
 
-    # Step 4h: the menu bar - the pill mark and the six titles
+    # Step 4h: the menu bar - the pill mark and the three titles
     # above the dock. Every item runs the action its panel runs, so the
-    # assertions are the same tokens: a tab activated, a recorded create
-    # and its undo, the snapping switch.
+    # assertions are the same tokens: a panel activated, a recorded create
+    # and its undo.
     bar = session.find(MENU_BAR_RECT_PATTERN)
     assert bar, "the menu bar never reported its rectangle"
     bar_rect = (float(bar.group(1)), float(bar.group(2)), float(bar.group(3)))
     bar_height = float(bar.group(4))
+    # The logged rectangle is the menu row's band, centred in the bar.
     assert bar_rect[1] < 10.0, f"the bar is not at the top of the window: {bar_rect}"
     assert bar_rect[2] > 200.0, f"the bar is too narrow to hold the menus: {bar_rect}"
     assert bar_height >= 20.0, f"the bar is too short to hold the mark: {bar_height}"
     titles = {name: menu_title_rect(session, name) for name in
-              ("file", "edit", "create", "view", "window", "help")}
+              ("file", "edit", "window")}
     ordered = sorted(titles.items(), key=lambda item: item[1][0])
-    assert [name for name, _ in ordered] == ["file", "edit", "create", "view", "window", "help"], (
+    assert [name for name, _ in ordered] == ["file", "edit", "window"], (
         "the titles are out of Unity's order: {}".format(ordered)
     )
     first_title_left = titles["file"][0]
@@ -127,28 +150,28 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert first_title_left >= 30.0, (
         "the mark's room is missing before the first title: {}".format(first_title_left)
     )
-    print_ok(f"the bar holds the mark and six titles from x={first_title_left:.0f}")
+    print_ok(f"the bar holds the mark and three titles from x={first_title_left:.0f}")
 
     # The Window menu brings the Systems tab forward - the same
     # activation the scripted `tab` command takes.
     begin = session.length()
     menu_click(session, "window", "Systems", "Systems")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="systems"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="systems"'),
         30,
         "the Window menu activated the Systems tab",
         begin,
     )
 
-    # Create -> New Entity records an entity; Edit -> Undo takes it back.
+    # The palette's New Entity records an entity; Edit -> Undo takes it back.
     count_before = entity_count(session)
     begin = session.length()
-    menu_click(session, "create", "New Entity", "New Entity")
-    wait_for_entity_count(session, count_before + 1, "the Create menu's new entity")
+    run_palette_command(session, "New Entity")
+    wait_for_entity_count(session, count_before + 1, "the palette's new entity")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(HISTORY_PUSH_TOKEN), r'\s+label="new entity"'),
         30,
-        "the Create menu's step recorded",
+        "the palette's step recorded",
         begin,
     )
     begin = session.length()
@@ -160,41 +183,24 @@ def run_menus_and_dock_steps(state: StepState) -> None:
         begin,
     )
     wait_for_entity_count(session, count_before, "the undo removed the menu's entity")
-    print_ok("the Create and Edit menus round-trip a recorded step")
+    print_ok("the palette and the Edit menu round-trip a recorded step")
 
-    # View -> Snap flips the same switch the toolbox's row does, twice, so
-    # the suite leaves it where it found it.
-    begin = session.length()
-    menu_click(session, "view", "Snap", "Snap")
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), r"[^\n]*snap=true"),
-        30,
-        "the View menu turned snapping on",
-        begin,
-    )
-    begin = session.length()
-    menu_click(session, "view", "Snap", "Snap")
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_PREFERENCES_WRITTEN_TOKEN), r"[^\n]*snap=false"),
-        30,
-        "the View menu turned snapping back off",
-        begin,
-    )
+    # Every menu click above belonged to the UI.
     picks = session.read_since(step_begin)
     assert "scene pick" not in picks, (
         "a menu item click reached the scene: {}".format(picks[-500:])
     )
-    print_ok("the View menu drives the gizmo's snapping, and its menus stay off the scene")
+    print_ok("the menus stay off the scene")
 
     # Step 4i: the Unity-style Inspector - one collapsible
     # section per component (a caret, a duotone icon, the label), typed
     # rows, and the Add Component button in the tab's top-right.
     begin = session.length()
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="inspector"'),
         30,
-        "the Inspector tab shown",
+        "the Inspector panel shown",
         begin,
     )
     # A live handle: the rows heartbeat names the entity the Inspector
@@ -212,29 +218,45 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     section_begin = session.length()
     session.send("dump viewport")
     session.wait(re.escape(VIEWPORT_DUMP_TOKEN), 30, "a frame drawn", section_begin)
-    # The rectangles log once per placement (and again whenever the
-    # layout moves them), so a section drawn since the editor started is
-    # read from the whole log, not from this window. The Inspector is a
-    # narrow column that scrolls, so only its top is guaranteed to be
-    # visible: the section whose logged header sits highest is the one a
-    # scripted click can always reach.
-    section_rects = [
-        (
+    # A header logs its rectangle only when it moves, so each component's
+    # newest rectangle in the whole log is where its header is now. The log
+    # also holds headers of components the shown entity does not carry, from
+    # entities selected earlier, so only the shown entity's components count.
+    entity_row_pattern = log_layout.message_then_fields_pattern(
+        re.escape(ENTITY_ROW_TOKEN),
+        r'\s+display="{}"\s+components="([^"]*)"'.format(re.escape(detail_entity)),
+    )
+    entity_dump = session.request(
+        "dump entities", entity_row_pattern, 30, "the Inspector entity's components"
+    )
+    detail_components = re.findall(entity_row_pattern, entity_dump)[-1].split(", ")
+    newest_section_rects = {}
+    for match in re.finditer(INSPECTOR_SECTION_RECT_PATTERN, session.text()):
+        newest_section_rects[match.group(1)] = (
             match.group(1),
             float(match.group(2)),
             float(match.group(3)),
             float(match.group(4)),
             float(match.group(5)),
         )
-        for match in re.finditer(INSPECTOR_SECTION_RECT_PATTERN, session.text())
-    ]
-    assert section_rects, "the Inspector never reported a section's rectangle"
-    sections = [entry[0] for entry in section_rects]
-    # Ties on the smallest y are broken by the latest log entry: the most
-    # recent placement is the one the panel is showing.
-    topmost = min(
-        enumerate(section_rects), key=lambda entry: (entry[1][2], -entry[0])
+    assert newest_section_rects, "the Inspector never reported a section's rectangle"
+    # A header scrolled above the Inspector's body sits under the tab strip,
+    # where no click reaches it. The Inspector is a narrow column that
+    # scrolls, so the highest header inside the body is the one a scripted
+    # click can always reach.
+    body_top = logged_rect_bounds(
+        last_log_match(session, re.escape(INSPECTOR_BODY_RECT_TOKEN) + r"[^\n]*").group(0)
     )[1]
+    shown_section_rects = [
+        newest_section_rects[component]
+        for component in detail_components
+        if component in newest_section_rects and newest_section_rects[component][2] >= body_top
+    ]
+    assert shown_section_rects, "no header of {} sits inside the Inspector's body: {}".format(
+        detail_components, newest_section_rects
+    )
+    sections = [entry[0] for entry in shown_section_rects]
+    topmost = min(shown_section_rects, key=lambda entry: entry[2])
     transform_section = topmost[0]
     print_ok(
         f"the Inspector draws {len(set(sections))} section(s), "
@@ -348,11 +370,11 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     # `ShowcaseComponent`, so the step picks one the way the scene
     # selection step does.
     begin = session.length()
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="inspector"'),
         30,
-        "the Inspector tab shown again",
+        "the Inspector panel shown again",
         begin,
     )
     scenes = session.request(
@@ -401,6 +423,6 @@ AREA = StepArea(
     name="menus_and_dock",
     order=10,
     run=_area_entry,
-    needs=(),
+    needs=("third_scene_surface",),
     provides=("showcase_rows", "slider",),
 )

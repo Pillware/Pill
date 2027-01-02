@@ -761,6 +761,9 @@ class CrateMarkdownRenderer:
         self.primary_identifiers: List[str] = []
         self.rendered_identifiers: Set[str] = set()
         self.page_paths: Dict[str, Path] = {}
+        # Every reserved page's path by its lowercase form, because Windows and
+        # macOS treat two names that differ only in case as one file.
+        self.reserved_page_paths: Dict[str, Path] = {}
         self.module_children: Dict[str, List[str]] = {}
         self.module_uses: Dict[str, List[str]] = {}
         self.link_name_identifiers: Dict[str, List[str]] = {}
@@ -785,8 +788,37 @@ class CrateMarkdownRenderer:
             raise ValueError("rustdoc root item is missing from the item index")
         crate_name = root.get("name") or self.source_file.stem
         self.paths[self.root_identifier] = crate_name
-        crate_directory = Path(safe_path_component(crate_name))
-        self.page_paths[self.root_identifier] = crate_directory / "index.md"
+        # Windows compares file and directory names without case, so two Rust
+        # items whose names differ only by case cannot share one page path.
+        used_directories: Set[str] = set()
+        used_pages: Set[str] = set()
+
+        def reserve_directory(candidate: Path) -> Path:
+            """Return a directory path unique among this crate's pages."""
+            suffix_index = 1
+            unique = candidate
+            while unique.as_posix().casefold() in used_directories:
+                suffix_index += 1
+                unique = candidate.with_name(
+                    "{}_{}".format(candidate.name, suffix_index)
+                )
+            used_directories.add(unique.as_posix().casefold())
+            return unique
+
+        def reserve_page(candidate: Path) -> Path:
+            """Return a page path unique among this crate's pages."""
+            suffix_index = 1
+            unique = candidate
+            while unique.as_posix().casefold() in used_pages:
+                suffix_index += 1
+                unique = candidate.with_name(
+                    "{}_{}{}".format(candidate.stem, suffix_index, candidate.suffix)
+                )
+            used_pages.add(unique.as_posix().casefold())
+            return unique
+
+        crate_directory = reserve_directory(Path(safe_path_component(crate_name)))
+        self.page_paths[self.root_identifier] = reserve_page(crate_directory / "index.md")
         # Malformed or re-export-heavy graphs can revisit a module, so track IDs
         # to prevent recursion cycles and duplicate child entries.
         visited_modules: Set[str] = set()
@@ -835,15 +867,21 @@ class CrateMarkdownRenderer:
                     self.primary_identifiers.append(child_identifier)
                     self.module_children[identifier].append(child_identifier)
                     if kind == "module":
-                        child_directory = module_directory / safe_path_component(name)
-                        child_page = child_directory / "index.md"
+                        child_directory = reserve_directory(
+                            module_directory / safe_path_component(name)
+                        )
+                        child_page = reserve_page(child_directory / "index.md")
                     else:
                         prefix = ITEM_FILE_PREFIXES.get(kind, kind)
                         child_directory = module_directory
-                        child_page = child_directory / "{}.{}.md".format(
-                            prefix, safe_path_component(name)
+                        child_page = reserve_page(
+                            child_directory
+                            / "{}.{}.md".format(prefix, safe_path_component(name))
                         )
-                    self.page_paths.setdefault(child_identifier, child_page)
+                    if child_identifier not in self.page_paths:
+                        self.page_paths[child_identifier] = self._reserve_page_path(
+                            child_page
+                        )
                 # Continue traversal only after its path and output directory
                 # have been established above.
                 if kind == "module":
@@ -880,6 +918,26 @@ class CrateMarkdownRenderer:
         # Use entries are rendered inline on module pages and can own link IDs.
         for use_identifiers in self.module_uses.values():
             self.rendered_identifiers.update(use_identifiers)
+
+    # Keep pages apart on file systems that ignore case.
+    def _reserve_page_path(self, page_path: Path) -> Path:
+        """Return `page_path`, numbered when it differs from another only in case.
+
+        Two items with the same path in the same case stay a collision, which
+        `render_pages` refuses.
+        """
+        candidate_path = page_path
+        number = 2
+        while True:
+            reserved_path = self.reserved_page_paths.setdefault(
+                candidate_path.as_posix().lower(), candidate_path
+            )
+            if reserved_path.as_posix() == candidate_path.as_posix():
+                return candidate_path
+            candidate_path = page_path.with_name(
+                "{}_{}{}".format(page_path.stem, number, page_path.suffix)
+            )
+            number += 1
 
     # Build a reverse name index used when rustdoc omits explicit link IDs.
     def _index_documentation_link_targets(self) -> None:

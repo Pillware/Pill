@@ -520,7 +520,7 @@ pub fn rendering_system(
 
     // Step 2: Gather this frame's inputs from the world's resources into
     // plain values before the builder runs.
-    let frame_inputs_zone = pill_core::profile_scope!("frame: gather inputs");
+    let frame_inputs_scope = pill_core::profile_scope!("frame: gather inputs");
     // Which of the two indirect light terms the game asks for. A world that
     // never inserted the resource keeps both of them on.
     let indirect_lighting = indirect_lighting.get().copied().unwrap_or_default();
@@ -573,7 +573,7 @@ pub fn rendering_system(
         .get()
         .map(|rendering_manager| rendering_manager.append_pipelines().cloned().collect())
         .unwrap_or_default();
-    drop(frame_inputs_zone);
+    drop(frame_inputs_scope);
 
     // The world's lights, in entity order. A query returns components
     // archetype by archetype rather than by entity id, so the rows are sorted
@@ -675,12 +675,14 @@ pub fn rendering_system(
         lights.3.iter_mut().next(),
         scene_sky.map(|(_, scene_sky)| scene_sky.light),
     );
-    // The colour the frame starts from: whatever the world's rendering manager
-    // names, or the engine default when it names nothing. A scene's sky draws
-    // over it, so a scene that stands in a sky never shows it.
-    let background = rendering_manager
+    // The colour the frame starts from: the editor's viewport colour when the
+    // world carries one, else whatever the world's rendering manager names, or
+    // the engine default when it names nothing. A scene's sky draws over it,
+    // so a scene that stands in a sky never shows it.
+    let background = surface_cameras
         .get()
-        .map(RenderingManager::background)
+        .and_then(|surface_cameras| surface_cameras.background)
+        .or_else(|| rendering_manager.get().map(RenderingManager::background))
         .unwrap_or(pill_renderer_api::DEFAULT_BACKGROUND);
 
     // Step 4: Fill the frame through the shared builder, then set the switches

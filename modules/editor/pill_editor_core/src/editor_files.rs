@@ -10,10 +10,10 @@
 //!
 //! # Design
 //!
-//! The documents differ - a dock layout, the preferences map, the recovery
-//! snapshot, the keybindings - so the helpers are generic over `serde` and
-//! every function takes a full path. What the documents share is the file
-//! handling, and that is what this module holds.
+//! The documents differ - a dock layout, the editor settings map, the recovery
+//! snapshot, the keybindings - so the helpers are generic over `serde`, and
+//! every function that touches the disk takes a full path. What the documents
+//! share is the file handling, and that is what this module holds.
 //!
 //! The text format is the one `pill_engine::asset_document` owns, so an editor
 //! state file is a YAML document in the same dialect as an asset file: one
@@ -25,11 +25,11 @@
 //!   only for `NotFound`. A document that exists and cannot be read or parsed
 //!   is an error, never a blank slate. Folding it into an empty one would let
 //!   the next save write a file holding only the keys it set, erasing every
-//!   unrelated preference.
+//!   unrelated setting.
 //! - **A rename replaces.** `std::fs::rename` maps to `MoveFileExW` with
 //!   `MOVEFILE_REPLACE_EXISTING` on Windows and to `rename(2)` elsewhere, so it
 //!   replaces an existing target on every platform the editor ships on. The
-//!   two-save tests in `preferences` and `layout::persistence` check it.
+//!   two-save tests in `editor_settings` and `layout::persistence` check it.
 
 // Standard library
 use std::fmt;
@@ -76,7 +76,7 @@ pub enum FileError {
         /// What the serializer said.
         message: String,
     },
-    /// The file could not be written or replaced.
+    /// The file could not be written, replaced or removed.
     Write {
         /// The file's path, spelled the way the messages show it.
         path: String,
@@ -127,26 +127,27 @@ impl std::error::Error for FileError {
 /// Returns [`FileError::Read`] when the file exists and cannot be read, and
 /// [`FileError::Parse`] when its text is not the document the caller asked
 /// for.
-pub fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, FileError> {
-    let bytes = match std::fs::read(path) {
+pub fn read_yaml<T: DeserializeOwned>(document_path: &Path) -> Result<Option<T>, FileError> {
+    let document_bytes = match std::fs::read(document_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(FileError::Read {
-                path: path.display().to_string(),
+                path: document_path.display().to_string(),
                 source,
             })
         }
     };
-    parse_yaml(&bytes)
+    parse_yaml(&document_bytes)
         .map(Some)
         .map_err(|message| FileError::Parse {
-            path: path.display().to_string(),
+            path: document_path.display().to_string(),
             message,
         })
 }
 
-/// Parses one YAML document from `bytes`, without touching the filesystem.
+/// Parses one YAML document from `document_bytes`, without touching the
+/// filesystem.
 ///
 /// The text-driven counterpart of [`read_yaml`], for a caller that watches a
 /// file and keeps its bytes instead of its path.
@@ -155,8 +156,8 @@ pub fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, FileErro
 ///
 /// Returns the parser's message when the bytes are not YAML, and the
 /// converter's when the document is YAML but not the caller's shape.
-pub fn parse_yaml<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let document = pill_engine::asset_document::parse(bytes)?;
+pub fn parse_yaml<T: DeserializeOwned>(document_bytes: &[u8]) -> Result<T, String> {
+    let document = pill_engine::asset_document::parse(document_bytes)?;
     serde_json::from_value(document)
         .map_err(|error| format!("not the document this file needs: {error}"))
 }
@@ -173,17 +174,22 @@ pub fn parse_yaml<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 ///
 /// Returns [`FileError::Serialize`] when the document cannot be serialized and
 /// [`FileError::Write`] when the file cannot be replaced.
-pub fn write_yaml<T: Serialize + ?Sized>(path: &Path, document: &T) -> Result<(), FileError> {
-    let value = serde_json::to_value(document).map_err(|error| FileError::Serialize {
-        path: path.display().to_string(),
+pub fn write_yaml<T: Serialize + ?Sized>(
+    document_path: &Path,
+    document: &T,
+) -> Result<(), FileError> {
+    let document_tree = serde_json::to_value(document).map_err(|error| FileError::Serialize {
+        path: document_path.display().to_string(),
         message: format!("the document has no value form: {error}"),
     })?;
-    let bytes =
-        pill_engine::asset_document::render(&value).map_err(|message| FileError::Serialize {
-            path: path.display().to_string(),
-            message,
+    let document_bytes =
+        pill_engine::asset_document::render(&document_tree).map_err(|message| {
+            FileError::Serialize {
+                path: document_path.display().to_string(),
+                message,
+            }
         })?;
-    write_bytes(path, &bytes)
+    write_bytes(document_path, &document_bytes)
 }
 
 /// Writes one document's bytes through a temporary file and a rename.
@@ -192,25 +198,26 @@ pub fn write_yaml<T: Serialize + ?Sized>(path: &Path, document: &T) -> Result<()
 ///
 /// Returns [`FileError::Write`] naming the directory, the temporary file or
 /// the target, whichever failed.
-pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-    let write_error = |target: &Path, source: io::Error| FileError::Write {
-        path: target.display().to_string(),
+pub fn write_bytes(document_path: &Path, document_bytes: &[u8]) -> Result<(), FileError> {
+    let build_write_error = |failed_path: &Path, source: io::Error| FileError::Write {
+        path: failed_path.display().to_string(),
         source,
     };
     // Step 1: Make the directory the document belongs in.
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| write_error(parent, source))?;
+    if let Some(parent) = document_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| build_write_error(parent, error))?;
     }
     // Step 2: Write the whole document into a temporary file beside the target.
-    let temporary_file = path.with_extension(TEMPORARY_FILE_EXTENSION);
-    std::fs::write(&temporary_file, bytes)
-        .map_err(|source| write_error(&temporary_file, source))?;
+    let temporary_file_path = document_path.with_extension(TEMPORARY_FILE_EXTENSION);
+    std::fs::write(&temporary_file_path, document_bytes)
+        .map_err(|error| build_write_error(&temporary_file_path, error))?;
     // Step 3: Rename the temporary file over the target, replacing what is there.
-    std::fs::rename(&temporary_file, path).map_err(|source| {
+    let renamed = pill_engine::asset_store::rename_replacing(&temporary_file_path, document_path);
+    renamed.map_err(|error| {
         // A failed rename leaves the temporary file behind. Remove it so the
         // next write does not find it.
-        let _ = std::fs::remove_file(&temporary_file);
-        write_error(path, source)
+        let _ = std::fs::remove_file(&temporary_file_path);
+        build_write_error(document_path, error)
     })
 }
 
@@ -219,12 +226,12 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
 /// # Errors
 ///
 /// Returns [`FileError::Write`] when the file exists and cannot be removed.
-pub fn remove(path: &Path) -> Result<(), FileError> {
-    match std::fs::remove_file(path) {
+pub fn remove(document_path: &Path) -> Result<(), FileError> {
+    match std::fs::remove_file(document_path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(FileError::Write {
-            path: path.display().to_string(),
+            path: document_path.display().to_string(),
             source,
         }),
     }
@@ -241,9 +248,9 @@ mod tests {
     /// Creates a scratch directory of this test's own under the system temp
     /// directory. Its name carries the process id and a nanosecond timestamp,
     /// so parallel runs do not collide.
-    fn scratch_directory(label: &str) -> std::path::PathBuf {
+    fn create_scratch_directory(test_label: &str) -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!(
-            "ecs-editor-files-{label}-{}-{}",
+            "ecs-editor-files-{test_label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -258,14 +265,16 @@ mod tests {
     /// the directory it belongs in.
     #[test]
     fn a_missing_document_is_absent_and_a_write_creates_its_directory() {
-        let directory = scratch_directory("missing");
-        let path = directory.join("nested").join("state.yaml");
-        assert!(read_yaml::<serde_json::Value>(&path)
+        let directory = create_scratch_directory("missing");
+        let document_path = directory.join("nested").join("state.yaml");
+        assert!(read_yaml::<serde_json::Value>(&document_path)
             .expect("an absent document is not an error")
             .is_none());
-        write_yaml(&path, &serde_json::json!({ "kept": true })).expect("the write");
-        let read: serde_json::Value = read_yaml(&path).expect("the read").expect("the document");
-        assert_eq!(read, serde_json::json!({ "kept": true }));
+        write_yaml(&document_path, &serde_json::json!({ "kept": true })).expect("the write");
+        let read_document: serde_json::Value = read_yaml(&document_path)
+            .expect("the read")
+            .expect("the document");
+        assert_eq!(read_document, serde_json::json!({ "kept": true }));
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -273,10 +282,11 @@ mod tests {
     /// one. Otherwise the next save would erase it.
     #[test]
     fn an_unparsable_document_is_an_error() {
-        let directory = scratch_directory("unparsable");
-        let path = directory.join("state.yaml");
-        std::fs::write(&path, "entries: [1, 2\n").expect("the broken document");
-        let error = read_yaml::<serde_json::Value>(&path).expect_err("a broken document errors");
+        let directory = create_scratch_directory("unparsable");
+        let document_path = directory.join("state.yaml");
+        std::fs::write(&document_path, "entries: [1, 2\n").expect("the broken document");
+        let error =
+            read_yaml::<serde_json::Value>(&document_path).expect_err("a broken document errors");
         assert!(
             matches!(error, FileError::Parse { .. }),
             "{error:?} is not a parse error"
@@ -289,26 +299,33 @@ mod tests {
     /// existing target on every platform the editor ships on.
     #[test]
     fn the_second_write_replaces_the_first() {
-        let directory = scratch_directory("twice");
-        let path = directory.join("state.yaml");
-        write_yaml(&path, &serde_json::json!({ "generation": 1 })).expect("the first write");
-        write_yaml(&path, &serde_json::json!({ "generation": 2 })).expect("the second write");
-        let read: serde_json::Value = read_yaml(&path).expect("the read").expect("the document");
-        assert_eq!(read, serde_json::json!({ "generation": 2 }));
-        let staged_file = path.with_extension(TEMPORARY_FILE_EXTENSION);
-        assert!(!staged_file.exists(), "the staged file was left behind");
+        let directory = create_scratch_directory("twice");
+        let document_path = directory.join("state.yaml");
+        write_yaml(&document_path, &serde_json::json!({ "generation": 1 }))
+            .expect("the first write");
+        write_yaml(&document_path, &serde_json::json!({ "generation": 2 }))
+            .expect("the second write");
+        let read_document: serde_json::Value = read_yaml(&document_path)
+            .expect("the read")
+            .expect("the document");
+        assert_eq!(read_document, serde_json::json!({ "generation": 2 }));
+        let temporary_file_path = document_path.with_extension(TEMPORARY_FILE_EXTENSION);
+        assert!(
+            !temporary_file_path.exists(),
+            "the staged file was left behind"
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// Removing a document that is not there is not an error.
     #[test]
     fn removing_an_absent_document_is_not_an_error() {
-        let directory = scratch_directory("remove");
-        let path = directory.join("state.yaml");
-        remove(&path).expect("an absent document is not an error");
-        write_yaml(&path, &serde_json::json!({})).expect("the write");
-        remove(&path).expect("the removal");
-        assert!(!path.exists());
+        let directory = create_scratch_directory("remove");
+        let document_path = directory.join("state.yaml");
+        remove(&document_path).expect("an absent document is not an error");
+        write_yaml(&document_path, &serde_json::json!({})).expect("the write");
+        remove(&document_path).expect("the removal");
+        assert!(!document_path.exists());
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
