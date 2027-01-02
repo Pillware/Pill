@@ -269,13 +269,21 @@ impl AsRef<[u8]> for ArcBytes {
 // Free Functions
 // =============================================================================
 
-/// Check that the extension of `path` is one of [`SUPPORTED_AUDIO_FORMATS`].
+/// Check that the extension of `path` is one of [`SUPPORTED_AUDIO_FORMATS`],
+/// in upper or lower case.
 ///
 /// Only the extension is checked, never whether the file exists, because a
 /// packed sound has no file on disk. Reading the path answers that question.
 pub(crate) fn validate_format(path: &std::path::Path) -> Result<(), AssetPathError> {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some(extension) if SUPPORTED_AUDIO_FORMATS.contains(&extension) => Ok(()),
+        // Recorders and older tools write names such as `HIT.WAV`.
+        Some(extension)
+            if SUPPORTED_AUDIO_FORMATS
+                .iter()
+                .any(|format| format.eq_ignore_ascii_case(extension)) =>
+        {
+            Ok(())
+        }
         Some(extension) => Err(AssetPathError::InvalidFormat {
             extension: extension.to_string(),
             allowed: SUPPORTED_AUDIO_FORMATS.join(", "),
@@ -318,6 +326,14 @@ mod tests {
             }) => assert_eq!(extension, "toml"),
             other => panic!("expected a format rejection, got {other:?}"),
         }
+    }
+
+    /// An extension in capitals names the same format.
+    #[test]
+    fn an_uppercase_extension_is_accepted() {
+        assert!(validate_format(std::path::Path::new("sounds/HIT.WAV")).is_ok());
+        assert!(validate_format(std::path::Path::new("sounds/hit.Ogg")).is_ok());
+        assert!(validate_format(std::path::Path::new("sounds/HIT.TXT")).is_err());
     }
 
     /// A file given as an absolute path is read from the filesystem.

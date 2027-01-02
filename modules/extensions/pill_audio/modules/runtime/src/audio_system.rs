@@ -15,8 +15,11 @@
 //! runs this system at the same time as another one that touches the same
 //! resources.
 
+// Standard library
+use std::collections::HashSet;
+
 // External crates
-use pill_engine::{system, AssetManager, Query, ResMut, SystemError, TransformComponent};
+use pill_engine::{system, AssetManager, Entity, Query, ResMut, SystemError, TransformComponent};
 
 // Current crate
 use crate::audio_command::AudioCommand;
@@ -24,6 +27,7 @@ use crate::audio_listener_component::AudioListenerComponent;
 use crate::audio_manager::AudioManager;
 use crate::audio_source_component::{AudioSourceComponent, NO_SINK};
 use crate::listener_geometry::ear_positions;
+use crate::sink_assignments::SinkAssignments;
 use crate::sound::Sound;
 use crate::sound_type::SoundType;
 use crate::AudioLoadQueue;
@@ -34,16 +38,18 @@ use crate::AudioLoadQueue;
 
 /// Drives every [`AudioSourceComponent`] once per frame.
 ///
-/// Queued sound loads become [`Sound`] assets first. Then four steps run, in
+/// Queued sound loads become [`Sound`] assets first. Then five steps run, in
 /// this order:
 ///
 /// 1. the active listener's ears are placed, so panning matches this frame;
-/// 2. each source's pending [`AudioCommand`] is carried out;
-/// 3. each playing spatial source's emitter is moved to its entity;
-/// 4. sinks whose sound has finished are returned to the pool.
+/// 2. sinks whose entity no longer claims them are returned to the pool;
+/// 3. each source's pending [`AudioCommand`] is carried out;
+/// 4. each playing spatial source's emitter is moved to its entity;
+/// 5. sinks whose sound has finished are returned to the pool.
 ///
-/// Step 4 is what makes a fixed pool workable. Without it, a source would keep
-/// its sink after its sound ended, and the pool would run out of voices.
+/// Steps 2 and 5 are what make a fixed pool workable. Without them, a sink
+/// would stay held after its entity or its sound was gone, and the pool would
+/// run out of voices.
 ///
 /// With no [`AudioManager`] installed the function only drains the load
 /// queue, which is the headless case. See [`AudioManager::new`].
@@ -59,7 +65,7 @@ pub fn audio_system(
     mut asset_manager: ResMut<AssetManager>,
     mut load_queue: ResMut<AudioLoadQueue>,
     mut listeners: Query<(&AudioListenerComponent, &TransformComponent)>,
-    mut sources: Query<(&mut AudioSourceComponent, &TransformComponent)>,
+    mut sources: Query<(Entity, &mut AudioSourceComponent, &TransformComponent)>,
 ) -> Result<(), SystemError> {
     let Some(mut asset_manager) = asset_manager.get_mut() else {
         return Ok(());
@@ -78,30 +84,45 @@ pub fn audio_system(
             }
         }
     }
-    // Step 1: find the active listener. There is one pair of ears, so the
-    // first enabled listener wins and the rest are ignored.
-    let mut ears = None;
-    for (listener, transform) in listeners.iter_mut() {
-        if listener.enabled {
-            ears = Some(ear_positions(
-                transform.translation,
-                listener.facing_degrees,
-            ));
-            break;
-        }
-    }
-
     // There is no manager on a machine without an audio device. The components
     // still exist, and their commands simply stay pending.
     let Some(mut audio_manager) = audio_manager.get_mut() else {
         return Ok(());
     };
 
-    if let Some((left, right)) = ears {
-        audio_manager.set_ears(left, right);
+    // Step 1: place the active listener's ears. There is one pair of ears, so
+    // the first enabled listener wins and the rest are ignored.
+    let ear_separation = audio_manager.settings().ear_separation;
+    for (listener, transform) in listeners.iter_mut() {
+        if listener.enabled {
+            let (left_ear_position, right_ear_position) = ear_positions(
+                transform.translation,
+                listener.facing_degrees,
+                ear_separation,
+            );
+            audio_manager.set_ears(left_ear_position, right_ear_position);
+            break;
+        }
     }
 
-    for (mut source, transform) in sources.iter_mut() {
+    // Step 2: take back every sink whose entity was despawned or lost its
+    // source. This comes before the commands, so a sound that starts this
+    // frame can use a sink freed in it.
+    let mut claiming_entities = HashSet::new();
+    for (entity, mut source, _transform) in sources.iter_mut() {
+        if !source.has_sink() {
+            continue;
+        }
+        let sink_assignments = audio_manager.sink_assignments();
+        if sink_assignments.is_held_by(source.sound_type, source.sink, entity) {
+            claiming_entities.insert(entity);
+        } else {
+            drop_unheld_sink(&mut source, entity, sink_assignments);
+        }
+    }
+    audio_manager.release_abandoned(&claiming_entities);
+
+    for (entity, mut source, transform) in sources.iter_mut() {
         // `play_on_awake` is consumed once. Clearing it here stops a reload
         // from restarting every sound, because a reload runs registration
         // again but keeps the world's components.
@@ -115,7 +136,7 @@ pub fn audio_system(
         let sound_type = source.sound_type;
         let command = std::mem::replace(&mut source.command, AudioCommand::None);
 
-        // Step 2: carry out the pending command.
+        // Step 3: carry out the pending command.
         match command {
             AudioCommand::Play => {
                 // A source that already holds a sink is restarted. The sink is
@@ -127,7 +148,7 @@ pub fn audio_system(
                 }
                 let sound = asset_manager.get::<Sound>(source.sound);
                 if let Some(sound) = sound {
-                    if let Some(sink_index) = audio_manager.acquire(sound_type) {
+                    if let Some(sink_index) = audio_manager.acquire(sound_type, entity) {
                         if audio_manager.start(sound_type, sink_index, sound, source.volume) {
                             source.sink = sink_index;
                             source.is_playing = true;
@@ -157,7 +178,7 @@ pub fn audio_system(
             AudioCommand::None => {}
         }
 
-        // Step 3: move a playing spatial source's emitter to its entity and
+        // Step 4: move a playing spatial source's emitter to its entity and
         // copy the source's volume onto its sink.
         if source.has_sink() && source.is_playing {
             if sound_type == SoundType::Spatial {
@@ -166,7 +187,7 @@ pub fn audio_system(
             audio_manager.set_volume(sound_type, source.sink, source.volume);
         }
 
-        // Step 4: return the sink of a playing source to the pool once its
+        // Step 5: return the sink of a playing source to the pool once its
         // sound has ended.
         if source.has_sink()
             && source.is_playing
@@ -179,4 +200,76 @@ pub fn audio_system(
     }
 
     Ok(())
+}
+
+/// Clears a sink index the source does not hold, so the source never controls
+/// another entity's sound.
+///
+/// The index is not its own in two cases. A copied component, or one loaded
+/// from a scene, carries the index of whoever it was copied from: it starts
+/// silent. A source whose `sound_type` changed while it played still holds a
+/// sink of the other pool: it is asked to play again, from the right one.
+pub(crate) fn drop_unheld_sink(
+    source: &mut AudioSourceComponent,
+    entity: Entity,
+    sink_assignments: &SinkAssignments,
+) {
+    let has_changed_pool = sink_assignments.holds_any(entity);
+    if has_changed_pool && source.is_playing && source.command == AudioCommand::None {
+        source.command = AudioCommand::Play;
+    }
+    source.sink = NO_SINK;
+    source.is_playing = false;
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_engine::{Handle, World};
+
+    /// A playing source that says it uses sink 0 of `sound_type`.
+    fn build_playing_source(sound_type: SoundType) -> AudioSourceComponent {
+        AudioSourceComponent {
+            sound_type,
+            is_playing: true,
+            sink: 0,
+            ..AudioSourceComponent::new(Handle::from_raw(1, 0))
+        }
+    }
+
+    /// A duplicated entity carries its original's sink index and must not
+    /// stop or move the original's sound.
+    #[test]
+    fn a_copied_source_starts_without_a_sink() {
+        let mut world = World::new();
+        let original = world.create_entity().build().expect("an entity");
+        let copy = world.create_entity().build().expect("an entity");
+        let mut sink_assignments = SinkAssignments::new(1, 1);
+        sink_assignments.assign(SoundType::Spatial, original);
+        let mut source = build_playing_source(SoundType::Spatial);
+
+        drop_unheld_sink(&mut source, copy, &sink_assignments);
+
+        assert!(!source.has_sink() && !source.is_playing);
+        assert_eq!(source.command, AudioCommand::None);
+    }
+
+    /// A source that changes pools while it plays carries on in the new pool.
+    #[test]
+    fn changing_the_sound_type_restarts_the_sound_in_the_other_pool() {
+        let mut world = World::new();
+        let entity = world.create_entity().build().expect("an entity");
+        let mut sink_assignments = SinkAssignments::new(1, 1);
+        sink_assignments.assign(SoundType::Spatial, entity);
+        let mut source = build_playing_source(SoundType::Ambient);
+
+        drop_unheld_sink(&mut source, entity, &sink_assignments);
+
+        assert!(!source.has_sink());
+        assert_eq!(source.command, AudioCommand::Play);
+    }
 }
