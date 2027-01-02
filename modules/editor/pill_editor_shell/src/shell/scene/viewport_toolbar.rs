@@ -956,7 +956,12 @@ pub fn draw_toolbar_popup(
                     let (toggled_gizmos_state, checkbox_rect) =
                         draw_popup_checkbox_row(popup_ui, "gizmos", snapshot.gizmos_enabled);
                     gizmos_change = toggled_gizmos_state;
-                    checkbox_bounds = Some(checkbox_rect);
+                    // egui lays a new popup out once, hidden, to measure it. The
+                    // popup then moves, so that pass's rectangle is not where
+                    // a click would reach the box.
+                    if !popup_ui.is_sizing_pass() {
+                        checkbox_bounds = Some(checkbox_rect);
+                    }
                     popup_ui.separator();
                     // Step 2: the viewport's camera and colours. A colour
                     // field's open picker is a nested popup, so a press in it
