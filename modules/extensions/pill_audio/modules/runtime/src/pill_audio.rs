@@ -75,6 +75,8 @@ pub mod audio_system;
 /// [`ear_positions`]: turns a listener's position and facing into its two ear
 /// points.
 pub mod listener_geometry;
+/// Which entity holds each pooled sink.
+mod sink_assignments;
 /// The [`Sound`] asset: an audio file held as its encoded bytes.
 pub mod sound;
 /// The [`SoundType`] enum: whether a sound plays at a position in the world.

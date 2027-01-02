@@ -18,11 +18,15 @@
 //! put an allocation on the audio path, which must not stall. The size of a
 //! pool is therefore also the limit on how many voices play at once.
 
+// Standard library
+use std::collections::HashSet;
+
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_engine::{resource, PillSettings, SettingsOutcome};
+use pill_engine::{resource, Entity, PillSettings, SettingsOutcome};
 
 // Current crate
+use crate::sink_assignments::SinkAssignments;
 use crate::sound::Sound;
 use crate::sound_type::SoundType;
 
@@ -78,10 +82,11 @@ pub struct AudioManager {
     ambient_sinks: Vec<rodio::Player>,
     /// Positional players, indexed the same way.
     spatial_sinks: Vec<rodio::SpatialPlayer>,
-    /// Indices of the ambient sinks that no source holds.
-    free_ambient_sink_indices: Vec<u32>,
-    /// Indices of the spatial sinks that no source holds.
-    free_spatial_sink_indices: Vec<u32>,
+    /// Which entity holds each sink of the two pools.
+    sink_assignments: SinkAssignments,
+    /// Whether a sink was ever handed out. The pool sizes can change only
+    /// before that.
+    has_assigned_sink: bool,
     /// Half the distance between the listener's ears, as the project set it.
     ///
     /// The sinks were built with [`EAR_SEPARATION`]; a settings document may
@@ -183,16 +188,29 @@ impl pill_engine::ModuleSettings for AudioManager {
         }
         // Step 2: A pool size cannot change under a playing source.
         let current = self.settings();
-        if settings.ambient_sinks != current.ambient_sinks
-            || settings.spatial_sinks != current.spatial_sinks
-        {
+        let changes_sink_counts = settings.ambient_sinks != current.ambient_sinks
+            || settings.spatial_sinks != current.spatial_sinks;
+        if changes_sink_counts && self.has_assigned_sink {
             pill_core::warn!(
                 target: telemetry_target::ECS,
                 ambient_sinks = settings.ambient_sinks,
                 spatial_sinks = settings.spatial_sinks,
-                "[settings] audio sink counts are fixed when the device opens; restart the host to change them"
+                "[settings] audio sink counts are fixed once a sound has played; restart the host to change them"
             );
             return SettingsOutcome::Refused;
+        }
+        // The module opens the device before the host has resolved the
+        // project's settings, so the pools start at the default sizes and are
+        // built again here. Nothing has played yet, so no sound is cut off.
+        if changes_sink_counts {
+            self.ambient_sinks = build_ambient_sinks(&self._stream, settings.ambient_sinks);
+            self.spatial_sinks = build_spatial_sinks(&self._stream, settings.spatial_sinks);
+            self.sink_assignments =
+                SinkAssignments::new(settings.ambient_sinks, settings.spatial_sinks);
+            self.set_ears(
+                [-self.ear_separation, 0.0, 0.0],
+                [self.ear_separation, 0.0, 0.0],
+            );
         }
         // Step 3: Moving the ears is the one change a running device takes:
         // every sink already open reads its positions from the device state.
@@ -234,33 +252,13 @@ impl AudioManager {
         // Step 1: Open the default output device.
         let stream = rodio::DeviceSinkBuilder::open_default_sink().ok()?;
 
-        // Step 2: Build one player per voice in each pool.
-        let mut ambient_sinks = Vec::with_capacity(ambient_sink_count);
-        for _ in 0..ambient_sink_count {
-            ambient_sinks.push(rodio::Player::connect_new(stream.mixer()));
-        }
-
-        let mut spatial_sinks = Vec::with_capacity(spatial_sink_count);
-        for _ in 0..spatial_sink_count {
-            spatial_sinks.push(rodio::SpatialPlayer::connect_new(
-                stream.mixer(),
-                [0.0, 0.0, 0.0],
-                [-EAR_SEPARATION, 0.0, 0.0],
-                [EAR_SEPARATION, 0.0, 0.0],
-            ));
-        }
-
-        // Step 3: Fill the free lists back to front, so `pop` hands out index
-        // 0 first and the pools run in index order.
-        let free_ambient_sink_indices = (0..ambient_sink_count as u32).rev().collect();
-        let free_spatial_sink_indices = (0..spatial_sink_count as u32).rev().collect();
-
+        // Step 2: Build one player per voice in each pool, all of them free.
         Some(Self {
+            ambient_sinks: build_ambient_sinks(&stream, ambient_sink_count),
+            spatial_sinks: build_spatial_sinks(&stream, spatial_sink_count),
             _stream: stream,
-            ambient_sinks,
-            spatial_sinks,
-            free_ambient_sink_indices,
-            free_spatial_sink_indices,
+            sink_assignments: SinkAssignments::new(ambient_sink_count, spatial_sink_count),
+            has_assigned_sink: false,
             ear_separation: EAR_SEPARATION,
         })
     }
@@ -270,15 +268,14 @@ impl AudioManager {
         Self::new(DEFAULT_AMBIENT_SINK_COUNT, DEFAULT_SPATIAL_SINK_COUNT)
     }
 
-    /// Takes a free sink index from the pool that `sound_type` names.
+    /// Hands `entity` a free sink from the pool that `sound_type` names.
     ///
     /// Returns `None` when every sink of that kind is busy, which limits the
     /// number of voices instead of allocating more under load.
-    pub fn acquire(&mut self, sound_type: SoundType) -> Option<u32> {
-        match sound_type {
-            SoundType::Ambient => self.free_ambient_sink_indices.pop(),
-            SoundType::Spatial => self.free_spatial_sink_indices.pop(),
-        }
+    pub fn acquire(&mut self, sound_type: SoundType, entity: Entity) -> Option<u32> {
+        let sink_index = self.sink_assignments.assign(sound_type, entity)?;
+        self.has_assigned_sink = true;
+        Some(sink_index)
     }
 
     /// Returns a sink to its pool, stopping whatever it was playing.
@@ -286,15 +283,10 @@ impl AudioManager {
     /// Stopping is what makes the sink reusable. rodio queues a new source
     /// behind whatever the sink still holds, so leftover audio from the last
     /// sound would play first; a stopped sink ends its current sound and drops
-    /// the queued ones within a few milliseconds. Handing back an index the
-    /// pool already holds is refused, because a double free would give one
-    /// sink to two sources.
+    /// the queued ones within a few milliseconds. A sink that is already free
+    /// is left alone.
     pub fn release(&mut self, sound_type: SoundType, sink_index: u32) {
-        let unassigned_sink_indices = match sound_type {
-            SoundType::Ambient => &mut self.free_ambient_sink_indices,
-            SoundType::Spatial => &mut self.free_spatial_sink_indices,
-        };
-        if unassigned_sink_indices.contains(&sink_index) {
+        if !self.sink_assignments.free(sound_type, sink_index) {
             return;
         }
         match sound_type {
@@ -309,7 +301,21 @@ impl AudioManager {
                 }
             }
         }
-        unassigned_sink_indices.push(sink_index);
+    }
+
+    /// Releases every sink whose entity is not in `claiming_entities`.
+    ///
+    /// This is how the sink of a despawned entity, or of one whose source
+    /// component was removed, returns to the pool.
+    pub(crate) fn release_abandoned(&mut self, claiming_entities: &HashSet<Entity>) {
+        for (sound_type, sink_index) in self.sink_assignments.list_abandoned(claiming_entities) {
+            self.release(sound_type, sink_index);
+        }
+    }
+
+    /// Which entity holds each sink.
+    pub(crate) fn sink_assignments(&self) -> &SinkAssignments {
+        &self.sink_assignments
     }
 
     /// Returns whether the sink has audio queued and is not paused.
@@ -433,10 +439,42 @@ impl AudioManager {
     /// `(ambient, spatial)`.
     pub fn free_counts(&self) -> (usize, usize) {
         (
-            self.free_ambient_sink_indices.len(),
-            self.free_spatial_sink_indices.len(),
+            self.sink_assignments.count_free(SoundType::Ambient),
+            self.sink_assignments.count_free(SoundType::Spatial),
         )
     }
+}
+
+// =============================================================================
+// Sink pools
+// =============================================================================
+
+/// Creates the players of the non-positional pool on the open device.
+pub(crate) fn build_ambient_sinks(
+    stream: &rodio::MixerDeviceSink,
+    ambient_sink_count: usize,
+) -> Vec<rodio::Player> {
+    (0..ambient_sink_count)
+        .map(|_| rodio::Player::connect_new(stream.mixer()))
+        .collect()
+}
+
+/// Creates the players of the positional pool on the open device, with the
+/// ears either side of the origin.
+pub(crate) fn build_spatial_sinks(
+    stream: &rodio::MixerDeviceSink,
+    spatial_sink_count: usize,
+) -> Vec<rodio::SpatialPlayer> {
+    (0..spatial_sink_count)
+        .map(|_| {
+            rodio::SpatialPlayer::connect_new(
+                stream.mixer(),
+                [0.0, 0.0, 0.0],
+                [-EAR_SEPARATION, 0.0, 0.0],
+                [EAR_SEPARATION, 0.0, 0.0],
+            )
+        })
+        .collect()
 }
 
 // =============================================================================
