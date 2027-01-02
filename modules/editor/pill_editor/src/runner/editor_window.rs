@@ -699,6 +699,7 @@ impl EditorWindow {
             .with_min_inner_size(MINIMUM_WINDOW_SIZE)
             .with_decorations(true)
             .with_resizable(true)
+            .with_visible(false)
             .with_window_icon(window_icon::window_icon());
         let window_attributes = match saved_position {
             Some(position) => {
@@ -727,6 +728,13 @@ impl EditorWindow {
                 .create_window(window_attributes)
                 .map_err(|source| EditorError::WindowCreation { source })?,
         );
+        // The window is on screen before the splash can draw, because the splash
+        // needs the graphics device. It is shown in the splash's own colour, so
+        // that wait is not a white window. The system measures only a shown
+        // window, so it is shown now and revealed once it has its place.
+        window_frame::set_background(&window, pill_editor_core::style::panel());
+        window_frame::conceal(&window);
+        window.set_visible(true);
         // The icons a platform takes only from a window that exists: the
         // Dock's on macOS, the toplevel's on a native Wayland session.
         window_icon::install_platform_icon(&window);
@@ -787,6 +795,7 @@ impl EditorWindow {
             &window,
             window_frame::to_border_color(&pill_editor_core::style::palette()),
         );
+        window_frame::reveal(&window);
         // Step 2: the editor's own instance, adapter and device. The UI is
         // drawn through the overlay surface: a DirectComposition visual on
         // Windows, a floating window on Linux and the BSDs, and the window's

@@ -5,6 +5,10 @@
 //! - [`apply`]: round the window's corners and give it a border, through the
 //!   desktop compositor.
 //! - [`to_border_color`]: the border colour, taken from the theme's line colour.
+//! - [`set_background`]: the colour the window shows before anything is drawn
+//!   into it.
+//! - [`conceal`] and [`reveal`]: keep a shown window off the screen until it is
+//!   placed and painted.
 //!
 //! # Design
 //!
@@ -59,11 +63,47 @@ pub(super) fn apply(window: &Window, border: Color32) {
     }
 }
 
+/// Makes `window` paint itself in `background` wherever nothing is drawn yet.
+///
+/// Winit's windows have no background of their own, and Windows shows such a
+/// window white until its first frame. Call this before the window is shown.
+/// Elsewhere this does nothing.
+pub(super) fn set_background(window: &Window, background: Color32) {
+    #[cfg(windows)]
+    platform::set_background(window, background);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, background);
+    }
+}
+
+/// Keeps `window` off the screen while it counts as shown, until [`reveal`].
+///
+/// Elsewhere than on Windows this does nothing.
+pub(super) fn conceal(window: &Window) {
+    #[cfg(windows)]
+    platform::set_cloaked(window, true);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+/// Paints the background of `window` and puts the window on the screen.
+pub(super) fn reveal(window: &Window) {
+    #[cfg(windows)]
+    {
+        platform::paint_now(window);
+        platform::set_cloaked(window, false);
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 // =============================================================================
 // Windows
 // =============================================================================
 
-/// The `DwmSetWindowAttribute` calls behind [`apply`].
+/// The `DwmSetWindowAttribute` calls behind [`apply`], and the window procedure
+/// behind [`set_background`].
 #[cfg(windows)]
 mod platform {
     // Standard library
@@ -72,12 +112,21 @@ mod platform {
     // External crates
     use pill_core::{debug, telemetry::telemetry_target};
     use pill_editor_core::egui::Color32;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-        DWM_WINDOW_CORNER_PREFERENCE,
+        DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
     };
+    use windows::Win32::Graphics::Gdi::{
+        CreateSolidBrush, DeleteObject, FillRect, RedrawWindow, HDC, RDW_ERASE, RDW_ERASENOW,
+        RDW_INVALIDATE,
+    };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_ERASEBKGND, WM_NCDESTROY};
     use winit::window::Window;
+
+    /// Tells this subclass apart from any other on the same window.
+    const BACKGROUND_SUBCLASS_ID: usize = 3;
 
     /// The corner the compositor rounds the window to.
     ///
@@ -131,6 +180,116 @@ mod platform {
         );
     }
 
+    /// Paints the empty window in `background` from now on.
+    pub(super) fn set_background(window: &Window, background: Color32) {
+        let is_installed = super::hwnd(window)
+            .is_some_and(|window_handle| install_background(window_handle, background));
+        if !is_installed {
+            debug!(
+                target: telemetry_target::EDITOR,
+                "the window keeps the system's background"
+            );
+        }
+    }
+
+    /// Tells the compositor whether to leave `window` out of the picture.
+    pub(super) fn set_cloaked(window: &Window, is_cloaked: bool) {
+        let Some(window_handle) = super::hwnd(window) else {
+            return;
+        };
+        let attribute_value = i32::from(is_cloaked);
+        if let Err(error) = set_dwm_attribute(
+            window_handle,
+            DWMWA_CLOAK,
+            &attribute_value,
+            size_of::<i32>(),
+        ) {
+            debug!(
+                target: telemetry_target::EDITOR,
+                error = %error,
+                is_cloaked,
+                "the window's cloak was refused"
+            );
+        }
+    }
+
+    /// Paints the background of `window` and waits until the compositor has it.
+    pub(super) fn paint_now(window: &Window) {
+        let Some(window_handle) = super::hwnd(window) else {
+            return;
+        };
+        // SAFETY: the calls take a live window and no pointers. A refusal only
+        // means that the window appears before it is painted.
+        unsafe {
+            let _ = RedrawWindow(
+                Some(window_handle),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW,
+            );
+            let _ = DwmFlush();
+        }
+    }
+
+    /// Puts [`paint_background`] in front of the window's own procedure. Must be
+    /// called on the window's own thread.
+    pub(super) fn install_background(window_handle: HWND, background: Color32) -> bool {
+        // SAFETY: the callback has the signature a subclass procedure needs,
+        // its data is a plain number, and it removes itself with the window.
+        unsafe {
+            SetWindowSubclass(
+                window_handle,
+                Some(paint_background),
+                BACKGROUND_SUBCLASS_ID,
+                to_color_ref(background) as usize,
+            )
+        }
+        .as_bool()
+    }
+
+    /// Fills the window with `background_color` when Windows asks for its
+    /// background, and passes every other message on.
+    unsafe extern "system" fn paint_background(
+        window_handle: HWND,
+        message: u32,
+        word_parameter: WPARAM,
+        long_parameter: LPARAM,
+        _subclass_id: usize,
+        background_color: usize,
+    ) -> LRESULT {
+        if message == WM_ERASEBKGND {
+            let mut client_rectangle = RECT::default();
+            // SAFETY: this message's first parameter is the device context to
+            // paint into, and the brush is deleted after its only use.
+            unsafe {
+                if GetClientRect(window_handle, &mut client_rectangle).is_ok() {
+                    let background_brush = CreateSolidBrush(COLORREF(background_color as u32));
+                    FillRect(
+                        HDC(word_parameter.0 as *mut _),
+                        &client_rectangle,
+                        background_brush,
+                    );
+                    let _ = DeleteObject(background_brush.into());
+                }
+            }
+            // Any value but zero tells Windows that the background is painted.
+            return LRESULT(1);
+        }
+        if message == WM_NCDESTROY {
+            // SAFETY: this removes the subclass from the window it is running
+            // for, on the window's own thread.
+            unsafe {
+                let _ = RemoveWindowSubclass(
+                    window_handle,
+                    Some(paint_background),
+                    BACKGROUND_SUBCLASS_ID,
+                );
+            }
+        }
+        // SAFETY: the message's own parameters, passed on unchanged.
+        unsafe { DefSubclassProc(window_handle, message, word_parameter, long_parameter) }
+    }
+
     /// Sets one DWM attribute to the value `attribute_value` points at, which
     /// is `attribute_value_size_bytes` bytes long.
     fn set_dwm_attribute<T>(
@@ -154,7 +313,7 @@ mod platform {
     }
 
     /// Returns `colour` as the `COLORREF` a DWM attribute takes: `0x00BBGGRR`.
-    fn to_color_ref(colour: Color32) -> u32 {
+    pub(super) fn to_color_ref(colour: Color32) -> u32 {
         u32::from(colour.b()) << 16 | u32::from(colour.g()) << 8 | u32::from(colour.r())
     }
 }
@@ -186,5 +345,70 @@ mod tests {
             luminance(border) > luminance(background),
             "the border {border:?} is not lighter than the frame {background:?}"
         );
+    }
+
+    /// An empty window fills itself with the given colour, its far corner
+    /// included.
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_window_is_painted_in_the_given_colour() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{COLORREF, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
+            ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WM_ERASEBKGND, WS_POPUP,
+        };
+
+        let background = pill_editor_core::style::panel();
+        // SAFETY: a plain window of a system class and a bitmap, both owned
+        // by this thread and released at the end of the test.
+        unsafe {
+            let window_handle = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("window background test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("the test window is created");
+            assert!(platform::install_background(window_handle, background));
+
+            let screen_context = GetDC(None);
+            let memory_context = CreateCompatibleDC(Some(screen_context));
+            let bitmap = CreateCompatibleBitmap(screen_context, 64, 32);
+            let previous_bitmap = SelectObject(memory_context, bitmap.into());
+            let answer = SendMessageW(
+                window_handle,
+                WM_ERASEBKGND,
+                Some(WPARAM(memory_context.0 as usize)),
+                None,
+            );
+            let corner_colors = [
+                GetPixel(memory_context, 0, 0),
+                GetPixel(memory_context, 63, 31),
+            ];
+
+            SelectObject(memory_context, previous_bitmap);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory_context);
+            ReleaseDC(None, screen_context);
+            DestroyWindow(window_handle).expect("the test window is destroyed");
+
+            assert_eq!(answer, LRESULT(1), "Windows is told it is painted");
+            assert_eq!(
+                corner_colors,
+                [COLORREF(platform::to_color_ref(background)); 2]
+            );
+        }
     }
 }

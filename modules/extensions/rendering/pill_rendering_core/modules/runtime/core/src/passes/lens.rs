@@ -33,6 +33,8 @@ pub struct LensOutputs {
 
 /// A negative `barrel` bows the sides outward. `gamma` is one exponent per channel; the grade
 /// ramps from `grade_from` to `grade_to`, mixed in by `grade_mix`.
+///
+/// The default changes nothing in the picture: every effect is off until a project asks for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LensSettings {
     pub barrel: f32,
@@ -49,9 +51,9 @@ pub struct LensSettings {
 impl Default for LensSettings {
     fn default() -> Self {
         Self {
-            barrel: -0.06,
-            vignette_strength: 0.5,
-            chromatic_aberration: 0.004,
+            barrel: 0.0,
+            vignette_strength: 0.0,
+            chromatic_aberration: 0.0,
             gamma: [1.0; 3],
             grade_from: 1.0,
             grade_to: 0.0,
