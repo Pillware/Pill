@@ -95,7 +95,7 @@ function Write-Success {
 }
 
 # Prints an indented "[warn] ..." line for a non-fatal problem the user still
-# has to handle, for example a missing cdb.exe or Smart App Control being on.
+# has to handle, for example a required reboot or Smart App Control being on.
 function Write-Caution {
     param([Parameter(Mandatory = $true)][string] $Message)
 
@@ -226,16 +226,6 @@ function Test-VisualStudioCppBuildTools {
     $installationPath = & $vswhere -latest -products * `
         -requires Microsoft.VisualStudio.Workload.VCTools -property installationPath 2>$null
     return (-not [string]::IsNullOrWhiteSpace(($installationPath -join '')))
-}
-
-function Test-Cdb {
-    $cdbCandidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Debuggers\x64\cdb.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Debuggers\x86\cdb.exe'),
-        (Join-Path $env:ProgramFiles 'Windows Kits\10\Debuggers\x64\cdb.exe'),
-        (Join-Path $env:ProgramFiles 'Windows Kits\10\Debuggers\x86\cdb.exe')
-    )
-    return ($cdbCandidates | Where-Object { Test-Path -LiteralPath $_ } | Measure-Object).Count -gt 0
 }
 
 function Install-VisualStudioCppBuildTools {
@@ -654,16 +644,6 @@ try {
         # operation.
         Install-VisualStudioCppBuildTools
         Write-Success 'Visual Studio C++ Build Tools and Windows SDK installed.'
-    }
-
-    # cdb.exe is distributed by the separate Windows SDK installer, not
-    # necessarily by the Visual Studio Build Tools installer. It is needed only
-    # by the manual stack-sampling check, so report it without stopping setup.
-    if (Test-Cdb) {
-        Write-Success 'Windows debugging tools (cdb.exe) are already installed.'
-    }
-    else {
-        Write-Caution 'cdb.exe is not installed. Download the Windows SDK from https://developer.microsoft.com/en-us/windows/downloads/windows-sdk/ and select only Debugging Tools for Windows. This is required for stack_sample.ps1.'
     }
 
     # --- 3. Slang shader compiler -------------------------------------------
