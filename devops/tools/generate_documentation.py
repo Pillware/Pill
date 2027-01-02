@@ -20,10 +20,10 @@ Requirements:
   - Rustup with the nightly toolchain installed
 
 Usage:
-  python devops/docs/generate_documentation.py
-  python devops/docs/generate_documentation.py --json
-  python devops/docs/generate_documentation.py --dry-run
-  python devops/docs/generate_documentation.py --json --dry-run
+  python devops/tools/generate_documentation.py
+  python devops/tools/generate_documentation.py --json
+  python devops/tools/generate_documentation.py --dry-run
+  python devops/tools/generate_documentation.py --json --dry-run
 
 Output:
   HTML: target/doc/index.html and crate subdirectories

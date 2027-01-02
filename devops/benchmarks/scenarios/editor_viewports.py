@@ -8,8 +8,8 @@ REQUIREMENTS
 
 DESCRIPTION
     Opens `pill_editor` once on a project in its default layout, where the
-    `Scene: 0`, `Scene: 1` and `Game` viewports are tabs of one dock group and
-    only the tab in front is on screen. It then brings each viewport tab to
+    `Scene` and `Game` viewports are tabs of one dock group; a second scene view
+    is docked with them, and only the tab in front is on screen. It then brings each viewport tab to
     the front in turn through the scripted channel and measures the editor's
     frames while that tab is the visible one:
 
@@ -111,7 +111,7 @@ from core.statistics import percentile_of_sorted  # noqa: E402
 from devops.core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
 
 DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
-# The viewport tabs of the default layout, by the names the scripted `tab`
+# The viewport tabs to measure, by the names the scripted `panel`
 # command takes: the two scene views, then the project's own view.
 DEFAULT_TABS = "scene,scene2,game"
 # How long one scripted command may take to answer. A software adapter draws a
@@ -136,7 +136,8 @@ PRESENT_TIME_METRIC = "engine.present_time_ms"
 GPU_TOTAL_METRIC = "renderer.gpu_ms"
 
 # The editor's answers to the scripted commands this benchmark sends.
-PANEL_ACTIVATED_PATTERN = re.compile(r"panel activated")
+# A scene view the layout does not hold is docked, in front, when it is asked for.
+PANEL_ACTIVATED_PATTERN = re.compile(r"panel activated|scene panel docked")
 STATS_DUMP_PATTERN = re.compile(r"\[test\] stats(?! panel)")
 STATS_SHELL_MICROSECONDS_PATTERN = re.compile(r"\bshell_us=(\d+)")
 STATS_FRAMES_PER_SECOND_PATTERN = re.compile(r"\bfps=([0-9.]+)")

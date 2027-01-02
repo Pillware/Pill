@@ -264,9 +264,10 @@ function Install-VisualStudioCppBuildTools {
 
 # The renderer-data crate cooks every .hlsl through `slangc` at build time,
 # and the dev host's shader watcher re-cooks edits the same way. The release
-# installed below is pinned here and in setup_linux_environment.sh (keep the
-# two equal), from the official release zip.
-$script:SlangVersion = '2025.21.2'
+# installed below is the official release zip. Its version is pinned here, in
+# setup_linux_environment.sh and as SLANG_VERSION in .github/workflows; keep
+# them all equal.
+$script:SlangVersion = '2025.24'
 
 function Test-SlangCompiler {
     return [bool](Get-Command slangc.exe -ErrorAction SilentlyContinue)

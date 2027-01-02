@@ -4,13 +4,13 @@
 #               runs `cargo +nightly rustdoc` to emit rustdoc JSON).
 
 # DESCRIPTION: Thin runner for the Markdown documentation pipeline. All of the
-#   logic lives in devops/docs/generate_documentation_markdown.py, which first
+#   logic lives in devops/tools/generate_documentation_markdown.py, which first
 #   produces rustdoc JSON via generate_documentation.py and then renders it
 #   into a tree of Markdown pages. This script only locates the repository
 #   root and forwards its arguments, so the pipeline behaves identically
 #   whether it is invoked here or directly:
 #
-#     python devops/docs/generate_documentation_markdown.py
+#     python devops/tools/generate_documentation_markdown.py
 #
 #   Output locations (the local docs_build directory and its sidebar data
 #   file) are configured inside that Python script, not here.
@@ -38,7 +38,7 @@ CYAN='\033[0;36m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-DOCUMENTATION_SCRIPT="devops/docs/generate_documentation_markdown.py"
+DOCUMENTATION_SCRIPT="devops/tools/generate_documentation_markdown.py"
 
 cd "$PROJECT_ROOT"
 
