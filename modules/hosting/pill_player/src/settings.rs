@@ -30,7 +30,7 @@
 // External crates
 use pill_core::error::{ConfigError, HostError};
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::{debug, info, warn};
 use pill_engine::settings::{unknown_paths, BakedSettings, SettingsOutcome};
 use pill_engine::Engine;
 
@@ -109,7 +109,7 @@ pub(crate) fn apply(
     }
     for (module_name, settings_outcome) in engine.apply_resolved_settings(&resolved_settings) {
         match settings_outcome {
-            SettingsOutcome::Applied => info!(
+            SettingsOutcome::Applied => debug!(
                 target: telemetry_target::LINK,
                 module = module_name,
                 "[settings] applied a module's declared settings"

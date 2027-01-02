@@ -7,8 +7,8 @@ to the entity the reference names:
 
 - the pass drew it, and the surfaces it draws on are the frame's editor views,
   never the game's own surface (`dump gizmos` names them);
-- the toolbox's gizmos row switches the whole pass off and on;
-- hiding the type through the preferences stops it, and the list survives a
+- the toolbar's Visibility popup switches the whole pass off and on;
+- hiding the type through the editor settings stops it, and the list survives a
   project reload;
 - showing it again brings the drawing back.
 
@@ -16,9 +16,9 @@ The log vocabulary comes from `editor_log_tokens`; the tokens' field order is
 the contract these patterns pin.
 
 The area runs inside the shared session, right after the scene views and
-toolboxes area: it clicks a viewport toolbox row, so it needs the panel and its
-logged rectangles as that area leaves them, and it reloads the project once,
-which the areas after it count from rather than assume.
+toolbar area: it clicks the viewport toolbar's viewport cell, so it needs
+the toolbar and its logged rectangles as that area leaves them, and it reloads
+the project once, which the areas after it count from rather than assume.
 """
 
 import re
@@ -33,13 +33,14 @@ from core.editor_log_tokens import (
     GIZMOS_STATE_TOKEN,
     HISTORY_PUSH_TOKEN,
     PROJECT_RELOAD_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     occurrence_count,
     print_ok,
-    toolbox_click,
+    send_toolbar_cell_click,
     wait_applied,
     wait_for_frame_advance,
     StepState,
@@ -47,13 +48,16 @@ from editor_step_support import (
 from editor_steps_tool_extensions import read_entities, read_primary, select_entity
 
 # The witness component's type name, matched by its suffix: the fully-qualified
-# name carries the project's module path, which the preference write needs
+# name carries the project's module path, which the editor setting write needs
 # exactly, so the dump's own answer is what the steps write back.
 WITNESS_TYPE_SUFFIX = "ShowcaseReferenceComponent"
 
 # The type an editor crate overrides without anything declaring a gizmo for it:
 # the rendering extension's editor part draws a directional light's figure.
 OVERRIDDEN_TYPE_SUFFIX = "DirectionalLightComponent"
+
+# The camera type the same editor part draws a frustum for.
+CAMERA_OVERRIDE_SUFFIX = "CameraComponent"
 
 
 def message_pattern(token: str, fields: str) -> str:
@@ -71,17 +75,17 @@ def read_gizmos(session):
 
 
 def front_view(session) -> None:
-    """Brings the first scene view's tab to the front, so its window takes clicks.
+    """Brings the first scene view's panel to the front, so its window takes clicks.
 
     A scene view is a child window of its own, so only the frontmost one
     receives a click at coordinates the panel logs in.
     """
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        message_pattern(TAB_ACTIVATED_TOKEN, r'\s+tab="scene"'),
+        message_pattern(PANEL_ACTIVATED_TOKEN, r'\s+panel="scene"'),
         30,
-        "the first scene view's tab",
+        "the first scene view's panel",
         begin,
     )
 
@@ -104,11 +108,11 @@ def drawn_count(session, description):
     return int(witness_row(rows, description).group(5))
 
 
-def override_row(session, description):
-    """The row of the override an editor crate registered for the light."""
+def override_row(session, description, suffix=OVERRIDDEN_TYPE_SUFFIX):
+    """The row of the override an editor crate registered for a type."""
     dump = session.request("dump gizmos", GIZMO_OVERRIDE_PATTERN, 30, description)
     for match in re.finditer(GIZMO_OVERRIDE_PATTERN, dump):
-        if match.group(1).endswith(OVERRIDDEN_TYPE_SUFFIX):
+        if match.group(1).endswith(suffix):
             return match
     return None
 
@@ -134,7 +138,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
     """The steps through: a declared gizmo draws, hides and comes back."""
     session = state.session
 
-    # Step 1: the first scene view is the one on top, so its toolbox is the one
+    # Step 1: the first scene view is the one on top, so its toolbar is the one
     # a click reaches. Every viewport has a child window of its own, and the tab
     # an earlier area left in front covers the others.
     front_view(session)
@@ -180,12 +184,21 @@ def run_component_gizmo_steps(state: StepState) -> None:
     )
     print_ok("the witness gizmo reports its own declaration as its source")
 
-    # Step 3: the toolbox row switches the whole pass off, which the pass
-    # reports by drawing nothing. Each anchor is taken before the click: the
-    # click's own line and the switch's land in the same few milliseconds, so
-    # an anchor taken after the click has already read past the switch.
+    # Step 3: the viewport popup's gizmos checkbox switches the whole pass
+    # off, which the pass reports by drawing nothing. Each anchor is taken
+    # before the click: the click's own line and the switch's land in the same
+    # few milliseconds, so an anchor taken after the click has already read
+    # past the switch.
+    open_begin = session.length()
+    send_toolbar_cell_click(session, 0, "viewport", "the viewport popup opened")
+    session.wait(
+        message_pattern(VIEWPORT_TOOLBAR_ITEM_TOKEN, r'\s+view=0\s+item="gizmos"'),
+        30,
+        "the viewport popup's gizmos box reported its rectangle",
+        open_begin,
+    )
     begin = session.length()
-    toolbox_click(session, 0, "gizmos", "the toolbox gizmos row")
+    send_toolbar_cell_click(session, 0, "gizmos", "the viewport popup's gizmos box")
     session.wait(
         message_pattern(GIZMOS_STATE_TOKEN, r"\s+enabled=false"),
         60,
@@ -196,7 +209,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
         drawn_count(session, "the switched-off dump") == 0
     ), "a switched-off pass still drew"
     begin = session.length()
-    toolbox_click(session, 0, "gizmos", "the toolbox gizmos row again")
+    send_toolbar_cell_click(session, 0, "gizmos", "the viewport popup's gizmos box again")
     session.wait(
         message_pattern(GIZMOS_STATE_TOKEN, r"\s+enabled=true"),
         60,
@@ -206,27 +219,31 @@ def run_component_gizmo_steps(state: StepState) -> None:
     assert (
         drawn_count(session, "the switched-on dump") >= 1
     ), "a switched-on pass drew nothing"
-    print_ok("the toolbox row switches the whole gizmo pass, and the drawing follows")
+    # The popup stays open across presses inside it, and it reaches over the
+    # navigation gizmo below the toolbar, so its own button closes it again
+    # before the areas after this one click there.
+    send_toolbar_cell_click(session, 0, "viewport", "the viewport popup closed")
+    print_ok("the viewport popup's gizmos box switches the whole gizmo pass, and the drawing follows")
 
-    # Step 4: hiding the type through the preferences stops it. The scripted
-    # verb writes the same key the Preferences tab's switch writes, so the file
+    # Step 4: hiding the type through the editor settings stops it. The scripted
+    # verb writes the same key the Editor Settings tab's switch writes, so the file
     # itself is the record the next session starts from.
     begin = session.length()
-    session.send('edit preference gizmo.hidden_types ["{}"]'.format(witness_type))
+    session.send('edit editor_setting gizmo.hidden_types ["{}"]'.format(witness_type))
     wait_for_visibility(session, witness_type, False, "the hide applied", begin)
-    preferences_path = session.sandbox / "RustHybridEcs" / "preferences.yaml"
-    assert preferences_path.is_file(), (
-        "the preferences file is missing at {}".format(preferences_path)
+    editor_settings_path = session.sandbox / "RustHybridEcs" / "editor_settings.yaml"
+    assert editor_settings_path.is_file(), (
+        "the editor settings file is missing at {}".format(editor_settings_path)
     )
-    saved = preferences_path.read_text(encoding="utf-8")
+    saved = editor_settings_path.read_text(encoding="utf-8")
     assert witness_type in saved, (
-        "the hidden type is not in the preferences file: {}".format(saved)
+        "the hidden type is not in the editor settings file: {}".format(saved)
     )
     _, rows = read_gizmos(session)
     witness = witness_row(rows, "the hidden dump")
     assert witness.group(4) == "false", "the hidden type still reports visible"
     assert int(witness.group(5)) == 0, "a hidden type still drew"
-    print_ok("hiding the type in the preferences stops its gizmo and reaches the file")
+    print_ok("hiding the type in the editor settings stops its gizmo and reaches the file")
 
     # Step 5: a project reload re-registers the gizmo and keeps the switch, so
     # the reloaded generation still draws nothing for the hidden type.
@@ -252,7 +269,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
     # Step 6: showing it again brings the drawing back, so the switch is a
     # switch and not a one-way edit.
     begin = session.length()
-    session.send("edit preference gizmo.hidden_types []")
+    session.send("edit editor_setting gizmo.hidden_types []")
     wait_for_visibility(session, witness_type, True, "the show applied", begin)
     assert (
         drawn_count(session, "the shown dump") >= 1
@@ -342,6 +359,87 @@ def run_component_gizmo_steps(state: StepState) -> None:
     if selected_before and selected_before != "none":
         select_entity(session, selected_before, "the earlier selection restored")
     print_ok("the light came off again and the earlier selection is back")
+
+    # Step 9: the camera frustum override draws for a selected camera entity
+    # only. The camera component is attached and taken off again, so the scene
+    # keeps what it had.
+    rows = read_entities(session)
+    camera_carrier = next(
+        (display for display, label in rows if CAMERA_OVERRIDE_SUFFIX not in label), None
+    )
+    assert camera_carrier, "no entity without a camera to attach one to"
+    selected_before = read_primary(session)
+    begin = session.length()
+    applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
+    session.send("edit add {} {}".format(camera_carrier, CAMERA_OVERRIDE_SUFFIX))
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_PUSH_TOKEN),
+            r'\s+label="add {}"'.format(CAMERA_OVERRIDE_SUFFIX),
+        ),
+        30,
+        "the camera attach recorded",
+        begin,
+    )
+    wait_applied(session, applied_before, "the camera attach applied")
+    select_entity(session, camera_carrier, "the entity carrying the camera selected")
+    wait_for_frame_advance(session, "a frame with the camera selected")
+    override = override_row(session, "the camera's override row", CAMERA_OVERRIDE_SUFFIX)
+    assert override, "no override was registered for {}".format(CAMERA_OVERRIDE_SUFFIX)
+    assert override.group(3) == "replace", (
+        "the camera override mode is {} rather than replace".format(override.group(3))
+    )
+    assert override.group(4) == "selected", (
+        "the camera override draws when={} rather than for the selection".format(
+            override.group(4)
+        )
+    )
+    assert override.group(7) == "false", (
+        "the camera type declares a gizmo of its own: {}".format(override.group(0))
+    )
+    drew_selected = int(override.group(6))
+    assert drew_selected >= 1, (
+        "the camera override drew nothing while the camera was selected: {}".format(
+            override.group(0)
+        )
+    )
+    other_handle = next(
+        (
+            display
+            for display, label in rows
+            if display != camera_carrier and CAMERA_OVERRIDE_SUFFIX not in label
+        ),
+        None,
+    )
+    assert other_handle, "the scene carries no entity without a camera to select instead"
+    select_entity(session, other_handle, "another entity selected instead")
+    wait_for_frame_advance(session, "a frame with another entity selected")
+    override = override_row(
+        session, "the camera's override row after the selection moved", CAMERA_OVERRIDE_SUFFIX
+    )
+    assert int(override.group(6)) == 0, (
+        "the camera override kept drawing once the selection moved: {}".format(
+            override.group(0)
+        )
+    )
+    print_ok("the camera frustum override draws for the selected camera only")
+
+    begin = session.length()
+    applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
+    session.send("edit remove {} {}".format(camera_carrier, CAMERA_OVERRIDE_SUFFIX))
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_PUSH_TOKEN),
+            r'\s+label="remove {}"'.format(CAMERA_OVERRIDE_SUFFIX),
+        ),
+        30,
+        "the camera detach recorded",
+        begin,
+    )
+    wait_applied(session, applied_before, "the camera detach applied")
+    if selected_before and selected_before != "none":
+        select_entity(session, selected_before, "the earlier selection restored")
+    print_ok("the camera came off again and the earlier selection is back")
 
 
 def _area_entry(context: "StepContext") -> None:

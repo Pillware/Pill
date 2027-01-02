@@ -66,3 +66,6 @@ profiling-verify = ["profiling", "pill_engine/profiling-verify"]
 metrics = ["pill_engine/metrics", "pill_player/metrics"]
 # Compile the simple developer log macros (`log!`, `warn!`, `error!`).
 dev-logs = ["pill_core/dev-logs"]
+# The editor UI debugger's egui callstack: `host_posture_features` forwards it
+# to every module build anchored on the host.
+editor_ui_debugger_callstack = []

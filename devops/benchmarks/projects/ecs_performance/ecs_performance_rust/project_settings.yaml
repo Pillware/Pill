@@ -13,8 +13,6 @@ version: "0.1.0"
 description: "The benchmarks' ECS load: a curl noise field of one hundred thousand pills, in Rust."
 
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
 
@@ -25,6 +23,9 @@ host:
   logging:
     targets:
       engine::rendering: info
+      # The benchmarks time startup by lines logged at debug.
+      engine::editor: debug
+      engine::hot_reload: debug
 
 engine:
   # Shipping and web builds start with debug drawing off; this project shows its

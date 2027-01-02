@@ -19,4 +19,5 @@ modules:
 host:
   logging:
     targets:
+      engine::editor: debug
       project: debug

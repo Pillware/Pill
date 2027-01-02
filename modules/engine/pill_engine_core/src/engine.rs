@@ -37,10 +37,11 @@ use pill_core::warn;
 
 // Current crate
 use crate::commands::{CommandError, CommandQueue};
-use crate::component::Tick;
+use crate::component::{ComponentId, Tick};
 use crate::config::ParallelProcessingConfig;
 use crate::error::{SystemError, SystemFailure};
 use crate::frame_breakdown::FrameStep;
+use crate::resource::ResourceId;
 use crate::scheduler::{RunPhase, SystemAccess, SystemScheduler};
 use crate::system::{IntoSystem, ReadOnlySystemParam, System, SystemParam};
 use crate::world::{
@@ -130,7 +131,8 @@ impl SystemOwner {
 
 impl std::fmt::Display for SystemOwner {
     /// Writes `project`, `project editor`, `renderer`, `engine` or
-    /// `extension <n>`; this is the one place an owner becomes text.
+    /// `extension <n>`. [`Engine::describe_system_owner`] gives an extension's
+    /// module name instead.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.extension_index() {
             None if *self == Self::PROJECT => formatter.write_str("project"),
@@ -276,6 +278,48 @@ pub struct SystemSnapshot {
     /// True when another registered system shares this name, so the UI can
     /// warn instead of toggling an ambiguous target.
     pub name_is_ambiguous: bool,
+}
+
+// =============================================================================
+// SystemDetail
+// =============================================================================
+
+/// The name a system's component access reports when the component registry
+/// holds no name for it.
+pub const UNNAMED_COMPONENT: &str = "<unnamed component>";
+
+/// The name a system's resource access reports when the world holds no name
+/// for it.
+pub const UNNAMED_RESOURCE: &str = "<unnamed resource>";
+
+/// Where a registered system sits in the frame and what it touches, with its
+/// access pattern resolved to names.
+///
+/// [`SystemSnapshot`] is the cheap view the UI reads every frame;
+/// [`Engine::system_details`] builds this expensive companion, resolving every
+/// access id to a name, so a caller builds it when the system list changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemDetail {
+    /// Position in the registration vector; the same index as
+    /// [`SystemSnapshot::index`].
+    pub index: usize,
+    /// The phase of the frame this system runs in.
+    pub phase: RunPhase,
+    /// Sort key within the phase, as registered.
+    pub order: i32,
+    /// Whether the system also runs in edit mode, and while paused.
+    pub run_in_edit_mode: bool,
+    /// Whether the system uses [`Commands`](crate::Commands), and so needs
+    /// exclusive access to the world.
+    pub uses_commands: bool,
+    /// The names of the components the system reads, sorted and deduplicated.
+    pub component_reads: Vec<String>,
+    /// The names of the components the system writes, sorted and deduplicated.
+    pub component_writes: Vec<String>,
+    /// The names of the resources the system reads, sorted and deduplicated.
+    pub resource_reads: Vec<String>,
+    /// The names of the resources the system writes, sorted and deduplicated.
+    pub resource_writes: Vec<String>,
 }
 
 // =============================================================================
@@ -585,6 +629,10 @@ pub struct Engine {
     /// must not run before it is resumed. A `Vec` is enough because only a
     /// handful of owners ever exist.
     disabled_owners: Vec<SystemOwner>,
+    /// The package name of each module that loads on its own, by its owner, set
+    /// by [`Engine::set_system_owner_name`]. The names are owned copies, so
+    /// they stay valid after the module that had the name is unloaded.
+    system_owner_names: Vec<(SystemOwner, String)>,
     /// Dispatch slots for hot-patchable systems, keyed by registration name
     /// and, when that differs, by the function's qualified path. A slot holds
     /// the one function pointer a patch replaces.
@@ -657,6 +705,9 @@ impl Engine {
         let mut world = World::new();
         world.insert_resource(crate::time::Time::new());
         world.insert_resource(crate::input::Input::new());
+        // The cursor a game asks the host for; a host that applies it in a
+        // Game view reads the value after the frame.
+        world.insert_resource(crate::cursor::CursorRequest::default());
         world.insert_resource(crate::asset::AssetManager::new());
         // The world's restore counter, in the form a system can read. It
         // starts at zero and only a play session's Stop moves it.
@@ -691,6 +742,7 @@ impl Engine {
             frame_breakdown: crate::frame_breakdown::FrameBreakdownState::new(),
             active_owner: SystemOwner::PROJECT,
             disabled_owners: Vec::new(),
+            system_owner_names: Vec::new(),
             hot_patch_registry: crate::hot_patch::HotPatchRegistry::new(),
             module_settings: std::collections::BTreeMap::new(),
         };
@@ -1260,6 +1312,71 @@ impl Engine {
             .collect()
     }
 
+    /// The run options and the named access of every registered system, in
+    /// registration order.
+    ///
+    /// This resolves every access id to a name, so it is the expensive
+    /// companion of [`Self::system_snapshots`]: a caller builds it when the
+    /// system list changes rather than every frame. `index` matches
+    /// [`SystemSnapshot::index`].
+    pub fn system_details(&self) -> Vec<SystemDetail> {
+        self.systems
+            .iter()
+            .enumerate()
+            .map(|(index, system)| {
+                let access = &system.system_access;
+                SystemDetail {
+                    index,
+                    phase: system.phase,
+                    order: system.order,
+                    run_in_edit_mode: system.run_in_edit_mode,
+                    uses_commands: access.uses_commands,
+                    component_reads: self.resolve_component_access_names(access.component_reads()),
+                    component_writes: self
+                        .resolve_component_access_names(access.component_writes()),
+                    resource_reads: self.resolve_resource_access_names(access.resource_reads()),
+                    resource_writes: self.resolve_resource_access_names(access.resource_writes()),
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves component access ids to their registered names, sorted and
+    /// deduplicated.
+    fn resolve_component_access_names(
+        &self,
+        ids: impl Iterator<Item = ComponentId>,
+    ) -> Vec<String> {
+        let mut component_names: Vec<String> = ids
+            .map(|component_id| {
+                self.world
+                    .component_registry
+                    .get_name(&component_id)
+                    .unwrap_or(UNNAMED_COMPONENT)
+                    .to_owned()
+            })
+            .collect();
+        component_names.sort_unstable();
+        component_names.dedup();
+        component_names
+    }
+
+    /// Resolves resource access ids to their display names, sorted and
+    /// deduplicated.
+    fn resolve_resource_access_names(&self, ids: impl Iterator<Item = ResourceId>) -> Vec<String> {
+        let mut resource_names: Vec<String> = ids
+            .map(|resource_id| {
+                self.world
+                    .resource_display_name(resource_id)
+                    .unwrap_or(UNNAMED_RESOURCE)
+                    .to_owned()
+            })
+            .collect();
+        resource_names.sort_unstable();
+        resource_names.dedup();
+        resource_names
+    }
+
     /// Enables or disables the system at `index`.
     ///
     /// Unlike [`Self::set_system_enabled`], which matches by name and so hits
@@ -1696,6 +1813,51 @@ impl Engine {
     /// name while the engine records which module each system came from.
     pub fn begin_module_registration(&mut self, system_owner: SystemOwner) {
         self.active_owner = system_owner;
+    }
+
+    /// Records the package name of the module that registers its systems under
+    /// `system_owner`, replacing the name the owner had.
+    ///
+    /// A host calls this before it loads the module. The name is what a person
+    /// reads for an extension ([`Self::describe_system_owner`]), and it stops
+    /// another image that links the same crate from registering the crate's
+    /// systems a second time ([`Self::find_owner_of_crate`]).
+    pub fn set_system_owner_name(&mut self, system_owner: SystemOwner, module_name: &str) {
+        self.system_owner_names
+            .retain(|(named_owner, _)| *named_owner != system_owner);
+        self.system_owner_names
+            .push((system_owner, module_name.to_string()));
+    }
+
+    /// Returns the owner of the module built from the crate `crate_name`, or
+    /// `None` when no module that loads on its own has that name.
+    ///
+    /// A package name may hold hyphens where its crate name has underscores,
+    /// and the two count as equal here.
+    pub fn find_owner_of_crate(&self, crate_name: &str) -> Option<SystemOwner> {
+        self.system_owner_names
+            .iter()
+            .find(|(_, module_name)| module_name.replace('-', "_") == crate_name)
+            .map(|(system_owner, _)| *system_owner)
+    }
+
+    /// The owner that systems registered now are recorded under.
+    pub fn active_system_owner(&self) -> SystemOwner {
+        self.active_owner
+    }
+
+    /// Returns the text that names `system_owner` to a person: an extension's
+    /// module name when [`Self::set_system_owner_name`] recorded one, and the
+    /// owner's own text otherwise.
+    pub fn describe_system_owner(&self, system_owner: SystemOwner) -> String {
+        self.system_owner_names
+            .iter()
+            .filter(|(named_owner, _)| named_owner.extension_index().is_some())
+            .find(|(named_owner, _)| *named_owner == system_owner)
+            .map_or_else(
+                || system_owner.to_string(),
+                |(_, module_name)| module_name.clone(),
+            )
     }
 
     /// Returns registration attribution to [`SystemOwner::PROJECT`].
@@ -3286,6 +3448,48 @@ mod tests {
         assert_eq!(engine.is_system_enabled("owned_by_module"), None);
     }
 
+    /// A named owner is labelled with its module's name, the newest name wins,
+    /// and an owner without a name keeps its own text.
+    #[test]
+    fn an_owner_is_labelled_with_its_module_name() {
+        let mut engine = Engine::new();
+        let extension_owner = SystemOwner::extension(1);
+        assert_eq!(engine.describe_system_owner(extension_owner), "extension 1");
+
+        engine.set_system_owner_name(extension_owner, "first_sample_module");
+        engine.set_system_owner_name(extension_owner, "sample_module");
+        assert_eq!(
+            engine.describe_system_owner(extension_owner),
+            "sample_module"
+        );
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::extension(2)),
+            "extension 2"
+        );
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::PROJECT),
+            "project"
+        );
+    }
+
+    /// A crate is found by its module's package name whatever separator the name
+    /// uses, and the project keeps its own text when it is named too.
+    #[test]
+    fn a_crate_is_found_by_its_modules_name() {
+        let mut engine = Engine::new();
+        engine.set_system_owner_name(SystemOwner::PROJECT, "my-game");
+
+        assert_eq!(
+            engine.find_owner_of_crate("my_game"),
+            Some(SystemOwner::PROJECT)
+        );
+        assert_eq!(engine.find_owner_of_crate("unknown_module"), None);
+        assert_eq!(
+            engine.describe_system_owner(SystemOwner::PROJECT),
+            "project"
+        );
+    }
+
     /// Clearing an owner with no registered systems changes nothing, so a
     /// module that failed to register cannot disturb the rest of the schedule.
     #[test]
@@ -3476,6 +3680,39 @@ mod tests {
         );
     }
 
+    /// The cursor a game asks for is game state: the request a session wrote
+    /// is discarded at Stop, and the engine's default is back afterwards.
+    #[test]
+    fn a_play_session_restores_the_cursor_request() {
+        let mut engine = Engine::new();
+        engine.set_run_mode(crate::engine::RunMode::Editing);
+        assert_eq!(
+            engine
+                .world()
+                .get_resource::<crate::cursor::CursorRequest>(),
+            Some(&crate::cursor::CursorRequest::default()),
+            "the engine inserts the default request"
+        );
+
+        engine.enter_play().expect("a plain world copies");
+        if let Some(request) = engine
+            .world_mut()
+            .get_resource_mut::<crate::cursor::CursorRequest>()
+        {
+            request.mode = crate::cursor::CursorMode::Locked;
+            request.visible = false;
+        }
+
+        assert!(engine.exit_play());
+        assert_eq!(
+            engine
+                .world()
+                .get_resource::<crate::cursor::CursorRequest>(),
+            Some(&crate::cursor::CursorRequest::default()),
+            "Stop puts the edit world's request back"
+        );
+    }
+
     /// Checks that `system_snapshots` reports owners, enabled state and name
     /// ambiguity, and that `set_system_enabled_at` toggles exactly one of two
     /// same-named systems.
@@ -3510,6 +3747,90 @@ mod tests {
         assert!(after_toggle[1].enabled);
         // The name-keyed query sees the first (now disabled) registration.
         assert_eq!(engine.is_system_enabled("duplicate"), Some(false));
+    }
+
+    /// `system_details` carries each system's phase, order and edit-mode gate,
+    /// and resolves its access ids to names: components from the registry,
+    /// resources from the world's tables, and a fixed placeholder for an id the
+    /// world cannot name.
+    #[test]
+    fn system_details_name_the_run_options_and_access() {
+        struct Budget;
+        impl crate::Resource for Budget {}
+        struct Clock;
+        impl crate::Resource for Clock {}
+        struct NeverDeclared;
+        impl crate::Resource for NeverDeclared {}
+
+        let mut engine = Engine::new();
+        // The details indices below assume that no other system is registered.
+        engine.set_ecs_diagnostics_interval(None);
+        engine
+            .world_mut()
+            .register_component::<crate::test_fixtures::Position>();
+        engine
+            .world_mut()
+            .register_component::<crate::test_fixtures::Velocity>();
+        engine.world_mut().register_resource::<Budget>();
+        engine.world_mut().register_resource::<Clock>();
+
+        engine.register_system_with_options(
+            "move",
+            SystemOptions::new(RunPhase::PreProject, 40).with_run_in_edit_mode(true),
+            |_positions: crate::Query<(
+                &crate::test_fixtures::Position,
+                &mut crate::test_fixtures::Velocity,
+            )>,
+             _budget: crate::Res<Budget>,
+             _clock: crate::ResMut<Clock>,
+             _never: crate::Res<NeverDeclared>,
+             _commands: crate::Commands| {},
+        );
+        engine.register_system_with_options(
+            "idle",
+            SystemOptions::new(RunPhase::PostProject, -5),
+            || {},
+        );
+
+        let details = engine.system_details();
+        assert_eq!(details.len(), 2, "one detail per registered system");
+        let moved = &details[0];
+        assert_eq!(moved.index, 0);
+        assert_eq!(moved.phase, RunPhase::PreProject);
+        assert_eq!(moved.order, 40);
+        assert!(moved.run_in_edit_mode, "the system opted into edit mode");
+        assert!(moved.uses_commands, "the system takes Commands");
+        assert_eq!(
+            moved.component_reads,
+            [crate::type_names::stable_type_name::<
+                crate::test_fixtures::Position,
+            >()],
+            "the query's shared component is a read, named as the registry names it"
+        );
+        assert_eq!(
+            moved.component_writes,
+            [crate::type_names::stable_type_name::<
+                crate::test_fixtures::Velocity,
+            >()],
+            "the query's mutable component is a write"
+        );
+        assert_eq!(
+            moved.resource_reads,
+            [UNNAMED_RESOURCE, std::any::type_name::<Budget>()],
+            "a declared resource is named by its type, and no table names the other"
+        );
+        assert_eq!(moved.resource_writes, [std::any::type_name::<Clock>()]);
+
+        let idle = &details[1];
+        assert_eq!(idle.index, 1);
+        assert_eq!(idle.phase, RunPhase::PostProject);
+        assert_eq!(idle.order, -5);
+        assert!(!idle.run_in_edit_mode);
+        assert!(!idle.uses_commands);
+        assert!(idle.component_reads.is_empty());
+        assert!(idle.component_writes.is_empty());
+        assert!(idle.resource_reads.is_empty());
+        assert!(idle.resource_writes.is_empty());
     }
 
     /// The ECS report is opt-in. A fresh engine registers nothing, and the

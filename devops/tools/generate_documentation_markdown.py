@@ -761,6 +761,9 @@ class CrateMarkdownRenderer:
         self.primary_identifiers: List[str] = []
         self.rendered_identifiers: Set[str] = set()
         self.page_paths: Dict[str, Path] = {}
+        # Every reserved page's path by its lowercase form, because Windows and
+        # macOS treat two names that differ only in case as one file.
+        self.reserved_page_paths: Dict[str, Path] = {}
         self.module_children: Dict[str, List[str]] = {}
         self.module_uses: Dict[str, List[str]] = {}
         self.link_name_identifiers: Dict[str, List[str]] = {}
@@ -843,7 +846,10 @@ class CrateMarkdownRenderer:
                         child_page = child_directory / "{}.{}.md".format(
                             prefix, safe_path_component(name)
                         )
-                    self.page_paths.setdefault(child_identifier, child_page)
+                    if child_identifier not in self.page_paths:
+                        self.page_paths[child_identifier] = self._reserve_page_path(
+                            child_page
+                        )
                 # Continue traversal only after its path and output directory
                 # have been established above.
                 if kind == "module":
@@ -880,6 +886,26 @@ class CrateMarkdownRenderer:
         # Use entries are rendered inline on module pages and can own link IDs.
         for use_identifiers in self.module_uses.values():
             self.rendered_identifiers.update(use_identifiers)
+
+    # Keep pages apart on file systems that ignore case.
+    def _reserve_page_path(self, page_path: Path) -> Path:
+        """Return `page_path`, numbered when it differs from another only in case.
+
+        Two items with the same path in the same case stay a collision, which
+        `render_pages` refuses.
+        """
+        candidate_path = page_path
+        number = 2
+        while True:
+            reserved_path = self.reserved_page_paths.setdefault(
+                candidate_path.as_posix().lower(), candidate_path
+            )
+            if reserved_path.as_posix() == candidate_path.as_posix():
+                return candidate_path
+            candidate_path = page_path.with_name(
+                "{}_{}{}".format(page_path.stem, number, page_path.suffix)
+            )
+            number += 1
 
     # Build a reverse name index used when rustdoc omits explicit link IDs.
     def _index_documentation_link_targets(self) -> None:

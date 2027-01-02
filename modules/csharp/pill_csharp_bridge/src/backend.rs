@@ -36,7 +36,7 @@ use std::sync::Arc;
 use pill_core::error::CSharpError;
 use pill_core::telemetry::telemetry_target;
 #[cfg(feature = "hot_reload")]
-use pill_core::{error, info, warn};
+use pill_core::{debug, error, warn};
 use pill_engine::commands::CommandQueue;
 #[cfg(feature = "hot_reload")]
 use pill_engine::SystemOwner;
@@ -1271,7 +1271,7 @@ impl CSharpRuntime {
             if !self.verify_systems_unchanged() {
                 self.reregister_systems(engine)?;
             }
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "C# hot reload complete"
             );
@@ -1342,7 +1342,7 @@ impl CSharpRuntime {
                 if !self.verify_systems_unchanged() {
                     self.reregister_systems(engine)?;
                 }
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     added = report.added.len(),
                     migrated = report.migrated.len(),
@@ -1418,7 +1418,7 @@ impl CSharpRuntime {
         self.system_snapshot.clear();
         self.system_snapshot =
             commit_managed_systems(engine, &self.bindings, self.exports, prepared_systems);
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             removed,
             registered = self.system_snapshot.len(),

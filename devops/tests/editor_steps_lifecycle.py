@@ -28,9 +28,11 @@ from core.editor_log_tokens import (
     CLIPBOARD_PASTED_TOKEN,
     DOCK_DUMP_PATTERN,
     DOCK_LEAF_PATTERN,
+    EDITOR_INTERRUPTED_TOKEN,
     EDITOR_SHELL_LOADED_TOKEN,
-    EGUI_TAB_UNDOCKED_TOKEN,
+    EGUI_PANEL_UNDOCKED_TOKEN,
     ENTITIES_DUMP_TOKEN,
+    FACTORY_SETTINGS_RESTORED_TOKEN,
     ENTITY_ROW_TOKEN,
     FIELD_TOKEN,
     FRAME_HEARTBEAT_TOKEN,
@@ -52,13 +54,15 @@ from core.editor_log_tokens import (
     PANEL_WINDOW_OPENED_TOKEN,
     PANEL_WINDOW_REQUESTED_TOKEN,
     PAUSE_TOGGLED_TOKEN,
-    PREFERENCES_DUMP_TOKEN,
-    PREFERENCES_SAVED_TOKEN,
+    EDITOR_KEYBINDINGS_APPLIED_TOKEN,
+    EDITOR_SETTINGS_DUMP_TOKEN,
+    EDITOR_SETTINGS_SAVED_TOKEN,
     PROBLEMS_DUMP_TOKEN,
     PROBLEM_ROW_TOKEN,
     QUIT_REQUESTED_TOKEN,
     RECOVERED_STATE_TOKEN,
     REDRAW_ON_DEMAND_TOKEN,
+    SAFE_MODE_RETRY_BUTTON_TOKEN,
     SAFE_MODE_RETRY_TOKEN,
     SAFE_MODE_TOKEN,
     SCENE_NEW_TOKEN,
@@ -67,7 +71,10 @@ from core.editor_log_tokens import (
     SCENE_TITLE_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
     SHOWCASE_COMPONENT,
+    SPLASH_SHOWN_TOKEN,
+    START_CANCELLED_TOKEN,
     SYSTEMS_DUMP_TOKEN,
+    SYSTEM_FRAME_REMOVED_TOKEN,
     SYSTEM_ROW_PATTERN,
     TOAST_TOKEN,
     WINDOWS_DUMP_TOKEN,
@@ -75,23 +82,28 @@ from core.editor_log_tokens import (
 )
 
 
-from editor_step_support import print_ok
+from editor_step_support import print_ok, window_scale_factor
 
-# The clipboard helpers bind Win32 and refuse to import elsewhere; the
-# clipboard checks below run only where they exist.
+# The clipboard and window helpers bind Win32 and refuse to import elsewhere;
+# the checks that use them run only where they exist.
 if sys.platform == "win32":
-    from core import win_clipboard
+    from core import win_clipboard, win_windows
 else:
     win_clipboard = None
+    win_windows = None
 
 
 def run_lifecycle_steps(session: EditorSession, binary: Path, project: str) -> None:
-    """Runs the five step areas that follow the main session, in order."""
+    """Runs the step areas that follow the main session, in order."""
     step_11_layout_survives_restart(session, binary, project)
     step_11b_recovery_after_unclean_exit(binary, project)
     step_12_redraw_cadence(binary, project)
     step_13_no_overlay_posture(binary, project)
     step_14_module_panels(session, binary, project)
+    step_15_close_during_start(binary, project)
+    step_16_terminal_interrupt(binary, project)
+    step_17_window_close(binary, project)
+    step_18_window_placement(binary, project)
 
 
 AREAS = (
@@ -134,6 +146,30 @@ AREAS = (
             context.session, context.binary, context.project
         ),
     ),
+    StepArea(
+        name="close_during_start",
+        order=17.2,
+        run=lambda context: step_15_close_during_start(
+            context.binary, context.project
+        ),
+    ),
+    StepArea(
+        name="terminal_interrupt",
+        order=17.3,
+        run=lambda context: step_16_terminal_interrupt(
+            context.binary, context.project
+        ),
+    ),
+    StepArea(
+        name="window_close",
+        order=17.4,
+        run=lambda context: step_17_window_close(context.binary, context.project),
+    ),
+    StepArea(
+        name="window_placement",
+        order=17.45,
+        run=lambda context: step_18_window_placement(context.binary, context.project),
+    ),
 )
 
 
@@ -171,14 +207,14 @@ def step_11_layout_survives_restart(
         binary=binary,
         sandbox=session.sandbox,
     )
-    restart.start(preferences={"editor.continuous_redraw": True})
+    restart.start(editor_settings={"editor.continuous_redraw": True})
     try:
         restart.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "restart startup"
         )
         restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 120, "restart shell load"
         )
         restored = restart.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the restored dock"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the restored dock"
         )
         assert re.search(r"surfaces=3\b", restored), (
             "the rearranged dock did not survive the restart: {}".format(restored)
@@ -331,7 +367,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
         test_seconds=180,
         binary=binary,
     )
-    recovered.start(preferences={"editor.continuous_redraw": True})
+    recovered.start(editor_settings={"editor.continuous_redraw": True})
     try:
         recovered.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "recovery startup"
         )
@@ -353,7 +389,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
         )
         written_before = recovery_file.stat().st_mtime_ns
         recovered.send("undock entities")
-        recovered.wait_for_match(re.escape(EGUI_TAB_UNDOCKED_TOKEN), 60, "the recovery undock"
+        recovered.wait_for_match(re.escape(EGUI_PANEL_UNDOCKED_TOKEN), 60, "the recovery undock"
         )
         deadline = time.time() + 30
         while time.time() < deadline and recovery_file.stat().st_mtime_ns == written_before:
@@ -383,20 +419,61 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
             binary=binary,
             sandbox=recovered.sandbox,
         )
-        survivor.start(preferences={"editor.continuous_redraw": True})
+        survivor.start(editor_settings={"editor.continuous_redraw": True})
         try:
             survivor.wait_for_match(re.escape(RECOVERED_STATE_TOKEN),
                 120,
                 "the recovered state",
             )
             restored = survivor.request(
-                "dump tabs", DOCK_DUMP_PATTERN, 60, "the recovered dock"
+                "dump dock", DOCK_DUMP_PATTERN, 60, "the recovered dock"
             )
             assert re.search(r"surfaces=2\b", restored), (
                 "the rearranged dock did not come back from the recovery document: {}".format(
                     restored
                 )
             )
+            # The reset puts the floating tab back into the default groups.
+            survivor.send("command editor.reset_layout")
+            reset_dock = survivor.request(
+                "dump dock", DOCK_DUMP_PATTERN, 60, "the dock after a reset"
+            )
+            assert re.search(r"surfaces=1\b", reset_dock), (
+                "the layout reset left a floating tab: {}".format(reset_dock)
+            )
+            print_ok("the layout reset put the default dock back")
+            # The factory reset puts both settings files aside, and nothing
+            # the running editor holds writes the settings file again.
+            begin = survivor.length()
+            survivor.write_keybindings({"preset": "blender"})
+            # A reset in the same frame would put the file aside unread, and the
+            # editor would have no shortcut change to report.
+            survivor.wait(
+                log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=blender"),
+                30,
+                "the Blender shortcuts applied before the reset",
+                begin,
+            )
+            begin = survivor.length()
+            survivor.send("command editor.reset_factory_settings")
+            survivor.wait(
+                re.escape(FACTORY_SETTINGS_RESTORED_TOKEN), 30, "the factory reset", begin
+            )
+            survivor.wait(
+                log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=pill\s+overrides=0"),
+                30,
+                "the default shortcuts applied after the reset",
+                begin,
+            )
+            state_directory = survivor.editor_state_directory
+            for file_name in ("editor_settings.yaml", "keybindings.yaml"):
+                assert not (state_directory / file_name).exists(), (
+                    f"the factory reset left {file_name} behind"
+                )
+                assert (state_directory / f"{file_name}.bak").is_file(), (
+                    f"the factory reset kept no copy of {file_name}"
+                )
+            print_ok("the factory reset put the settings files aside")
             begin = survivor.length()
             survivor.send("quit")
             survivor.wait(
@@ -423,7 +500,7 @@ def step_12_redraw_cadence(binary: Path, project: str) -> None:
     cadence = EditorSession(
         "egui", "cadence", project=project, test_seconds=180, binary=binary
     )
-    cadence.start(preferences={"editor.continuous_redraw": False})
+    cadence.start(editor_settings={"editor.continuous_redraw": False})
     try:
         cadence.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "cadence startup"
         )
@@ -481,14 +558,14 @@ def step_12_redraw_cadence(binary: Path, project: str) -> None:
 
 def step_13_no_overlay_posture(binary: Path, project: str) -> None:
     # Step 13: the no-overlay posture. The `editor.ui_overlay: false`
-    # preference puts the UI on the window's own surface instead of the composition
+    # setting puts the UI on the window's own surface instead of the composition
     # overlay; the editor must still start, dock and edit, and the warning must
     # be said once rather than every frame.
     plain = EditorSession(
         "egui", "no-overlay", project=project, test_seconds=180, binary=binary
     )
     plain.start(
-        preferences={
+        editor_settings={
             "editor.ui_overlay": False,
             "editor.continuous_redraw": True,
         }
@@ -512,26 +589,26 @@ def step_13_no_overlay_posture(binary: Path, project: str) -> None:
         )
         # Docks: a tab is activated and undocked, and the dock reports the
         # second surface it became.
-        plain.send("tab statistics")
+        plain.send("panel statistics")
         plain.send("undock statistics")
         dock = plain.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the dock in that posture"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the dock in that posture"
         )
         surfaces = re.search(DOCK_DUMP_PATTERN, dock)
         assert surfaces and int(surfaces.group(1)) >= 2, (
             "the undocked tab did not become a surface: {}".format(dock[-600:])
         )
         assert "statistics" in dock, "the dock never named the undocked tab"
-        # Edits: a preference row goes through the same queued path a click
+        # Edits: an editor setting row goes through the same queued path a click
         # takes, and reads back through the dump.
         begin = plain.length()
-        plain.send("edit preference snapping_steps.rotation_degrees 9.5")
+        plain.send("edit editor_setting snapping_steps.rotation_degrees 9.5")
         plain.wait(
-            re.escape(PREFERENCES_SAVED_TOKEN), 60, "the edit saved", begin
+            re.escape(EDITOR_SETTINGS_SAVED_TOKEN), 60, "the edit saved", begin
         )
         begin = plain.length()
-        plain.send("dump preferences")
-        plain.wait(re.escape(PREFERENCES_DUMP_TOKEN), 60, "the edit read back", begin)
+        plain.send("dump editor_settings")
+        plain.wait(re.escape(EDITOR_SETTINGS_DUMP_TOKEN), 60, "the edit read back", begin)
         assert re.search(
             r'snapping_rotation_degrees="9\.5"', plain.read_since(begin)
         ), plain.read_since(begin)[-600:]
@@ -553,7 +630,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     # minute on a software renderer, and the core's unit tests prove it.
     panels.start(
         extra_env={"PILL_TEST_PANEL_SLOW": "1", "PILL_TEST_PANEL_BUDGET_FRAMES": "10"},
-        preferences={"editor.continuous_redraw": True},
+        editor_settings={"editor.continuous_redraw": True},
     )
     try:
         panels.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "panel startup"
@@ -576,7 +653,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         # Docking it draws it every frame, which is what the slow body needs to
         # cross the shortened budget.
         begin = panels.length()
-        panels.send("tab module:{}".format(slot))
+        panels.send("panel module:{}".format(slot))
         panels.wait(
             re.escape(PANEL_OVER_BUDGET_TOKEN), 180, "the over-budget panel", begin
         )
@@ -643,7 +720,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             "the Spline Tool did not register: {}".format(dump[-800:])
         )
         spline_slot = spline.group(1)
-        panels.send("tab module:{}".format(spline_slot))
+        panels.send("panel module:{}".format(spline_slot))
         # The tab has to be drawn before its panel has a timing: the dump that
         # reads it is retried until it does, rather than raced.
         def drawn_panel(_text: str):
@@ -668,7 +745,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
 
         # A control point is a leaf of the spline's struct array, and
         # a panel row writes it through the panel contract - a queued
-        # `SetField`, applied at the frame boundary as a recorded edit. The row
+        # `SetComponentField`, applied at the frame boundary as a recorded edit. The row
         # itself is a drag value the test channel cannot press, so the write is
         # queued where the row puts it (`panel field`); the row-to-command
         # mapping is the shell crate's `spline_tool` unit tests, and what this
@@ -750,7 +827,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         # The confirmation lives on the demo panel's tab, so that tab comes to
         # the front first: `panel window` stands in for clicking the panel's
         # own button, and a button is only clickable while its tab is shown.
-        panels.send("tab module:{}".format(slot))
+        panels.send("panel module:{}".format(slot))
         begin = panels.length()
         panels.send("panel window {} demo.confirm".format(slot))
         panels.wait(
@@ -903,7 +980,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         # Float the tab and leave: the layout writes the panel id beside it.
         panels.send("undock module:{}".format(slot))
         dock = panels.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the panel dock"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the panel dock"
         )
         surfaces = re.search(DOCK_DUMP_PATTERN, dock)
         assert surfaces and int(surfaces.group(1)) >= 2, dock[-600:]
@@ -929,14 +1006,14 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         binary=binary,
         sandbox=panels.sandbox,
     )
-    panels_restart.start(preferences={"editor.continuous_redraw": True})
+    panels_restart.start(editor_settings={"editor.continuous_redraw": True})
     try:
         panels_restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN),
             120,
             "the panel restart",
         )
         dump = panels_restart.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the restored panel dock"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the restored panel dock"
         )
         assert any(
             "module" in match.group(4)
@@ -979,7 +1056,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     staged_shell = MODULES_ROOT / "target" / "hot" / "pill_editor_shell.dll"
     staged_shell.unlink(missing_ok=True)
     try:
-        safe.start(preferences={"editor.continuous_redraw": True})
+        safe.start(editor_settings={"editor.continuous_redraw": True})
         try:
             safe.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "safe-mode startup"
             )
@@ -1005,11 +1082,23 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
                 "the safe-mode panel did not name the shell's source: {}".format(located)
             )
             print_ok("safe mode showed the shell's error with its location")
-            # Fix the source, then press the panel's Retry through the same
-            # path the button calls.
+            # Fix the source, then click the panel's Retry. The button sits
+            # below the error rows, so its last reported place is the one to
+            # click. Rectangles are in points and `click` takes pixels.
             session.edit_source(shell_source, shell_text)
+            button_places = re.findall(
+                log_layout.message_then_fields_pattern(re.escape(SAFE_MODE_RETRY_BUTTON_TOKEN), r"\s+x=([\d.]+)\s+y=([\d.]+)\s+width=([\d.]+)\s+height=([\d.]+)"),
+                safe.text(),
+            )
+            assert button_places, "the safe-mode panel reported no Retry button"
+            left, top, width, height = (float(coordinate) for coordinate in button_places[-1])
+            scale_factor = window_scale_factor(safe)
             retry_begin = safe.length()
-            safe.send("safe_mode retry")
+            safe.send(
+                "click {:.0f} {:.0f}".format(
+                    (left + width / 2) * scale_factor, (top + height / 2) * scale_factor
+                )
+            )
             safe.wait(
                 re.escape(SAFE_MODE_RETRY_TOKEN), 60, "the safe-mode retry", retry_begin
             )
@@ -1085,3 +1174,167 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     finally:
         # A failed step must not leave a compile error behind for the next run.
         session.edit_source(shell_source, shell_text)
+
+
+# Closes the window while the splash shows and checks that the editor leaves.
+def step_15_close_during_start(binary: Path, project: str) -> None:
+    """The window's close request ends the editor while the project starts.
+
+    The start blocks the event loop, so the request is handled by the splash
+    itself. The message is the one the title bar's button, Alt+F4 and the
+    taskbar all end in. Windows only: elsewhere the request waits for the start.
+    """
+    if sys.platform != "win32":
+        print_ok("closing during the start is handled on Windows only")
+        return
+    starting = EditorSession(
+        "egui", "close_during_start", project=project, test_seconds=120, binary=binary
+    )
+    starting.start()
+    try:
+        starting.wait(re.escape(SPLASH_SHOWN_TOKEN), 60, "the starting splash")
+        assert win_windows.close_process_windows(starting.process.pid) > 0, (
+            "the starting editor showed no window to close"
+        )
+        exit_code = starting.wait_exit(30)
+        assert exit_code == 0, "the closed start exited with {}".format(exit_code)
+        starting.wait(re.escape(START_CANCELLED_TOKEN), 10, "the cancelled start")
+        print_ok("closing the window during the start stopped the editor")
+    finally:
+        starting.close()
+
+
+# Interrupts a running editor from its terminal and checks that it quits.
+def step_16_terminal_interrupt(binary: Path, project: str) -> None:
+    """An interrupt takes the ordinary quit: layout saved, exit code 0."""
+    interrupted = EditorSession(
+        "egui", "terminal_interrupt", project=project, test_seconds=120, binary=binary
+    )
+    interrupted.start(own_process_group=True)
+    try:
+        interrupted.wait(
+            re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "the interrupted session's window"
+        )
+        interrupted.interrupt()
+        exit_code = interrupted.wait_exit(30)
+        assert exit_code == 0, "the interrupted editor exited with {}".format(exit_code)
+        interrupted.wait(re.escape(EDITOR_INTERRUPTED_TOKEN), 10, "the interrupt")
+        interrupted.wait(re.escape(LAYOUT_SAVED_TOKEN), 10, "the saved layout")
+        print_ok("the terminal's interrupt quit the editor cleanly")
+    finally:
+        interrupted.close()
+
+
+# Closes a running editor's window and checks that it quits like the menu does.
+def step_17_window_close(binary: Path, project: str) -> None:
+    """The window's close request saves the layout and exits with code 0.
+
+    The message is the one Alt+F4 and the taskbar end in. Windows only: the
+    helper that posts it binds Win32.
+    """
+    if sys.platform != "win32":
+        print_ok("SKIP the window's close request: the window helpers need Windows")
+        return
+    closed = EditorSession(
+        "egui", "window_close", project=project, test_seconds=120, binary=binary
+    )
+    closed.start(editor_settings={"editor.continuous_redraw": True})
+    try:
+        # A drawn frame means the start is over, so the request reaches the
+        # window's own handler and not the start-up splash.
+        closed.wait(re.escape(FRAME_HEARTBEAT_TOKEN), 120, "the first drawn frames")
+        assert win_windows.close_process_windows(closed.process.pid) > 0, (
+            "the running editor showed no window to close"
+        )
+        exit_code = closed.wait_exit(30)
+        assert exit_code == 0, "the closed editor exited with {}".format(exit_code)
+        closed.wait(re.escape(LAYOUT_SAVED_TOKEN), 10, "the saved layout")
+        print_ok("closing the window saved the layout and quit cleanly")
+    finally:
+        closed.close()
+
+
+def step_18_window_placement(binary: Path, project: str) -> None:
+    """The window reopens where it was closed, and maximized when it was.
+
+    Four runs share one sandbox. The last two are maximized, so a restored
+    rectangle that grew by the system frame on each run would show here.
+    Windows only: the helpers that move the window bind Win32.
+    """
+    if sys.platform != "win32":
+        print_ok("SKIP the window's placement: the window helpers need Windows")
+        return
+    sandbox = None
+
+    # Starts an editor on the shared sandbox, hands its process id to
+    # `check_window` once frames are drawn, and closes it.
+    def run_editor(label: str, check_window) -> None:
+        nonlocal sandbox
+        editor = EditorSession(
+            "egui",
+            "window_placement_" + label,
+            project=project,
+            test_seconds=120,
+            binary=binary,
+            sandbox=sandbox,
+        )
+        sandbox = editor.sandbox
+        editor.start(editor_settings={"editor.continuous_redraw": True})
+        try:
+            # Without the system frame the outer rectangle is the visible one.
+            editor.wait(
+                re.escape(SYSTEM_FRAME_REMOVED_TOKEN), 120, "the editor's own frame"
+            )
+            check_window(editor.process.pid)
+            assert win_windows.close_process_windows(editor.process.pid) > 0
+            exit_code = editor.wait_exit(30)
+            assert exit_code == 0, "the editor exited with {}".format(exit_code)
+        finally:
+            editor.close()
+
+    placed_rectangle = None
+
+    # Gives the window another place and the smallest size the editor allows,
+    # which is three quarters of the default one.
+    def place_window(process_id: int) -> None:
+        nonlocal placed_rectangle
+        left, top, width, height = win_windows.read_window_rectangle(process_id)
+        placed_rectangle = (left + 37, top + 23, width * 3 // 4, height * 3 // 4)
+        win_windows.move_window(process_id, placed_rectangle)
+        rectangle = win_windows.read_window_rectangle(process_id)
+        assert rectangle == placed_rectangle, (
+            "the window moved to {} instead of {}".format(rectangle, placed_rectangle)
+        )
+
+    # Expects the saved rectangle, then maximizes the window.
+    def check_and_maximize(process_id: int) -> None:
+        rectangle = win_windows.read_window_rectangle(process_id)
+        assert rectangle == placed_rectangle, (
+            "the window reopened at {} instead of {}".format(
+                rectangle, placed_rectangle
+            )
+        )
+        win_windows.maximize_window(process_id)
+
+    # Expects a maximized window and leaves it so.
+    def check_maximized(process_id: int) -> None:
+        assert win_windows.is_window_maximized(process_id), (
+            "the window did not reopen maximized"
+        )
+
+    # Expects a maximized window that returns to the saved rectangle.
+    def check_restored(process_id: int) -> None:
+        check_maximized(process_id)
+        win_windows.restore_window(process_id)
+        rectangle = win_windows.read_window_rectangle(process_id)
+        assert rectangle == placed_rectangle, (
+            "the restored window is at {} instead of {}".format(
+                rectangle, placed_rectangle
+            )
+        )
+
+    run_editor("place", place_window)
+    run_editor("reopen", check_and_maximize)
+    run_editor("maximized", check_maximized)
+    run_editor("restored", check_restored)
+    print_ok("the window reopened at its saved place, also when maximized")

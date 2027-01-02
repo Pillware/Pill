@@ -12,15 +12,15 @@ DESCRIPTION
     file is written:
 
       project_reload   the cube's spin rate in the project's `src/lib.rs`
-                       (alternating 0.6 and 0.5), timed to the reload's total
-                       line
+                       (alternating 0.6 and 0.5), timed to the reload report's
+                       heading
       module_reload    `pill_spline`'s sample offset, timed to the module's
                        "extension hot reload complete" line
-      cascade          the same module edit, timed to the cascaded project
-                       reload's total line: the whole cost a person waits for
+      cascade          the same module edit, timed to the cascaded report's
+                       `total duration` line: the whole cost a person waits for
 
-    Each case also records the host's own phases from its
-    `Hot reload finished` lines (build, stage, load, init, migrate), how long
+    Each case also records the host's own phases from the
+    `Hot reload finished` blocks (build, stage, load, init, migrate), how long
     the watcher took to notice the edit (the write to the first build line),
     and the crates cargo rebuilt. The phases are laid out as one breakdown per
     case, with what is left of the wall time as `rest`.
@@ -58,10 +58,8 @@ from core import runner  # noqa: E402
 from core.host_logs import (  # noqa: E402
     HOT_RELOAD_FINISHED_PATTERN,
     STARTUP_TOKEN,
-    TOTAL_RELOAD_PATTERN,
     parse_crates_rebuilt,
-    parse_hot_reload_finished,
-    parse_total_reload_milliseconds,
+    parse_hot_reload_blocks,
 )
 from core.host_runs import (  # noqa: E402
     exclusive_host,
@@ -75,20 +73,20 @@ from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E4
 
 STARTUP_TIMEOUT_SECONDS = 900.0
 RELOAD_TIMEOUT_SECONDS = 300.0
-# The phases a `Hot reload finished` line reports, in the order they happen.
+# The phases a `Hot reload finished` block reports, in the order they happen.
 HOST_PHASES = ("build", "stage", "load", "init", "migrate")
 # The first line a reload prints once the watcher has handed the edit over.
 BUILD_STARTED_PATTERN = re.compile(r"building (extension|project module)")
 MODULE_COMPLETE_TOKEN = "extension hot reload complete"
-# A module edit's transaction ends with the cascaded project reload's total.
-CASCADE_TOTAL_PATTERN = re.compile(r"Total cascaded reload duration")
+# A module edit's transaction ends with the cascaded report's total line.
+CASCADE_TOTAL_PATTERN = re.compile(r"total duration=[0-9.]+s")
 # The extension whose edit the module case times; the minimal scene project
 # loads it and depends on its crate, so the edit cascades into a project reload.
 SPLINE_MODULE = "pill_spline"
 CASE_NAMES = ("project_reload", "module_reload")
 
 # The lines a reload's numbers come from. A reload that stops printing one of
-# them still ends at its total line, so the phases it feeds would silently keep
+# them still ends at its report, so the phases it feeds would silently keep
 # their names with different meanings.
 LOG_TOKENS = {
     "build_started": LogToken(
@@ -99,15 +97,9 @@ LOG_TOKENS = {
     ),
     "finished": LogToken(
         "hot_reload_finished",
-        "the host's phase line",
+        "the host's report heading",
         HOT_RELOAD_FINISHED_PATTERN,
-        "Splits one reload into build, stage, load, init and migrate.",
-    ),
-    "total": LogToken(
-        "reload_total",
-        "the host's total duration line",
-        TOTAL_RELOAD_PATTERN,
-        "The end of a project reload.",
+        "Names the outcome and opens the block whose detail groups carry build, stage, load, init and migrate.",
     ),
     "module_complete": LogToken(
         "module_complete",
@@ -195,13 +187,8 @@ def _bump_spline_offset(content: str) -> str:
 
 
 def _finished_events(lines: List[TimedLine]) -> List[Dict]:
-    """Every `Hot reload finished` line among `lines`, parsed."""
-    events = []
-    for line in lines:
-        event = parse_hot_reload_finished(line.text)
-        if event is not None:
-            events.append(event)
-    return events
+    """Every event of the `Hot reload finished` blocks among `lines`."""
+    return parse_hot_reload_blocks(line.text for line in lines)
 
 
 def _rebuilt_crates(lines: List[TimedLine]) -> List[Tuple[str, float]]:
@@ -342,15 +329,15 @@ def _run_project_reload(
     """One project edit to its total line; records it unless `record` is false."""
     anchor = process.line_count
     wall, end_line, detection, _ = _reload_once(
-        context, process, edit_point, TOTAL_RELOAD_PATTERN, "the project reload's total line"
+        context, process, edit_point, HOT_RELOAD_FINISHED_PATTERN, "the reload report's heading"
     )
     lines = process.lines(anchor)
     rebuilt = _rebuilt_crates(lines)
-    context.check_log_tokens(lines, [LOG_TOKENS[name] for name in ("build_started", "finished", "total")])
+    context.check_log_tokens(lines, [LOG_TOKENS[name] for name in ("build_started", "finished")])
     if record:
         event = _last_event_for(_finished_events(lines), project_package)
         _record_case(context.recorder, "project_reload", "Project reload", wall, detection, [(None, event)], rebuilt)
-        host_total = parse_total_reload_milliseconds(end_line.text)
+        host_total = event.get("duration_ms") if event else None
         if host_total is not None:
             context.recorder.add_sample(
                 "project_reload.host_total",

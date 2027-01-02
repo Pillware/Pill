@@ -35,7 +35,7 @@ DESCRIPTION
     launch too.
 
     Every launch reads and writes a sandboxed `LOCALAPPDATA` under
-    `local/pill-mark/`, never the person's own layout or preferences.
+    `local/pill-mark/`, never the person's own layout or editor settings.
 
 USAGE
     python devops/benchmarks/scenarios/editor_scene_startup.py [shared options]
@@ -182,7 +182,7 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
             "shell_session",
             "the shell's first UI session",
             "shell context claimed",
-            "The icon sheet, the panels, the preferences, the key bindings and the asset listing.",
+            "The icon sheet, the panels, the editor settings, the key bindings and the asset listing.",
         ),
         Milestone(
             "first_frame",

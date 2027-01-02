@@ -4,13 +4,13 @@ The tools framework is only worth anything if a real tool, in a real extension,
 edits a real component. These steps start two editor sessions of their own, each
 on an extension example project, and drive one tool end to end:
 
-- the spline tool on `extensions/pill_spline/examples/uber_spline`: its row
-  in the floating toolbox appearing for the entity that carries a spline and
-  entering the tool, its points
-  and tangents reported as elements, two points selected, the `Spline` frame
-  reached through the space row, a drag written back through the tool and undone
-  as one step, a point inserted from the context menu and deleted with Delete,
-  and the row going away for an entity that carries no spline;
+- the spline tool on `extensions/pill_spline/examples/uber_spline`: the
+  viewport toolbar's tool-mode toggle appearing for the entity that carries a
+  spline and entering the tool, its points and tangents reported as elements,
+  two points selected, the `Spline` frame reached through the space row, a drag
+  written back through the tool and undone as one step, a point inserted from
+  the context menu and deleted with Delete, and the toggle going away for an
+  entity that carries no spline;
 - the collider tool on `extensions/pill_physics/examples/collider_edit`: six
   face handles on the cuboid, a face drag that changes `dimensions` and undoes
   in one step, and the ball's single radius handle.
@@ -44,19 +44,22 @@ from core.editor_log_tokens import (
     HISTORY_UNDO_TOKEN,
     NEW_ENTITY_TOKEN,
     SELECTION_CHANGED_TOKEN,
+    SYSTEMS_DUMP_TOKEN,
     TOOL_ACTIVATED_TOKEN,
-    TOOLBOX_ITEM_TOKEN,
-    TOOLBOX_RECT_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_TOKEN,
+    VIEWPORT_TOOLBAR_RECT_TOKEN,
 )
 from core.editor_session import EditorSession
 from core.projects import EXTENSION_EXAMPLES_ROOT, host_project_path
 from editor_step_support import (
     entity_count,
+    find_repeated_system_names,
     occurrence_count,
     print_ok,
-    toolbox_click,
+    send_toolbar_cell_click,
     wait_applied,
     wait_for_entity_count,
+    wait_for_frame_advance,
 )
 
 # The two extension examples these steps drive, by the path a host resolves.
@@ -117,7 +120,7 @@ def open_session(binary, project: str, name: str) -> EditorSession:
 
     The session keeps its own sandbox on purpose: the suite's shared editor is
     still running while these steps do, and two editors reading and writing one
-    set of layout and preference files is a race neither of them needs.
+    set of layout and editor setting files is a race neither of them needs.
     """
     session = EditorSession(
         "egui",
@@ -216,7 +219,8 @@ def run_spline_tool_steps(binary) -> None:
     session = open_session(binary, UBER_SPLINE_PROJECT, "tools_spline")
     try:
         # Step 1: the entity the spline crate's example spawned is the subject,
-        # and the floating toolbox's own row is how a person enters its tool.
+        # and the toolbar's tool-mode toggle is how a person enters its tool:
+        # with one tool offered, the toggle enters it.
         rows = read_entities(session)
         spline_entity = next(
             display for display, components in rows if "Spline" in components
@@ -224,20 +228,20 @@ def run_spline_tool_steps(binary) -> None:
         begin = session.length()
         select_entity(session, spline_entity, "the spline entity selected")
         session.wait(
-            message_pattern(TOOLBOX_ITEM_TOKEN, r'\s+view=0\s+item="spline"'),
+            message_pattern(VIEWPORT_TOOLBAR_ITEM_TOKEN, r'\s+view=0\s+item="editor_tool"'),
             30,
-            "the spline row appears for the entity that carries a spline",
+            "the tool toggle appears for the entity that carries a spline",
             begin,
         )
         begin = session.length()
-        toolbox_click(session, 0, "spline", "the toolbox row entered the spline tool")
+        send_toolbar_cell_click(session, 0, "editor_tool", "the toolbar toggle entered the spline tool")
         session.wait(
             message_pattern(TOOL_ACTIVATED_TOKEN, r'\s+tool="spline"'),
             30,
             "the spline tool activated",
             begin,
         )
-        print_ok("the toolbox row enters the spline tool for the entity that carries one")
+        print_ok("the toolbar toggle enters the spline tool for the entity that carries one")
 
         # Step 2: it reports the four control points and their four tangents.
         count, elements, _ = read_elements(session)
@@ -339,9 +343,10 @@ def run_spline_tool_steps(binary) -> None:
         )
         print_ok("Delete removes the selected point and one undo restores it")
 
-        # Step 7: an entity that carries no spline is offered no row. The tool
-        # keeps running while its row is gone - that is what strict visibility
-        # means - and the built-in tool rows stay there to leave it.
+        # Step 7: the tool keeps running while an entity that carries no spline
+        # is selected, and the toolbar keeps its toggle so the user can leave
+        # the tool. The toolbar logs its rectangle only when it changes, so a
+        # logged rectangle means the toggle went away.
         count_before = entity_count(session)
         begin = session.length()
         applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
@@ -356,19 +361,12 @@ def run_spline_tool_steps(binary) -> None:
         )
         begin = session.length()
         select_entity(session, plain_entity, "the entity with no spline selected")
-        session.wait(
-            message_pattern(TOOLBOX_RECT_TOKEN, r"\s+view=0"),
-            30,
-            "the panel re-laid out for the entity with no spline",
-            begin,
-        )
+        wait_for_frame_advance(session, "the toolbar drew for the entity with no spline")
         block = session.read_since(begin)
-        assert 'item="spline"' not in block, (
-            "the spline row is drawn for an entity that carries none: {}".format(
-                block[-500:]
-            )
+        assert VIEWPORT_TOOLBAR_RECT_TOKEN not in block, (
+            "the toolbar changed while the tool was running: {}".format(block[-500:])
         )
-        print_ok("an entity with no spline offers no toolbox row")
+        print_ok("the running tool keeps its toggle for an entity with no spline")
 
         # Step 8: back to no tool, so the session ends the way it started.
         begin = session.length()
@@ -387,6 +385,23 @@ def run_collider_tool_steps(binary) -> None:
     """The collider tool, on the project that ships two colliders."""
     session = open_session(binary, COLLIDER_PROJECT, "tools_collider")
     try:
+        # The physics editor crate links the runtime crate, and the simulation
+        # would step twice a frame if both registered its systems.
+        systems_dump = session.request(
+            "dump systems",
+            message_pattern(SYSTEMS_DUMP_TOKEN, r"\s+count=\d+"),
+            30,
+            "the system list",
+        )
+        assert 'owner="pill_physics"' in systems_dump, (
+            "no system names the physics module: {}".format(systems_dump[-500:])
+        )
+        repeated_system_names = find_repeated_system_names(systems_dump)
+        assert not repeated_system_names, (
+            "systems registered more than once: {}".format(repeated_system_names)
+        )
+        print_ok("each system of the physics project is registered once")
+
         # Step 1: the example spawns the cuboid first, so the entity list reads
         # it above the ball. The order is the example's own documentation.
         rows = read_entities(session)

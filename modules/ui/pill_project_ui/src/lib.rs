@@ -44,7 +44,7 @@ pub use pill_ui_frame::UiFrameSlot;
 /// rlib directly.
 pub use pill_ui_kit as kit;
 /// The theme data a project's UI installs.
-pub use pill_ui_theme::{Theme, ThemeOverrides, ThemePathScope};
+pub use pill_ui_theme::{Theme, ThemeOverrides};
 
 // External crates
 use egui::Context;
@@ -76,7 +76,7 @@ use textures::TextureMirror;
 pub const PRIMARY_SURFACE: u32 = 0;
 
 /// How many families a theme may name, in [`kit::style::ThemeFonts`] order.
-const FONT_FAMILIES: usize = 3;
+const FONT_FAMILIES: usize = 4;
 
 /// The name the theme re-apply system is registered under.
 const THEME_SYSTEM_NAME: &str = "ui_theme";
@@ -120,11 +120,11 @@ pub struct GameUi {
     override_handle: Option<Handle<ThemeOverrides>>,
     /// The override's content version this UI last merged from.
     override_version: Option<u64>,
-    /// The three font families' handles, in [`kit::style::ThemeFonts`] order
-    /// (body, display, monospace).
-    font_handles: [Option<Handle<pill_ui_theme::FontAsset>>; 3],
+    /// The font families' handles, in [`kit::style::ThemeFonts`] order
+    /// (body, display, monospace, semibold).
+    font_handles: [Option<Handle<pill_ui_theme::FontAsset>>; FONT_FAMILIES],
     /// Those handles' content versions when the bytes were last read.
-    font_versions: [Option<u64>; 3],
+    font_versions: [Option<u64>; FONT_FAMILIES],
     /// The bytes the kit installs.
     fonts: kit::style::ThemeFonts,
     /// The font set installed in the context.
@@ -165,8 +165,8 @@ impl GameUi {
             override_path: None,
             override_handle: None,
             override_version: None,
-            font_handles: [None; 3],
-            font_versions: [None; 3],
+            font_handles: [None; FONT_FAMILIES],
+            font_versions: [None; FONT_FAMILIES],
             fonts: kit::style::ThemeFonts::default(),
             font_signature: kit::style::FontSignature::default(),
         };
@@ -503,7 +503,7 @@ pub fn install_with_theme(engine: &mut Engine, install: ThemeInstall) {
         let mut override_path = override_path;
         let mut override_handle = None;
         if let Some(named_path) = override_path.clone() {
-            match pill_ui_theme::load_overrides(world, &named_path, ThemePathScope::Game) {
+            match pill_ui_theme::load_overrides(world, &named_path) {
                 Ok(loaded) => override_handle = Some(loaded),
                 Err(error) => {
                     pill_core::warn!(
@@ -569,13 +569,14 @@ fn resolve_fonts(world: &mut pill_engine_core::World, theme: &Theme) -> Resolved
         theme.fonts.body.clone(),
         theme.fonts.display.clone(),
         theme.fonts.monospace.clone(),
+        theme.fonts.semibold.clone(),
     ];
     let mut resolved = ResolvedFonts::default();
     for (index, path) in paths.into_iter().enumerate() {
         let Some(path) = path else {
             continue;
         };
-        match pill_ui_theme::load_font(world, &path, ThemePathScope::Game) {
+        match pill_ui_theme::load_font(world, &path) {
             Ok(loaded) => {
                 resolved.font_handles[index] = Some(loaded.handle);
                 resolved.font_versions[index] = loaded.version;
@@ -603,7 +604,8 @@ fn set_font_family(fonts: &mut kit::style::ThemeFonts, index: usize, bytes: Opti
     match index {
         0 => fonts.body = bytes,
         1 => fonts.display = bytes,
-        _ => fonts.monospace = bytes,
+        2 => fonts.monospace = bytes,
+        _ => fonts.semibold = bytes,
     }
 }
 

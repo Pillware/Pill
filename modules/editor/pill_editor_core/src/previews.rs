@@ -1,14 +1,16 @@
-//! Asset previews on the editor's side: the preference that turns them on, and
+//! Asset previews on the editor's side: the editor setting that turns them on, and
 //! the preview each listing row asks for.
 //!
 //! # Responsibilities
 //!
-//! - [`RENDER_PREVIEWS_KEY`] and [`render_previews`]: the preference a person
-//!   turns on or off in the Preferences tab.
-//! - [`preview_asset`]: which renderer preview a listing row asks for, from its
-//!   asset type, its file and its guid.
-//! - [`preview_asset_for`]: the same choice for the key the panel names a row
+//! - [`RENDER_PREVIEWS_KEY`] and [`should_render_previews`]: the editor setting a
+//!   person turns on or off in the Editor Settings tab.
+//! - [`select_preview_asset`]: which renderer preview a listing row asks for,
+//!   from its asset type, its file and its guid.
+//! - [`find_preview_asset`]: the same choice for the key the panel names a row
 //!   by.
+//! - [`find_preview_store_path`]: the path the asset is loaded by before its
+//!   preview can be drawn.
 //!
 //! # Design
 //!
@@ -29,21 +31,21 @@ use crate::editor_state::AssetListing;
 // Constants
 // =============================================================================
 
-/// The preferences key that holds whether rendered asset previews are on.
+/// The editor settings key that holds whether rendered asset previews are on.
 pub const RENDER_PREVIEWS_KEY: &str = "editor.render_asset_previews";
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Whether the preferences document asks for rendered asset previews.
+/// Whether the editor settings document asks for rendered asset previews.
 ///
 /// A stored `false` turns them off, whether it is a boolean or the text
 /// `false` (letter case and surrounding spaces are ignored). Any other value
-/// leaves them on, and a missing key does too, so a fresh preferences file
+/// leaves them on, and a missing key does too, so a fresh editor settings file
 /// renders previews.
-pub fn render_previews(preferences_document: &Map<String, Value>) -> bool {
-    match crate::preferences::lookup(preferences_document, RENDER_PREVIEWS_KEY) {
+pub fn should_render_previews(editor_settings_document: &Map<String, Value>) -> bool {
+    match crate::editor_settings::lookup(editor_settings_document, RENDER_PREVIEWS_KEY) {
         Some(Value::Bool(enabled)) => *enabled,
         Some(Value::String(text)) => !text.trim().eq_ignore_ascii_case("false"),
         _ => true,
@@ -53,22 +55,23 @@ pub fn render_previews(preferences_document: &Map<String, Value>) -> bool {
 /// The preview a listing row asks for, when its type is a texture, a material
 /// or a mesh.
 ///
-/// Returns `None` for every other type.
+/// Returns `None` for every other type, for a texture of a module that is not
+/// loaded, and for a material without a guid.
 ///
-/// A texture is named by its file, below the root it comes from, because a
-/// texture is decoded rather than drawn: a project may load such an asset under
-/// a name of its own or not load it at all, and the tile still shows it. A
-/// material is named by the guid the listing holds for it, and a mesh by its
-/// file's path below the root it comes from - the name the store holds it under
-/// - because both are drawn from the store, through the material's own shader
-///   and the rendering chain's geometry pass.
-pub fn preview_asset(
+/// A texture is named by its full file path, because the renderer decodes the
+/// file itself. A project may load the texture under a name of its own or not
+/// load it at all, and the tile still shows it.
+///
+/// A material and a mesh are drawn from the asset store. The material is named
+/// by the guid the listing holds for it. The mesh is named by its file's path
+/// below the root it comes from, which is the name the store holds it under.
+pub fn select_preview_asset(
     listing_row: &AssetListing,
     asset_root: &Path,
 ) -> Option<pill_renderer_api::editor::PreviewAsset> {
     match listing_row.kind.type_leaf() {
         Some("Texture") => Some(pill_renderer_api::editor::PreviewAsset::Texture {
-            path: preview_file_path(listing_row, asset_root)?
+            path: resolve_preview_file_path(listing_row, asset_root)?
                 .to_string_lossy()
                 .into_owned(),
         }),
@@ -82,19 +85,18 @@ pub fn preview_asset(
     }
 }
 
-/// The path the store holds a listing row's asset under, when the asset has to
-/// be loaded before it can be drawn, or `None` when the row names nothing
-/// loadable.
+/// The path to load a listing row's asset by, for an asset that has to be in
+/// the store before its preview can be drawn.
 ///
-/// A texture's preview names its own file, but a material and a mesh are drawn
-/// from the store, and the importer names an asset after its path below the
-/// root that resolves it. An absolute file would leave the asset nameless and
-/// the import refusing it, so this is the row's own path - the same name the
-/// store holds a mesh under.
+/// A material and a mesh are drawn from the store, and the importer names an
+/// asset after its path below the root that resolves it. An absolute path would
+/// leave the asset without a name and the import would refuse it, so this
+/// returns the row's own path, the same name the store holds a mesh under.
 ///
-/// A module row's resources do not live in the project at all: a row naming a
-/// module that is not loaded has no path to load from.
-pub fn preview_file<'a>(
+/// Returns `None` when no row has the key `listing_key`, or when the row names
+/// a module that is not loaded. A module's resources do not live in the project
+/// at all, so such a row has no path to load from.
+pub fn find_preview_store_path<'a>(
     asset_listings: impl IntoIterator<Item = &'a AssetListing>,
     listing_key: &str,
     asset_root: &Path,
@@ -102,7 +104,7 @@ pub fn preview_file<'a>(
     let listing_row = asset_listings
         .into_iter()
         .find(|listing_row| listing_row.key() == listing_key)?;
-    preview_file_path(listing_row, asset_root)?;
+    resolve_preview_file_path(listing_row, asset_root)?;
     Some(listing_row.path.clone())
 }
 
@@ -112,7 +114,10 @@ pub fn preview_file<'a>(
 ///
 /// Returns `None` when the row names a module that is not loaded. The
 /// project's tree cannot stand in for it.
-fn preview_file_path(listing_row: &AssetListing, asset_root: &Path) -> Option<std::path::PathBuf> {
+fn resolve_preview_file_path(
+    listing_row: &AssetListing,
+    asset_root: &Path,
+) -> Option<std::path::PathBuf> {
     if listing_row.root.is_empty() {
         return Some(asset_root.join(&listing_row.path));
     }
@@ -122,13 +127,15 @@ fn preview_file_path(listing_row: &AssetListing, asset_root: &Path) -> Option<st
         .map(|module_root| module_root.directory.join(&listing_row.path))
 }
 
-/// The preview of the listing row that `listing_key` names.
+/// The preview of the listing row that `listing_key` names, or `None` when no
+/// row has that key or the row has no preview.
 ///
 /// `listing_key` is what the panel names a row by. It is the path for the
-/// project's own tree, prefixed with the extensions root for a module's file.
+/// project's own tree. For a module's file, the extensions root and the
+/// module's name come before the path.
 /// That way, a module's texture and a project file that share a relative path
 /// cannot be confused.
-pub fn preview_asset_for<'a>(
+pub fn find_preview_asset<'a>(
     asset_listings: impl IntoIterator<Item = &'a AssetListing>,
     listing_key: &str,
     asset_root: &Path,
@@ -136,7 +143,7 @@ pub fn preview_asset_for<'a>(
     asset_listings
         .into_iter()
         .find(|listing_row| listing_row.key() == listing_key)
-        .and_then(|listing_row| preview_asset(listing_row, asset_root))
+        .and_then(|listing_row| select_preview_asset(listing_row, asset_root))
 }
 
 // =============================================================================
@@ -148,7 +155,7 @@ mod tests {
     use super::*;
     use crate::editor_state::AssetKind;
 
-    fn listing_row(path: &str, kind: &str, guid: Option<&str>) -> AssetListing {
+    fn build_listing_row(path: &str, kind: &str, guid: Option<&str>) -> AssetListing {
         AssetListing {
             root: String::new(),
             path: path.to_string(),
@@ -160,51 +167,51 @@ mod tests {
         }
     }
 
-    /// The preference reads a boolean or a string. A missing key renders the
+    /// The editor setting reads a boolean or a string. A missing key renders the
     /// previews, and only a stored `false` - as a boolean or as the text
     /// `false` - turns them off.
     #[test]
-    fn the_preview_preference_reads_booleans_and_strings_and_defaults_on() {
-        let mut preferences_document = Map::new();
-        assert!(render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+    fn the_preview_setting_reads_booleans_and_strings_and_defaults_on() {
+        let mut editor_settings_document = Map::new();
+        assert!(should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::Bool(true),
         )
         .unwrap();
-        assert!(render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+        assert!(should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::Bool(false),
         )
         .unwrap();
-        assert!(!render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+        assert!(!should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::String(" TRUE ".to_string()),
         )
         .unwrap();
-        assert!(render_previews(&preferences_document));
-        crate::preferences::set_key(
-            &mut preferences_document,
+        assert!(should_render_previews(&editor_settings_document));
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::String("false".to_string()),
         )
         .unwrap();
-        assert!(!render_previews(&preferences_document));
+        assert!(!should_render_previews(&editor_settings_document));
         // Anything that is not the text `false`, ignoring case and spaces,
         // leaves the previews on. A typo must not take the feature away from
         // someone who asked for it.
-        crate::preferences::set_key(
-            &mut preferences_document,
+        crate::editor_settings::set_key(
+            &mut editor_settings_document,
             RENDER_PREVIEWS_KEY,
             Value::String("yes".to_string()),
         )
         .unwrap();
-        assert!(render_previews(&preferences_document));
+        assert!(should_render_previews(&editor_settings_document));
     }
 
     /// A row's preview comes from its type's last segment. A texture and a
@@ -214,14 +221,14 @@ mod tests {
     fn a_row_names_the_preview_its_type_asks_for() {
         let asset_root = Path::new("C:/project/res");
         let asset_listings = vec![
-            listing_row("textures/stone.png", "demo::Texture", Some("aa")),
-            listing_row("materials/red.material", "demo::Material", Some("bb")),
-            listing_row("models/cube.obj", "demo::Mesh", Some("cc")),
-            listing_row("models/loose.obj", "demo::Mesh", None),
-            listing_row("scenes/main.scene", "demo::Scene", Some("dd")),
+            build_listing_row("textures/stone.png", "demo::Texture", Some("aa")),
+            build_listing_row("materials/red.material", "demo::Material", Some("bb")),
+            build_listing_row("models/cube.obj", "demo::Mesh", Some("cc")),
+            build_listing_row("models/loose.obj", "demo::Mesh", None),
+            build_listing_row("scenes/main.scene", "demo::Scene", Some("dd")),
         ];
         assert_eq!(
-            preview_asset_for(&asset_listings, "textures/stone.png", asset_root),
+            find_preview_asset(&asset_listings, "textures/stone.png", asset_root),
             Some(pill_renderer_api::editor::PreviewAsset::Texture {
                 path: asset_root
                     .join("textures/stone.png")
@@ -230,13 +237,13 @@ mod tests {
             })
         );
         assert_eq!(
-            preview_asset_for(&asset_listings, "materials/red.material", asset_root),
+            find_preview_asset(&asset_listings, "materials/red.material", asset_root),
             Some(pill_renderer_api::editor::PreviewAsset::Material {
                 guid: "bb".to_string()
             })
         );
         assert_eq!(
-            preview_asset_for(&asset_listings, "models/cube.obj", asset_root),
+            find_preview_asset(&asset_listings, "models/cube.obj", asset_root),
             Some(pill_renderer_api::editor::PreviewAsset::Mesh {
                 path: "models/cube.obj".to_string()
             })
@@ -244,13 +251,13 @@ mod tests {
         // A mesh is drawn from the store, so its preview names it under the name
         // the store holds it by, and the editor loads the file for it.
         assert_eq!(
-            preview_asset_for(&asset_listings, "models/loose.obj", asset_root),
+            find_preview_asset(&asset_listings, "models/loose.obj", asset_root),
             Some(pill_renderer_api::editor::PreviewAsset::Mesh {
                 path: "models/loose.obj".to_string()
             })
         );
-        assert!(preview_asset_for(&asset_listings, "scenes/main.scene", asset_root).is_none());
-        assert!(preview_asset_for(&asset_listings, "textures/missing.png", asset_root).is_none());
+        assert!(find_preview_asset(&asset_listings, "scenes/main.scene", asset_root).is_none());
+        assert!(find_preview_asset(&asset_listings, "textures/missing.png", asset_root).is_none());
     }
 
     /// A preview loads its asset by the row's own path, not by the absolute
@@ -261,23 +268,26 @@ mod tests {
     fn a_preview_loads_its_asset_by_the_rows_own_path() {
         let asset_root = Path::new("C:/project/res");
         let asset_listings = vec![
-            listing_row("materials/red.material", "demo::Material", Some("bb")),
-            listing_row("models/cube.obj", "demo::Mesh", Some("cc")),
+            build_listing_row("materials/red.material", "demo::Material", Some("bb")),
+            build_listing_row("models/cube.obj", "demo::Mesh", Some("cc")),
         ];
         assert_eq!(
-            preview_file(&asset_listings, "models/cube.obj", asset_root),
+            find_preview_store_path(&asset_listings, "models/cube.obj", asset_root),
             Some("models/cube.obj".to_string())
         );
         assert_eq!(
-            preview_file(&asset_listings, "materials/red.material", asset_root),
+            find_preview_store_path(&asset_listings, "materials/red.material", asset_root),
             Some("materials/red.material".to_string())
         );
         // A module row whose module is not loaded has no path to load from,
         // and one that is loaded is named by its path below that module's root.
-        let mut module_row = listing_row("textures/sky.png", "demo::Texture", Some("aa"));
+        let mut module_row = build_listing_row("textures/sky.png", "demo::Texture", Some("aa"));
         module_row.root = "a-module-that-is-not-loaded".to_owned();
         let listing_key = module_row.key();
-        assert_eq!(preview_file(&[module_row], &listing_key, asset_root), None);
+        assert_eq!(
+            find_preview_store_path(&[module_row], &listing_key, asset_root),
+            None
+        );
     }
 
     /// A module row's key starts with the extensions root. A row naming a
@@ -286,16 +296,16 @@ mod tests {
     #[test]
     fn a_modules_file_never_resolves_into_the_projects_tree() {
         let asset_root = Path::new("C:/project/res");
-        let mut module_row = listing_row("textures/sky.png", "demo::Texture", Some("aa"));
+        let mut module_row = build_listing_row("textures/sky.png", "demo::Texture", Some("aa"));
         module_row.root = "a-module-that-is-not-loaded".to_owned();
         let listing_key = module_row.key();
         assert_eq!(
             listing_key,
             "extensions/a-module-that-is-not-loaded/textures/sky.png"
         );
-        assert_eq!(preview_asset(&module_row, asset_root), None);
+        assert_eq!(select_preview_asset(&module_row, asset_root), None);
         assert_eq!(
-            preview_asset_for(&[module_row], &listing_key, asset_root),
+            find_preview_asset(&[module_row], &listing_key, asset_root),
             None
         );
     }

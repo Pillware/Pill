@@ -393,7 +393,7 @@ fn replace_atomically(target_file: &Path, bytes: &[u8]) -> Result<(), String> {
     ));
     std::fs::write(&temporary_file, bytes)
         .map_err(|error| format!("cannot write `{}`: {error}", temporary_file.display()))?;
-    std::fs::rename(&temporary_file, target_file).map_err(|error| {
+    pill_engine::asset_store::rename_replacing(&temporary_file, target_file).map_err(|error| {
         let _ = std::fs::remove_file(&temporary_file);
         format!("cannot replace `{}`: {error}", target_file.display())
     })

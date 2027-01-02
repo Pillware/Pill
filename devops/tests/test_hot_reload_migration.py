@@ -68,10 +68,15 @@ PROJECT_LIB_RS = NATIVE_PROJECT_LIB_RS
 # while extension modules are loaded overflows the host's stack - the module
 # artifacts bring their own component registries into the same reload - so this
 # suite runs the test project module-free and restores its settings afterwards. The
-# reload suites, which never change a schema, keep the usual module list.
+# reload suites, which never change a schema, keep the usual module list. The
+# session shows every log, so the scenarios read the host's lines whatever their
+# level and target.
 MODULE_FREE_SETTINGS = """name: "Native Test Project"
 build_binary_name: "NativeTestProject"
 modules: []
+host:
+  logging:
+    force_all_logs: true
 """
 PROJECT_SETTINGS_PATH = TEST_PROJECT_ROOT / "project_settings.yaml"
 
@@ -861,7 +866,7 @@ def run_suite(cycles: int) -> bool:
         cycle_passed = True
 
         try:
-            if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+            if not wait_for_startup(monitor, STARTUP_TIMEOUT):
                 print("  [FAIL] Standalone did not start in time.")
                 return False
             print("  [OK] Standalone started.")

@@ -7,8 +7,7 @@ files, and reads the timings from the log and the metrics export.
 
 They are benchmark-owned rather than examples or test projects, for the same
 reason the test projects are test-owned: a change made to a demo or for a suite
-never moves a stored measurement, and a clean checkout can run every benchmark
-without a developer's `examples/local` checkout.
+never moves a stored measurement.
 
 No benchmark spells a path to one. `devops/core/projects.py` names them
 (`BENCHMARK_PROJECTS`, and the roles `MINIMAL_SCENE_*`, `ECS_PERFORMANCE_*` and
@@ -24,7 +23,8 @@ edit.
 | --- | --- | --- |
 | [`minimal_scene/`](minimal_scene/README.md) | One cube, one camera, one light, spinning. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
 | [`ecs_performance/`](ecs_performance/README.md) | 100,000 pills moved through a curl noise field every frame. | `pills_iteration`, `pills_windowed` |
-| [`open_world/`](open_world/README.md) | A blank world whose camera rides a spline, recording every frame. | `flythrough` |
+| [`bistro/`](bistro/README.md) | The Bistro Exterior scene, with the camera on a rail down the main street. `fetch_bistro.py` downloads its assets first. | `flythrough --project devops/benchmarks/projects/bistro/bistro_rust` |
+| `open_world/` | A blank world whose camera rides a spline, recording every frame. Not in Git, so a fresh clone does not have it. | `flythrough` |
 
 ## Conventions
 

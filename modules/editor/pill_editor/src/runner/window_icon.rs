@@ -15,15 +15,15 @@
 //! - [`install_platform_icon`]: the icons a platform takes only from a window
 //!   that already exists - the Dock's on macOS (`macos_dock_icon`), the
 //!   toplevel's on a native Wayland session (`wayland_icon`).
-//! - [`decode`]: one PNG in the shape winit takes - square, 8-bit RGBA.
+//! - [`decode_icon`]: one PNG in the shape winit takes - square, 8-bit RGBA.
 //!
 //! # Design
 //!
 //! The icon files beside this crate are embedded in the binary, so the editor
 //! has its icons wherever it runs: no asset store, no project and no file
-//! beside the executable. They are rendered from the same mark the menu bar
-//! draws by `devops/tools/generate_app_icons.py`, so the window's icons and the
-//! menu bar's cannot disagree.
+//! beside the executable. They are rendered by
+//! `devops/tools/generate_app_icons.py` from the same mark the menu bar draws,
+//! so the window's icons and the menu bar's cannot disagree.
 //!
 //! Each platform draws the mark from a different place:
 //!
@@ -97,7 +97,7 @@ struct SquareRgbaImage {
     /// The pixels, four bytes each in R, G, B, A order.
     pixels: Vec<u8>,
     /// The width and the height, in pixels.
-    side: u32,
+    side_pixels: u32,
 }
 
 // =============================================================================
@@ -110,7 +110,7 @@ struct SquareRgbaImage {
 /// missing icon costs the window its picture, not the editor its window.
 #[must_use]
 pub(super) fn window_icon() -> Option<Icon> {
-    load(WINDOW_ICON_PNG)
+    load_icon(WINDOW_ICON_PNG)
 }
 
 /// The icon the editor's taskbar button draws.
@@ -120,7 +120,7 @@ pub(super) fn window_icon() -> Option<Icon> {
 #[cfg(windows)]
 #[must_use]
 pub(super) fn taskbar_icon() -> Option<Icon> {
-    load(TASKBAR_ICON_PNG)
+    load_icon(TASKBAR_ICON_PNG)
 }
 
 /// Gives the platform the icons it reads from a window that exists, or from
@@ -138,9 +138,10 @@ pub(super) fn install_platform_icon(window: &Window) {
     wayland_icon::install(window);
 }
 
-/// Decodes one embedded PNG, logging what it was when it will not do.
-fn load(png: &[u8]) -> Option<Icon> {
-    match decode(png) {
+/// Decodes one embedded PNG, logging the reason at warning level when the
+/// PNG will not do.
+fn load_icon(png_bytes: &[u8]) -> Option<Icon> {
+    match decode_icon(png_bytes) {
         Ok(icon) => Some(icon),
         Err(reason) => {
             warn!(
@@ -157,11 +158,12 @@ fn load(png: &[u8]) -> Option<Icon> {
 ///
 /// # Errors
 ///
-/// Returns a message naming what the file was when it is not a square,
-/// 8-bit-per-channel RGBA PNG, or when winit refuses the pixel data.
-fn decode(bytes: &[u8]) -> Result<Icon, String> {
-    let image = decode_square_rgba(bytes)?;
-    Icon::from_rgba(image.pixels, image.side, image.side)
+/// Returns a message when the PNG does not decode - its header or data does
+/// not read, or it is not a square, 8-bit-per-channel RGBA PNG - or when
+/// winit refuses the pixel data.
+fn decode_icon(png_bytes: &[u8]) -> Result<Icon, String> {
+    let image = decode_square_rgba_image(png_bytes)?;
+    Icon::from_rgba(image.pixels, image.side_pixels, image.side_pixels)
         .map_err(|error| format!("winit refused the pixels: {error}"))
 }
 
@@ -169,16 +171,17 @@ fn decode(bytes: &[u8]) -> Result<Icon, String> {
 ///
 /// # Errors
 ///
-/// Returns a message naming what the file was when its header or data does not
-/// read, or when it is not a square, 8-bit-per-channel RGBA PNG.
-fn decode_square_rgba(bytes: &[u8]) -> Result<SquareRgbaImage, String> {
-    let mut reader = png::Decoder::new(Cursor::new(bytes))
+/// Returns a message when the PNG's header or data does not read, when it
+/// reports no decoded size, or when it is not a square, 8-bit-per-channel RGBA
+/// PNG.
+fn decode_square_rgba_image(png_bytes: &[u8]) -> Result<SquareRgbaImage, String> {
+    let mut reader = png::Decoder::new(Cursor::new(png_bytes))
         .read_info()
         .map_err(|error| format!("the PNG header did not read: {error}"))?;
-    let capacity = reader
+    let pixel_buffer_size = reader
         .output_buffer_size()
         .ok_or_else(|| "the PNG reports no decoded size".to_owned())?;
-    let mut pixels = vec![0_u8; capacity];
+    let mut pixels = vec![0_u8; pixel_buffer_size];
     let frame = reader
         .next_frame(&mut pixels)
         .map_err(|error| format!("the PNG data did not decode: {error}"))?;
@@ -197,7 +200,7 @@ fn decode_square_rgba(bytes: &[u8]) -> Result<SquareRgbaImage, String> {
     }
     Ok(SquareRgbaImage {
         pixels,
-        side: frame.width,
+        side_pixels: frame.width,
     })
 }
 
@@ -239,7 +242,7 @@ mod macos_dock_icon {
     pub(super) fn install() {
         // Step 1: AppKit's application object is only reachable from the main
         // thread, and the marker is the proof the call is there.
-        let Some(main_thread) = MainThreadMarker::new() else {
+        let Some(main_thread_marker) = MainThreadMarker::new() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "the dock icon was not set: the call is off the main thread"
@@ -248,8 +251,8 @@ mod macos_dock_icon {
         };
         // Step 2: the image, read by AppKit from the `.icns` bytes, every size
         // the file carries included.
-        let icon_data = NSData::with_bytes(DOCK_ICON_ICNS);
-        let Some(icon_image) = NSImage::initWithData(NSImage::alloc(), &icon_data) else {
+        let dock_icon_data = NSData::with_bytes(DOCK_ICON_ICNS);
+        let Some(icon_image) = NSImage::initWithData(NSImage::alloc(), &dock_icon_data) else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "the dock icon was not set: AppKit could not read the embedded icns"
@@ -257,7 +260,7 @@ mod macos_dock_icon {
             return;
         };
         // Step 3: the application's icon image, which AppKit keeps.
-        let application = NSApplication::sharedApplication(main_thread);
+        let application = NSApplication::sharedApplication(main_thread_marker);
         // SAFETY: `application` is the shared NSApplication, reached through
         // the main-thread marker, so the message is sent on the thread AppKit
         // requires; `icon_image` is a live, retained NSImage that AppKit
@@ -328,7 +331,8 @@ mod wayland_icon {
     use pill_core::{debug, warn};
 
     use super::{
-        decode_square_rgba, SquareRgbaImage, APPLICATION_ID, TASKBAR_ICON_PNG, WINDOW_ICON_PNG,
+        decode_square_rgba_image, SquareRgbaImage, APPLICATION_ID, TASKBAR_ICON_PNG,
+        WINDOW_ICON_PNG,
     };
 
     /// The bytes one `argb8888` pixel takes.
@@ -374,8 +378,9 @@ mod wayland_icon {
     /// Wayland window and the compositor offers the protocol.
     ///
     /// An X11 window has nothing to do here: winit gave it the window icon from
-    /// its attributes. Every other outcome is logged, and a failure leaves the
-    /// window with the icon the compositor would have shown anyway.
+    /// its attributes, and the call returns without logging. Every other
+    /// outcome is logged, and a failure leaves the window with the icon the
+    /// compositor would have shown anyway.
     pub(super) fn install(window: &Window) {
         // Step 1: only a native Wayland window has a toplevel and a display of
         // its own to send the icon on.
@@ -412,10 +417,12 @@ mod wayland_icon {
     ///
     /// # Errors
     ///
-    /// Returns a message when the registry does not answer, when the compositor
-    /// offers the icon manager but not `wl_shm`, when the toplevel pointer is
-    /// not an `xdg_toplevel`, when an icon image does not decode or its shared
-    /// memory cannot be written, or when the requests cannot be flushed.
+    /// Returns a message when the registry does not answer, when the icon
+    /// manager does not bind, when the compositor offers the icon manager but
+    /// not `wl_shm`, when the toplevel pointer is not an `xdg_toplevel` or does
+    /// not wrap on the guest connection, when an icon image does not decode or
+    /// its shared memory cannot be written, when a pool or an image is too
+    /// large for a Wayland size, or when the requests cannot be flushed.
     fn send_toplevel_icon(
         display_pointer: NonNull<c_void>,
         toplevel_pointer: NonNull<c_void>,
@@ -425,8 +432,9 @@ mod wayland_icon {
         // created on. winit keeps it open for the rest of the run, and this
         // connection, kept just as long (Step 5), never closes it: a guest
         // backend leaves the display to its owner.
-        let backend = unsafe { Backend::from_foreign_display(display_pointer.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
+        let wayland_backend =
+            unsafe { Backend::from_foreign_display(display_pointer.as_ptr().cast()) };
+        let connection = Connection::from_backend(wayland_backend);
         let (globals, icon_queue) = registry_queue_init::<IgnoredIconEvents>(&connection)
             .map_err(|error| format!("the registry did not answer: {error}"))?;
         let queue_handle = icon_queue.handle();
@@ -469,8 +477,8 @@ mod wayland_icon {
     /// # Errors
     ///
     /// Returns a message when an embedded PNG does not decode, when the shared
-    /// memory file cannot be written, or when the pool would be larger than a
-    /// Wayland size can say.
+    /// memory file cannot be written, or when the pool or an image side would
+    /// be larger than a Wayland size can say.
     fn build_icon(
         shared_memory: &WlShm,
         icon_manager: &XdgToplevelIconManagerV1,
@@ -478,42 +486,46 @@ mod wayland_icon {
     ) -> Result<XdgToplevelIconV1, String> {
         // Step 1: both images, one after the other in one block of memory.
         let images = [
-            decode_square_rgba(WINDOW_ICON_PNG)?,
-            decode_square_rgba(TASKBAR_ICON_PNG)?,
+            decode_square_rgba_image(WINDOW_ICON_PNG)?,
+            decode_square_rgba_image(TASKBAR_ICON_PNG)?,
         ];
-        let pool_bytes: Vec<u8> = images.iter().flat_map(premultiplied_argb8888).collect();
-        let pool_size = i32::try_from(pool_bytes.len())
+        let pool_bytes: Vec<u8> = images.iter().flat_map(to_premultiplied_argb8888).collect();
+        let pool_size_bytes = i32::try_from(pool_bytes.len())
             .map_err(|_| format!("a {}-byte pool is too large for wl_shm", pool_bytes.len()))?;
-        let pool_file = shared_memory_file(&pool_bytes)?;
+        let pool_file = create_shared_memory_file(&pool_bytes)?;
         // Step 2: the pool over that memory, one buffer per image, and the
         // icon that carries them. The pool's memory is never written again,
         // which the protocol requires of a buffer once it is added.
-        let pool = shared_memory.create_pool(pool_file.as_fd(), pool_size, queue_handle, ());
+        let pool = shared_memory.create_pool(pool_file.as_fd(), pool_size_bytes, queue_handle, ());
         let icon = icon_manager.create_icon(queue_handle, ());
-        let mut offset = 0_i32;
+        let mut pool_offset_bytes = 0_i32;
         for image in &images {
-            let side = i32::try_from(image.side)
-                .map_err(|_| format!("a {}-pixel icon is too large for wl_shm", image.side))?;
-            let stride = side * BYTES_PER_PIXEL as i32;
+            let side_pixels = i32::try_from(image.side_pixels).map_err(|_| {
+                format!("a {}-pixel icon is too large for wl_shm", image.side_pixels)
+            })?;
+            let stride_bytes = side_pixels * BYTES_PER_PIXEL as i32;
             let buffer = pool.create_buffer(
-                offset,
-                side,
-                side,
-                stride,
+                pool_offset_bytes,
+                side_pixels,
+                side_pixels,
+                stride_bytes,
                 wl_shm::Format::Argb8888,
                 queue_handle,
                 (),
             );
             icon.add_buffer(&buffer, ICON_BUFFER_SCALE);
-            offset += stride * side;
+            pool_offset_bytes += stride_bytes * side_pixels;
         }
         Ok(icon)
     }
 
-    /// One image's pixels in `wl_shm`'s `argb8888` layout: each pixel a
-    /// little-endian `0xAARRGGBB` word - so B, G, R, A in memory - with the
-    /// colour premultiplied by alpha, which is how Wayland composites a buffer.
-    pub(super) fn premultiplied_argb8888(image: &SquareRgbaImage) -> impl Iterator<Item = u8> + '_ {
+    /// One image's pixels in `wl_shm`'s `argb8888` layout. Each pixel is a
+    /// little-endian `0xAARRGGBB` word - so B, G, R, A in memory - and the
+    /// colour is premultiplied by alpha, which is how Wayland composites a
+    /// buffer.
+    pub(super) fn to_premultiplied_argb8888(
+        image: &SquareRgbaImage,
+    ) -> impl Iterator<Item = u8> + '_ {
         let (whole_pixels, _) = image.pixels.as_chunks::<BYTES_PER_PIXEL>();
         whole_pixels.iter().flat_map(|&[red, green, blue, alpha]| {
             // Rounded to the nearest step, so an opaque channel keeps its value.
@@ -528,7 +540,7 @@ mod wayland_icon {
         })
     }
 
-    /// Writes `bytes` to a file the compositor can map, which only this user
+    /// Writes `pool_bytes` to a file the compositor can map, which only this user
     /// can open and which is unlinked at once, so nothing is left on disk
     /// however the process ends.
     ///
@@ -538,7 +550,7 @@ mod wayland_icon {
     /// # Errors
     ///
     /// Returns a message naming the file when it cannot be created or written.
-    fn shared_memory_file(bytes: &[u8]) -> Result<File, String> {
+    fn create_shared_memory_file(pool_bytes: &[u8]) -> Result<File, String> {
         // Step 1: a new file, private to this user, named for this process.
         let runtime_directory = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -563,7 +575,7 @@ mod wayland_icon {
             );
         }
         // Step 3: the pixels, which the compositor maps from the descriptor.
-        file.write_all(bytes)
+        file.write_all(pool_bytes)
             .map_err(|error| format!("{} did not take the icon: {error}", file_path.display()))?;
         Ok(file)
     }
@@ -578,8 +590,8 @@ mod tests {
     use super::*;
 
     /// The pixel size one embedded PNG declares, read from its header.
-    fn declared_size(png: &[u8]) -> (u32, u32) {
-        let reader = png::Decoder::new(Cursor::new(png))
+    fn read_declared_pixel_size(png_bytes: &[u8]) -> (u32, u32) {
+        let reader = png::Decoder::new(Cursor::new(png_bytes))
             .read_info()
             .expect("the embedded PNG has a readable header");
         (reader.info().width, reader.info().height)
@@ -588,11 +600,11 @@ mod tests {
     /// The window icon is the small square every platform's title strip draws.
     #[test]
     fn the_window_icon_is_a_small_square_that_decodes() {
-        assert_eq!(declared_size(WINDOW_ICON_PNG), (64, 64));
+        assert_eq!(read_declared_pixel_size(WINDOW_ICON_PNG), (64, 64));
         assert!(
-            decode(WINDOW_ICON_PNG).is_ok(),
+            decode_icon(WINDOW_ICON_PNG).is_ok(),
             "the window icon decodes: {:?}",
-            decode(WINDOW_ICON_PNG).err()
+            decode_icon(WINDOW_ICON_PNG).err()
         );
     }
 
@@ -602,11 +614,11 @@ mod tests {
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     #[test]
     fn the_taskbar_icon_is_the_larger_square_windows_scales_from() {
-        assert_eq!(declared_size(TASKBAR_ICON_PNG), (256, 256));
+        assert_eq!(read_declared_pixel_size(TASKBAR_ICON_PNG), (256, 256));
         assert!(
-            decode(TASKBAR_ICON_PNG).is_ok(),
+            decode_icon(TASKBAR_ICON_PNG).is_ok(),
             "the taskbar icon decodes: {:?}",
-            decode(TASKBAR_ICON_PNG).err()
+            decode_icon(TASKBAR_ICON_PNG).err()
         );
     }
 
@@ -628,10 +640,10 @@ mod tests {
 
     /// A one-pixel image, so a conversion's bytes can be read off directly.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn one_pixel(rgba: [u8; 4]) -> SquareRgbaImage {
+    fn build_one_pixel_image(rgba: [u8; 4]) -> SquareRgbaImage {
         SquareRgbaImage {
             pixels: rgba.to_vec(),
-            side: 1,
+            side_pixels: 1,
         }
     }
 
@@ -640,7 +652,8 @@ mod tests {
     #[test]
     fn an_opaque_wayland_pixel_is_stored_blue_green_red_alpha() {
         let bytes: Vec<u8> =
-            wayland_icon::premultiplied_argb8888(&one_pixel([10, 20, 30, 255])).collect();
+            wayland_icon::to_premultiplied_argb8888(&build_one_pixel_image([10, 20, 30, 255]))
+                .collect();
         assert_eq!(bytes, [30, 20, 10, 255]);
     }
 
@@ -650,10 +663,12 @@ mod tests {
     #[test]
     fn a_translucent_wayland_pixel_is_premultiplied() {
         let half: Vec<u8> =
-            wayland_icon::premultiplied_argb8888(&one_pixel([255, 0, 200, 128])).collect();
+            wayland_icon::to_premultiplied_argb8888(&build_one_pixel_image([255, 0, 200, 128]))
+                .collect();
         assert_eq!(half, [100, 0, 128, 128]);
         let clear: Vec<u8> =
-            wayland_icon::premultiplied_argb8888(&one_pixel([255, 255, 255, 0])).collect();
+            wayland_icon::to_premultiplied_argb8888(&build_one_pixel_image([255, 255, 255, 0]))
+                .collect();
         assert_eq!(clear, [0, 0, 0, 0]);
     }
 
@@ -662,12 +677,12 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn the_embedded_images_fill_their_wayland_buffers_exactly() {
-        for png in [WINDOW_ICON_PNG, TASKBAR_ICON_PNG] {
-            let image = decode_square_rgba(png).expect("the embedded PNG decodes");
-            let side = image.side as usize;
+        for png_bytes in [WINDOW_ICON_PNG, TASKBAR_ICON_PNG] {
+            let image = decode_square_rgba_image(png_bytes).expect("the embedded PNG decodes");
+            let side_pixels = image.side_pixels as usize;
             assert_eq!(
-                wayland_icon::premultiplied_argb8888(&image).count(),
-                side * side * wayland_icon::BYTES_PER_PIXEL
+                wayland_icon::to_premultiplied_argb8888(&image).count(),
+                side_pixels * side_pixels * wayland_icon::BYTES_PER_PIXEL
             );
         }
     }

@@ -19,9 +19,13 @@
 //!
 //! A loaded artifact shares its declaration collection with the images already
 //! mapped in the process, so the host takes a baseline before mapping it. The
-//! last test takes such a baseline and proves the declarations that came before
+//! baseline test takes such a baseline and proves the declarations that came before
 //! it stay unregistered. That is what keeps a reloaded generation from
 //! registering the retired generation's systems a second time.
+//!
+//! An artifact that links another module's crate holds that crate's declarations
+//! too. The last test names this crate after another owner, and proves only
+//! that owner's load registers them.
 
 // External crates
 use pill_engine::component_registry;
@@ -29,6 +33,7 @@ use pill_engine::system;
 use pill_engine::Engine;
 use pill_engine::ResMut;
 use pill_engine::Resource;
+use pill_engine::SystemOwner;
 
 /// The order the declared systems ran in, shared through the world so the
 /// scheduler cannot run them concurrently.
@@ -202,4 +207,31 @@ fn a_load_baseline_leaves_the_declarations_taken_before_it_alone() {
         6,
         "without a baseline the declarations register"
     );
+}
+
+/// A loaded image registers the systems of a crate that is a module of its own
+/// only when that module is the one loading, so an image that links the crate
+/// does not run its systems a second time.
+#[test]
+fn a_linked_modules_systems_register_only_for_that_module() {
+    let module_owner = SystemOwner::extension(0);
+    let linking_owner = SystemOwner::extension(1);
+    let mut engine = Engine::new();
+    engine.set_system_owner_name(module_owner, env!("CARGO_CRATE_NAME"));
+    engine.set_system_owner_name(linking_owner, "linking_module");
+
+    for (system_owner, expected_system_count) in [(linking_owner, 0), (module_owner, 6)] {
+        engine.begin_module_registration(system_owner);
+        pill_engine::declarations::with_declaration_baseline(
+            pill_engine::declarations::DeclarationBaseline::default(),
+            || {
+                component_registry::run_artifact_registration(
+                    &mut engine,
+                    component_registry::no_registration,
+                );
+            },
+        );
+        engine.end_module_registration();
+        assert_eq!(engine.system_snapshots().len(), expected_system_count);
+    }
 }

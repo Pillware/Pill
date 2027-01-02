@@ -33,7 +33,7 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::utils::format_error_chain;
 use pill_core::warn;
-use pill_core::{error, info};
+use pill_core::{debug, error, info};
 // Coloured log blocks for the patch reports and the generation listing.
 use pill_core::telemetry::{log_block_colored, Colorize};
 use pill_engine::Engine;
@@ -387,22 +387,11 @@ impl DevHost {
     /// without driving a GUI.
     fn bump_editor_revision(&mut self) {
         self.editor_revision = self.editor_revision.wrapping_add(1);
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             revision = self.editor_revision,
             "editor revision bumped"
         );
-    }
-
-    /// Names of the loaded extensions, in `SystemOwner` order.
-    ///
-    /// `SystemOwner::extension(i)` is `i + 1`, so index `i` of this
-    /// vector labels owner `i + 1`; owner `0` is the project.
-    pub fn extension_names(&self) -> Vec<String> {
-        self.extensions
-            .iter()
-            .map(|slot| slot.name().to_string())
-            .collect()
     }
 
     /// Every subject this host registers systems for, with its owner: the
@@ -484,7 +473,7 @@ impl DevHost {
             .find(|slot| slot.name() == module_name)
         {
             slot.request_reload();
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = module_name,
                 "module rebuild requested"
@@ -678,7 +667,7 @@ impl DevHost {
         };
         let (written, failed) = registry.ensure_all_metadata(assets, &directory);
         for name in &written {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 asset = name.as_str(),
                 "[assets] wrote missing metadata"
@@ -691,7 +680,7 @@ impl DevHost {
                 "[assets] could not write missing metadata: {error}"
             );
         }
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             written = written.len(),
             failed = failed.len(),
@@ -955,7 +944,7 @@ impl RenderingHost {
                     .iter()
                     .filter(|system| system.name == "rendering")
                     .count();
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     outcome = ?outcome,
                     rendering_systems,
@@ -1005,7 +994,7 @@ impl RenderingHost {
             _ => false,
         };
         if data_reloaded {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 layout_changed = data_layout_changed,
                 "the renderer's data crate reloaded; rebuilding the renderer against it"
@@ -1031,7 +1020,7 @@ impl RenderingHost {
                     reason = ?reason,
                     "rendering paused: the renderer is not built against the current data layout; the window keeps its last frame until a renderer edit builds and loads"
                 ),
-                None => info!(
+                None => debug!(
                     target: telemetry_target::HOT_RELOAD,
                     "rendering resumed: the renderer is built against the current data layout"
                 ),
@@ -1166,7 +1155,7 @@ impl RenderingHost {
             match registry.reimport(assets, path) {
                 Ok(outcome) => {
                     delivered = true;
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         asset = shader.source_relative_path.as_str(),
                         guid = %guid_text(outcome.guid),
@@ -1446,7 +1435,7 @@ fn cook_project_shader_sources(asset_directory: &Path) {
         asset_directory,
         &include_directories,
     ) {
-        Ok(report) => info!(
+        Ok(report) => debug!(
             target: telemetry_target::HOT_RELOAD,
             directory = %asset_directory.display(),
             include_directories = include_directories.len(),
@@ -1604,7 +1593,17 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // and apply the project's log levels so the build and load below are
     // already logged at them.
     let host_config = host_config.into();
-    if let Err(error) = pill_player::apply_logging_settings(host_config.settings.logging()) {
+    let module_names: Vec<&str> = host_config
+        .extensions
+        .iter()
+        .map(|extension_config| extension_config.name.as_str())
+        .chain(host_config.renderer.as_deref())
+        .collect();
+    if let Err(error) = pill_player::apply_logging_settings(
+        host_config.settings.logging(),
+        &module_names,
+        &host_config.project.name,
+    ) {
         pill_core::warn!(
             target: telemetry_target::ENGINE,
             "the project's logging settings were not applied: {error}"
@@ -1775,6 +1774,23 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     //
     // Each module gets its own owner tag and its own generation counter, which
     // is what keeps later reloads from affecting each other.
+    //
+    // Every subject is named before the first one loads, so a crate that is a
+    // module of its own registers its systems once, whichever image links it. A
+    // module that fails here and loads on a later retry has its name too.
+    for (index, extension_config) in host_config.extensions.iter().enumerate() {
+        runtime
+            .engine_mut()
+            .set_system_owner_name(extension_owner(index), &extension_config.name);
+    }
+    runtime
+        .engine_mut()
+        .set_system_owner_name(SystemOwner::PROJECT, &project_module_config.name);
+    if let Some(project_editor) = &host_config.project_editor {
+        runtime
+            .engine_mut()
+            .set_system_owner_name(SystemOwner::PROJECT_EDITOR, &project_editor.name);
+    }
     let mut extensions = Vec::with_capacity(host_config.extensions.len());
     let mut pending_modules: Vec<PendingModule> = Vec::new();
     // Each loaded extension carries its own patch session, attached as it
@@ -1957,7 +1973,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             );
             match loaded {
                 Ok(slot) => {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         module = configuration.name.as_str(),
                         "the project's editor crate loaded"
@@ -2011,7 +2027,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             }
         }
     } else {
-        info!(
+        debug!(
             target: telemetry_target::ENGINE,
             setting = crate::switches::HOT_RELOADING_SETTING,
             "source watching is switched off; edits are not noticed until the host restarts"
@@ -2065,7 +2081,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // itself - an interface nothing mentions is one nobody uses. Rollback only
     // exists for patches, so it is not mentioned when patching is off.
     if switches.function_hot_patching {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "Patch rollback: write `function@generation`, `function@previous` or `list` to {}",
             ROLLBACK_REQUEST_FILE
@@ -2330,7 +2346,7 @@ fn renderer_shader_tree(workspace_root: &Path, renderer: &str) -> (String, PathB
 #[cfg(feature = "rendering")]
 fn start_shader_watcher(host: &DevHost) -> Option<crate::watchers::ShaderWatcher> {
     if !host.switches.assets_hot_reloading {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             setting = crate::switches::ASSETS_HOT_RELOADING_SETTING,
             "shader hot reloading is switched off; shader edits are not noticed until the host restarts"
@@ -2368,7 +2384,7 @@ type RendererModule = crate::renderer_module::RendererModule;
 #[cfg(feature = "rendering")]
 fn start_project_shader_watcher(host: &DevHost) -> Option<crate::watchers::ShaderWatcher> {
     if !host.switches.assets_hot_reloading {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             setting = crate::switches::ASSETS_HOT_RELOADING_SETTING,
             "project shader hot reloading is switched off; shader edits are not noticed until the host restarts"
@@ -2830,14 +2846,14 @@ fn apply_settings_edits(host: &mut DevHost) {
                 for name in modules_to_rebuild {
                     match host.extensions.iter_mut().find(|slot| slot.name() == name) {
                         Some(slot) => {
-                            info!(
+                            debug!(
                                 target: telemetry_target::HOT_RELOAD,
                                 module = name.as_str(),
                                 "a build option moved; rebuilding the module"
                             );
                             slot.request_reload();
                         }
-                        None => info!(
+                        None => debug!(
                             target: telemetry_target::HOT_RELOAD,
                             module = name.as_str(),
                             "a build option moved; this host does not load the module, which takes it at the next start"
@@ -2875,7 +2891,7 @@ fn fast_patching_allowed(host: &mut DevHost) -> bool {
     }
     if !host.patch_switched_off_logged {
         host.patch_switched_off_logged = true;
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             setting = crate::switches::FUNCTION_HOT_PATCHING_SETTING,
             "per-function hot patching is switched off; a watched edit rebuilds and reloads instead"
@@ -2982,6 +2998,14 @@ fn begin_patch_attempt(
 ) -> bool {
     match session.begin_attempt() {
         Ok(attempt) => {
+            // Logged only once the edit qualifies, so an edit that needs a full
+            // reload reports the module trigger alone.
+            info!(
+                target: telemetry_target::HOT_RELOAD,
+                function = attempt.join_function_names().as_str(),
+                generation = pending_generation,
+                "function hot reload triggered"
+            );
             // The build runs on its own thread. The pending generation counts
             // as handled only once its replacement is installed, which is what
             // keeps a save that arrives mid-build pending.
@@ -3141,7 +3165,7 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
     let mut replaced = false;
     match report.outcome {
         BuildOutcome::Compiled { milliseconds } => {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = host.project_module_config.name.as_str(),
                 compile_ms = milliseconds,
@@ -3150,7 +3174,7 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
             host.loaded_project
                 .record_assembly_rebuilt_at(report.finished_at);
             host.loaded_project.notify_assembly_replaced();
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "C# build complete; polling managed loader"
             );
@@ -3180,7 +3204,7 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
         BuildOutcome::Full(Ok(())) => {
             host.loaded_project
                 .record_assembly_rebuilt_at(report.finished_at);
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "C# build complete; polling managed loader"
             );
@@ -3244,7 +3268,7 @@ fn reload_project_editor_if_changed(host: &mut DevHost) {
     );
     match outcome {
         ReloadOutcome::Reloaded { generation } => {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = slot.name(),
                 generation,
@@ -3313,7 +3337,7 @@ fn note_replaced_project(host: &mut DevHost, build_ms: u64) {
     // The project's editor crate follows the project's reload: queued here,
     // run by the module pass, which owns building and swapping it.
     if let Some(slot) = &mut host.project_editor {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = slot.name(),
             "the project reloaded; queuing its editor crate's reload"
@@ -3470,7 +3494,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         native_build_finished && host.runtime.engine().world().loads_in_flight();
     if native_build_finished {
         if commit_waits_for_loads && !host.reload_waits_for_loads {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "hot reload waits for the world's loads to finish"
             );
@@ -3555,7 +3579,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 .iter_mut()
                 .filter(|other| other.is_editor_crate() && other.folder() == folder)
             {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = editor_slot.name(),
                     "a runtime crate of the folder reloaded; queuing the editor crate's reload"
@@ -3572,7 +3596,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 // once the borrow below ends; forgetting is idempotent, so doing it
                 // once after the loop is the same as doing it per reload.
                 any_module_reloaded = true;
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = slot.name(),
                     generation,
@@ -3594,7 +3618,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 //
                 // The check is cheap: one small manifest read.
                 if project_depends_on_crate(workspace_root, project_module_config, slot.name()) {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         module = slot.name(),
                         "module is a direct dependency of the project; queuing a project reload"
@@ -3689,7 +3713,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         }
         crate::csharp::publish_mirror_methods(&rows);
         if needs_csharp_reload {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "module reload changed the C# mirror surface; queuing a C# project reload"
             );
@@ -3741,7 +3765,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
     // the first boundary after the load is done.
     let loads_in_flight = host.runtime.engine().world().loads_in_flight();
     if reload_pending && loads_in_flight && !host.reload_waits_for_loads {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "hot reload waits for the world's loads to finish"
         );
@@ -3754,7 +3778,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
             target: telemetry_target::HOT_RELOAD,
             generation = source_edit_generation,
             queued = queued_reload_generation,
-            "hot reload triggered"
+            "module hot reload triggered"
         );
 
         // Count the reload as caused by the watcher signal that asked for it,
@@ -3903,7 +3927,7 @@ fn suspend_stale_subjects(host: &mut DevHost) {
                 .engine_mut()
                 .set_systems_enabled_for_owner(owner, true);
             host.stale_suspended_owners.retain(|other| *other != owner);
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = subject.as_str(),
                 "systems resumed: rebuilt against the current shared component layouts"
@@ -3973,7 +3997,7 @@ fn start_asset_watcher(
     assets_hot_reloading: bool,
 ) -> Option<crate::watchers::AssetWatcher> {
     if !assets_hot_reloading {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             setting = crate::switches::ASSETS_HOT_RELOADING_SETTING,
             "[assets] asset hot reloading is switched off; asset edits are not noticed until the host restarts"
@@ -4027,7 +4051,7 @@ fn guid_text(guid: Option<AssetGuid>) -> String {
 /// A strict project cannot stop here: the modules are already loaded, and the
 /// teardown that a start-up error would skip is what keeps their values safe.
 /// So a strict run reports the problem and keeps the values it has. The strict
-/// switch still fails a bad `host:`, `engine:` or `editor:` setting, which is
+/// switch still fails a bad `host:` or `engine:` setting, which is
 /// caught before anything loads.
 fn apply_declared_module_settings(engine: &mut Engine, project_directory: &Path) {
     let registrations: Vec<_> = engine.module_settings_registrations().copied().collect();
@@ -4060,7 +4084,7 @@ fn apply_declared_module_settings(engine: &mut Engine, project_directory: &Path)
     }
     for registration in registrations {
         match (registration.apply)(engine.world_mut(), &resolution) {
-            Some(SettingsOutcome::Applied) => info!(
+            Some(SettingsOutcome::Applied) => debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = registration.module,
                 "[settings] applied a module's declared settings"
@@ -4070,7 +4094,7 @@ fn apply_declared_module_settings(engine: &mut Engine, project_directory: &Path)
                 module = registration.module,
                 "[settings] refused a module's declared settings; the module keeps the values it has"
             ),
-            None => info!(
+            None => debug!(
                 target: telemetry_target::HOT_RELOAD,
                 module = registration.module,
                 "[settings] the module registered settings but its manager is not in the world"
@@ -4147,7 +4171,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
             } if is_asset(&source) => {
                 let path = Path::new(&source);
                 if let Ok(Some(old_name)) = registry.follow_move(assets, path) {
-                    info!(
+                    debug!(
                         target: telemetry_target::HOT_RELOAD,
                         from = old_name.as_str(),
                         to = source.as_str(),
@@ -4164,7 +4188,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                 let import_outcome =
                     registry.import(assets, path, pill_engine::MetadataPolicy::CreateIfMissing);
                 match import_outcome {
-                    Ok(outcome) if !outcome.previously_loaded() => info!(
+                    Ok(outcome) if !outcome.previously_loaded() => debug!(
                         target: telemetry_target::HOT_RELOAD,
                         asset = source.as_str(),
                         guid = %guid_text(outcome.guid),
@@ -4208,7 +4232,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                 if ensure_metadata && !moved_from.contains(&source) =>
             {
                 match registry.ensure_metadata(assets, Path::new(&source)) {
-                    Ok(Some(guid)) => info!(
+                    Ok(Some(guid)) => debug!(
                         target: telemetry_target::HOT_RELOAD,
                         asset = source.as_str(),
                         guid = %guid,
@@ -4226,7 +4250,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                 if !moved_from.contains(&source)
                     && registry.is_loaded(assets, Path::new(&source)) =>
             {
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     asset = source.as_str(),
                     "[assets] metadata file deleted; the loaded asset keeps its guid and settings until the next run"
@@ -4256,7 +4280,7 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                 "[assets] two files claim one guid; the second is not indexed"
             );
         }
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             paths = touched_paths.len(),
             assets = database.len(),
@@ -4314,7 +4338,7 @@ fn log_reimport(
     outcome: Result<pill_engine::ErasedImportOutcome, String>,
 ) {
     match outcome {
-        Ok(outcome) => info!(
+        Ok(outcome) => debug!(
             target: telemetry_target::HOT_RELOAD,
             asset = source,
             guid = %guid_text(outcome.guid),
@@ -4495,7 +4519,7 @@ fn process_patch_faults(host: &mut DevHost) {
 fn print_patch_generations(host: &DevHost) {
     let generations = host.patch_generations();
     if generations.is_empty() {
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "No patch generations yet; edit a function body to create one"
         );
@@ -4517,7 +4541,7 @@ fn print_patch_generations(host: &DevHost) {
             .dimmed()
             .to_string(),
     );
-    info!(
+    debug!(
         target: telemetry_target::HOT_RELOAD,
         "{}",
         log_block_colored(
@@ -4585,13 +4609,15 @@ fn report_patch_outcome(outcome: crate::hot_patch::PatchOutcome) -> bool {
                 if best_effort { " - best effort" } else { "" }
             );
             // `[hot] <function> LIVE <ms> ms (generation <n> via <route>` is the
-            // text `devops/tests/test_hot_patch_coverage.py` parses; keep it.
+            // text `devops/tests/test_hot_patch_coverage.py` parses; keep it. The
+            // line is `DEBUG` because the host notice pushed below already tells
+            // a person that the patch is live.
             let note = if best_effort {
                 note.yellow()
             } else {
                 note.dimmed()
             };
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "{}",
                 log_block_colored(
@@ -4621,7 +4647,7 @@ fn report_patch_outcome(outcome: crate::hot_patch::PatchOutcome) -> bool {
             true
         }
         crate::hot_patch::PatchOutcome::NotPatchable { refusal } => {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 code = refusal.code,
                 detail = refusal.detail.as_str(),

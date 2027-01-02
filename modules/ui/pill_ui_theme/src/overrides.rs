@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 // Current crate
+use crate::editor_tokens::EditorTokensOverrides;
 use crate::theme::ThemeError;
 
 // =============================================================================
@@ -54,6 +55,9 @@ pub struct ThemeOverrides {
     pub widgets: WidgetsOverrides,
     /// The font paths this document names.
     pub fonts: FontsOverrides,
+    /// The editor's own tokens. A game theme may carry the section; the game
+    /// never reads it.
+    pub editor: EditorTokensOverrides,
 }
 
 impl ThemeOverrides {
@@ -134,10 +138,18 @@ pub struct PaletteOverrides {
     pub log_info: Option<String>,
     /// See [`Palette::log_debug`](crate::theme::Palette::log_debug).
     pub log_debug: Option<String>,
+    /// See [`Palette::log_trace`](crate::theme::Palette::log_trace).
+    pub log_trace: Option<String>,
     /// See [`Palette::log_warn`](crate::theme::Palette::log_warn).
     pub log_warn: Option<String>,
     /// See [`Palette::log_error`](crate::theme::Palette::log_error).
     pub log_error: Option<String>,
+    /// See [`Palette::log_target`](crate::theme::Palette::log_target).
+    pub log_target: Option<String>,
+    /// See [`Palette::log_dim`](crate::theme::Palette::log_dim).
+    pub log_dim: Option<String>,
+    /// See [`Palette::log_stripe`](crate::theme::Palette::log_stripe).
+    pub log_stripe: Option<String>,
 }
 
 // =============================================================================
@@ -150,8 +162,8 @@ pub struct PaletteOverrides {
 pub struct TextStyleOverride {
     /// The size in points. It must be a positive, finite number.
     pub size: Option<f32>,
-    /// The family: `proportional`, `monospace` or `display`. The aliases
-    /// `body` and `mono` are accepted too.
+    /// The family: `proportional`, `monospace`, `display` or `semibold`. The
+    /// aliases `body` and `mono` are accepted too.
     pub family: Option<String>,
 }
 
@@ -201,6 +213,8 @@ pub struct SpacingOverrides {
     pub scroll_bar_width: Option<f32>,
     /// See [`Spacing::scroll_floating`](crate::theme::Spacing::scroll_floating).
     pub scroll_floating: Option<bool>,
+    /// See [`Spacing::scroll_handle_always_visible`](crate::theme::Spacing::scroll_handle_always_visible).
+    pub scroll_handle_always_visible: Option<bool>,
 }
 
 /// The shape values [`ThemeOverrides`] can change.
@@ -307,6 +321,8 @@ pub struct FontsOverrides {
     pub display: Option<String>,
     /// The monospace font's path.
     pub monospace: Option<String>,
+    /// The semibold font's path.
+    pub semibold: Option<String>,
 }
 
 // =============================================================================

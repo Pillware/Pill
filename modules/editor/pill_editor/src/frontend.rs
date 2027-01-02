@@ -3,8 +3,7 @@
 //! # Responsibilities
 //!
 //! - Declares [`EditorError`], what an editor run can end with: event-loop,
-//!   window and GPU device creation, host setup, or a frame through the
-//!   project's renderer.
+//!   window and GPU device creation, host setup, or the project's renderer.
 //!
 //! # Design
 //!
@@ -36,7 +35,8 @@ pub enum EditorError {
     #[transparent]
     Host(#[from] pill_core::error::HostError),
 
-    /// A frame through the project's renderer failed.
+    /// The renderer failed: registration or attach, the GPU's surface or
+    /// device, a resource it needs, or a frame it could not draw.
     #[transparent]
     Renderer(#[from] pill_player::RendererError),
 

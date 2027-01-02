@@ -168,6 +168,15 @@ def check_flags_choose_the_posture(failures: list) -> None:
         f"--editor starts the editor crate, which needs no window feature: {editor}",
         failures,
     )
+    callstack = print_command(
+        RENDERING_PROJECT, "--editor", "--editor-ui-debugger-callstack"
+    )
+    check(
+        "cargo run -p pill_editor" in callstack
+        and "--features editor_ui_debugger_callstack" in callstack,
+        f"--editor-ui-debugger-callstack adds egui's callstack feature: {callstack}",
+        failures,
+    )
     page = cli("run", str(RENDERING_PROJECT), "--web", "--print-command")
     check(
         page.returncode == 0

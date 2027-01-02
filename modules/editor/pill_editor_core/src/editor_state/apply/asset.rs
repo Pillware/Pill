@@ -97,7 +97,7 @@ pub(super) fn apply(
                 // nothing is recorded.
                 return Ok(CommandOutcome::plain());
             }
-            Ok(CommandOutcome::inverse(EditorCommand::RemoveFiles {
+            Ok(CommandOutcome::with_inverse(EditorCommand::RemoveFiles {
                 paths: created_paths,
                 sources: sources.clone(),
                 destination: destination.clone(),
@@ -112,12 +112,13 @@ pub(super) fn apply(
             for path in paths {
                 match std::fs::remove_file(path) {
                     Ok(()) => {}
-                    // Already gone is the state undo wanted anyway.
+                    // A file that is already gone is the state the undo
+                    // wanted, so it is not an error.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(format!("{command:?}: {error}")),
                 }
             }
-            Ok(CommandOutcome::inverse(EditorCommand::ImportFiles {
+            Ok(CommandOutcome::with_inverse(EditorCommand::ImportFiles {
                 sources: sources.clone(),
                 destination: destination.clone(),
             }))
@@ -129,7 +130,7 @@ pub(super) fn apply(
             name,
             overwrite,
         } => {
-            let root = asset_authoring_root()?;
+            let root = asset_authoring_directory()?;
             let registry = engine
                 .world()
                 .get_resource::<pill_engine::ImportRegistry>()
@@ -160,7 +161,7 @@ pub(super) fn apply(
                 } else {
                     return Err(format!(
                         "{command:?}: the folder `{}` does not exist",
-                        asset_slash(&relative_folder)
+                        to_asset_command_path(&relative_folder)
                     ));
                 }
             }
@@ -172,7 +173,7 @@ pub(super) fn apply(
             if existing && overwrite.is_none() {
                 return Err(format!(
                     "{command:?}: `{}` already exists",
-                    asset_slash(&relative)
+                    to_asset_command_path(&relative)
                 ));
             }
             // The bytes the replace overwrites, kept so a write that fails
@@ -181,16 +182,17 @@ pub(super) fn apply(
                 Some(std::fs::read(&destination).map_err(|error| {
                     format!(
                         "{command:?}: cannot read `{}`: {error}",
-                        asset_slash(&relative)
+                        to_asset_command_path(&relative)
                     )
                 })?)
             } else {
                 None
             };
-            // The asset store's guid for this path wins. A reference to an
-            // asset is written as its guid, so the guid the store already
-            // holds is the one to keep; only a path the store does not know
-            // falls back to the guid in the file being replaced.
+            // When the replace keeps a guid, the asset store's guid for this
+            // path wins. A reference to an asset is written as its guid, so
+            // the guid the store already holds is the one to keep. Only a
+            // path the store does not know falls back to the guid in the file
+            // being replaced.
             let loaded_guid = registry.guid_by_path(assets, &relative);
             let kept_guid = match overwrite {
                 Some(true) => {
@@ -208,10 +210,10 @@ pub(super) fn apply(
                     format!("{command:?}: no random source for a guid: {error}")
                 })?,
             };
-            // Drop an asset the store still holds under this path, unless
-            // this write keeps its guid: an import refuses a path that is
-            // loaded under a different guid than the file carries, and the
-            // file written below carries the guid chosen here.
+            // Drop an asset the store still holds under this path unless this
+            // write keeps its guid. An import refuses a path that is loaded
+            // under a different guid than the file carries, and the file
+            // written below carries the guid chosen here.
             let reloads_loaded = loaded_guid == Some(guid);
             if loaded_guid.is_some() && !reloads_loaded {
                 registry.remove_loaded(assets, &relative);
@@ -224,22 +226,22 @@ pub(super) fn apply(
             });
             let bytes = pill_engine::asset_document::render(&file_document)
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            let sidecar = pill_engine::asset_metadata::metadata_path_for(&relative);
-            let sidecar_existed = sidecar
+            let sidecar_relative_path = pill_engine::asset_metadata::metadata_path_for(&relative);
+            let sidecar_existed = sidecar_relative_path
                 .as_ref()
                 .is_some_and(|meta| root.join(meta).exists());
             if existing {
-                pill_engine::asset_store::write_replacing(&destination, &bytes)
+                write_asset_bytes(&destination, &bytes)
                     .map_err(|error| format!("{command:?}: {error}"))?;
             } else {
-                pill_engine::asset_store::write_new(&destination, &bytes)
+                write_new_asset_bytes(&destination, &bytes)
                     .map_err(|error| format!("{command:?}: {error}"))?;
             }
-            // A kept guid means the store already holds this asset, and an
-            // import would hand back that handle without decoding the new
-            // file. A reimport reads the file again and replaces the value in
-            // place, so the handle stays valid.
-            let load_outcome = if reloads_loaded {
+            // A kept guid means the store already holds this asset. An import
+            // would hand back that handle without decoding the new file, so
+            // this uses a reimport instead. A reimport reads the file again
+            // and replaces the value in place, which keeps the handle valid.
+            let asset_load = if reloads_loaded {
                 registry
                     .reimport(assets, &relative)
                     .map(|_| ())
@@ -254,11 +256,11 @@ pub(super) fn apply(
                     .map(|_| ())
                     .map_err(|error| error.to_string())
             };
-            if let Err(error) = load_outcome {
-                // A file is only an asset once it loads. If it does not load,
-                // take the write back rather than leave a file the project
-                // cannot read: a replaced file gets its previous bytes again,
-                // a new file is removed, and so is the sidecar this import
+            if let Err(error) = asset_load {
+                // A file is only an asset once it loads, so a failed load
+                // takes the write back rather than leave a file the project
+                // cannot read. A replaced file gets its previous bytes again.
+                // A new file is removed, and so is the sidecar this import
                 // created.
                 let mut unremoved_paths = Vec::new();
                 match previous_bytes {
@@ -274,7 +276,7 @@ pub(super) fn apply(
                     None => {
                         let destination_text = destination.display().to_string();
                         unremoved_paths.extend(roll_back_files(&[destination_text]));
-                        if let Some(meta) = sidecar.filter(|_| !sidecar_existed) {
+                        if let Some(meta) = sidecar_relative_path.filter(|_| !sidecar_existed) {
                             let meta_text = root.join(meta).display().to_string();
                             unremoved_paths.extend(roll_back_files(&[meta_text]));
                         }
@@ -283,18 +285,20 @@ pub(super) fn apply(
                 return Err(with_rollback_paths(
                     format!(
                         "{command:?}: `{}` did not load: {error}",
-                        asset_slash(&relative)
+                        to_asset_command_path(&relative)
                     ),
                     &unremoved_paths,
                 ));
             }
-            Ok(CommandOutcome::inverse(EditorCommand::DeleteAssetFile {
-                path: asset_slash(&relative),
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::DeleteAssetFile {
+                    path: to_asset_command_path(&relative),
+                },
+            ))
         }
 
         EditorCommand::DeleteAssetFile { path } => {
-            let root = asset_authoring_root()?;
+            let root = asset_authoring_directory()?;
             let relative = pill_engine::asset_metadata::checked_relative(path)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             refuse_module_resource(command, &relative)?;
@@ -347,15 +351,17 @@ pub(super) fn apply(
                     registry.remove_loaded(&mut *assets, &relative);
                 }
             }
-            Ok(CommandOutcome::inverse(EditorCommand::RestoreAssetFile {
-                path: path.clone(),
-                bytes,
-                meta,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::RestoreAssetFile {
+                    path: path.clone(),
+                    bytes,
+                    meta,
+                },
+            ))
         }
 
         EditorCommand::RestoreAssetFile { path, bytes, meta } => {
-            let root = asset_authoring_root()?;
+            let root = asset_authoring_directory()?;
             let relative = pill_engine::asset_metadata::checked_relative(path)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             refuse_module_resource(command, &relative)?;
@@ -372,17 +378,17 @@ pub(super) fn apply(
                     // the warning.
                     None => {
                         let meta_text = meta_path.display().to_string();
-                        warn_left_behind(&roll_back_files(&[meta_text]));
+                        warn_left_behind_paths(&roll_back_files(&[meta_text]));
                     }
                 }
             }
-            Ok(CommandOutcome::inverse(EditorCommand::DeleteAssetFile {
-                path: path.clone(),
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::DeleteAssetFile { path: path.clone() },
+            ))
         }
 
         EditorCommand::MoveAssetFile { from, to } => {
-            let root = asset_authoring_root()?;
+            let root = asset_authoring_directory()?;
             let from_relative = pill_engine::asset_metadata::checked_relative(from)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             let to_relative = pill_engine::asset_metadata::checked_relative(to)
@@ -396,19 +402,19 @@ pub(super) fn apply(
             if destination.exists() {
                 return Err(format!(
                     "{command:?}: `{}` already exists",
-                    asset_slash(&to_relative)
+                    to_asset_command_path(&to_relative)
                 ));
             }
             pill_assets::move_asset(&root.join(&from_relative), &destination)
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::MoveAssetFile {
+            Ok(CommandOutcome::with_inverse(EditorCommand::MoveAssetFile {
                 from: to.clone(),
                 to: from.clone(),
             }))
         }
 
         EditorCommand::WriteAssetMeta { path } => {
-            let root = asset_authoring_root()?;
+            let root = asset_authoring_directory()?;
             let relative = pill_engine::asset_metadata::checked_relative(path)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             refuse_module_resource(command, &relative)?;
@@ -418,10 +424,10 @@ pub(super) fn apply(
             };
             let meta_path = root.join(&meta_relative);
             if meta_path.is_file() {
-                // A sidecar that already holds a guid is not missing: nothing
-                // changes and nothing is recorded. A sidecar left empty or
-                // unreadable by an interrupted write counts as missing and is
-                // replaced; the undo removes the replacement.
+                // A sidecar that already holds a guid is not missing, so
+                // nothing changes and nothing is recorded. A sidecar left
+                // empty or unreadable by an interrupted write counts as
+                // missing and is replaced; the undo removes the replacement.
                 let carries_guid = std::fs::read(&meta_path)
                     .ok()
                     .and_then(|bytes| pill_engine::asset_document::parse(&bytes).ok())
@@ -450,13 +456,15 @@ pub(super) fn apply(
             registry
                 .ensure_metadata(assets, &relative)
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::DeleteAssetFile {
-                path: asset_slash(&meta_relative),
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::DeleteAssetFile {
+                    path: to_asset_command_path(&meta_relative),
+                },
+            ))
         }
 
         EditorCommand::SetAssetSettings { path, settings } => {
-            let root = asset_authoring_root()?;
+            let root = asset_authoring_directory()?;
             let relative = pill_engine::asset_metadata::checked_relative(path)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             refuse_module_resource(command, &relative)?;
@@ -525,10 +533,12 @@ pub(super) fn apply(
                 .map_err(|error| format!("{command:?}: {error}"))?;
             write_asset_bytes(&settings_file, &bytes)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            Ok(CommandOutcome::inverse(EditorCommand::SetAssetSettings {
-                path: path.clone(),
-                settings: previous_settings,
-            }))
+            Ok(CommandOutcome::with_inverse(
+                EditorCommand::SetAssetSettings {
+                    path: path.clone(),
+                    settings: previous_settings,
+                },
+            ))
         }
 
         other => unreachable!("{:?} is not an asset command", other.family()),
@@ -539,18 +549,18 @@ pub(super) fn apply(
 // Free Functions
 // =============================================================================
 
-/// Writes the renderer's default shader into a created document that names none.
+/// Writes the renderer's default shader into a newly created document whose
+/// `shader` field is null.
 ///
-/// A new material - or a new pass - is written with the shader it draws through,
-/// so the file says which one that is instead of leaving it to a substitution
-/// the person cannot see. The renderer names that shader through
-/// [`DefaultShader`], because only it knows its rendering chain.
+/// A new material - or a new pass - is written with the shader it draws
+/// through. The file then says which shader that is instead of leaving it to
+/// a substitution the person cannot see. The renderer names that shader
+/// through [`DefaultShader`], because only it knows its rendering chain.
 ///
-/// A document with no `shader` key belongs to a type that has no shader slot, and
-/// one that already names a shader keeps it. A world whose renderer never
-/// answered - no renderer loaded, or one that could not name a shader - leaves
-/// the document exactly as its type defaulted it, which is what makes this
-/// additive.
+/// A document with no `shader` key belongs to a type that has no shader slot,
+/// and one that already names a shader keeps it. When the world's renderer
+/// never answered - no renderer loaded, or one that could not name a shader -
+/// the document is left exactly as its type defaulted it.
 fn with_default_shader(
     default_shader: Option<pill_engine::AssetGuid>,
     mut document: serde_json::Value,

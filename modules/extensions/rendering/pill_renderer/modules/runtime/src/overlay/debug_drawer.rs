@@ -15,11 +15,12 @@
 //!
 //! The drawer draws on every surface: the project's own debug lines are not
 //! editor chrome. The editor-only items - gizmo lines, triangles and points -
-//! are filtered by `is_editor_view` before any vertex is built.
+//! are filtered before any vertex is built: only an editor view draws them,
+//! and a gizmo line or triangle that names a surface draws on that one alone.
 
 // External crates
 use pill_core::math::{Matrix4f, Vector2f};
-use pill_renderer_api::{DebugDepth, DebugFrame, GizmoPointShape, LabelAlign};
+use pill_renderer_api::{DebugDepth, DebugFrame, GizmoPointShape, LabelAlign, SurfaceId};
 use pill_rendering::color_space::linear_to_srgb;
 use pill_rendering_core::projection::{
     clip_polygon_to_near, expand_polygon, label_origin, line_quad, point_quad, ClipVertex,
@@ -292,6 +293,9 @@ impl DebugDrawer {
 
     /// Builds and uploads one surface's debug geometry: the lines at their
     /// three depth looks, the gizmo triangles and the points.
+    ///
+    /// `editor_view_surface` is the surface's id when it is an editor view,
+    /// and `None` for a game's surface, which draws no editor chrome.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -299,13 +303,26 @@ impl DebugDrawer {
         debug_frame: &DebugFrame,
         view_projection: &Matrix4f,
         viewport_size: (f32, f32),
-        is_editor_view: bool,
+        editor_view_surface: Option<SurfaceId>,
     ) -> PreparedDebugDraw {
-        let (tested_vertices, dimmed_vertices, on_top_vertices) =
-            line_vertices(debug_frame, view_projection, viewport_size, is_editor_view);
-        let triangles =
-            triangle_vertices(debug_frame, view_projection, viewport_size, is_editor_view);
-        let points = point_vertices(debug_frame, view_projection, viewport_size, is_editor_view);
+        let (tested_vertices, dimmed_vertices, on_top_vertices) = line_vertices(
+            debug_frame,
+            view_projection,
+            viewport_size,
+            editor_view_surface,
+        );
+        let triangles = triangle_vertices(
+            debug_frame,
+            view_projection,
+            viewport_size,
+            editor_view_surface,
+        );
+        let points = point_vertices(
+            debug_frame,
+            view_projection,
+            viewport_size,
+            editor_view_surface.is_some(),
+        );
         let depth_tested_lines = upload_vertices(
             &mut self.tested_lines_buffer,
             device,
@@ -402,14 +419,17 @@ fn upload_vertices(
 /// on each side. Every corner carries its distance from the line's centre, so
 /// the fragment shader can fade the edge. The widening happens in screen space
 /// after projection, so a line keeps the same width at any depth. When
-/// `is_editor_view` is false, the project's own debug lines still draw but the
-/// editor's own line drawings - its drag guides and its gizmo handles - do not.
+/// `editor_view_surface` is `None` (a game's surface), the project's own debug
+/// lines still draw but the editor's own line drawings - its drag guides and
+/// its gizmo handles - do not. On an editor view, a gizmo line that names
+/// another surface is left out.
 fn line_vertices(
     debug_frame: &DebugFrame,
     view_projection: &Matrix4f,
     viewport_size: (f32, f32),
-    is_editor_view: bool,
+    editor_view_surface: Option<SurfaceId>,
 ) -> (Vec<LineVertex>, Vec<LineVertex>, Vec<LineVertex>) {
+    let is_editor_view = editor_view_surface.is_some();
     let quad_half_width_pixels = LINE_HALF_WIDTH + LINE_FEATHER;
     let push_line = |vertices: &mut Vec<LineVertex>,
                      start: [f32; 3],
@@ -471,7 +491,7 @@ fn line_vertices(
         }
     }
     for gizmo_line in &debug_frame.gizmo_lines {
-        if is_editor_view {
+        if editor_view_surface.is_some_and(|surface| gizmo_line.is_drawn_on(surface)) {
             push_line(
                 &mut on_top_vertices,
                 gizmo_line.start,
@@ -487,18 +507,23 @@ fn line_vertices(
 /// The frame's gizmo triangles as screen-space triangles whose corners are
 /// pushed `TRIANGLE_FEATHER` pixels out, and which the fragment shader feathers
 /// back down to the silhouette the triangles really have. Returns an empty list
-/// when `is_editor_view` is false; see [`line_vertices`].
+/// when `editor_view_surface` is `None`; see [`line_vertices`]. A triangle
+/// that names another surface is left out.
 fn triangle_vertices(
     debug_frame: &DebugFrame,
     view_projection: &Matrix4f,
     viewport_size: (f32, f32),
-    is_editor_view: bool,
+    editor_view_surface: Option<SurfaceId>,
 ) -> Vec<TriangleVertex> {
-    if !is_editor_view {
+    let Some(surface) = editor_view_surface else {
         return Vec::new();
-    }
+    };
     let mut vertices = Vec::new();
-    for triangle in &debug_frame.gizmo_triangles {
+    for triangle in debug_frame
+        .gizmo_triangles
+        .iter()
+        .filter(|triangle| triangle.is_drawn_on(surface))
+    {
         let barycentric_corners = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let projected_polygon: Vec<ClipVertex> = triangle
             .corners
@@ -684,7 +709,8 @@ mod tests {
         draw.gizmo_line([-1.0, 0.0, -5.0], [1.0, 0.0, -5.0], [1.0, 4.0, 1.0, 1.0], 5);
         let frame = draw.collect_frame(0.016);
         let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
-        let (tested, dimmed, on_top) = line_vertices(&frame, &projection, (100.0, 100.0), true);
+        let (tested, dimmed, on_top) =
+            line_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(0)));
         assert_eq!(tested.len(), 6, "the hidden line is depth-tested");
         assert!(dimmed.is_empty(), "nothing asked to show through geometry");
         assert_eq!(on_top.len(), 12, "the on-top line and the gizmo line");
@@ -708,7 +734,8 @@ mod tests {
         );
         let frame = draw.collect_frame(0.016);
         let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
-        let (tested, dimmed, on_top) = line_vertices(&frame, &projection, (100.0, 100.0), true);
+        let (tested, dimmed, on_top) =
+            line_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(0)));
         assert_eq!(tested.len(), 6, "the visible part keeps the line's colour");
         assert_eq!(dimmed.len(), 6, "the covered part is drawn too");
         assert!(on_top.is_empty());
@@ -728,12 +755,14 @@ mod tests {
         let style = pill_renderer_api::DebugStyle::default();
         draw.line([-1.0, 0.0, 1.0], [1.0, 0.0, 2.0], style);
         let behind = draw.collect_frame(0.016);
-        let (tested, dimmed, on_top) = line_vertices(&behind, &projection, (100.0, 100.0), true);
+        let (tested, dimmed, on_top) =
+            line_vertices(&behind, &projection, (100.0, 100.0), Some(SurfaceId(0)));
         assert!(tested.is_empty() && dimmed.is_empty() && on_top.is_empty());
 
         draw.line([-0.2, 2.0, 5.0], [1.0, -1.0, -5.0], style);
         let in_view = draw.collect_frame(0.016);
-        let (tested, dimmed, on_top) = line_vertices(&in_view, &projection, (100.0, 100.0), true);
+        let (tested, dimmed, on_top) =
+            line_vertices(&in_view, &projection, (100.0, 100.0), Some(SurfaceId(0)));
         assert_eq!(tested.len() + dimmed.len() + on_top.len(), 6);
     }
 
@@ -747,7 +776,7 @@ mod tests {
         let corners = [[-1.0, -1.0, -5.0], [1.0, -1.0, -5.0], [0.0, 1.0, -5.0]];
         draw.gizmo_triangle(corners, [1.0, 1.0, 1.0, 1.0], 7);
         let frame = draw.collect_frame(0.016);
-        let vertices = triangle_vertices(&frame, &projection, (100.0, 100.0), true);
+        let vertices = triangle_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(0)));
         assert_eq!(vertices.len(), 3);
         let mut barycentrics: Vec<[f32; 3]> =
             vertices.iter().map(|vertex| vertex.barycentric).collect();
@@ -772,7 +801,9 @@ mod tests {
             7,
         );
         let behind = behind_draw.collect_frame(0.016);
-        assert!(triangle_vertices(&behind, &projection, (100.0, 100.0), true).is_empty());
+        assert!(
+            triangle_vertices(&behind, &projection, (100.0, 100.0), Some(SurfaceId(0))).is_empty()
+        );
     }
 
     /// A point keeps its pixel size in every view: the drawn quad covers the
@@ -834,16 +865,16 @@ mod tests {
         );
         let frame = draw.collect_frame(0.016);
         let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
-        let (tested, dimmed, on_top) = line_vertices(&frame, &projection, (100.0, 100.0), false);
+        let (tested, dimmed, on_top) = line_vertices(&frame, &projection, (100.0, 100.0), None);
         assert_eq!(
             tested.len() + dimmed.len() + on_top.len(),
             6,
             "the project's own line stays, and the editor's guide does not"
         );
-        assert!(triangle_vertices(&frame, &projection, (100.0, 100.0), false).is_empty());
+        assert!(triangle_vertices(&frame, &projection, (100.0, 100.0), None).is_empty());
         // The same frame on an editor view draws the chrome as well.
         let (editor_tested, editor_dimmed, editor_on_top) =
-            line_vertices(&frame, &projection, (100.0, 100.0), true);
+            line_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(0)));
         assert_eq!(
             editor_tested.len() + editor_dimmed.len() + editor_on_top.len(),
             18,
@@ -851,8 +882,48 @@ mod tests {
         );
         assert_eq!(editor_on_top.len(), 12, "the guide is drawn on top");
         assert_eq!(
-            triangle_vertices(&frame, &projection, (100.0, 100.0), true).len(),
+            triangle_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(0))).len(),
             3
+        );
+    }
+
+    /// A gizmo line or triangle that names a surface draws on that editor view
+    /// alone, so each view can show a gizmo sized for its own camera.
+    #[test]
+    fn a_gizmo_naming_one_surface_draws_on_that_surface_alone() {
+        let mut draw = pill_renderer_api::DebugDraw::new(true);
+        draw.push_gizmo_line(pill_renderer_api::GizmoLine {
+            start: [-1.0, 0.0, -5.0],
+            end: [1.0, 0.0, -5.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            handle: 5,
+            surface: Some(SurfaceId(2)),
+        });
+        draw.push_gizmo_triangle(pill_renderer_api::GizmoTriangle {
+            corners: [[-1.0, -1.0, -5.0], [1.0, -1.0, -5.0], [0.0, 1.0, -5.0]],
+            color: [1.0, 1.0, 1.0, 1.0],
+            handle: 7,
+            surface: Some(SurfaceId(2)),
+        });
+        let frame = draw.collect_frame(0.016);
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let (_, _, named_on_top) =
+            line_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(2)));
+        assert_eq!(named_on_top.len(), 6, "the named surface draws the line");
+        assert_eq!(
+            triangle_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(2))).len(),
+            3,
+            "the named surface draws the triangle"
+        );
+        let (_, _, other_on_top) =
+            line_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(3)));
+        assert!(
+            other_on_top.is_empty(),
+            "another editor view leaves the line out"
+        );
+        assert!(
+            triangle_vertices(&frame, &projection, (100.0, 100.0), Some(SurfaceId(3))).is_empty(),
+            "another editor view leaves the triangle out"
         );
     }
 

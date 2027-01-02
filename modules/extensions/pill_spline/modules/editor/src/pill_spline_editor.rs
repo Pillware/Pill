@@ -130,7 +130,7 @@ impl EditorTool for SplineTool {
     }
 
     /// Offered for an entity that carries a [`Spline`].
-    fn requires_component(&self) -> Option<&'static str> {
+    fn required_component_name(&self) -> Option<&'static str> {
         Some("Spline")
     }
 }
@@ -140,20 +140,20 @@ impl EditorTool for SplineTool {
 /// Registration replaces a record of the same name, which is what a reload of
 /// this crate relies on: the arriving image's hooks take the old ones' place.
 pub fn register_into(registry: &mut ToolRegistry) {
-    registry.register_plugin(
+    registry.register_tool_with_hooks(
         &SplineTool,
         ToolElementHooks {
-            kinds: Some(spline_kinds),
-            elements: Some(spline_elements),
+            report_kinds: Some(spline_kinds),
+            report_elements: Some(spline_elements),
             set_transforms: Some(spline_set_transforms),
-            frames: Some(spline_frames),
-            menu: Some(spline_menu),
-            menu_run: Some(spline_menu_run),
-            insert: Some(spline_insert),
-            remove: Some(spline_remove),
-            press: Some(spline_press),
-            key: Some(spline_key),
-            selection_changed: None,
+            report_frames: Some(spline_frames),
+            report_menu_entries: Some(spline_menu),
+            run_menu_entry: Some(spline_menu_run),
+            insert_element: Some(spline_insert),
+            remove_elements: Some(spline_remove),
+            respond_to_press: Some(spline_press),
+            respond_to_key: Some(spline_key),
+            on_selection_changed: None,
         },
     );
 }
@@ -201,7 +201,7 @@ fn spline_curve(
 ) {
     let editing = context
         .get_resource::<ToolRegistry>()
-        .and_then(|registry| registry.active_record())
+        .and_then(|registry| registry.active_tool_record())
         .is_some_and(|record| record.name == TOOL_NAME);
     if !editing {
         pill_spline::draw_spline_gizmo(spline, context, draw);
@@ -245,7 +245,7 @@ fn spline_kinds(out: &mut Vec<ElementKind>) {
     // A tangent handle is a single arm, so boxing a set of them would select
     // whatever happens to be inside the box rather than the arms the reader
     // meant.
-    tangent.box_select = false;
+    tangent.allows_box_select = false;
     out.push(tangent);
 }
 
@@ -263,12 +263,12 @@ fn spline_elements(entity: Entity, world: &World, out: &mut Vec<ToolElement>) {
         out.push(ToolElement {
             id: index as u64,
             kind: POINT_KIND.to_string(),
-            transform: ElementTransform::at(placement.to_world(*point)),
+            transform: ElementTransform::from_translation(placement.to_world(*point)),
         });
         out.push(ToolElement {
             id: TANGENT_ID_BASE + index as u64,
             kind: TANGENT_KIND.to_string(),
-            transform: ElementTransform::at(
+            transform: ElementTransform::from_translation(
                 placement.to_world(*point + spline.out_tangents[index]),
             ),
         });
@@ -317,11 +317,11 @@ fn spline_set_transforms(entity: Entity, moves: &[ElementMove], world: &mut Worl
     };
     for moved in moves {
         let local = placement.to_local(moved.transform.translation);
-        if point_index_of(moved.element).is_some() {
-            spline.set_control_point(moved.element as usize, local);
+        if point_index_of(moved.element_id).is_some() {
+            spline.set_control_point(moved.element_id as usize, local);
             continue;
         }
-        let index = moved.element.saturating_sub(TANGENT_ID_BASE) as usize;
+        let index = moved.element_id.saturating_sub(TANGENT_ID_BASE) as usize;
         if index >= spline.control_points().len() {
             continue;
         }
@@ -524,8 +524,8 @@ fn insert_point_command(
         entity,
         kind: POINT_KIND.to_string(),
         elements: vec![ElementMove {
-            element: (after + 1) as u64,
-            transform: ElementTransform::at(
+            element_id: (after + 1) as u64,
+            transform: ElementTransform::from_translation(
                 placement.to_world(anchor + direction * INSERT_DISTANCE),
             ),
         }],
@@ -705,7 +705,7 @@ mod tests {
         );
         let registry = active_registry();
 
-        let kinds = registry.active_kinds(entity, &world);
+        let kinds = registry.collect_active_kinds(entity, &world);
         assert_eq!(
             kinds
                 .iter()
@@ -713,7 +713,7 @@ mod tests {
                 .collect::<Vec<&str>>(),
             [POINT_KIND, TANGENT_KIND]
         );
-        let elements = registry.active_elements(entity, &world);
+        let elements = registry.collect_active_elements(entity, &world);
         assert_eq!(elements.len(), 6, "three points and three tangents");
         let points: Vec<&ToolElement> = elements
             .iter()
@@ -764,7 +764,7 @@ mod tests {
         spline.out_tangents[0] = Vector3f::new(1.0, 1.0, 0.0);
         let registry = active_registry();
 
-        let frames = registry.active_frames(entity, &[0], &world);
+        let frames = registry.collect_active_frames(entity, &[0], &world);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].name, FRAME_NAME);
         let turned_up = rotate(frames[0].rotation, Vector3f::Y);
@@ -788,11 +788,11 @@ mod tests {
         );
         let registry = active_registry();
         let mut moved = vec![ElementMove {
-            element: 1,
-            transform: ElementTransform::at([115.0, 9.0, 0.0]),
+            element_id: 1,
+            transform: ElementTransform::from_translation([115.0, 9.0, 0.0]),
         }];
         assert!(
-            registry.active_set_transforms(entity, &moved, &mut world),
+            registry.set_element_transforms(entity, &moved, &mut world),
             "the tool writes transforms back"
         );
 
@@ -811,15 +811,15 @@ mod tests {
         // where it was dragged, and an aligned spline mirrors it.
         let dragged_tangent = [115.0, 8.0, 0.0];
         moved = vec![ElementMove {
-            element: TANGENT_ID_BASE,
-            transform: ElementTransform::at(dragged_tangent),
+            element_id: TANGENT_ID_BASE,
+            transform: ElementTransform::from_translation(dragged_tangent),
         }];
         let mut aligned_world = world;
         let spline = aligned_world
             .get_component_mut::<Spline>(entity)
             .expect("the spline");
         spline.set_tangent_mode(TangentMode::Aligned);
-        registry.active_set_transforms(entity, &moved, &mut aligned_world);
+        registry.set_element_transforms(entity, &moved, &mut aligned_world);
         let spline = aligned_world
             .get_component::<Spline>(entity)
             .expect("the spline");
@@ -844,7 +844,7 @@ mod tests {
         );
         let registry = active_registry();
 
-        let empty_menu = registry.active_menu(entity, POINT_KIND, &[], &world);
+        let empty_menu = registry.collect_element_menu_entries(entity, POINT_KIND, &[], &world);
         assert_eq!(
             empty_menu
                 .iter()
@@ -853,7 +853,7 @@ mod tests {
             [MENU_INSERT],
             "an empty selection offers only the insert row"
         );
-        let selected_menu = registry.active_menu(entity, POINT_KIND, &[1], &world);
+        let selected_menu = registry.collect_element_menu_entries(entity, POINT_KIND, &[1], &world);
         assert_eq!(
             selected_menu
                 .iter()
@@ -863,18 +863,18 @@ mod tests {
         );
 
         let insert = registry
-            .active_menu_run(entity, POINT_KIND, &[1], MENU_INSERT, &world)
+            .run_element_menu_entry(entity, POINT_KIND, &[1], MENU_INSERT, &world)
             .expect("the insert row runs");
         assert!(
             matches!(
                 insert.as_slice(),
                 [EditorCommand::InsertElements { kind, elements, .. }]
-                    if kind == POINT_KIND && elements.len() == 1 && elements[0].element == 2
+                    if kind == POINT_KIND && elements.len() == 1 && elements[0].element_id == 2
             ),
             "the insert row answered {insert:?}"
         );
         let delete = registry
-            .active_menu_run(entity, POINT_KIND, &[1], MENU_DELETE, &world)
+            .run_element_menu_entry(entity, POINT_KIND, &[1], MENU_DELETE, &world)
             .expect("the delete row runs");
         assert!(
             matches!(
@@ -886,11 +886,11 @@ mod tests {
 
         // The key means the same insert, and a full spline leaves the key to
         // the editor rather than consuming it.
-        let key = registry.active_key(entity, POINT_KIND, KEY_INSERT, &[1], &world);
+        let key = registry.respond_to_element_key(entity, POINT_KIND, KEY_INSERT, &[1], &world);
         assert!(
             matches!(key, KeyResponse::Commands(ref commands) if matches!(
                 commands.as_slice(),
-                [EditorCommand::InsertElements { elements, .. }] if elements[0].element == 2
+                [EditorCommand::InsertElements { elements, .. }] if elements[0].element_id == 2
             )),
             "the insert key answered {key:?}"
         );
@@ -908,7 +908,7 @@ mod tests {
         }
         spline.control_point_count = pill_spline::MAX_CONTROL_POINTS as u32;
         assert_eq!(
-            registry.active_key(entity, POINT_KIND, KEY_INSERT, &[1], &full),
+            registry.respond_to_element_key(entity, POINT_KIND, KEY_INSERT, &[1], &full),
             KeyResponse::Default,
             "a full spline consumed the insert key"
         );
@@ -928,11 +928,11 @@ mod tests {
         );
         let registry = active_registry();
 
-        let inserted = registry.active_insert(
+        let inserted = registry.insert_element(
             entity,
             POINT_KIND,
             Some(1),
-            ElementTransform::at([5.0, 1.0, 0.0]),
+            ElementTransform::from_translation([5.0, 1.0, 0.0]),
             &mut world,
         );
         assert_eq!(inserted, Some(1), "the point did not take the asked id");
@@ -941,7 +941,7 @@ mod tests {
         assert!(spline.control_points[1].abs_diff_eq(Vector3f::new(5.0, 1.0, 0.0), EPSILON));
 
         let removed = registry
-            .active_remove(entity, POINT_KIND, &[1], &mut world)
+            .remove_elements(entity, POINT_KIND, &[1], &mut world)
             .expect("the tool removes points");
         assert_eq!(removed, 1);
         let spline = world.get_component::<Spline>(entity).expect("the spline");
@@ -968,7 +968,10 @@ mod tests {
             .iter()
             .find(|tool| tool.name == TOOL_NAME)
             .expect("the spline tool is registered");
-        assert!(!record.global, "a component tool is not offered everywhere");
+        assert!(
+            !record.is_global,
+            "a component tool is not offered everywhere"
+        );
         assert_eq!(record.label, TOOL_LABEL);
     }
 }

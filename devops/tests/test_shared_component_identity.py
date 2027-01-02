@@ -95,23 +95,27 @@ UNSHARED_ATTRIBUTE = "#[component(persistable, gizmo = crate::gizmo::draw_spline
 # The project must load `pill_spline` as a module *and* link it directly, which
 # is exactly the arrangement that produces two `TypeId`s. `devops/tests/projects/native`
 # does both, so this suite drives it rather than the test project.
+#
+# The session shows every log: the `declared shared identity` line the suite
+# asserts on is logged at debug under `engine::ecs`.
 TEST_PROJECT_SETTINGS = """\
 name: "Shared Identity Test"
 build_binary_name: "SharedIdentityTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 # Emitted once per interval by the engine's diagnostics system, which a project
 # opts into (nothing is registered by default).
 ECS_REPORT_TOKEN = "ECS state"
 SHARED_IDENTITY_HEADING = "shared identity"
-# Emitted once per registration by `World::register_component_inner` when the
+# Emitted at debug, once per registration, by `World::register_component_inner` when the
 # type declares a shared identity. This is the frames-free form of the report's
 # `shared identity` section, and the suite's decisive observation: without the
 # declaration the line is not printed at all.
@@ -633,7 +637,7 @@ def scenario_shared_identity_binds_both_binaries() -> bool:
     process, monitor = launch_host()
     try:
         start_index = monitor.line_count
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             # Name the likely cause rather than only the symptom: a failure
             # to bind shows up here as a startup that never happens, because
             # the collision aborts the project's init before the loop.
@@ -749,7 +753,7 @@ def scenario_one_compiled_copy_needs_no_declaration() -> bool:
     process, monitor = launch_host()
     try:
         start_index = monitor.line_count
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             # Name the likely cause rather than only the symptom, as in the
             # first scenario: a collision aborts the project's init before
             # the loop ever runs.
@@ -839,7 +843,7 @@ def scenario_a_shared_component_survives_a_module_reload() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-2000:]}")
             return False
@@ -956,7 +960,7 @@ def scenario_a_shared_resource_crosses_the_boundary() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-2000:]}")
             return False
@@ -1109,7 +1113,7 @@ def scenario_a_failed_reload_drops_its_own_resource() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-2000:]}")
             return False

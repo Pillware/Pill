@@ -32,6 +32,9 @@
 /// The `.theme` asset type, which carries its own header and guid, so it needs
 /// no `.meta` file.
 pub mod asset;
+/// The tokens only the editor paints with: its colour roles and the metrics of
+/// each of its surfaces, with the `editor:` section of a `.theme` document.
+pub mod editor_tokens;
 /// The `.ttf`/`.otf` font a theme names, loaded as an asset.
 pub mod font;
 /// The document a `.theme` file holds, which lists only the items it changes,
@@ -45,9 +48,10 @@ pub mod register;
 pub mod theme;
 
 pub use asset::THEME_SHARED_NAME;
+pub use editor_tokens::{EditorTokens, EditorTokensOverrides};
 pub use font::{FontAsset, FontImportSettings, FONT_SHARED_NAME};
 pub use overrides::ThemeOverrides;
-pub use register::{load_font, load_overrides, register, LoadedFont, ThemePathScope};
+pub use register::{load_font, load_overrides, register, LoadedFont};
 pub use theme::{
     FontFamilyName, Palette, Rgba, Shadow, Shape, Spacing, Stroke, TextStyle, Theme, ThemeError,
     ThemeFontPaths, WidgetStates, WidgetStyle,

@@ -108,6 +108,14 @@ pub enum TextureType {
 }
 
 impl TextureType {
+    /// Every type a texture's metadata file can name, in declaration order.
+    pub const ALL: [TextureType; 4] = [
+        TextureType::Color,
+        TextureType::Normal,
+        TextureType::Equirect,
+        TextureType::Cubemap,
+    ];
+
     /// How many bytes one texel takes: four 8-bit channels, or four half-float
     /// channels for an environment texture.
     pub fn bytes_per_texel(self) -> usize {
@@ -154,6 +162,13 @@ pub enum TexturePlacement {
 }
 
 impl TexturePlacement {
+    /// Every placement, in declaration order.
+    pub const ALL: [TexturePlacement; 3] = [
+        TexturePlacement::Auto,
+        TexturePlacement::Ram,
+        TexturePlacement::Flash,
+    ];
+
     /// The lowercase name of this placement, which [`Self::from_name`] reads
     /// back.
     pub fn name(self) -> &'static str {
@@ -166,13 +181,9 @@ impl TexturePlacement {
 
     /// The placement this name means, or `None` when it is not one.
     pub fn from_name(name: &str) -> Option<TexturePlacement> {
-        [
-            TexturePlacement::Auto,
-            TexturePlacement::Ram,
-            TexturePlacement::Flash,
-        ]
-        .into_iter()
-        .find(|placement| placement.name() == name)
+        Self::ALL
+            .into_iter()
+            .find(|placement| placement.name() == name)
     }
 }
 

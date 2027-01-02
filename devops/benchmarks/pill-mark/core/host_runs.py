@@ -65,6 +65,10 @@ QUIET_HOST_SWITCHES = {
     "PILL__HOST__ASSETS_HOT_RELOADING": "0",
 }
 
+# The level every engine target logs at while a benchmark reads the log: a
+# project's defaults show most targets only as warnings.
+MEASURED_LOG_LEVEL = {"PILL__HOST__LOGGING__LEVEL": "info"}
+
 
 def executable_suffix() -> str:
     """`.exe` on Windows, nothing elsewhere."""
@@ -100,6 +104,7 @@ def host_environment(
     """
     environment = dict(os.environ)
     environment["PROJECT_PATH"] = str(project_root)
+    environment.update(MEASURED_LOG_LEVEL)
     if quiet:
         environment.update(QUIET_HOST_SWITCHES)
     environment.update(extra or {})
@@ -264,6 +269,7 @@ def build_shipping_binary(
     if artifacts_directory is not None:
         environment["PILL_ARTIFACTS_DIR"] = str(artifacts_directory)
     # The overrides join the resolution the build bakes into the binary.
+    environment.update(MEASURED_LOG_LEVEL)
     environment.update(settings_overrides or {})
     print(f"  [BUILD] pill_standalone ({profile}, shipping): {' '.join(command[1:])}", flush=True)
     started = time.perf_counter()

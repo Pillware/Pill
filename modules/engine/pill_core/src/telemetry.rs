@@ -65,6 +65,11 @@ use crate::platform::styling::TERMINAL_ANSI;
 /// Target of the simple developer logging macros (`log!`, `dev_warn!`, `dev_error!`).
 pub const DEV_LOG_TARGET: &str = "engine::dev";
 
+/// The start every engine target shares. A filter directive matches by prefix,
+/// so one directive on it sets the level of every target that has none of its
+/// own.
+const ENGINE_TARGET_PREFIX: &str = "engine::";
+
 /// The fixed `tracing` targets that logging calls name.
 ///
 /// A logging call names one of these constants. The strings never change, so a
@@ -190,23 +195,27 @@ impl LoggingConfig {
 
     /// The default configuration for a game host.
     ///
-    /// Engine logs are `INFO`, except resource loading, which is off. The
+    /// Host lifecycle (`engine::engine`) and hot reload lines are `INFO`, and
+    /// every other engine target is reduced to warnings. A target outside the
+    /// engine, such as the project's own crate, keeps the `INFO` baseline. The
     /// developer lane is `DEBUG`; the macros that write to it only emit when
     /// the `dev-logs` feature is on. `wgpu` and `naga` are reduced to
     /// warnings.
     pub fn default_engine() -> Self {
         use tracing::level_filters::LevelFilter;
         Self::new()
+            .with_directive(ENGINE_TARGET_PREFIX, LevelFilter::WARN)
             .with_directive(DEV_LOG_TARGET, LevelFilter::DEBUG)
             .with_directive(telemetry_target::ENGINE, LevelFilter::INFO)
             .with_directive(telemetry_target::HOT_RELOAD, LevelFilter::INFO)
-            .with_directive(telemetry_target::LINK, LevelFilter::INFO)
-            .with_directive(telemetry_target::INPUT, LevelFilter::INFO)
-            .with_directive(telemetry_target::ECS, LevelFilter::INFO)
-            .with_directive(telemetry_target::RENDERING, LevelFilter::INFO)
-            .with_directive(telemetry_target::RESOURCES, LevelFilter::OFF)
             .with_directive("wgpu", LevelFilter::WARN)
             .with_directive("naga", LevelFilter::WARN)
+    }
+
+    /// Every target at `trace`, with no override: nothing is filtered out.
+    pub fn unfiltered() -> Self {
+        use tracing::level_filters::LevelFilter;
+        Self::new().with_baseline(LevelFilter::TRACE)
     }
 
     /// Build a [`Targets`] filter from this configuration.
@@ -297,6 +306,18 @@ impl TimestampFormat {
     }
 }
 
+/// The bracketed timestamp a log line starts with: `[hh:mm:ss:mmm]`, or
+/// `[dd.mm.yyyy hh:mm:ss:mmm]` for the date-and-time format.
+///
+/// The terminal formatter and the capture layer both take their time from
+/// here, so the editor console shows the same text as the terminal does.
+pub fn format_timestamp(
+    format: TimestampFormat,
+    moment: chrono::DateTime<chrono::FixedOffset>,
+) -> String {
+    format!("[{}]", moment.format(format.chrono_pattern()))
+}
+
 // =============================================================================
 // Terminal Formatter
 // =============================================================================
@@ -370,8 +391,7 @@ where
         // rather than whether a terminal happens to be attached.
         let accepts_ansi = writer.has_ansi_escapes();
         if self.timestamps_enabled {
-            let chrono_pattern = timestamp_format().chrono_pattern();
-            let timestamp = format!("[{}]", clock::wall_clock().format(chrono_pattern));
+            let timestamp = format_timestamp(timestamp_format(), clock::wall_clock());
             write!(
                 writer,
                 "{} ",
@@ -389,7 +409,7 @@ where
             accepts_ansi,
             skip_log_fields: event.is_log(),
             message: String::new(),
-            fields: String::new(),
+            field_pairs: Vec::new(),
         };
         event.record(&mut visitor);
         // A message may carry color codes (see `log_block_colored`). They reach
@@ -410,11 +430,12 @@ where
         if !heading.is_empty() {
             write!(writer, "  {heading}")?;
         }
-        if !visitor.fields.is_empty() {
+        let fields = visitor.rendered_fields();
+        if !fields.is_empty() {
             if heading.is_empty() {
-                write!(writer, "  {}", visitor.fields)?;
+                write!(writer, "  {fields}")?;
             } else {
-                write!(writer, "{FIELD_SEPARATOR}{}", visitor.fields)?;
+                write!(writer, "{FIELD_SEPARATOR}{fields}")?;
             }
         }
 
@@ -454,7 +475,9 @@ pub(crate) struct StyledFieldVisitor {
     /// normalized metadata already carries what they hold.
     skip_log_fields: bool,
     message: String,
-    fields: String,
+    /// The structured fields in the order the logging call recorded them: the
+    /// name, and the value in its `Debug` text.
+    field_pairs: Vec<(String, String)>,
 }
 
 impl StyledFieldVisitor {
@@ -465,35 +488,76 @@ impl StyledFieldVisitor {
             accepts_ansi: false,
             skip_log_fields,
             message: String::new(),
-            fields: String::new(),
+            field_pairs: Vec::new(),
         }
     }
 
-    /// Returns the line a reader sees: the message, then its fields after
-    /// [`FIELD_SEPARATOR`], with a block's fields on its heading line, the way
-    /// the terminal formatter puts them.
-    pub(crate) fn into_line(self) -> String {
-        if self.fields.is_empty() {
-            return self.message;
-        }
-        if self.message.is_empty() {
-            return self.fields;
-        }
-        let (heading, body) = match self.message.split_once('\n') {
-            Some((heading, body)) => (heading, body.trim_end_matches(['\n', '\r'])),
-            None => (self.message.as_str(), ""),
-        };
-        let mut line = if heading.is_empty() {
-            self.fields
-        } else {
-            format!("{heading}{FIELD_SEPARATOR}{}", self.fields)
-        };
-        if !body.is_empty() {
-            line.push('\n');
-            line.push_str(body);
-        }
-        line
+    /// The captured form of the event: the line text a reader sees - the
+    /// message, then its fields after [`FIELD_SEPARATOR`], with a block's
+    /// fields on its heading line, the way the terminal formatter puts them -
+    /// and the fields as ordered name/value pairs in the plain text the line
+    /// carries.
+    pub(crate) fn into_line_and_fields(self) -> (String, Vec<capture::LogField>) {
+        let line = join_line(&self.message, &self.rendered_fields());
+        let field_pairs = self
+            .field_pairs
+            .into_iter()
+            .map(|(name, rendered_value)| capture::LogField {
+                name,
+                rendered_value,
+            })
+            .collect();
+        (line, field_pairs)
     }
+
+    /// The structured fields as the `name=value` text a line carries, each name
+    /// in the timestamp's colour and each module-naming value highlighted.
+    fn rendered_fields(&self) -> String {
+        use fmt::Write as _;
+        let mut fields = String::new();
+        for (name, plain_value) in &self.field_pairs {
+            if !fields.is_empty() {
+                fields.push(' ');
+            }
+            let painted_value = if MODULE_FIELD_NAMES.contains(&name.as_str()) {
+                paint(self.accepts_ansi, plain_value, |text| text.cyan().bold())
+            } else {
+                plain_value.clone()
+            };
+            let _ = write!(
+                fields,
+                "{}={painted_value}",
+                paint(self.accepts_ansi, name, |text| text.dimmed())
+            );
+        }
+        fields
+    }
+}
+
+/// Joins an event's message and its rendered fields into one line: the fields
+/// follow the message after [`FIELD_SEPARATOR`], and a block's fields belong
+/// on its heading line.
+fn join_line(message: &str, fields: &str) -> String {
+    if fields.is_empty() {
+        return message.to_string();
+    }
+    if message.is_empty() {
+        return fields.to_string();
+    }
+    let (heading, body) = match message.split_once('\n') {
+        Some((heading, body)) => (heading, body.trim_end_matches(['\n', '\r'])),
+        None => (message, ""),
+    };
+    let mut line = if heading.is_empty() {
+        fields.to_string()
+    } else {
+        format!("{heading}{FIELD_SEPARATOR}{fields}")
+    };
+    if !body.is_empty() {
+        line.push('\n');
+        line.push_str(body);
+    }
+    line
 }
 
 impl Visit for StyledFieldVisitor {
@@ -511,19 +575,10 @@ impl Visit for StyledFieldVisitor {
         if self.skip_log_fields && field.name().starts_with("log.") {
             return;
         }
-        if !self.fields.is_empty() {
-            self.fields.push(' ');
-        }
         // Values keep their `Debug` form, with strings quoted and options shown
         // as `Some(..)`. The end-to-end tests match on that exact text.
-        let field_name = paint(self.accepts_ansi, field.name(), |text| text.dimmed());
-        let debug_text = format!("{value:?}");
-        let rendered_value = if MODULE_FIELD_NAMES.contains(&field.name()) {
-            paint(self.accepts_ansi, &debug_text, |text| text.cyan().bold())
-        } else {
-            debug_text
-        };
-        let _ = write!(self.fields, "{field_name}={rendered_value}");
+        self.field_pairs
+            .push((field.name().to_string(), format!("{value:?}")));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
@@ -1085,14 +1140,47 @@ fn reload_filter<S>(
 mod tests {
     use super::*;
 
-    /// The default engine configuration builds a strict, usable filter.
+    /// By default only the host lifecycle, hot reload and targets outside the
+    /// engine log at `info`; every other engine target logs warnings.
     #[test]
-    fn default_engine_config_builds_a_strict_filter() {
+    fn default_engine_config_shows_host_hot_reload_and_project_lines() {
         let filter = LoggingConfig::default_engine().build_targets();
-        let rendered = format!("{filter}");
-        assert!(rendered.contains("engine::dev"));
-        assert!(rendered.contains("engine::rendering"));
-        assert!(rendered.contains("wgpu"));
+        for shown_target in [
+            telemetry_target::ENGINE,
+            telemetry_target::HOT_RELOAD,
+            "my_game::player",
+        ] {
+            assert!(
+                filter.would_enable(shown_target, &Level::INFO),
+                "{shown_target}"
+            );
+            assert!(
+                !filter.would_enable(shown_target, &Level::DEBUG),
+                "{shown_target}"
+            );
+        }
+        for quiet_target in [
+            telemetry_target::LINK,
+            telemetry_target::INPUT,
+            telemetry_target::ECS,
+            telemetry_target::SYSTEM,
+            telemetry_target::RENDERING,
+            telemetry_target::UI,
+            telemetry_target::RESOURCES,
+            telemetry_target::EDITOR,
+            telemetry_target::CSHARP,
+            "wgpu",
+        ] {
+            assert!(
+                filter.would_enable(quiet_target, &Level::WARN),
+                "{quiet_target}"
+            );
+            assert!(
+                !filter.would_enable(quiet_target, &Level::INFO),
+                "{quiet_target}"
+            );
+        }
+        assert!(filter.would_enable(DEV_LOG_TARGET, &Level::DEBUG));
     }
 
     /// An empty configuration keeps its baseline level for every target.
@@ -1104,6 +1192,22 @@ mod tests {
             .build_targets();
         assert!(filter.would_enable("any::target", &Level::WARN));
         assert!(!filter.would_enable("any::target", &Level::INFO));
+    }
+
+    /// An unfiltered configuration shows every level on every target, the
+    /// engine's quiet ones and the dependencies included.
+    #[test]
+    fn the_unfiltered_config_enables_trace_on_every_target() {
+        let filter = LoggingConfig::unfiltered().build_targets();
+        for target in [
+            telemetry_target::ENGINE,
+            telemetry_target::RENDERING,
+            telemetry_target::EDITOR,
+            "wgpu",
+            "my_game::player",
+        ] {
+            assert!(filter.would_enable(target, &Level::TRACE), "{target}");
+        }
     }
 
     /// The terminal formatter renders level, target, and message text.
@@ -1155,6 +1259,18 @@ mod tests {
         let render = |format: TimestampFormat| moment.format(format.chrono_pattern()).to_string();
         assert_eq!(render(TimestampFormat::DateTime), "03.10.2026 09:05:07:042");
         assert_eq!(render(TimestampFormat::Time), "09:05:07:042");
+
+        // The line timestamp is that text in brackets, from the one helper the
+        // formatter and the capture layer share.
+        let offset_moment = moment.and_utc().fixed_offset();
+        assert_eq!(
+            format_timestamp(TimestampFormat::DateTime, offset_moment),
+            "[03.10.2026 09:05:07:042]"
+        );
+        assert_eq!(
+            format_timestamp(TimestampFormat::Time, offset_moment),
+            "[09:05:07:042]"
+        );
 
         // A byte no variant wrote is not a format, and the reader falls back to
         // the default rather than guessing.
@@ -1401,10 +1517,10 @@ mod tests {
     #[test]
     fn terminal_formatter_omits_the_separator_without_fields() {
         let output = render_plain(|| {
-            tracing::info!(target: telemetry_target::HOT_RELOAD, "source change detected");
+            tracing::info!(target: telemetry_target::HOT_RELOAD, "source code change detected");
         });
         assert!(
-            output.starts_with("INFO  engine::hot_reload  source change detected"),
+            output.starts_with("INFO  engine::hot_reload  source code change detected"),
             "{output}"
         );
         assert!(!output.contains(FIELD_SEPARATOR), "{output}");

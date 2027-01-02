@@ -89,7 +89,7 @@ impl BakedSettings {
     /// Only the entries this build runs are carried. An entry the project
     /// turned off keeps its declared defaults in the binary's own schema, so
     /// baking its resolved values would carry numbers nothing reads. A module
-    /// the build does not link reads nothing at all. The three entries the host
+    /// the build does not link reads nothing at all. The two entries the host
     /// reads itself are always carried, because the engine and the frontends
     /// read them before any module registers.
     pub fn from_resolved(resolved_settings: &ResolvedSettings, build_target: Option<&str>) -> Self {
@@ -169,7 +169,7 @@ impl BakedSettings {
 /// setting left behind - is what this reports, and what a build with
 /// `host.strict_settings` refuses to start with.
 ///
-/// The three host entries (`engine`, `host`, `editor`) are not reported: no
+/// The two host entries (`engine` and `host`) are not reported: no
 /// module declares them, their values reach the engine and the frontend before
 /// the modules load, and the build already resolved them.
 pub fn unknown_paths(

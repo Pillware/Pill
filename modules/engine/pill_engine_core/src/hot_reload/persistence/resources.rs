@@ -281,7 +281,7 @@ impl World {
         // of a hash map is not, and a snapshot that differs between two
         // identical runs cannot be diffed, compared or used as a test fixture.
         snapshot_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "[persistence] Snapshotting {} resource(s)",
             snapshot_entries.len(),
@@ -313,7 +313,7 @@ impl World {
                 skipped_count += 1;
             }
         }
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             "[persistence] Restored {} resource(s), {} skipped",
             restored_count,

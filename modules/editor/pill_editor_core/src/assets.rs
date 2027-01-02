@@ -9,13 +9,15 @@
 //! - The open, submit and cancel helpers every entry point shares - the
 //!   menus, the dialog windows and the scripted channel - so each action
 //!   takes one path and logs one token set.
-//! - The enablement predicates [`can_delete`] and [`can_write_meta`], and the
-//!   acting functions [`delete_selection`] and [`write_meta_selection`] that
-//!   ask them the same question.
+//! - The enablement predicates [`can_delete_selected_asset`] and
+//!   [`can_write_selected_asset_meta`], and the acting functions
+//!   [`delete_selected_asset`] and [`write_selected_asset_meta`] that ask them
+//!   the same question.
 //! - The file actions that queue one recorded [`EditorCommand`] batch each:
 //!   [`queue_delete`], [`queue_write_meta`] and [`queue_move`].
-//! - [`reveal_target`] and [`reveal_target_in`]: the absolute path a "show in
-//!   the file manager" request opens, refused when it would leave the root.
+//! - [`resolve_project_reveal_target`] and [`resolve_reveal_target`]: the
+//!   absolute path a "show in the file manager" request opens, refused when it
+//!   would leave the root.
 //!
 //! # Design
 //!
@@ -36,7 +38,7 @@ use pill_core::telemetry::telemetry_target;
 // Current crate
 use crate::browser;
 use crate::commands::PendingEditorCommands;
-use crate::editor_state::{AssetListing, EditorCommand, EditorSelection, StandaloneTypeInfo};
+use crate::editor_state::{AssetListing, EditorCommand, EditorSelection, StandaloneAssetType};
 
 // =============================================================================
 // Types
@@ -96,32 +98,34 @@ pub enum CreateKind {
 
 /// Returns the selected asset's listing row, or `None` when no asset is
 /// selected or the snapshot no longer lists it.
-pub fn selected_row<'a>(
+pub fn find_selected_row<'a>(
     selection: &EditorSelection,
     assets: &'a [AssetListing],
 ) -> Option<&'a AssetListing> {
-    let key = selection.asset.as_deref()?;
-    assets.iter().find(|row| row.key() == key)
+    let selected_asset_key = selection.asset_path()?;
+    assets.iter().find(|row| row.key() == selected_asset_key)
 }
 
-/// Returns whether `key` names an extension's resource tree: the extensions
-/// root itself, one module's root row, or anything below them.
+/// Returns whether `asset_key` names an extension's resource tree: the
+/// extensions root itself, one module's root row, or anything below them.
 ///
 /// An extension's resources are listed and inspected, never written. The
 /// create dialog and a folder's menu ask this before they offer to create
-/// something there; the file actions ask the row's own `read_only` flag for
-/// the same reason. Everything under the root counts as read-only whatever
-/// rows the listing happens to hold, so a module that has just loaded or
-/// unloaded still never offers a write.
-pub fn is_read_only_key(assets: &[AssetListing], key: &str) -> bool {
-    if crate::browser::root_of(key).read_only {
+/// something there. Delete and the `.meta` write ask the row's own `read_only`
+/// flag for the same reason. Everything under the root counts as read-only
+/// whatever rows the listing happens to hold, so a module that has just loaded
+/// or unloaded still never offers a write.
+pub fn is_read_only_key(assets: &[AssetListing], asset_key: &str) -> bool {
+    if crate::browser::find_root_of_folder(asset_key).read_only {
         return true;
     }
     assets
         .iter()
         .filter(|row| row.read_only)
         .map(AssetListing::key)
-        .any(|read_only_key| read_only_key == key || key.starts_with(&format!("{read_only_key}/")))
+        .any(|read_only_key| {
+            read_only_key == asset_key || asset_key.starts_with(&format!("{read_only_key}/"))
+        })
 }
 
 /// Opens the create dialog with the first registered standalone type
@@ -131,24 +135,19 @@ pub fn is_read_only_key(assets: &[AssetListing], key: &str) -> bool {
 /// selected file's folder is, and with nothing selected it is the root. A
 /// target inside a module's read-only resource tree is refused with a warning,
 /// and the dialog stays closed.
-pub fn open_create(
+pub fn open_create_dialog(
     dialog: &mut Option<AssetDialog>,
     selection: &EditorSelection,
     assets: &[AssetListing],
-    types: &[StandaloneTypeInfo],
+    standalone_types: &[StandaloneAssetType],
 ) {
     // Step 1: work out the target folder from the selection.
     let folder = match assets
         .iter()
-        .find(|row| Some(row.key().as_str()) == selection.asset.as_deref())
+        .find(|row| Some(row.key().as_str()) == selection.asset_path())
     {
         Some(row) if browser::is_folder(row) => row.key(),
-        Some(row) => {
-            let key = row.key();
-            key.rsplit_once('/')
-                .map(|(parent, _)| parent.to_string())
-                .unwrap_or_default()
-        }
+        Some(row) => browser::split_parent_folder(&row.key()).to_string(),
         None => String::new(),
     };
     // Step 2: refuse a target inside a module's resources, because the create
@@ -162,9 +161,9 @@ pub fn open_create(
         return;
     }
     // Step 3: seed the dialog and report that it opened.
-    let type_name = types
+    let type_name = standalone_types
         .first()
-        .map(|info| info.type_name.clone())
+        .map(|standalone_type| standalone_type.type_name.clone())
         .unwrap_or_default();
     *dialog = Some(AssetDialog::Create {
         folder: folder.clone(),
@@ -173,7 +172,7 @@ pub fn open_create(
         kind: CreateKind::Asset,
         overwrite: None,
     });
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = "create",
         folder = folder.as_str(),
@@ -184,22 +183,22 @@ pub fn open_create(
 /// Opens the create dialog for a scene, with the scene type already chosen.
 ///
 /// It is the same window a material or a pass is created in, and the target
-/// folder follows the selection the same way. `kind` says what confirming
-/// writes: an empty scene (the Create menu's row) or the current world (Save
-/// Scene As). Neither touches the world until the queued step runs, so
-/// cancelling leaves the open scene as it was.
+/// folder follows the selection the same way. `create_kind` says what
+/// confirming writes: an empty scene (the File menu's New Scene) or the current
+/// world (Save Scene As). Neither touches the world until the queued step runs,
+/// so cancelling leaves the open scene as it was.
 ///
 /// A project with no scene type registered gets a warning and no dialog.
-pub fn open_create_scene(
+pub fn open_create_scene_dialog(
     dialog: &mut Option<AssetDialog>,
     selection: &EditorSelection,
     assets: &[AssetListing],
-    types: &[StandaloneTypeInfo],
-    kind: CreateKind,
+    standalone_types: &[StandaloneAssetType],
+    create_kind: CreateKind,
 ) {
-    let Some(scene_type) = types
+    let Some(scene_type) = standalone_types
         .iter()
-        .find(|info| info.extension.eq_ignore_ascii_case("scene"))
+        .find(|standalone_type| standalone_type.extension.eq_ignore_ascii_case("scene"))
     else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
@@ -207,7 +206,7 @@ pub fn open_create_scene(
         );
         return;
     };
-    open_create(dialog, selection, assets, types);
+    open_create_dialog(dialog, selection, assets, standalone_types);
     if let Some(AssetDialog::Create {
         type_name,
         kind: chosen_kind,
@@ -215,9 +214,9 @@ pub fn open_create_scene(
     }) = dialog.as_mut()
     {
         *type_name = scene_type.type_name.clone();
-        *chosen_kind = kind;
+        *chosen_kind = create_kind;
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = "create scene",
         "asset dialog opened"
@@ -231,9 +230,9 @@ pub fn open_create_scene(
 /// name is missing or fails the type's naming rules, or when nothing is in the
 /// way. Only the project's own tree is compared, because that is where the
 /// create writes.
-pub fn create_collision(
+pub fn find_create_collision(
     dialog: &AssetDialog,
-    types: &[StandaloneTypeInfo],
+    standalone_types: &[StandaloneAssetType],
     assets: &[AssetListing],
 ) -> Option<String> {
     let AssetDialog::Create {
@@ -248,45 +247,46 @@ pub fn create_collision(
     if name.trim().is_empty() {
         return None;
     }
-    let extension = types
+    let extension = standalone_types
         .iter()
-        .find(|info| info.type_name == *type_name)
-        .map(|info| info.extension.clone())?;
+        .find(|standalone_type| standalone_type.type_name == *type_name)
+        .map(|standalone_type| standalone_type.extension.clone())?;
     let file_name = pill_engine::asset_metadata::standalone_file_name(name, &extension).ok()?;
-    let path = if folder.is_empty() {
+    let target_path = if folder.is_empty() {
         file_name
     } else {
         format!("{folder}/{file_name}")
     };
     assets
         .iter()
-        .any(|row| row.path == path && row.root.is_empty())
-        .then_some(path)
+        .any(|row| row.path == target_path && row.root.is_empty())
+        .then_some(target_path)
 }
 
 /// Opens the rename dialog for the selected file, with the file's stem already
 /// in the name field.
 ///
 /// A folder, or a selection that names no file, gets a warning and no dialog.
-pub fn open_rename(
+pub fn open_rename_dialog(
     dialog: &mut Option<AssetDialog>,
     selection: &EditorSelection,
     assets: &[AssetListing],
 ) {
-    let Some(row) = selected_row(selection, assets).filter(|row| !browser::is_folder(row)) else {
+    let Some(row) = find_selected_row(selection, assets).filter(|row| !browser::is_folder(row))
+    else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             "rename asset needs a selected file"
         );
         return;
     };
-    let file_name = row.path.rsplit('/').next().unwrap_or(&row.path);
-    let stem = file_name.split('.').next().unwrap_or(file_name);
+    let file_name = browser::split_file_name(&row.path);
+    let file_stem = file_name.split('.').next().unwrap_or(file_name);
     *dialog = Some(AssetDialog::Rename {
         from: row.path.clone(),
-        name: stem.to_string(),
+        name: file_stem.to_string(),
     });
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = "rename",
         from = row.path.as_str(),
@@ -301,7 +301,7 @@ pub fn open_rename(
 /// depends on what the dialog was opened for: a standalone asset's default
 /// document, a new empty scene, or the current world saved as a scene. Every
 /// kind queues commands, so the world and the files change only when they run.
-pub fn submit_create(
+pub fn submit_create_dialog(
     dialog: &mut Option<AssetDialog>,
     pending: &mut PendingEditorCommands,
 ) -> bool {
@@ -345,22 +345,29 @@ pub fn submit_create(
             None,
         );
     } else {
-        let path = scene_path(&folder, &name);
-        let (commands, label) = match kind {
+        let scene_file_path = build_scene_path(&folder, &name);
+        let (commands, history_label) = match kind {
             CreateKind::EmptyScene => (
-                vec![EditorCommand::SceneNew, EditorCommand::SceneSaveAs { path }],
+                vec![
+                    EditorCommand::SceneNew,
+                    EditorCommand::SceneSaveAs {
+                        path: scene_file_path,
+                    },
+                ],
                 format!("create scene {name}"),
             ),
             CreateKind::SaveWorld => (
-                vec![EditorCommand::SceneSaveAs { path }],
+                vec![EditorCommand::SceneSaveAs {
+                    path: scene_file_path,
+                }],
                 format!("save scene as {name}"),
             ),
             CreateKind::Asset => unreachable!("handled above"),
         };
-        pending.push_recorded(commands, label, None);
+        pending.push_recorded(commands, history_label, None);
     }
     // Step 3: report the command and close the dialog.
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         type_name = type_name.as_str(),
         name = name.as_str(),
@@ -372,22 +379,22 @@ pub fn submit_create(
 
 /// Returns the path a scene create writes: the dialog's folder plus the typed
 /// name with the scene extension.
-fn scene_path(folder: &str, name: &str) -> String {
-    let file_name = crate::scene_workflow::scene_file_name(name);
-    if folder.is_empty() {
+fn build_scene_path(folder_path: &str, name: &str) -> String {
+    let file_name = crate::scene_workflow::build_scene_file_name(name);
+    if folder_path.is_empty() {
         file_name
     } else {
-        format!("{folder}/{file_name}")
+        format!("{folder_path}/{file_name}")
     }
 }
 
 /// Runs the rename dialog's submit button: builds the new path from the typed
 /// name, queues the recorded move and closes the dialog.
 ///
-/// The extension stays with the file unless the typed name already ends with
-/// it. An empty name, or one containing a path separator, warns and leaves the
-/// dialog open.
-pub fn submit_rename(
+/// The file's extension is added unless the typed name already ends with it, in
+/// any letter case. An empty name, or one containing a path separator, warns
+/// and leaves the dialog open.
+pub fn submit_rename_dialog(
     dialog: &mut Option<AssetDialog>,
     pending: &mut PendingEditorCommands,
 ) -> bool {
@@ -399,9 +406,9 @@ pub fn submit_rename(
         );
         return false;
     };
-    let from = from.clone();
+    let source_path = from.clone();
     let typed_name = name.trim().to_string();
-    if from.is_empty() || typed_name.is_empty() {
+    if source_path.is_empty() || typed_name.is_empty() {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             "rename asset needs a name"
@@ -417,7 +424,7 @@ pub fn submit_rename(
         return false;
     }
     // Step 2: work out the new file name and the path it moves to.
-    let file_name = from.rsplit('/').next().unwrap_or(&from);
+    let file_name = browser::split_file_name(&source_path);
     let extension = file_name
         .split_once('.')
         .map(|(_, extension)| extension.to_owned());
@@ -431,11 +438,8 @@ pub fn submit_rename(
         }
         _ => typed_name.clone(),
     };
-    let folder = from
-        .rsplit_once('/')
-        .map(|(folder, _)| folder.to_string())
-        .unwrap_or_default();
-    let to = if folder.is_empty() {
+    let folder = browser::split_parent_folder(&source_path);
+    let destination_path = if folder.is_empty() {
         new_file_name.clone()
     } else {
         format!("{folder}/{new_file_name}")
@@ -443,16 +447,16 @@ pub fn submit_rename(
     // Step 3: queue the move, report it and close the dialog.
     pending.push_recorded(
         vec![EditorCommand::MoveAssetFile {
-            from: from.clone(),
-            to: to.clone(),
+            from: source_path.clone(),
+            to: destination_path.clone(),
         }],
         format!("rename asset {new_file_name}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
-        from = from.as_str(),
-        to = to.as_str(),
+        from = source_path.as_str(),
+        to = destination_path.as_str(),
         "asset rename queued"
     );
     close_dialog(dialog, "rename");
@@ -460,7 +464,7 @@ pub fn submit_rename(
 }
 
 /// Closes the open dialog, create or rename, and returns whether one was open.
-pub fn cancel(dialog: &mut Option<AssetDialog>) -> bool {
+pub fn cancel_dialog(dialog: &mut Option<AssetDialog>) -> bool {
     let Some(open_dialog) = dialog.as_ref() else {
         return false;
     };
@@ -469,7 +473,7 @@ pub fn cancel(dialog: &mut Option<AssetDialog>) -> bool {
         AssetDialog::Rename { .. } => "rename",
     };
     *dialog = None;
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = dialog_kind,
         "asset dialog closed"
@@ -477,56 +481,57 @@ pub fn cancel(dialog: &mut Option<AssetDialog>) -> bool {
     true
 }
 
-/// Queues the recorded delete of `path`: the file and its `.meta` sidecar.
-pub fn queue_delete(pending: &mut PendingEditorCommands, path: &str) {
+/// Queues the recorded delete of `asset_path`: the file and its `.meta`
+/// sidecar.
+pub fn queue_delete(pending: &mut PendingEditorCommands, asset_path: &str) {
     pending.push_recorded(
         vec![EditorCommand::DeleteAssetFile {
-            path: path.to_string(),
+            path: asset_path.to_string(),
         }],
-        format!("delete asset {path}"),
+        format!("delete asset {asset_path}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
-        path,
+        path = asset_path,
         "asset delete queued"
     );
 }
 
-/// Queues the recorded `.meta` write for `path`, which gives a sourced file the
-/// sidecar it is missing.
-pub fn queue_write_meta(pending: &mut PendingEditorCommands, path: &str) {
+/// Queues the recorded `.meta` write for `asset_path`, which gives a sourced
+/// file the sidecar it is missing.
+pub fn queue_write_meta(pending: &mut PendingEditorCommands, asset_path: &str) {
     pending.push_recorded(
         vec![EditorCommand::WriteAssetMeta {
-            path: path.to_string(),
+            path: asset_path.to_string(),
         }],
-        format!("write meta {path}"),
+        format!("write meta {asset_path}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
-        path,
+        path = asset_path,
         "asset meta queued"
     );
 }
 
-/// Queues the recorded move of `from` to `to`.
+/// Queues the recorded move of `source_path` to `destination_path`.
 ///
 /// The `.meta` sidecar travels with the file, so the loaded asset keeps its
 /// handle and guid.
-pub fn queue_move(pending: &mut PendingEditorCommands, from: &str, to: &str) {
+pub fn queue_move(pending: &mut PendingEditorCommands, source_path: &str, destination_path: &str) {
     pending.push_recorded(
         vec![EditorCommand::MoveAssetFile {
-            from: from.to_string(),
-            to: to.to_string(),
+            from: source_path.to_string(),
+            to: destination_path.to_string(),
         }],
-        format!("move asset {from}"),
+        format!("move asset {source_path}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
-        from,
-        to,
+        from = source_path,
+        to = destination_path,
         "asset move queued"
     );
 }
@@ -536,7 +541,8 @@ pub fn queue_move(pending: &mut PendingEditorCommands, from: &str, to: &str) {
 ///
 /// A folder has no sidecar, a standalone asset carries its own header, and a
 /// file that already has a sidecar needs no second one. This is the per-row
-/// half of [`can_write_meta`] and of [`write_meta_selection`]'s refusal.
+/// half of [`can_write_selected_asset_meta`] and of
+/// [`write_selected_asset_meta`]'s refusal.
 fn takes_meta_write(row: &AssetListing) -> bool {
     !browser::is_folder(row) && !row.standalone && !row.has_meta
 }
@@ -545,16 +551,17 @@ fn takes_meta_write(row: &AssetListing) -> bool {
 /// selection: a sourced file without a sidecar, in a tree this editor may
 /// write.
 ///
-/// The menu row and [`write_meta_selection`] read this one answer, so a row
-/// the menu enables is never a write that function refuses.
-pub fn can_write_meta(selection: &EditorSelection, assets: &[AssetListing]) -> bool {
-    selected_row(selection, assets).is_some_and(|row| takes_meta_write(row) && !row.read_only)
+/// The menu row and [`write_selected_asset_meta`] read this one answer, so a
+/// row the menu enables is never a write that function refuses.
+pub fn can_write_selected_asset_meta(selection: &EditorSelection, assets: &[AssetListing]) -> bool {
+    find_selected_row(selection, assets).is_some_and(|row| takes_meta_write(row) && !row.read_only)
 }
 
 /// Returns whether a file tile's Delete Asset row can act on the selection: a
 /// file, in a tree this editor may write.
-pub fn can_delete(selection: &EditorSelection, assets: &[AssetListing]) -> bool {
-    selected_row(selection, assets).is_some_and(|row| !browser::is_folder(row) && !row.read_only)
+pub fn can_delete_selected_asset(selection: &EditorSelection, assets: &[AssetListing]) -> bool {
+    find_selected_row(selection, assets)
+        .is_some_and(|row| !browser::is_folder(row) && !row.read_only)
 }
 
 /// Runs Delete Asset: queues the recorded delete of the selected file and
@@ -562,20 +569,21 @@ pub fn can_delete(selection: &EditorSelection, assets: &[AssetListing]) -> bool 
 ///
 /// A selection that names no file is refused with a warning, and so is a file
 /// in a module's read-only tree. The file tile's menu and the scripted
-/// `toolbar delete` line both land here, so one rule covers them.
-pub fn delete_selection(
+/// `toolbar delete` line both call this, so one rule covers them.
+pub fn delete_selected_asset(
     pending: &mut PendingEditorCommands,
     selection: &EditorSelection,
     assets: &[AssetListing],
 ) -> bool {
-    let Some(row) = selected_row(selection, assets).filter(|row| !browser::is_folder(row)) else {
+    let Some(row) = find_selected_row(selection, assets).filter(|row| !browser::is_folder(row))
+    else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             "delete asset needs a selected file"
         );
         return false;
     };
-    if !can_delete(selection, assets) {
+    if !can_delete_selected_asset(selection, assets) {
         // The row is a file, so a read-only tree is the only refusal left.
         pill_core::warn!(
             target: telemetry_target::EDITOR,
@@ -594,20 +602,20 @@ pub fn delete_selection(
 /// The file must have no sidecar and no standalone header yet, because either
 /// one already carries a guid. A selection that names no such file is refused
 /// with a warning, and so is a file in a module's read-only tree. The File
-/// menu's row and the scripted `toolbar meta` line both land here.
-pub fn write_meta_selection(
+/// menu's row and the scripted `toolbar meta` line both call this.
+pub fn write_selected_asset_meta(
     pending: &mut PendingEditorCommands,
     selection: &EditorSelection,
     assets: &[AssetListing],
 ) -> bool {
-    let Some(row) = selected_row(selection, assets).filter(|row| takes_meta_write(row)) else {
+    let Some(row) = find_selected_row(selection, assets).filter(|row| takes_meta_write(row)) else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             "write asset meta needs a sourced file without one"
         );
         return false;
     };
-    if !can_write_meta(selection, assets) {
+    if !can_write_selected_asset_meta(selection, assets) {
         // The row takes a sidecar, so a read-only tree is the only refusal
         // left.
         pill_core::warn!(
@@ -621,19 +629,22 @@ pub fn write_meta_selection(
     true
 }
 
-/// Returns where a file dragged onto `folder` goes: its own name below the
-/// folder's path.
+/// Returns where a file dragged onto `destination_folder_path` goes: its own
+/// name below that folder.
 ///
 /// `None` when the file already lives there, so a drop that changes nothing
 /// queues no command.
-pub fn drop_destination(from: &str, folder: &str) -> Option<String> {
-    let file_name = from.rsplit('/').next().unwrap_or(from);
-    let to = if folder.is_empty() {
+pub fn resolve_drop_destination(
+    dragged_asset_path: &str,
+    destination_folder_path: &str,
+) -> Option<String> {
+    let file_name = browser::split_file_name(dragged_asset_path);
+    let destination_path = if destination_folder_path.is_empty() {
         file_name.to_string()
     } else {
-        format!("{folder}/{file_name}")
+        format!("{destination_folder_path}/{file_name}")
     };
-    (to != from).then_some(to)
+    (destination_path != dragged_asset_path).then_some(destination_path)
 }
 
 /// Returns the absolute path a reveal opens, for a key that may name an
@@ -641,57 +652,56 @@ pub fn drop_destination(from: &str, folder: &str) -> Option<String> {
 ///
 /// A key under the extensions root (`extensions/<module>/<path>`) resolves
 /// below that module's own directory, because a module's resources do not live
-/// under the project's asset directory. Every other key resolves the way
-/// [`reveal_target`] does. A module that is no longer loaded is refused with a
-/// message, so a stale row never opens a folder of some other tree.
+/// under the project's asset directory. Every other key goes to
+/// [`resolve_project_reveal_target`]. A module that is no longer loaded is
+/// refused with a message, so a stale row never opens a folder of some other
+/// tree.
 ///
 /// # Errors
 ///
 /// Returns a message naming the refusal when the module is not loaded, when the
 /// path is absolute or climbs out of the module's roots, or when no root holds
 /// the file. The executable logs the message instead of opening anything.
-pub fn reveal_target_in(
+pub fn resolve_reveal_target(
     asset_root: &Path,
     module_roots: &[(String, PathBuf)],
-    path: &str,
+    asset_key: &str,
 ) -> Result<PathBuf, String> {
     // Step 1: a key outside the extensions root is a project path.
-    let relative = path.trim().replace('\\', "/");
+    let normalized_key = asset_key.trim().replace('\\', "/");
     let extensions_prefix = format!("{}/", crate::editor_state::EXTENSIONS_ROOT);
-    let Some(rest) = relative.strip_prefix(extensions_prefix.as_str()) else {
-        return reveal_target(asset_root, path);
+    let Some(key_below_extensions) = normalized_key.strip_prefix(extensions_prefix.as_str()) else {
+        return resolve_project_reveal_target(asset_root, asset_key);
     };
-    let (module, below) = rest.split_once('/').unwrap_or((rest, ""));
+    let (module_name, path_below_module) = key_below_extensions
+        .split_once('/')
+        .unwrap_or((key_below_extensions, ""));
     // Step 2: collect the roots of the module the key names. A module may
     // declare several (its `res`, its shader sources, the images it ships),
     // and the listing merges them under the module's name, so the roots are
     // searched for the one that holds the file.
-    let directories: Vec<&PathBuf> = module_roots
+    let module_directories: Vec<&PathBuf> = module_roots
         .iter()
-        .filter(|(name, _)| name == module)
+        .filter(|(name, _)| name == module_name)
         .map(|(_, directory)| directory)
         .collect();
-    if directories.is_empty() {
-        return Err(format!("`{path}` names no loaded extension"));
+    if module_directories.is_empty() {
+        return Err(format!("`{asset_key}` names no loaded extension"));
     }
     // Step 3: refuse a path that leaves the roots, then return the root that
     // holds the file.
-    if below.starts_with('/') || Path::new(below).is_absolute() {
-        return Err(format!("`{path}` is not a path below the extension's root"));
+    let checked_path = check_reveal_path(path_below_module)
+        .map_err(|_| format!("`{asset_key}` is not a path inside the extension's root"))?;
+    if checked_path.as_os_str().is_empty() {
+        return Ok(module_directories[0].clone());
     }
-    if below.split('/').any(|segment| segment == "..") {
-        return Err(format!("`{path}` climbs out of the extension's root"));
-    }
-    if below.is_empty() {
-        return Ok(directories[0].clone());
-    }
-    for directory in directories {
-        let target = directory.join(below);
-        if target.exists() {
-            return Ok(target);
+    for directory in module_directories {
+        let target_path = directory.join(&checked_path);
+        if target_path.exists() {
+            return Ok(target_path);
         }
     }
-    Err(format!("`{path}` is not on disk"))
+    Err(format!("`{asset_key}` is not on disk"))
 }
 
 /// Returns the absolute path a reveal opens, for a project-relative asset
@@ -708,29 +718,39 @@ pub fn reveal_target_in(
 /// Returns a message naming the refusal when the path is absolute, climbs out
 /// of the asset directory, or is not on disk. The executable logs the message
 /// instead of opening anything.
-pub fn reveal_target(asset_root: &Path, path: &str) -> Result<PathBuf, String> {
-    let relative = path.trim().replace('\\', "/");
-    if relative.starts_with('/') || Path::new(&relative).is_absolute() {
-        return Err(format!("`{path}` is not a path below the asset directory"));
-    }
-    if relative.split('/').any(|segment| segment == "..") {
-        return Err(format!("`{path}` climbs out of the asset directory"));
-    }
-    let target = if relative.is_empty() {
+pub fn resolve_project_reveal_target(
+    asset_root: &Path,
+    asset_path: &str,
+) -> Result<PathBuf, String> {
+    let checked_path = check_reveal_path(asset_path)?;
+    let target_path = if checked_path.as_os_str().is_empty() {
         asset_root.to_path_buf()
     } else {
-        asset_root.join(&relative)
+        asset_root.join(&checked_path)
     };
-    if !target.exists() {
-        return Err(format!("`{path}` is not on disk"));
+    if !target_path.exists() {
+        return Err(format!("`{asset_path}` is not on disk"));
     }
-    Ok(target)
+    Ok(target_path)
+}
+
+/// Returns the path a reveal joins below its root.
+///
+/// The empty path names the root itself; every other path goes through the
+/// engine's containment check, so an absolute path or one that climbs out is
+/// refused before it reaches the file system.
+fn check_reveal_path(path: &str) -> Result<PathBuf, String> {
+    let normalized_path = path.trim().replace('\\', "/");
+    if normalized_path.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    pill_engine::asset_metadata::checked_relative(&normalized_path)
 }
 
 /// Closes the dialog and logs it under `dialog_kind`.
 fn close_dialog(dialog: &mut Option<AssetDialog>, dialog_kind: &str) {
     *dialog = None;
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = dialog_kind,
         "asset dialog closed"
@@ -749,7 +769,7 @@ mod tests {
     use crate::editor_state::EXTENSIONS_ROOT;
 
     /// A scratch folder of this test's own, with one file in it.
-    fn scratch_folder(label: &str) -> PathBuf {
+    fn create_scratch_folder(label: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "pill-reveal-{label}-{}-{}",
             std::process::id(),
@@ -768,26 +788,34 @@ mod tests {
     /// folder.
     #[test]
     fn a_reveal_resolves_below_the_asset_root_and_refuses_escapes() {
-        let root = scratch_folder("targets");
+        let asset_root = create_scratch_folder("targets");
         // The empty path is the root itself: the panel's open folder at the top.
-        assert_eq!(reveal_target(&root, "").unwrap(), root);
+        assert_eq!(
+            resolve_project_reveal_target(&asset_root, "").unwrap(),
+            asset_root
+        );
         // A nested file and folder both resolve.
         assert_eq!(
-            reveal_target(&root, "models/cube.obj").unwrap(),
-            root.join("models/cube.obj")
+            resolve_project_reveal_target(&asset_root, "models/cube.obj").unwrap(),
+            asset_root.join("models/cube.obj")
         );
-        assert_eq!(reveal_target(&root, "models").unwrap(), root.join("models"));
+        assert_eq!(
+            resolve_project_reveal_target(&asset_root, "models").unwrap(),
+            asset_root.join("models")
+        );
         // Backslashes read as separators, the way the panels may hand them over.
         assert_eq!(
-            reveal_target(&root, "models\\cube.obj").unwrap(),
-            root.join("models/cube.obj")
+            resolve_project_reveal_target(&asset_root, "models\\cube.obj").unwrap(),
+            asset_root.join("models/cube.obj")
         );
         // Escapes, absolute paths and missing files are all refusals.
-        assert!(reveal_target(&root, "../outside").is_err());
-        assert!(reveal_target(&root, "models/../../outside").is_err());
-        assert!(reveal_target(&root, "/etc").is_err());
-        assert!(reveal_target(&root, "models/missing.obj").is_err());
-        std::fs::remove_dir_all(&root).ok();
+        assert!(resolve_project_reveal_target(&asset_root, "../outside").is_err());
+        assert!(resolve_project_reveal_target(&asset_root, "models/../outside").is_err());
+        assert!(resolve_project_reveal_target(&asset_root, "models/../../outside").is_err());
+        assert!(resolve_project_reveal_target(&asset_root, "/etc").is_err());
+        assert!(resolve_project_reveal_target(&asset_root, "C:x").is_err());
+        assert!(resolve_project_reveal_target(&asset_root, "models/missing.obj").is_err());
+        std::fs::remove_dir_all(&asset_root).ok();
     }
 
     /// A reveal of an extension's resource finds the module root that holds it
@@ -795,48 +823,68 @@ mod tests {
     /// loaded.
     #[test]
     fn an_extension_reveal_resolves_below_its_module_root() {
-        let project = scratch_folder("project");
-        let first = scratch_folder("extension_res");
-        let second = scratch_folder("extension_sources");
-        std::fs::create_dir_all(second.join("shaders")).unwrap();
-        std::fs::write(second.join("shaders/a.hlsl"), b"// shader").unwrap();
-        let roots = vec![
-            ("pill_demo".to_string(), first.clone()),
-            ("pill_demo".to_string(), second.clone()),
+        let asset_root = create_scratch_folder("project");
+        let first_module_root = create_scratch_folder("extension_res");
+        let second_module_root = create_scratch_folder("extension_sources");
+        std::fs::create_dir_all(second_module_root.join("shaders")).unwrap();
+        std::fs::write(second_module_root.join("shaders/a.hlsl"), b"// shader").unwrap();
+        let module_roots = vec![
+            ("pill_demo".to_string(), first_module_root.clone()),
+            ("pill_demo".to_string(), second_module_root.clone()),
         ];
 
         // The second root of the module is the one that holds the shader.
         assert_eq!(
-            reveal_target_in(&project, &roots, "extensions/pill_demo/shaders/a.hlsl").unwrap(),
-            second.join("shaders/a.hlsl")
+            resolve_reveal_target(
+                &asset_root,
+                &module_roots,
+                "extensions/pill_demo/shaders/a.hlsl"
+            )
+            .unwrap(),
+            second_module_root.join("shaders/a.hlsl")
         );
         // A file below the first root resolves there instead.
         assert_eq!(
-            reveal_target_in(&project, &roots, "extensions/pill_demo/models/cube.obj").unwrap(),
-            first.join("models/cube.obj")
+            resolve_reveal_target(
+                &asset_root,
+                &module_roots,
+                "extensions/pill_demo/models/cube.obj"
+            )
+            .unwrap(),
+            first_module_root.join("models/cube.obj")
         );
         // The module's own row opens its first root.
         assert_eq!(
-            reveal_target_in(&project, &roots, "extensions/pill_demo").unwrap(),
-            first
+            resolve_reveal_target(&asset_root, &module_roots, "extensions/pill_demo").unwrap(),
+            first_module_root
         );
         // A project path still resolves below the project's asset directory.
         assert_eq!(
-            reveal_target_in(&project, &roots, "models/cube.obj").unwrap(),
-            project.join("models/cube.obj")
+            resolve_reveal_target(&asset_root, &module_roots, "models/cube.obj").unwrap(),
+            asset_root.join("models/cube.obj")
         );
         // An unloaded module, an escape and a missing file are refusals.
         let unloaded_module_reveal =
-            reveal_target_in(&project, &roots, "extensions/pill_gone/a.hlsl");
+            resolve_reveal_target(&asset_root, &module_roots, "extensions/pill_gone/a.hlsl");
         assert!(unloaded_module_reveal.is_err());
-        assert!(reveal_target_in(&project, &roots, "extensions/pill_demo/../../outside").is_err());
-        assert!(reveal_target_in(&project, &roots, "extensions/pill_demo/missing.hlsl").is_err());
-        std::fs::remove_dir_all(&project).ok();
-        std::fs::remove_dir_all(&first).ok();
-        std::fs::remove_dir_all(&second).ok();
+        assert!(resolve_reveal_target(
+            &asset_root,
+            &module_roots,
+            "extensions/pill_demo/../../outside"
+        )
+        .is_err());
+        assert!(resolve_reveal_target(
+            &asset_root,
+            &module_roots,
+            "extensions/pill_demo/missing.hlsl"
+        )
+        .is_err());
+        std::fs::remove_dir_all(&asset_root).ok();
+        std::fs::remove_dir_all(&first_module_root).ok();
+        std::fs::remove_dir_all(&second_module_root).ok();
     }
 
-    fn listing(path: &str, kind: &str, standalone: bool, has_meta: bool) -> AssetListing {
+    fn build_listing(path: &str, kind: &str, standalone: bool, has_meta: bool) -> AssetListing {
         AssetListing {
             root: String::new(),
             path: path.to_string(),
@@ -849,7 +897,7 @@ mod tests {
     }
 
     /// A row of a module's read-only resource tree.
-    fn module_row(root: &str, path: &str, kind: &str) -> AssetListing {
+    fn build_module_row(root: &str, path: &str, kind: &str) -> AssetListing {
         AssetListing {
             root: root.to_string(),
             path: path.to_string(),
@@ -867,47 +915,82 @@ mod tests {
     #[test]
     fn the_asset_predicates_agree_with_the_actions_they_gate() {
         let rows = vec![
-            listing("shaders/lit.hlsl", "Shader", false, true),
-            listing("shaders/plain.hlsl", "Shader", false, false),
-            module_row(
+            build_listing("shaders/lit.hlsl", "Shader", false, true),
+            build_listing("shaders/plain.hlsl", "Shader", false, false),
+            build_module_row(
                 "pill_rendering",
                 "materials/pill.pbr.material",
                 "pill_rendering::Material",
             ),
-            listing("shaders", "folder", false, false),
+            build_listing("shaders", "folder", false, false),
         ];
-        let select = |path: &str| {
+        let build_selection = |path: &str| {
             let mut selection = EditorSelection::default();
-            selection.asset = Some(path.to_string());
+            selection.select_asset(path.to_string());
             selection
         };
         let mut pending = PendingEditorCommands::default();
-        let sidecar = select("shaders/lit.hlsl");
+        let file_with_sidecar_selection = build_selection("shaders/lit.hlsl");
         assert!(
-            !can_write_meta(&sidecar, &rows),
+            !can_write_selected_asset_meta(&file_with_sidecar_selection, &rows),
             "a sidecar is already there"
         );
-        assert!(can_delete(&sidecar, &rows));
-        let sourced = select("shaders/plain.hlsl");
-        assert!(can_write_meta(&sourced, &rows));
-        let module = select("extensions/pill_rendering/materials/pill.pbr.material");
+        assert!(can_delete_selected_asset(
+            &file_with_sidecar_selection,
+            &rows
+        ));
+        let file_without_sidecar_selection = build_selection("shaders/plain.hlsl");
+        assert!(can_write_selected_asset_meta(
+            &file_without_sidecar_selection,
+            &rows
+        ));
+        let module_file_selection =
+            build_selection("extensions/pill_rendering/materials/pill.pbr.material");
         assert!(
-            !can_write_meta(&module, &rows),
+            !can_write_selected_asset_meta(&module_file_selection, &rows),
             "a module's resources are read-only, so the row must not offer a write"
         );
-        assert!(!can_delete(&module, &rows));
-        let folder = select("shaders");
-        assert!(!can_write_meta(&folder, &rows));
-        assert!(!can_delete(&folder, &rows));
+        assert!(!can_delete_selected_asset(&module_file_selection, &rows));
+        let folder_selection = build_selection("shaders");
+        assert!(!can_write_selected_asset_meta(&folder_selection, &rows));
+        assert!(!can_delete_selected_asset(&folder_selection, &rows));
 
         // The actions agree with every answer above.
-        assert!(delete_selection(&mut pending, &sidecar, &rows));
-        assert!(!write_meta_selection(&mut pending, &sidecar, &rows));
-        assert!(write_meta_selection(&mut pending, &sourced, &rows));
-        assert!(!delete_selection(&mut pending, &module, &rows));
-        assert!(!write_meta_selection(&mut pending, &module, &rows));
-        assert!(!delete_selection(&mut pending, &folder, &rows));
-        assert!(!write_meta_selection(&mut pending, &folder, &rows));
+        assert!(delete_selected_asset(
+            &mut pending,
+            &file_with_sidecar_selection,
+            &rows
+        ));
+        assert!(!write_selected_asset_meta(
+            &mut pending,
+            &file_with_sidecar_selection,
+            &rows
+        ));
+        assert!(write_selected_asset_meta(
+            &mut pending,
+            &file_without_sidecar_selection,
+            &rows
+        ));
+        assert!(!delete_selected_asset(
+            &mut pending,
+            &module_file_selection,
+            &rows
+        ));
+        assert!(!write_selected_asset_meta(
+            &mut pending,
+            &module_file_selection,
+            &rows
+        ));
+        assert!(!delete_selected_asset(
+            &mut pending,
+            &folder_selection,
+            &rows
+        ));
+        assert!(!write_selected_asset_meta(
+            &mut pending,
+            &folder_selection,
+            &rows
+        ));
     }
 
     /// Every asset action refuses a folder row, and refuses nothing else just
@@ -917,32 +1000,43 @@ mod tests {
     #[test]
     fn every_asset_action_refuses_a_folder_row() {
         let assets = vec![
-            listing("materials", "folder", false, false),
-            listing("materials/odd.folder", "demo::Folder", false, false),
+            build_listing("materials", "folder", false, false),
+            build_listing("materials/odd.folder", "demo::Folder", false, false),
         ];
-        let select = |path: &str| {
+        let build_selection = |path: &str| {
             let mut selection = EditorSelection::default();
-            selection.asset = Some(path.to_string());
+            selection.select_asset(path.to_string());
             selection
         };
-        let folder = select("materials");
-        let folder_typed_file = select("materials/odd.folder");
+        let folder_selection = build_selection("materials");
+        let folder_typed_file_selection = build_selection("materials/odd.folder");
         let mut dialog = None;
         let mut pending = PendingEditorCommands::default();
 
-        open_rename(&mut dialog, &folder, &assets);
+        open_rename_dialog(&mut dialog, &folder_selection, &assets);
         assert!(dialog.is_none(), "a folder has no name to rename");
-        assert!(!can_delete(&folder, &assets));
-        assert!(!can_write_meta(&folder, &assets));
-        assert!(!delete_selection(&mut pending, &folder, &assets));
-        assert!(!write_meta_selection(&mut pending, &folder, &assets));
+        assert!(!can_delete_selected_asset(&folder_selection, &assets));
+        assert!(!can_write_selected_asset_meta(&folder_selection, &assets));
+        assert!(!delete_selected_asset(
+            &mut pending,
+            &folder_selection,
+            &assets
+        ));
+        assert!(!write_selected_asset_meta(
+            &mut pending,
+            &folder_selection,
+            &assets
+        ));
 
-        open_rename(&mut dialog, &folder_typed_file, &assets);
+        open_rename_dialog(&mut dialog, &folder_typed_file_selection, &assets);
         assert!(
             dialog.is_some(),
             "a type named Folder is not the folder sentinel"
         );
-        assert!(can_delete(&folder_typed_file, &assets));
+        assert!(can_delete_selected_asset(
+            &folder_typed_file_selection,
+            &assets
+        ));
     }
 
     /// A module's resource tree is recognised by the extensions root and every
@@ -950,15 +1044,15 @@ mod tests {
     #[test]
     fn a_module_tree_is_read_only() {
         let rows = vec![
-            module_row("pill_rendering", "", "folder"),
-            module_row("pill_rendering", "materials", "folder"),
-            module_row(
+            build_module_row("pill_rendering", "", "folder"),
+            build_module_row("pill_rendering", "materials", "folder"),
+            build_module_row(
                 "pill_rendering",
                 "materials/pill.pbr.material",
                 "pill_rendering::Material",
             ),
-            listing("textures/rock.png", "Texture", false, true),
-            listing("pill_rendering", "folder", false, false),
+            build_listing("textures/rock.png", "Texture", false, true),
+            build_listing("pill_rendering", "folder", false, false),
         ];
         assert!(is_read_only_key(&rows, EXTENSIONS_ROOT));
         assert!(is_read_only_key(&rows, "extensions/pill_rendering"));
@@ -980,33 +1074,36 @@ mod tests {
     /// meta write queues anything for it.
     #[test]
     fn a_module_resource_is_never_written() {
-        let rows = vec![module_row(
+        let rows = vec![build_module_row(
             "pill_rendering",
             "materials/pill.pbr.material",
             "pill_rendering::Material",
         )];
         let mut selection = EditorSelection::default();
-        selection.asset = Some("extensions/pill_rendering/materials/pill.pbr.material".to_string());
-        assert!(selected_row(&selection, &rows).is_some(), "found by key");
+        selection.select_asset("extensions/pill_rendering/materials/pill.pbr.material".to_string());
+        assert!(
+            find_selected_row(&selection, &rows).is_some(),
+            "found by key"
+        );
 
         let mut pending = PendingEditorCommands::default();
-        assert!(!delete_selection(&mut pending, &selection, &rows));
+        assert!(!delete_selected_asset(&mut pending, &selection, &rows));
         assert!(
             pending.batches.is_empty(),
             "a refused delete queues nothing"
         );
-        assert!(!write_meta_selection(&mut pending, &selection, &rows));
+        assert!(!write_selected_asset_meta(&mut pending, &selection, &rows));
         assert!(pending.batches.is_empty());
     }
 
-    fn types() -> Vec<StandaloneTypeInfo> {
+    fn build_standalone_types() -> Vec<StandaloneAssetType> {
         vec![
-            StandaloneTypeInfo {
+            StandaloneAssetType {
                 type_name: "pill_rendering::Material".to_string(),
                 display_name: "Material".to_string(),
                 extension: "material".to_string(),
             },
-            StandaloneTypeInfo {
+            StandaloneAssetType {
                 type_name: "pill_rendering::RenderPass".to_string(),
                 display_name: "Render pass".to_string(),
                 extension: "render_pass".to_string(),
@@ -1014,19 +1111,21 @@ mod tests {
         ]
     }
 
-    fn batches(pending: &PendingEditorCommands) -> &[crate::commands::PendingCommandBatch] {
+    fn read_pending_batches(
+        pending: &PendingEditorCommands,
+    ) -> &[crate::commands::PendingCommandBatch] {
         &pending.batches
     }
 
     #[test]
     fn opening_create_seeds_the_folder_and_first_type() {
         let assets = vec![
-            listing("textures", "folder", false, false),
-            listing("textures/rock.png", "texture", false, true),
+            build_listing("textures", "folder", false, false),
+            build_listing("textures/rock.png", "texture", false, true),
         ];
         let mut dialog = None;
         let mut selection = EditorSelection::default();
-        open_create(&mut dialog, &selection, &assets, &types());
+        open_create_dialog(&mut dialog, &selection, &assets, &build_standalone_types());
         // Nothing selected: the root.
         assert_eq!(
             dialog,
@@ -1039,15 +1138,15 @@ mod tests {
             })
         );
         // A selected folder is the target.
-        selection.asset = Some("textures".to_string());
-        open_create(&mut dialog, &selection, &assets, &types());
+        selection.select_asset("textures".to_string());
+        open_create_dialog(&mut dialog, &selection, &assets, &build_standalone_types());
         match dialog.as_ref() {
             Some(AssetDialog::Create { folder, .. }) => assert_eq!(folder, "textures"),
             other => panic!("expected a create dialog, got {other:?}"),
         }
         // A selected file targets its folder.
-        selection.asset = Some("textures/rock.png".to_string());
-        open_create(&mut dialog, &selection, &assets, &types());
+        selection.select_asset("textures/rock.png".to_string());
+        open_create_dialog(&mut dialog, &selection, &assets, &build_standalone_types());
         match dialog.as_ref() {
             Some(AssetDialog::Create { folder, .. }) => assert_eq!(folder, "textures"),
             other => panic!("expected a create dialog, got {other:?}"),
@@ -1064,11 +1163,11 @@ mod tests {
             overwrite: None,
         });
         let mut pending = PendingEditorCommands::default();
-        assert!(submit_create(&mut dialog, &mut pending));
+        assert!(submit_create_dialog(&mut dialog, &mut pending));
         assert!(dialog.is_none());
-        let batch = &batches(&pending)[0];
-        assert!(batch.record);
-        assert_eq!(batch.label, "create asset rock");
+        let batch = &read_pending_batches(&pending)[0];
+        assert!(batch.is_recorded);
+        assert_eq!(batch.history_label, "create asset rock");
         assert_eq!(
             batch.commands,
             vec![EditorCommand::CreateStandaloneAsset {
@@ -1084,21 +1183,21 @@ mod tests {
     /// refuses to open when no scene type is registered.
     #[test]
     fn a_scene_dialog_needs_the_scene_type_and_chooses_it() {
-        let assets = vec![listing("scenes", "folder", false, false)];
+        let assets = vec![build_listing("scenes", "folder", false, false)];
         let mut selection = EditorSelection::default();
-        selection.asset = Some("scenes".to_string());
-        let mut scene_types = types();
-        scene_types.push(StandaloneTypeInfo {
+        selection.select_asset("scenes".to_string());
+        let mut types_with_scene = build_standalone_types();
+        types_with_scene.push(StandaloneAssetType {
             type_name: "pill_engine::Scene".to_string(),
             display_name: "Scene".to_string(),
             extension: "scene".to_string(),
         });
         let mut dialog = None;
-        open_create_scene(
+        open_create_scene_dialog(
             &mut dialog,
             &selection,
             &assets,
-            &scene_types,
+            &types_with_scene,
             CreateKind::SaveWorld,
         );
         assert_eq!(
@@ -1112,15 +1211,18 @@ mod tests {
             })
         );
 
-        let mut dialog = None;
-        open_create_scene(
-            &mut dialog,
+        let mut dialog_without_scene_type = None;
+        open_create_scene_dialog(
+            &mut dialog_without_scene_type,
             &selection,
             &assets,
-            &types(),
+            &build_standalone_types(),
             CreateKind::EmptyScene,
         );
-        assert_eq!(dialog, None, "without a scene type the dialog is refused");
+        assert_eq!(
+            dialog_without_scene_type, None,
+            "without a scene type the dialog is refused"
+        );
     }
 
     /// A scene create is one recorded step that clears the world and writes it,
@@ -1135,9 +1237,9 @@ mod tests {
             overwrite: None,
         });
         let mut pending = PendingEditorCommands::default();
-        assert!(submit_create(&mut dialog, &mut pending));
-        let batch = &batches(&pending)[0];
-        assert_eq!(batch.label, "create scene level two");
+        assert!(submit_create_dialog(&mut dialog, &mut pending));
+        let batch = &read_pending_batches(&pending)[0];
+        assert_eq!(batch.history_label, "create scene level two");
         assert_eq!(
             batch.commands,
             vec![
@@ -1148,17 +1250,20 @@ mod tests {
             ]
         );
 
-        let mut dialog = Some(AssetDialog::Create {
+        let mut save_as_dialog = Some(AssetDialog::Create {
             folder: String::new(),
             type_name: "pill_engine::Scene".to_string(),
             name: "copy".to_string(),
             kind: CreateKind::SaveWorld,
             overwrite: None,
         });
-        let mut pending = PendingEditorCommands::default();
-        assert!(submit_create(&mut dialog, &mut pending));
+        let mut save_as_pending = PendingEditorCommands::default();
+        assert!(submit_create_dialog(
+            &mut save_as_dialog,
+            &mut save_as_pending
+        ));
         assert_eq!(
-            batches(&pending)[0].commands,
+            read_pending_batches(&save_as_pending)[0].commands,
             vec![EditorCommand::SceneSaveAs {
                 path: "copy.scene".to_string()
             }]
@@ -1175,7 +1280,7 @@ mod tests {
             overwrite: None,
         });
         let mut pending = PendingEditorCommands::default();
-        assert!(!submit_create(&mut dialog, &mut pending));
+        assert!(!submit_create_dialog(&mut dialog, &mut pending));
         assert!(dialog.is_some());
         assert!(pending.batches.is_empty());
     }
@@ -1187,10 +1292,10 @@ mod tests {
             from: "textures/rock.png".to_string(),
             name: "stone".to_string(),
         });
-        assert!(submit_rename(&mut dialog, &mut pending));
+        assert!(submit_rename_dialog(&mut dialog, &mut pending));
         assert!(dialog.is_none());
-        let batch = &batches(&pending)[0];
-        assert_eq!(batch.label, "rename asset stone.png");
+        let batch = &read_pending_batches(&pending)[0];
+        assert_eq!(batch.history_label, "rename asset stone.png");
         assert_eq!(
             batch.commands,
             vec![EditorCommand::MoveAssetFile {
@@ -1207,52 +1312,63 @@ mod tests {
             from: "rock.png".to_string(),
             name: "stone.PNG".to_string(),
         });
-        assert!(submit_rename(&mut dialog, &mut pending));
+        assert!(submit_rename_dialog(&mut dialog, &mut pending));
         assert_eq!(
-            batches(&pending)[0].commands,
+            read_pending_batches(&pending)[0].commands,
             vec![EditorCommand::MoveAssetFile {
                 from: "rock.png".to_string(),
                 to: "stone.PNG".to_string(),
             }]
         );
-        let mut dialog = Some(AssetDialog::Rename {
+        let mut dialog_with_separator_name = Some(AssetDialog::Rename {
             from: "rock.png".to_string(),
             name: "a/b".to_string(),
         });
-        assert!(!submit_rename(&mut dialog, &mut pending));
+        assert!(!submit_rename_dialog(
+            &mut dialog_with_separator_name,
+            &mut pending
+        ));
         assert_eq!(pending.batches.len(), 1);
-        assert!(dialog.is_some());
+        assert!(dialog_with_separator_name.is_some());
     }
 
     #[test]
     fn toolbar_actions_check_the_selection() {
         let assets = vec![
-            listing("textures", "folder", false, false),
-            listing("textures/rock.png", "texture", false, true),
-            listing("sourced.ini", "file", false, false),
+            build_listing("textures", "folder", false, false),
+            build_listing("textures/rock.png", "texture", false, true),
+            build_listing("sourced.ini", "file", false, false),
         ];
         let mut pending = PendingEditorCommands::default();
         let mut selection = EditorSelection::default();
         // No selection: both refuse.
-        assert!(!delete_selection(&mut pending, &selection, &assets));
-        assert!(!write_meta_selection(&mut pending, &selection, &assets));
+        assert!(!delete_selected_asset(&mut pending, &selection, &assets));
+        assert!(!write_selected_asset_meta(
+            &mut pending,
+            &selection,
+            &assets
+        ));
         // A folder refuses the delete.
-        selection.asset = Some("textures".to_string());
-        assert!(!delete_selection(&mut pending, &selection, &assets));
+        selection.select_asset("textures".to_string());
+        assert!(!delete_selected_asset(&mut pending, &selection, &assets));
         // A file deletes; a file with a sidecar refuses the meta write.
-        selection.asset = Some("textures/rock.png".to_string());
-        assert!(delete_selection(&mut pending, &selection, &assets));
-        assert!(!write_meta_selection(&mut pending, &selection, &assets));
+        selection.select_asset("textures/rock.png".to_string());
+        assert!(delete_selected_asset(&mut pending, &selection, &assets));
+        assert!(!write_selected_asset_meta(
+            &mut pending,
+            &selection,
+            &assets
+        ));
         // A sourced file without a sidecar takes the meta write.
-        selection.asset = Some("sourced.ini".to_string());
-        assert!(write_meta_selection(&mut pending, &selection, &assets));
-        let labels: Vec<&str> = pending
+        selection.select_asset("sourced.ini".to_string());
+        assert!(write_selected_asset_meta(&mut pending, &selection, &assets));
+        let history_labels: Vec<&str> = pending
             .batches
             .iter()
-            .map(|batch| batch.label.as_str())
+            .map(|batch| batch.history_label.as_str())
             .collect();
         assert_eq!(
-            labels,
+            history_labels,
             vec!["delete asset textures/rock.png", "write meta sourced.ini"]
         );
     }
@@ -1260,12 +1376,15 @@ mod tests {
     #[test]
     fn a_drop_destination_refuses_the_same_parent() {
         assert_eq!(
-            drop_destination("rock.png", "textures"),
+            resolve_drop_destination("rock.png", "textures"),
             Some("textures/rock.png".to_string())
         );
-        assert_eq!(drop_destination("textures/rock.png", "textures"), None);
         assert_eq!(
-            drop_destination("textures/rock.png", "models"),
+            resolve_drop_destination("textures/rock.png", "textures"),
+            None
+        );
+        assert_eq!(
+            resolve_drop_destination("textures/rock.png", "models"),
             Some("models/rock.png".to_string())
         );
     }

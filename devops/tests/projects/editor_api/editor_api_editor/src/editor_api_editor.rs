@@ -47,8 +47,8 @@ pub fn after_probe_edit(_context: &mut HookContext<'_>, edit: &FieldEdit<'_, Mod
     pill_core::info!(
         target: telemetry_target::EDITOR,
         entity = %edit.entity,
-        value = ?edit.current,
-        cause = edit.cause.name(),
+        value = ?edit.current_value,
+        cause = edit.field_edit_cause.name(),
         "[test] project hook field-edit-after"
     );
 }

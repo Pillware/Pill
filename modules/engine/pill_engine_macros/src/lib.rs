@@ -2617,6 +2617,7 @@ pub fn system(attribute: TokenStream, item: TokenStream) -> TokenStream {
 
         ::pill_engine::submit! {
             ::pill_engine::declarations::PillSystemDescriptor {
+                declaring_crate: ::core::env!("CARGO_CRATE_NAME"),
                 name: #name,
                 order: #order,
                 phase: #phase,
@@ -2824,6 +2825,7 @@ pub fn script(attribute: TokenStream, item: TokenStream) -> TokenStream {
 
         ::pill_engine::submit! {
             ::pill_engine::declarations::PillScriptDescriptor {
+                declaring_crate: ::core::env!("CARGO_CRATE_NAME"),
                 register: #register_ident,
             }
         }
@@ -4056,6 +4058,9 @@ fn hot_patch_resolver_export(
     let reset_name = format_ident!("{}_reset", export_name);
     let address_name = format_ident!("{}_address", export_name);
     let coverage_name = format_ident!("{}_extent_coverage", export_name);
+    // Every export passes its own address as the artifact anchor: the export
+    // is compiled into the artifact it answers for, so the registries can keep
+    // to that artifact's copies even when several DLLs share one list.
     quote! {
         /// Reports the address of any function in this artifact by qualified
         /// path, from the build-script-generated inventory.
@@ -4078,29 +4083,29 @@ fn hot_patch_resolver_export(
             if qualified_name.is_null() {
                 return 0;
             }
+            let artifact_anchor = #address_name as *const () as usize;
             // SAFETY: the caller upholds the contract documented above.
             unsafe {
                 ::pill_engine::hot_patch::with_qualified_name(qualified_name, 0, |name| {
-                    let Some(address) =
-                        ::pill_engine::hot_patch::scanned_function_address(name)
+                    let Some((address, signature)) =
+                        ::pill_engine::hot_patch::find_scanned_function_in_artifact(
+                            artifact_anchor,
+                            name,
+                        )
                     else {
                         return 0;
                     };
                     // The declaration this artifact was built with, so the
                     // caller can refuse a replacement whose shape no longer
                     // matches.
-                    if let Some(signature) =
-                        ::pill_engine::hot_patch::scanned_function_signature(name)
-                    {
-                        // SAFETY: the caller upholds the contract documented
-                        // above for both out-parameters.
-                        unsafe {
-                            ::pill_engine::hot_patch::write_signature_out(
-                                signature.as_bytes(),
-                                out_signature,
-                                out_signature_length,
-                            );
-                        }
+                    // SAFETY: the caller upholds the contract documented above
+                    // for both out-parameters.
+                    unsafe {
+                        ::pill_engine::hot_patch::write_signature_out(
+                            signature.as_bytes(),
+                            out_signature,
+                            out_signature_length,
+                        );
                     }
                     address
                 })
@@ -4117,7 +4122,9 @@ fn hot_patch_resolver_export(
         #gate
         #[no_mangle]
         pub extern "C" fn #coverage_name() -> u64 {
-            let (known, total) = ::pill_engine::hot_patch::functions_with_known_extent();
+            let artifact_anchor = #coverage_name as *const () as usize;
+            let (known, total) =
+                ::pill_engine::hot_patch::count_known_extents_in_artifact(artifact_anchor);
             ((known as u64) << 32) | (total as u64 & 0xFFFF_FFFF)
         }
 
@@ -4140,10 +4147,14 @@ fn hot_patch_resolver_export(
         pub unsafe extern "C" fn #reset_name(
             qualified_name: *const ::core::ffi::c_char,
         ) -> u32 {
+            let artifact_anchor = #reset_name as *const () as usize;
             // SAFETY: the caller upholds the contract documented above.
             unsafe {
                 ::pill_engine::hot_patch::with_qualified_name(qualified_name, 1, |name| {
-                    match ::pill_engine::hot_patch::reset_plain_function(name) {
+                    match ::pill_engine::hot_patch::reset_plain_function_in_artifact(
+                        artifact_anchor,
+                        name,
+                    ) {
                         Ok(()) => 0,
                         Err(_) => 1,
                     }
@@ -4176,10 +4187,14 @@ fn hot_patch_resolver_export(
             if qualified_name.is_null() {
                 return 0;
             }
+            let artifact_anchor = #plain_name as *const () as usize;
             // SAFETY: the caller upholds the contract documented above.
             unsafe {
                 ::pill_engine::hot_patch::with_qualified_name(qualified_name, 0, |name| {
-                    match ::pill_engine::hot_patch::plain_function_entry(name) {
+                    match ::pill_engine::hot_patch::find_plain_function_in_artifact(
+                        artifact_anchor,
+                        name,
+                    ) {
                         Some((address, signature)) => {
                             // SAFETY: the caller upholds the contract documented
                             // above for both out-parameters.
@@ -4224,6 +4239,7 @@ fn hot_patch_resolver_export(
             if qualified_name.is_null() || signature.is_null() {
                 return 1;
             }
+            let artifact_anchor = #install_name as *const () as usize;
             // SAFETY: the caller upholds the contract documented above.
             unsafe {
                 ::pill_engine::hot_patch::with_qualified_name(qualified_name, 1, |name| {
@@ -4233,7 +4249,8 @@ fn hot_patch_resolver_export(
                     let Ok(signature) = signature.to_str() else {
                         return 1;
                     };
-                    match ::pill_engine::hot_patch::install_plain_function(
+                    match ::pill_engine::hot_patch::install_plain_function_in_artifact(
+                        artifact_anchor,
                         name,
                         address,
                         signature,
@@ -4263,10 +4280,14 @@ fn hot_patch_resolver_export(
             qualified_name: *const ::core::ffi::c_char,
             out_signature_hash: *mut u64,
         ) -> usize {
+            let artifact_anchor = #export_name as *const () as usize;
             // SAFETY: the caller upholds the contract documented above.
             unsafe {
                 ::pill_engine::hot_patch::with_qualified_name(qualified_name, 0, |name| {
-                    match ::pill_engine::hot_patch::resolve_hot_function(name) {
+                    match ::pill_engine::hot_patch::resolve_hot_function_in_artifact(
+                        artifact_anchor,
+                        name,
+                    ) {
                         Some((address, signature_hash)) => {
                             if !out_signature_hash.is_null() {
                                 // SAFETY: the caller guarantees a writable `u64`

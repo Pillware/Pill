@@ -253,6 +253,7 @@ impl StaticProject {
 
         for (index, module) in self.modules.iter().enumerate() {
             let system_owner = extension_owner(index);
+            engine.set_system_owner_name(system_owner, module.name);
             let component_registration_baseline = engine.world().component_registration_sequence();
             run_linked_entry_point(
                 engine,
@@ -333,6 +334,8 @@ pub struct StaticLogging {
     pub timestamp: Option<&'static str>,
     /// The `source_location:` key, when the settings set one.
     pub source_location: Option<bool>,
+    /// Whether the `force_all_logs:` key asks for every line.
+    pub force_all_logs: bool,
     /// The `targets:` map, as `(target, level)` pairs sorted by target. The
     /// bundle generator writes them in that order.
     pub targets: &'static [(&'static str, &'static str)],
@@ -344,6 +347,7 @@ impl StaticLogging {
         level: None,
         timestamp: None,
         source_location: None,
+        force_all_logs: false,
         targets: &[],
     };
 
@@ -359,6 +363,7 @@ impl StaticLogging {
             self.level,
             self.timestamp,
             self.source_location,
+            self.force_all_logs,
             self.targets,
         )
     }
@@ -466,19 +471,23 @@ pub(crate) fn run_linked_entry_point(
     // The same transaction the generated wrappers run, in the same order: both
     // paths end in `run_artifact_entry`, so the order lives in one place rather
     // than in two copies that have to stay identical.
-    let entry_point_status = pill_engine::component_registry::run_artifact_entry(
-        engine,
-        |engine| {
-            // A project's startup scene is applied here: the component types
-            // exist, and the project has not yet seeded its own entities over
-            // them.
-            if let Some(path) = startup_scene {
-                apply_project_startup_scene(engine, path);
-            }
-        },
-        register,
-        |engine| register_module(engine, scope, init),
-    );
+    // The scope covers the whole transaction, as it does for a loaded module,
+    // because the owner decides which declarations the walk registers.
+    let entry_point_status = register_module(engine, scope, |engine| {
+        pill_engine::component_registry::run_artifact_entry(
+            engine,
+            |engine| {
+                // A project's startup scene is applied here: the component
+                // types exist, and the project has not yet seeded its own
+                // entities over them.
+                if let Some(path) = startup_scene {
+                    apply_project_startup_scene(engine, path);
+                }
+            },
+            register,
+            init,
+        )
+    });
 
     if entry_point_status == 0 {
         Ok(())
@@ -578,6 +587,47 @@ mod tests {
         project.initialize(&mut engine).expect("both succeed");
 
         assert_eq!(*CALL_ORDER.lock().unwrap(), vec!["module", "project"]);
+    }
+
+    /// A declared system for the test below. Its crate is `pill_player`.
+    #[pill_engine::system(name = "declared_once_probe", order = 1000)]
+    fn declared_once_probe() {}
+
+    /// Every linked module's walk sees the whole image's declarations, and each
+    /// system still registers once, under the module named like its crate.
+    #[test]
+    fn a_linked_image_registers_each_declared_system_once() {
+        static MODULES: &[StaticModule] = &[
+            StaticModule {
+                name: "first_module",
+                init: no_op,
+            },
+            StaticModule {
+                name: "pill_player",
+                init: no_op,
+            },
+        ];
+        let find_probe_owners = |modules: &'static [StaticModule]| -> Vec<SystemOwner> {
+            let mut engine = Engine::new();
+            let project = StaticProject {
+                modules,
+                ..test_project(StaticProjectBackend::Native {
+                    register: no_op,
+                    init: no_op,
+                })
+            };
+            project.initialize(&mut engine).expect("everything loads");
+            engine
+                .system_snapshots()
+                .into_iter()
+                .filter(|snapshot| snapshot.name == "declared_once_probe")
+                .map(|snapshot| snapshot.owner)
+                .collect()
+        };
+
+        assert_eq!(find_probe_owners(MODULES), [extension_owner(1)]);
+        // No module is named like the crate, so the project registers it.
+        assert_eq!(find_probe_owners(&MODULES[..1]), [SystemOwner::PROJECT]);
     }
 
     /// A linked project runs its own registration half first, then its init,

@@ -301,8 +301,7 @@ MANAGED_PROJECT_BRIDGE_PROBE_CS = MANAGED_PROJECT_SRC / "BridgeProbe.cs"
 # One small, deterministic scene carries every read-mostly anchor: one mesh
 # drawn three times, three rotating models with the middle one on the camera's
 # axis for a scripted click to reach, a committed material, a sample map the
-# asset watcher reimports, a themed UI layer, a committed render pass and an
-# editor project layer. Nothing in it is reload- or patch-specific; that is the
+# asset watcher reimports, a themed UI layer and a committed render pass. Nothing in it is reload- or patch-specific; that is the
 # native test project's job.
 SCENE_PROJECT_ROOT = TEST_PROJECTS_ROOT / "scene"
 SCENE_PROJECT_PATH = host_project_path(SCENE_PROJECT_ROOT)
@@ -328,7 +327,7 @@ THEMED_PROJECT_SRC = SCENE_PROJECT_SRC
 THEMED_PROJECT_LIB_RS = SCENE_PROJECT_LIB_RS
 # The override the theme suite edits, twice, to prove a live re-apply.
 THEMED_PROJECT_THEME = SCENE_PROJECT_RES / "ui" / "accent.theme"
-# The face the editor's project theme layer installs.
+# The face the editor suite's theme file installs, copied beside it.
 THEMED_PROJECT_FONT = SCENE_PROJECT_RES / "fonts" / "Silkscreen-Regular.ttf"
 
 

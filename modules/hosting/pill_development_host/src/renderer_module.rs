@@ -39,7 +39,7 @@ use std::sync::Arc;
 // External crates
 use pill_core::error::HostError;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{error, info};
+use pill_core::{debug, error};
 use pill_engine::{AssetManager, Engine, EngineApi, SystemOwner};
 use pill_renderer_api::{
     FrameOutcome, PillRenderer, RawWindowData, RenderCapabilities, RenderFrame, RenderMetrics,
@@ -128,7 +128,7 @@ impl RendererModule {
         // load. The edit counter then never moves, so `reload_if_changed`
         // never reloads or retries.
         let Some(renderer_name) = renderer_name else {
-            info!(
+            debug!(
                 target: telemetry_target::HOT_RELOAD,
                 "the project selects no renderer; the window stays blank"
             );
@@ -140,6 +140,8 @@ impl RendererModule {
                 system_owner,
             });
         };
+        engine.set_system_owner_name(system_owner, renderer_name);
+
         // Step 2: Build the configuration and start the watcher before the
         // first load, because the watcher is what retries a load that fails
         // below.
@@ -287,7 +289,7 @@ impl RendererModule {
                 // handled. A save after this point is the next reload.
                 slot.consume_pending_reload(source_edit_generation);
                 self.slot = Some(slot);
-                info!(
+                debug!(
                     target: telemetry_target::HOT_RELOAD,
                     module = module_name.as_str(),
                     "renderer module loaded"

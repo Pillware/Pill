@@ -89,7 +89,8 @@ from core.workspace_graph import read_manifest  # noqa: E402
 PATCH_APPLIED_PATTERN = re.compile(r"\[hot\] (\S+) LIVE (\d+) ms \(generation \d+ via ([\w+-]+)")
 PATCH_REFUSED_TOKEN = "fast patch refused"
 PATCH_FAILED_TOKEN = "patch failed"
-RELOAD_TRIGGERED_TOKEN = "hot reload triggered"
+PROJECT_RELOAD_TRIGGERED_TOKEN = "module hot reload triggered"
+EXTENSION_RELOAD_TRIGGERED_TOKEN = "extension reload triggered"
 
 # How long to wait for the host to report an outcome for one edit. Generous
 # because the first patch of a session re-derives compiler flags (~1.2 s) and
@@ -139,7 +140,12 @@ class Crate:
         self.name = name
         self.source_root = source_root
         self.kind = kind
-        self.has_build_script = (source_root.parent / "build.rs").is_file()
+        # A build script gives the crate an address inventory only when it calls
+        # `pill_hot_scan`; one that cooks shaders, say, does not.
+        build_script = source_root.parent / "build.rs"
+        self.has_function_inventory = (
+            build_script.is_file() and "pill_hot_scan" in read_source(build_script)
+        )
         self.annotated = False
         self.edit_file: Optional[Path] = None
         self.edit_from = ""
@@ -172,7 +178,7 @@ class Crate:
         against. With neither, an edit has no fast path and a reload is the
         correct - and only - outcome.
         """
-        return self.annotated or self.has_build_script
+        return self.annotated or self.has_function_inventory
 
 
 def discover_crates() -> List[Crate]:
@@ -386,6 +392,10 @@ def plan_edit(crate: Crate) -> bool:
     """
     candidates: List[Tuple[bool, Path, str, str, str]] = []
     for path in sorted(crate.source_root.rglob("*.rs")):
+        # An outline test module (`mod <parent>_tests;`) carries no
+        # `#[cfg(test)]` of its own and is not in the running artifact either.
+        if path.stem.endswith("_tests"):
+            continue
         source = read_source(path)
         runtime_end = runtime_code_end(source)
         impl_ranges = impl_block_ranges(source)
@@ -405,7 +415,7 @@ def plan_edit(crate: Crate) -> bool:
             # the crate's address inventory, which only a build script emits.
             # Editing anything else would be reported as broken when the crate
             # is simply out of scope for patching.
-            if not (annotated or crate.has_build_script):
+            if not (annotated or crate.has_function_inventory):
                 continue
             for literal in FLOAT_LITERAL_PATTERN.finditer(source[body_start:body_end]):
                 snippet = unique_snippet(source, body_start + literal.start(), literal.group(0))
@@ -471,7 +481,7 @@ def classify_outcome(output: str, crate: Crate) -> Tuple[str, str, str, int]:
             code = re.search(r'code="([^"]+)"', output)
             reason = detail.group(1)[:400] if detail else "no detail reported"
             return "FELL BACK", f"{code.group(1) if code else 'unknown'}: {reason}", "", 0
-    if RELOAD_TRIGGERED_TOKEN in output:
+    if PROJECT_RELOAD_TRIGGERED_TOKEN in output or EXTENSION_RELOAD_TRIGGERED_TOKEN in output:
         return "FELL BACK", "reloaded without reporting a fast-path outcome", "", 0
     return "SKIPPED", "the host reported nothing for this edit", "", 0
 
@@ -649,7 +659,7 @@ def print_report(crates: List[Crate], strict: bool, run_started_at: float) -> bo
     print("  " + "-" * 74)
     for crate in crates:
         capability = "annotated" if crate.annotated else (
-            "inventory" if crate.has_build_script else "none"
+            "inventory" if crate.has_function_inventory else "none"
         )
         detail = (
             f"{crate.route}, {crate.milliseconds} ms"
@@ -778,8 +788,9 @@ def main() -> None:
     backups = BACKUP
     passed = False
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, startup_timeout):
-            print(f"  [FAIL] Host did not start within {startup_timeout}s.")
+        if not wait_for_startup(monitor, startup_timeout):
+            print(f"  [FAIL] Host did not start: no output for {startup_timeout}s, "
+                  f"or still starting after {STARTUP_CEILING_SECONDS}s.")
             sys.exit(1)
         print("  [OK] Host running.\n")
 

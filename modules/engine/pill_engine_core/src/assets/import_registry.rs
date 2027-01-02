@@ -698,6 +698,9 @@ pub enum FieldDecorator {
     },
     /// The row's label carries this explanation as hover text.
     Tooltip(String),
+    /// The value is one of these names, spelled as the document stores them,
+    /// so the row draws as a dropdown.
+    Choices(Vec<String>),
 }
 
 /// The imported asset types of a world, by metadata type name and source

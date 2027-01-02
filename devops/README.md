@@ -45,7 +45,7 @@ benchmark reports and a person or `compare --fail-on-regression` decides. See
 ## tests/
 
 Pass/fail suites for the hot-reload and persistence architecture, plus the
-`project/` Rust test project they hot-reload against. Each runs standalone:
+test projects under `projects/` they run. Each runs standalone:
 
 ```powershell
 # Host-driving regression suites
@@ -126,17 +126,13 @@ asset:
     body: fonts/Silkscreen-Regular.ttf
 ```
 
-The editor's own look is three layers - its code default, the user's file named
-by the `theme` row in `preferences.yaml`, and the project's `editor/` layer.
-A project configures the last one in its `project_settings.yaml`:
+The editor's own look is its code default with one file of the same shape over
+it: the user's, named by the `theme` row in `editor_settings.yaml` and read beside
+that file. A project has no say in it. Everything about the editor is
+the choice of the person using it, and everything about the game is in the
+project's `project_settings.yaml`.
 
-```yaml
-editor:
-  theme: "editor/my_theme.theme"   # below res; default: editor/editor.theme
-  focus_game_on_play: true         # Play brings the Game tab forward; default: true
-```
-
-The same file holds the project's modules and the `host:` and `engine:`
+That file holds the project's modules and the `host:` and `engine:`
 entries, so one file answers what a run loads and how it behaves; the
 resolution order is the declared default, the file, `project_settings.local.yaml`
 and a `PILL__` environment variable.
@@ -173,8 +169,9 @@ the history's depth and the pause/step controls.
 
 ### The editor's application icon
 
-The icon is the Pill mark - the white pill the menu bar draws - on a black
-disc. `tools/generate_app_icons.py` renders it from
+The icon is the Pill mark - the white capsule the brand identity calls the
+Icon; the menu bar draws the full logo, capsule and wordmark, instead - on a
+black disc. `tools/generate_app_icons.py` renders it from
 `modules/editor/pill_editor_core/assets/pill_mark.svg` into
 `modules/editor/pill_editor/res/`, four files per colourway: a multi-size
 `.ico`, an `.icns`, a 256-pixel PNG for Linux and the 64-pixel PNG the window
@@ -186,6 +183,20 @@ a re-run is byte-identical; `tests/test_app_icons.py` regenerates both sets,
 compares them byte for byte, checks every format's structure and each small
 icon's pixels, and - with `--check-exe` - asks Windows what icons a built
 `pill_editor.exe` carries.
+
+### The editor's logo font
+
+The menu bar and the About window draw the Pill logo as one text glyph, carried
+by a one-glyph font: egui reads no SVG, but it rasterizes a font's outline at
+the pixel size the frame asks for, so the logo stays sharp at every display
+scale - the same mechanism the Phosphor icons use.
+`tools/generate_logo_font.py` builds
+`modules/editor/pill_editor_core/assets/PillLogo.ttf` from
+`modules/editor/pill_editor_core/assets/pill_logo.svg`; it needs fontTools
+(`pip install fonttools`), and its output is deterministic, so
+`tests/test_logo_font.py` rebuilds the font, compares it byte for byte with the
+committed one, and reads its metrics, its codepoint and the winding of its
+contours back.
 
 Each platform reads its picture from somewhere else, so each is carried
 separately:
@@ -230,7 +241,7 @@ A standalone script reaches it by putting `devops/` on `sys.path` first:
 
 ```python
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core import criterion
+from core import suite_common
 ```
 
 ## ci_cd/
@@ -264,8 +275,8 @@ The gate itself carries the editor end to end: its `editor` step runs the
 host-tier revision suite, builds `pill_editor` (the uplift), and then
 runs `test_editor_egui.py` - that order is required, because the revision
 suite's narrowed build re-splits the shared DLLs and the editor launches a
-pre-built binary. It is the slowest step - about fifteen minutes on a warm
-cache - and it never runs under `--quick`.
+pre-built binary. It takes about six minutes on a warm cache,
+and it never runs under `--quick`.
 
 ```powershell
 python devops/ci_cd/check_relevant.py --dry-run   # what would run, and why

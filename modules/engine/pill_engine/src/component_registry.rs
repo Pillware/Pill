@@ -578,7 +578,7 @@ pub fn run_artifact_entry(
     let mut entry_status = match register_all_components(engine.world_mut()) {
         Ok(()) => {
             crate::declarations::register_all_systems(engine);
-            crate::declarations::register_all_scripts(engine.world_mut());
+            crate::declarations::register_all_scripts(engine);
             crate::declarations::register_all_resources(engine.world_mut());
             crate::declarations::register_all_assets(engine.world_mut());
             before_init(engine);
@@ -627,7 +627,7 @@ pub fn run_artifact_registration(engine: &mut Engine, register: fn(&mut Engine) 
     let mut entry_status = match register_all_components(engine.world_mut()) {
         Ok(()) => {
             crate::declarations::register_all_systems(engine);
-            crate::declarations::register_all_scripts(engine.world_mut());
+            crate::declarations::register_all_scripts(engine);
             crate::declarations::register_all_resources(engine.world_mut());
             crate::declarations::register_all_assets(engine.world_mut());
             register(engine)

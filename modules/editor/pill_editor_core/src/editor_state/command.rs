@@ -86,7 +86,7 @@ pub enum EditorCommand {
         fields: Vec<(String, FieldValue)>,
     },
     /// Write one field of a component.
-    SetField {
+    SetComponentField {
         /// The target entity.
         entity: Entity,
         /// Registered component type name.
@@ -99,11 +99,11 @@ pub enum EditorCommand {
     /// Point an asset reference field at the asset `reference` names, or clear
     /// the field with `None`.
     ///
-    /// `reference` is a path relative to `res`, a 32-digit guid, or the name an
-    /// asset was added to the store under. The apply resolves it at the frame
-    /// boundary and loads the asset first when it is not loaded yet. The write
-    /// then behaves like [`Self::SetField`] and records the same kind of
-    /// inverse.
+    /// `reference` is a path relative to the project's `res` folder, a 32-digit
+    /// guid, or the name an asset was added to the store under. The apply
+    /// resolves it at the frame boundary and loads the asset first when it is
+    /// not loaded yet. The write then behaves like [`Self::SetComponentField`]
+    /// and records the same kind of inverse.
     SetFieldAsset {
         /// The target entity.
         entity: Entity,
@@ -120,8 +120,8 @@ pub enum EditorCommand {
     ///
     /// The handle is checked against the world when the command is applied,
     /// so a reference to an entity that is gone by then is refused instead of
-    /// written. A write records the [`Self::SetField`] that puts back what the
-    /// field held.
+    /// written. A write records the [`Self::SetComponentField`] that puts back
+    /// what the field held.
     SetFieldEntity {
         /// The target entity.
         entity: Entity,
@@ -172,19 +172,17 @@ pub enum EditorCommand {
     },
     /// Set the transform gizmo's tool, its space or its snapping. A field left
     /// as `None` keeps its current value.
-    SetGizmoTool {
+    SetGizmoSettings {
         /// The mode to select.
         mode: Option<crate::gizmo::GizmoMode>,
         /// The space to select.
         space: Option<crate::gizmo::GizmoSpace>,
-        /// The snapping toggle's new state.
-        snap: Option<bool>,
-    },
-    /// Turn the scene grid on or off. The grid is the infinite ground plane
-    /// that the editor's view-bound surfaces draw.
-    SetGrid {
-        /// The grid's new state.
-        enabled: bool,
+        /// The translation and scale snapping toggle's new state, which the translate and
+        /// scale tools follow.
+        snap_translation_and_scale: Option<bool>,
+        /// The angle snapping toggle's new state, which the rotate tool
+        /// follows.
+        snap_angle: Option<bool>,
     },
     /// Select one G-buffer channel for the editor's scene views, or `None` to
     /// return them to the normal picture.
@@ -193,8 +191,8 @@ pub enum EditorCommand {
         view: Option<pill_renderer_api::editor::GBufferDebugView>,
     },
     /// Turn the engine's component gizmos on or off. Every component that
-    /// declares a gizmo stops drawing while this is off, which is the toolbox
-    /// row's switch.
+    /// declares a gizmo stops drawing while this is off, which is the visibility
+    /// popup's switch.
     SetGizmos {
         /// The gizmos' new state.
         enabled: bool,
@@ -202,17 +200,18 @@ pub enum EditorCommand {
     /// Make one registered tool the active one, or clear the active tool with
     /// `None`.
     ///
-    /// This is how a component tool is entered from the UI: its toolbox row
-    /// queues this command. The built-in tool rows reach the registry through
-    /// `SetGizmoTool`, which also owns the gizmo's mode; a component tool has
-    /// no mode of its own, so its activation is this command alone.
+    /// This is how a component tool is entered from the UI: the viewport
+    /// toolbar's tool mode toggle and picker queue this command. The built-in
+    /// tool rows reach the registry through `SetGizmoSettings`, which also
+    /// owns the gizmo's mode. A component tool has no mode of its own, so this
+    /// command alone activates it.
     SetTool {
         /// The tool's registered name, as a command and the scripted channel
         /// spell it.
         tool: Option<String>,
     },
     /// Show or hide one component type's gizmo, which is a row in the
-    /// Preferences tab. The choice is written to the preferences file, so it
+    /// Editor Settings tab. The choice is written to the editor settings file, so it
     /// survives a reload.
     SetGizmoTypeVisible {
         /// The component's registered type name, as the gizmo registry holds
@@ -224,16 +223,15 @@ pub enum EditorCommand {
     /// Switch the gizmo's space to the next one available to it.
     ///
     /// The cycle is World, Local, then each frame the active tool offers, then
-    /// World again. It lives here rather than in the row that queues it, so the
-    /// toolbox, the View menu and the space chord all walk one order - and a
-    /// tool with no frames leaves the two settings' spaces cycling into each
-    /// other.
+    /// World again. The applier owns the cycle rather than the rows that queue
+    /// it, so the viewport toolbar and the shortcut share one order. A tool
+    /// with no frames cycles through the two spaces and back.
     CycleGizmoSpace,
-    /// Move elements through the active tool: the world transforms a gizmo
-    /// drag produced.
+    /// Move elements through the active tool. The payload is the world
+    /// transforms a gizmo drag produced.
     ///
-    /// The tool writes its own component, so this command is the undo step:
-    /// applying it first captures the transforms the tool reports, then hands
+    /// The tool writes its own component, so this command is the undo step.
+    /// Applying it first captures the transforms the tool reports, then hands
     /// the moves to the tool's write-back. The inverse is the same command
     /// carrying those captured transforms, which is what makes a whole drag
     /// one step.
@@ -274,9 +272,9 @@ pub enum EditorCommand {
     },
     /// Run one row of the active tool's element context menu.
     ///
-    /// The tool decides what the row does, so the command is only a request:
-    /// the frame boundary asks the tool for the commands it means and applies
-    /// those in the batch's place, which makes a menu row one undo step.
+    /// The tool decides what the row does, so this command is only a request.
+    /// The frame boundary asks the tool for the commands it means and applies
+    /// those in the batch's place, so a menu row is one undo step.
     RunElementMenu {
         /// The row's id, as the tool reported it.
         item: String,
@@ -387,9 +385,9 @@ pub enum EditorCommand {
     /// Set one field of one editor-editable resource.
     ///
     /// The engine keeps no resource reflection, so the resources this can name
-    /// are listed by hand in [`crate::resources::EDITABLE_RESOURCES`], and
-    /// their fields are read and written one at a time through [`crate::gizmo`].
-    /// The inverse carries the previous value.
+    /// are listed by hand in [`crate::resources::EDITABLE_RESOURCES`]. Their
+    /// fields are read and written one at a time through [`crate::gizmo`]. The
+    /// inverse carries the previous value.
     SetResourceField {
         /// The resource's stable name (its type path).
         resource: String,
@@ -399,14 +397,21 @@ pub enum EditorCommand {
         value: FieldValue,
     },
     /// Set the shared selection. Selection changes that arrive back to back
-    /// merge into one history step through a coalesce key. The inverse carries
-    /// the previous entities and asset, so undo goes back one selection at a
-    /// time.
+    /// merge into one history step through a coalesce key.
+    ///
+    /// The entity and asset slots are exclusive: a command that names an
+    /// entity and an asset together is refused. An empty entity list with no
+    /// asset clears the entity, asset and element slots and leaves a resource
+    /// selection alone.
+    ///
+    /// The inverse is [`Self::RestoreSelection`], which puts every slot back,
+    /// so undo goes back one selection at a time.
     SetSelection {
         /// The selected entities, in selection order (the last is primary);
         /// empty selects none.
         entities: Vec<Entity>,
-        /// The selected asset's path, when an asset is selected.
+        /// The selected asset's path, when an asset is selected; `None` when
+        /// entities are selected.
         asset: Option<String>,
     },
     /// Select the elements of one entity, all of one kind.
@@ -425,8 +430,8 @@ pub enum EditorCommand {
     ///
     /// This is its own command rather than a third field of
     /// [`EditorCommand::SetSelection`], because picking a resource also clears
-    /// the entity and asset slots, and undoing the pick has to bring all three
-    /// back ([`Self::RestoreSelection`]).
+    /// the entity, asset and element slots. Undoing the pick has to bring them
+    /// all back ([`Self::RestoreSelection`]).
     SelectResource {
         /// The resource's stable name, `None` to clear the selection.
         resource: Option<String>,
@@ -446,12 +451,13 @@ pub enum EditorCommand {
         /// The element slot to restore.
         elements: ElementSelection,
     },
-    /// Write values to the preferences file: one `(key, text)` pair per edited
+    /// Write values to the editor settings file: one `(key, text)` pair per edited
     /// row. The apply reads the document, changes only those keys and writes it
     /// back, so keys other writers own survive. A pair whose text is blank
-    /// writes nothing. The file's live reader picks the new values up (history
-    /// limits, snapping steps) the next time it looks.
-    SetPreferences {
+    /// removes its key, so the key's default applies again. The live reader
+    /// picks the new values up (history limits, snapping steps) the next time
+    /// it looks.
+    SetEditorSettings {
         /// `(key, text)` pairs. The keys are the file's own, and dots nest.
         values: Vec<(String, String)>,
     },
@@ -459,8 +465,8 @@ pub enum EditorCommand {
     ///
     /// The write goes to `project_settings.yaml` unless `local` asks for the
     /// local override, and it keeps every comment and the key order of the file
-    /// it touches: see [`crate::project_settings_file`]. The host's watcher then
-    /// re-applies whatever the setting governs.
+    /// it touches (see [`crate::project_settings_file`]). The host's watcher
+    /// then re-applies whatever the setting governs.
     SetProjectSetting {
         /// The project root the settings files live in.
         directory: String,
@@ -498,7 +504,8 @@ pub enum EditorCommand {
         directory: String,
         /// Whether the edit goes to `project_settings.local.yaml`.
         local: bool,
-        /// The frontend the target belongs to: `embedded_device` or `standalone`.
+        /// The frontend the target belongs to: `standalone`, `web` or
+        /// `embedded_device`.
         frontend: String,
         /// The target's name, which is the key the file writes.
         name: String,
@@ -527,8 +534,8 @@ pub enum EditorCommand {
         /// The name the file holds.
         name: String,
     },
-    /// Point a named build target at an embedded device config, or clear the embedded device config when `embedded_device`
-    /// names none.
+    /// Point a named build target at an embedded device config, or clear that
+    /// choice when `embedded_device` is `None`.
     SetBuildTargetEmbeddedDeviceConfig {
         /// The project root the settings files live in.
         directory: String,
@@ -538,18 +545,19 @@ pub enum EditorCommand {
         frontend: String,
         /// The target whose embedded device this sets.
         name: String,
-        /// The embedded device config's own name, as `embedded_device_configs/` spells it; `None` clears
-        /// the choice.
+        /// The embedded device config's own name, as the folders under
+        /// `modules/frontends/pill_embedded/res/embedded_device_configs/`
+        /// spell it; `None` clears the choice.
         embedded_device: Option<String>,
     },
     /// Put the settings files back to the text an earlier edit replaced.
     ///
     /// This is the inverse a settings edit carries, so undoing a write, a reset
     /// or a target edit restores the files byte for byte, comments and layout
-    /// included. One pair per file the edit touched: `false` is
-    /// `project_settings.yaml` and `true` is the local override, whose text is
+    /// included. One pair per file the edit touched. `false` is
+    /// `project_settings.yaml` and `true` is the local override; its text is
     /// `None` when the edit created it, so the undo removes it again.
-    RestoreSettingsFile {
+    RestoreSettingsFiles {
         /// The project root the settings files live in.
         directory: String,
         /// The text each touched file held, project file first.
@@ -575,38 +583,20 @@ pub enum EditorCommand {
         /// The scene's path below the asset directory.
         path: String,
     },
-    /// Hand a state back to the editor extension that recorded it on
-    /// `channel`.
-    ///
-    /// Applying it changes nothing in the world: the payload is queued in
-    /// `ExtensionEditInbox`, and the extension applies it on its next update.
-    /// Its inverse swaps the two payloads, so an extension records the step
-    /// once (see `extension_edits::extension_edit_entry`) and Undo and Redo
-    /// both work.
-    ExtensionEdit {
-        /// The channel the extension takes its states from.
-        channel: String,
-        /// What the edit is about, in the extension's own terms.
-        subject: String,
-        /// The state this command applies.
-        payload: crate::extension_edits::ExtensionPayload,
-        /// The state it replaces, which the inverse applies.
-        previous_payload: crate::extension_edits::ExtensionPayload,
-    },
 }
 
 impl EditorCommand {
     /// Whether this command is an undoable edit.
     ///
     /// Most engine controls are not edits: pause, a single step, the gizmo tool
-    /// and the grid never enter the history, while a system toggle does.
-    /// Arming an entity pick is not an edit either - it waits for the next
-    /// scene click, and the click queues the recorded field write. Restoring
-    /// an entity, a component or an asset file replays an earlier step instead
-    /// of being one, so it does not record; the selection restore does, and is
-    /// a step of its own.
+    /// and the grid never enter the history, while a system toggle does. Arming
+    /// an entity pick is not an edit either. It waits for the next scene click,
+    /// and the click queues the recorded field write. Restoring an entity, a
+    /// component or an asset file replays an earlier step instead of being one,
+    /// so it does not record. The selection restore does record, and is a step
+    /// of its own.
     ///
-    /// Two checks in [`Self::apply_recorded`] rely on this answer: a batch
+    /// Two checks in [`Self::apply_recorded`] rely on this answer. A batch
     /// becomes one history step only when every command records, and a command
     /// that applied marks the document unsaved only when it records. A command
     /// that must mark the document unsaved without being undoable needs its
@@ -618,7 +608,7 @@ impl EditorCommand {
                 | EditorCommand::DestroyEntity { .. }
                 | EditorCommand::AddComponent { .. }
                 | EditorCommand::RemoveComponent { .. }
-                | EditorCommand::SetField { .. }
+                | EditorCommand::SetComponentField { .. }
                 | EditorCommand::SetFieldAsset { .. }
                 | EditorCommand::SetFieldEntity { .. }
                 | EditorCommand::SetArrayElement { .. }
@@ -644,7 +634,6 @@ impl EditorCommand {
                 | EditorCommand::RenameBuildTarget { .. }
                 | EditorCommand::DeleteBuildTarget { .. }
                 | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-                | EditorCommand::ExtensionEdit { .. }
         )
     }
 
@@ -663,7 +652,7 @@ impl EditorCommand {
                 | EditorCommand::RenameBuildTarget { .. }
                 | EditorCommand::DeleteBuildTarget { .. }
                 | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-                | EditorCommand::RestoreSettingsFile { .. }
+                | EditorCommand::RestoreSettingsFiles { .. }
         )
     }
 
@@ -675,7 +664,7 @@ impl EditorCommand {
     pub fn touched_identifiers(&self) -> Vec<String> {
         let mut identifiers = Vec::new();
         match self {
-            EditorCommand::SetField {
+            EditorCommand::SetComponentField {
                 component, field, ..
             }
             | EditorCommand::SetFieldAsset {
@@ -712,22 +701,21 @@ impl EditorCommand {
             | EditorCommand::SetPaused { .. }
             | EditorCommand::EnterPlay
             | EditorCommand::ExitPlay
-            | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
+            | EditorCommand::SetGizmoSettings { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
             | EditorCommand::SetGizmoTypeVisible { .. }
             | EditorCommand::CycleGizmoSpace
             | EditorCommand::StepOnce
-            | EditorCommand::SetPreferences { .. }
+            | EditorCommand::SetEditorSettings { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
             | EditorCommand::AddBuildTarget { .. }
             | EditorCommand::RenameBuildTarget { .. }
             | EditorCommand::DeleteBuildTarget { .. }
             | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-            | EditorCommand::RestoreSettingsFile { .. }
+            | EditorCommand::RestoreSettingsFiles { .. }
             | EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }
             | EditorCommand::CreateStandaloneAsset { .. }
@@ -748,8 +736,7 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
-            | EditorCommand::SceneSaveAs { .. }
-            | EditorCommand::ExtensionEdit { .. } => {}
+            | EditorCommand::SceneSaveAs { .. } => {}
         }
         identifiers
     }
@@ -765,7 +752,7 @@ impl EditorCommand {
             | EditorCommand::AddComponent { entity, .. }
             | EditorCommand::RemoveComponent { entity, .. }
             | EditorCommand::RestoreComponent { entity, .. }
-            | EditorCommand::SetField { entity, .. }
+            | EditorCommand::SetComponentField { entity, .. }
             | EditorCommand::SetFieldAsset { entity, .. }
             | EditorCommand::SetFieldEntity { entity, .. }
             | EditorCommand::ArmEntityPick { entity, .. }
@@ -820,8 +807,7 @@ impl EditorCommand {
             | EditorCommand::SetPaused { .. }
             | EditorCommand::EnterPlay
             | EditorCommand::ExitPlay
-            | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
+            | EditorCommand::SetGizmoSettings { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
@@ -829,14 +815,14 @@ impl EditorCommand {
             | EditorCommand::CycleGizmoSpace
             | EditorCommand::RunElementMenu { .. }
             | EditorCommand::StepOnce
-            | EditorCommand::SetPreferences { .. }
+            | EditorCommand::SetEditorSettings { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
             | EditorCommand::AddBuildTarget { .. }
             | EditorCommand::RenameBuildTarget { .. }
             | EditorCommand::DeleteBuildTarget { .. }
             | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-            | EditorCommand::RestoreSettingsFile { .. }
+            | EditorCommand::RestoreSettingsFiles { .. }
             | EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }
             | EditorCommand::CreateStandaloneAsset { .. }
@@ -850,8 +836,7 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
-            | EditorCommand::SceneSaveAs { .. }
-            | EditorCommand::ExtensionEdit { .. } => {}
+            | EditorCommand::SceneSaveAs { .. } => {}
         }
     }
 
@@ -860,9 +845,9 @@ impl EditorCommand {
     /// The applier sends each command to the module this names, so a new
     /// variant is classified here once instead of gaining an arm in every
     /// family. This is deliberately not the source of [`Self::recordable`] or
-    /// [`Self::touched_identifiers`]: those answer per variant, and one family
-    /// can disagree with itself - a system toggle records while pause and step
-    /// do not.
+    /// [`Self::touched_identifiers`]. Those answer per variant, because one
+    /// family can disagree with itself: a system toggle records while pause
+    /// and step do not.
     pub fn family(&self) -> CommandFamily {
         match self {
             EditorCommand::CreateEntity { .. }
@@ -871,7 +856,7 @@ impl EditorCommand {
             | EditorCommand::RemoveComponent { .. }
             | EditorCommand::RestoreEntity { .. }
             | EditorCommand::RestoreComponent { .. }
-            | EditorCommand::SetField { .. }
+            | EditorCommand::SetComponentField { .. }
             | EditorCommand::SetFieldAsset { .. }
             | EditorCommand::SetFieldEntity { .. }
             | EditorCommand::SetArrayElement { .. }
@@ -881,8 +866,7 @@ impl EditorCommand {
             | EditorCommand::RemoveElements { .. } => CommandFamily::World,
             EditorCommand::SetSystemEnabled { .. }
             | EditorCommand::SetPaused { .. }
-            | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
+            | EditorCommand::SetGizmoSettings { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
@@ -897,14 +881,14 @@ impl EditorCommand {
             | EditorCommand::SelectResource { .. }
             | EditorCommand::RestoreSelection { .. }
             | EditorCommand::ArmEntityPick { .. } => CommandFamily::Selection,
-            EditorCommand::SetPreferences { .. }
+            EditorCommand::SetEditorSettings { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
             | EditorCommand::AddBuildTarget { .. }
             | EditorCommand::RenameBuildTarget { .. }
             | EditorCommand::DeleteBuildTarget { .. }
             | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-            | EditorCommand::RestoreSettingsFile { .. }
+            | EditorCommand::RestoreSettingsFiles { .. }
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
@@ -917,7 +901,6 @@ impl EditorCommand {
             | EditorCommand::MoveAssetFile { .. }
             | EditorCommand::WriteAssetMeta { .. }
             | EditorCommand::SetAssetSettings { .. } => CommandFamily::Asset,
-            EditorCommand::ExtensionEdit { .. } => CommandFamily::Extension,
         }
     }
 }
@@ -928,15 +911,15 @@ pub(super) struct CommandOutcome {
     pub(super) inverse: Option<EditorCommand>,
     /// A `(previous, assigned)` handle pair, when the command re-created an
     /// entity. The history moves its older entries to the new handle.
-    pub(super) remap: Option<(Entity, Entity)>,
+    pub(super) entity_remap: Option<(Entity, Entity)>,
 }
 
 impl CommandOutcome {
     /// A successful command that produced an inverse.
-    pub(super) fn inverse(inverse: EditorCommand) -> Self {
+    pub(super) fn with_inverse(inverse: EditorCommand) -> Self {
         Self {
             inverse: Some(inverse),
-            remap: None,
+            entity_remap: None,
         }
     }
 
@@ -945,14 +928,14 @@ impl CommandOutcome {
     pub(super) fn plain() -> Self {
         Self {
             inverse: None,
-            remap: None,
+            entity_remap: None,
         }
     }
 }
 
 /// The result of [`EditorCommand::apply_recorded`].
 #[derive(Debug, Default)]
-pub struct RecordedApply {
+pub struct RecordedApplyOutcome {
     /// One `(index, message)` per failed command, where `index` is the
     /// command's position in the batch.
     pub failures: Vec<(usize, String)>,
@@ -963,7 +946,7 @@ pub struct RecordedApply {
     /// an inverse. Only then may the batch become one undo step.
     pub fully_invertible: bool,
     /// The `(previous, assigned)` handle pairs that entity restores produced.
-    pub remaps: Vec<(Entity, Entity)>,
+    pub entity_remaps: Vec<(Entity, Entity)>,
 }
 
 /// The family a command belongs to, which is also the applier module that
@@ -977,10 +960,8 @@ pub enum CommandFamily {
     Engine,
     /// Selection changes and the request that arms the next scene click.
     Selection,
-    /// Scene documents and preferences.
+    /// Scene documents, editor settings and the project's settings files.
     Document,
     /// Asset-file reads and writes, and their rollbacks.
     Asset,
-    /// States handed back to the editor extension that recorded them.
-    Extension,
 }

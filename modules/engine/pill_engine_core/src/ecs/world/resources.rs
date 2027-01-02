@@ -780,6 +780,27 @@ impl World {
         shared_names
     }
 
+    /// A name for the resource identified by `id`, when the world has one.
+    ///
+    /// The Rust type path recorded with the resource's table wins, because it
+    /// is the name the declaring type is known by. A foreign declaration has
+    /// no Rust type, so its declared shared name is next, and a persistable
+    /// resource recorded under a persist name keeps that name. An id no table
+    /// names has no display name.
+    pub(crate) fn resource_display_name(&self, id: ResourceId) -> Option<&str> {
+        if let Some(declaring_type_name) = self
+            .resource_factories
+            .get(&id)
+            .and_then(|resource_ops| resource_ops.declaring_type_name)
+        {
+            return Some(declaring_type_name);
+        }
+        if let Some(claim) = self.shared_resource_claims.get(&id) {
+            return Some(claim.shared_name.as_str());
+        }
+        self.persist_resource_names.get(&id).map(String::as_str)
+    }
+
     /// Checks and records which type owns a shared resource name.
     ///
     /// Returns whether the caller may go on to register. An ordinary resource

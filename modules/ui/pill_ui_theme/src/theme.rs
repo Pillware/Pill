@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 // Current crate
+use crate::editor_tokens::EditorTokens;
 use crate::overrides::{
     FontsOverrides, PaletteOverrides, ShadowOverride, ShapeOverrides, SpacingOverrides,
     StrokeOverride, TextStyleOverride, ThemeOverrides, WidgetStyleOverride, WidgetsOverrides,
@@ -154,11 +155,14 @@ pub enum FontFamilyName {
     Monospace,
     /// The display font family.
     Display,
+    /// The body font at a semibold weight, for the labels that need weight
+    /// without a second face.
+    Semibold,
 }
 
 impl FontFamilyName {
     /// Parse a family name: `proportional` (or `body`), `monospace` (or
-    /// `mono`) or `display`.
+    /// `mono`), `display` or `semibold`.
     ///
     /// # Errors
     ///
@@ -168,8 +172,9 @@ impl FontFamilyName {
             "proportional" | "body" => Ok(Self::Proportional),
             "monospace" | "mono" => Ok(Self::Monospace),
             "display" => Ok(Self::Display),
+            "semibold" => Ok(Self::Semibold),
             _ => Err(format!(
-                "`{text}` is not a font family (proportional, monospace or display)"
+                "`{text}` is not a font family (proportional, monospace, display or semibold)"
             )),
         }
     }
@@ -180,6 +185,7 @@ impl FontFamilyName {
             Self::Proportional => "proportional",
             Self::Monospace => "monospace",
             Self::Display => "display",
+            Self::Semibold => "semibold",
         }
     }
 }
@@ -203,8 +209,8 @@ impl TextStyle {
 /// The font paths a theme names, resolved by each consumer.
 ///
 /// A merge carries the paths and not the font bytes. The game loads a path as
-/// a `FontAsset`, the editor's project layer does the same, and the editor's
-/// user layer reads the file from disk.
+/// a `FontAsset`, and the editor reads the file from disk, beside the user's
+/// theme file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThemeFontPaths {
     /// The body font's path.
@@ -213,6 +219,9 @@ pub struct ThemeFontPaths {
     pub display: Option<String>,
     /// The monospace font's path.
     pub monospace: Option<String>,
+    /// The semibold font's path. Without one, a consumer draws the semibold
+    /// family with its own semibold face.
+    pub semibold: Option<String>,
 }
 
 // =============================================================================
@@ -264,6 +273,10 @@ pub struct Spacing {
     /// Whether scroll bars float over the content. A floating bar is thin
     /// until the pointer reaches it and takes no layout width.
     pub scroll_floating: bool,
+    /// Whether a floating scroll bar's handle shows while the pointer is
+    /// elsewhere. The handle is then painted with the widget states' fills
+    /// (`bg_fill`) instead of their text colours.
+    pub scroll_handle_always_visible: bool,
 }
 
 impl Default for Spacing {
@@ -288,6 +301,7 @@ impl Default for Spacing {
             menu_spacing: 0.0,
             scroll_bar_width: 8.0,
             scroll_floating: false,
+            scroll_handle_always_visible: false,
         }
     }
 }
@@ -519,10 +533,19 @@ pub struct Palette {
     pub log_info: Rgba,
     /// A log line at `debug`.
     pub log_debug: Rgba,
+    /// A log line at `trace`.
+    pub log_trace: Rgba,
     /// A log line at `warn`.
     pub log_warn: Rgba,
     /// A log line at `error`.
     pub log_error: Rgba,
+    /// A log line's target.
+    pub log_target: Rgba,
+    /// A log line's dimmed parts: its timestamp, its separator and its field
+    /// names.
+    pub log_dim: Rgba,
+    /// The background of every other console row.
+    pub log_stripe: Rgba,
 }
 
 impl Default for Palette {
@@ -547,10 +570,14 @@ impl Default for Palette {
             selection_bar: Rgba::rgb(79, 139, 255),
             overlay: Rgba::with_alpha(18, 18, 18, 230),
             overlay_border: Rgba::rgb(68, 68, 68),
-            log_info: Rgba::rgb(90, 160, 220),
-            log_debug: Rgba::rgb(138, 138, 138),
+            log_info: Rgba::rgb(122, 194, 82),
+            log_debug: Rgba::rgb(90, 160, 220),
+            log_trace: Rgba::rgb(190, 130, 214),
             log_warn: Rgba::rgb(218, 170, 56),
             log_error: Rgba::rgb(217, 72, 62),
+            log_target: Rgba::rgb(86, 182, 194),
+            log_dim: Rgba::rgb(138, 138, 138),
+            log_stripe: Rgba::rgb(38, 38, 38),
         }
     }
 }
@@ -578,10 +605,14 @@ impl Palette {
             selection_bar: Rgba::rgb(255, 72, 140),
             overlay: Rgba::with_alpha(21, 22, 24, 226),
             overlay_border: Rgba::rgb(66, 68, 72),
-            log_info: Rgba::rgb(90, 160, 220),
-            log_debug: Rgba::rgb(130, 122, 126),
+            log_info: Rgba::rgb(122, 194, 82),
+            log_debug: Rgba::rgb(90, 160, 220),
+            log_trace: Rgba::rgb(210, 140, 230),
             log_warn: Rgba::rgb(255, 196, 80),
             log_error: Rgba::rgb(255, 70, 70),
+            log_target: Rgba::rgb(90, 190, 205),
+            log_dim: Rgba::rgb(130, 122, 126),
+            log_stripe: Rgba::rgb(27, 23, 25),
         }
     }
 }
@@ -610,6 +641,9 @@ pub struct Theme {
     pub widgets: WidgetStates,
     /// The font paths a consumer resolves.
     pub fonts: ThemeFontPaths,
+    /// The tokens only the editor paints with. A game theme carries the
+    /// editor's defaults here and never reads them.
+    pub editor: EditorTokens,
 }
 
 impl Default for Theme {
@@ -633,6 +667,7 @@ impl Theme {
             shape: Shape::default(),
             widgets: WidgetStates::default(),
             fonts: ThemeFontPaths::default(),
+            editor: EditorTokens::default(),
         }
     }
 
@@ -688,6 +723,7 @@ impl Theme {
                 menu_spacing: 0.0,
                 scroll_bar_width: 8.0,
                 scroll_floating: false,
+                scroll_handle_always_visible: false,
             },
             shape: Shape {
                 corner_radius: 0,
@@ -702,6 +738,7 @@ impl Theme {
             },
             widgets: WidgetStates::brutalist(),
             fonts: ThemeFontPaths::default(),
+            editor: EditorTokens::default(),
         }
     }
 
@@ -725,6 +762,7 @@ impl Theme {
         merge_shape(&mut theme.shape, &overrides.shape)?;
         merge_widgets(&mut theme.widgets, &overrides.widgets)?;
         merge_fonts(&mut theme.fonts, &overrides.fonts);
+        theme.editor.merge_overrides(&overrides.editor)?;
         Ok(theme)
     }
 }
@@ -796,7 +834,7 @@ impl ThemeError {
 ///
 /// [`ThemeError::Item`] naming `item` and the reason [`Rgba::parse`] refused
 /// `text`.
-fn parse_color(item: &str, text: &str) -> Result<Rgba, ThemeError> {
+pub(crate) fn parse_color(item: &str, text: &str) -> Result<Rgba, ThemeError> {
     Rgba::parse(text).map_err(|detail| ThemeError::item(item, detail))
 }
 
@@ -807,7 +845,7 @@ fn parse_color(item: &str, text: &str) -> Result<Rgba, ThemeError> {
 ///
 /// [`ThemeError::Item`] naming `item` when `value` is negative, infinite or
 /// NaN.
-fn check_number(item: &str, value: f32) -> Result<f32, ThemeError> {
+pub(crate) fn check_number(item: &str, value: f32) -> Result<f32, ThemeError> {
     if value.is_finite() && value >= 0.0 {
         Ok(value)
     } else {
@@ -854,8 +892,12 @@ fn merge_palette(palette: &mut Palette, overrides: &PaletteOverrides) -> Result<
         overlay_border => "palette.overlay_border",
         log_info => "palette.log_info",
         log_debug => "palette.log_debug",
+        log_trace => "palette.log_trace",
         log_warn => "palette.log_warn",
         log_error => "palette.log_error",
+        log_target => "palette.log_target",
+        log_dim => "palette.log_dim",
+        log_stripe => "palette.log_stripe",
         caption_accent => "palette.caption_accent",
     );
     Ok(())
@@ -957,6 +999,9 @@ fn merge_spacing(spacing: &mut Spacing, overrides: &SpacingOverrides) -> Result<
     }
     if let Some(value) = overrides.scroll_floating {
         spacing.scroll_floating = value;
+    }
+    if let Some(value) = overrides.scroll_handle_always_visible {
+        spacing.scroll_handle_always_visible = value;
     }
     Ok(())
 }
@@ -1130,6 +1175,9 @@ fn merge_fonts(fonts: &mut ThemeFontPaths, overrides: &FontsOverrides) {
     if let Some(path) = &overrides.monospace {
         fonts.monospace = Some(path.clone());
     }
+    if let Some(path) = &overrides.semibold {
+        fonts.semibold = Some(path.clone());
+    }
 }
 
 // =============================================================================
@@ -1163,6 +1211,58 @@ mod tests {
         let base = Theme::brutalist();
         let merged = base.merged_with(&ThemeOverrides::default()).unwrap();
         assert_eq!(merged, base);
+    }
+
+    /// A `.theme` document's `editor:` section changes the editor tokens it
+    /// names and keeps every other theme value.
+    #[test]
+    fn an_editor_section_changes_only_the_tokens_it_names() {
+        let overrides = ThemeOverrides::from_yaml_str(
+            "editor:\n  metrics:\n    row_height: 30\n  palette:\n    line_hover: \"#102030\"\n",
+        )
+        .unwrap();
+        let base = Theme::fallback();
+        let merged = base.merged_with(&overrides).unwrap();
+
+        assert_eq!(merged.editor.metrics.row_height, 30.0);
+        assert_eq!(
+            merged.editor.palette.line_hover,
+            Rgba::rgb(0x10, 0x20, 0x30)
+        );
+        let mut expected = base.clone();
+        expected.editor.metrics.row_height = 30.0;
+        expected.editor.palette.line_hover = merged.editor.palette.line_hover;
+        assert_eq!(merged, expected);
+    }
+
+    /// An unknown editor item is refused when the document is read, and a
+    /// refused value names its dotted path.
+    #[test]
+    fn a_wrong_editor_item_is_refused() {
+        let unknown = ThemeOverrides::from_yaml_str("editor:\n  metrics:\n    row_hight: 30\n");
+        let message = unknown.expect_err("an unknown item").to_string();
+        assert!(message.contains("row_hight"), "{message}");
+
+        let negative =
+            ThemeOverrides::from_yaml_str("editor:\n  dock:\n    tab_height: -1\n").unwrap();
+        let error = Theme::fallback().merged_with(&negative).unwrap_err();
+        assert!(
+            error.to_string().contains("editor.dock.tab_height"),
+            "{error}"
+        );
+    }
+
+    /// A document may name the semibold family's font and a text style in it.
+    #[test]
+    fn the_semibold_family_parses_and_merges() {
+        let overrides = ThemeOverrides::from_yaml_str(
+            "fonts:\n  semibold: fonts/semi.ttf\ntext_styles:\n  label:\n    size: 12\n    family: semibold\n",
+        )
+        .unwrap();
+        let merged = Theme::fallback().merged_with(&overrides).unwrap();
+        assert_eq!(merged.fonts.semibold.as_deref(), Some("fonts/semi.ttf"));
+        assert_eq!(merged.text_styles["label"].family, FontFamilyName::Semibold);
+        assert_eq!(FontFamilyName::Semibold.as_str(), "semibold");
     }
 
     /// A layer that names one family keeps the other two. Font paths merge per
@@ -1300,6 +1400,37 @@ mod tests {
             Theme::fallback().palette.caption_accent,
             Rgba::rgb(79, 139, 255),
             "the code default is the blue the line shows while a session runs"
+        );
+    }
+
+    #[test]
+    fn a_document_sets_the_console_log_colours_and_they_default_like_the_terminal() {
+        let fallback = Theme::fallback();
+        assert_eq!(
+            fallback.palette.log_debug,
+            Rgba::rgb(90, 160, 220),
+            "debug is the terminal's blue"
+        );
+        assert_eq!(
+            fallback.palette.log_info,
+            Rgba::rgb(122, 194, 82),
+            "info is the terminal's green"
+        );
+        assert_eq!(fallback.palette.log_warn, Rgba::rgb(218, 170, 56));
+        assert_eq!(fallback.palette.log_error, Rgba::rgb(217, 72, 62));
+
+        let document = ThemeOverrides::from_yaml_str(
+            "palette:\n  log_trace: \"#be82d6\"\n  log_target: \"#56b6c2\"\n  log_dim: \"#787882\"\n  log_stripe: \"#1f1f23\"\n",
+        )
+        .unwrap();
+        let merged = fallback.merged_with(&document).unwrap();
+        assert_eq!(merged.palette.log_trace, Rgba::rgb(0xbe, 0x82, 0xd6));
+        assert_eq!(merged.palette.log_target, Rgba::rgb(0x56, 0xb6, 0xc2));
+        assert_eq!(merged.palette.log_dim, Rgba::rgb(0x78, 0x78, 0x82));
+        assert_eq!(merged.palette.log_stripe, Rgba::rgb(0x1f, 0x1f, 0x23));
+        assert_eq!(
+            merged.palette.log_info, fallback.palette.log_info,
+            "the other roles keep the base"
         );
     }
 

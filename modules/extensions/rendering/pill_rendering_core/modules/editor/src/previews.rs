@@ -94,7 +94,7 @@ pub fn request_preview_snapshots(
         let asset_label = asset_label(&request.asset);
         match snapshot_for(&request.asset, &request.id, background, assets) {
             Some(snapshot) => {
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     id = request.id,
                     asset = asset_label,
@@ -115,7 +115,7 @@ pub fn request_preview_snapshots(
 
 /// The background every preview square opens with: the editor's panel fill.
 pub fn preview_background() -> [f32; 4] {
-    style::linear(style::panel())
+    style::to_linear_color(style::panel())
 }
 
 /// The kind a request's asset is, for the log line a suite reads.

@@ -13,7 +13,7 @@ from core.editor_log_tokens import (
     DOCK_POPOUT_TOKEN,
     EDITOR_THEME_APPLIED_TOKEN,
     EDITOR_SHELL_LOADED_TOKEN,
-    EGUI_TAB_UNDOCKED_TOKEN,
+    EGUI_PANEL_UNDOCKED_TOKEN,
     EXTENSION_RELOAD_TOKEN,
     FIELD_TOKEN,
     HISTORY_PUSH_TOKEN,
@@ -27,6 +27,11 @@ from core.editor_log_tokens import (
     TOAST_PREAMBLE,
 )
 from editor_step_areas import StepArea, StepContext
+
+# The accent the theme hook step writes, as `Rgba::rgb(0xc2, 0x18, 0x5b)`: one
+# no theme layer in the suite uses.
+HOOK_ACCENT = "#c2185b"
+
 from editor_step_support import (
     print_ok,
     StepState,
@@ -39,7 +44,7 @@ from editor_step_support import (
 
 
 def run_popouts_and_reloads_steps(state: StepState) -> None:
-    """The steps through: the theme survived the shell reload without a re-install."""
+    """The steps through: the shell reload ran the theme hook again."""
     session = state.session
 
     assert 'widget="float-slider"' in state.slider, (
@@ -82,12 +87,12 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
 
     # Step 5: the dock rearranges - an undocked tab becomes a second
     # dock surface - through the scripted channel.
-    session.send("dump tabs")
+    session.send("dump dock")
     dump = session.wait_for_match(DOCK_DUMP_PATTERN, 30, "dock dump")
     assert re.search(r"surfaces=1\b", dump), f"the dock did not start with one surface: {dump}"
     session.send("undock entities")
-    session.wait_for_match(re.escape(EGUI_TAB_UNDOCKED_TOKEN), 30, "undock")
-    session.send("dump tabs")
+    session.wait_for_match(re.escape(EGUI_PANEL_UNDOCKED_TOKEN), 30, "undock")
+    session.send("dump dock")
     second = session.wait_occurrence(DOCK_DUMP_PATTERN, 2, 30, "dock dump after undock")
     assert re.search(r"surfaces=2\b", second), (
         "the undocked tab did not become a second dock surface: {}".format(second)
@@ -102,28 +107,28 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout inspector")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+tab="inspector"\s+redock=false'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+panel="inspector"\s+redock=false'),
         30,
         "the Inspector popped out",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_OPENED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_OPENED_TOKEN), r'\s+panel="inspector"'),
         60,
         "the pop-out window opened",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="inspector"'),
         60,
         "the pop-out window presented a frame",
         begin,
     )
     popout_dump = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump with a pop-out"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump with a pop-out"
     )
     assert re.search(
-        log_layout.message_then_fields_pattern(re.escape(DOCK_POPOUT_TOKEN), r'\s+tab="inspector"'), popout_dump
+        log_layout.message_then_fields_pattern(re.escape(DOCK_POPOUT_TOKEN), r'\s+panel="inspector"'), popout_dump
     ), "the dock did not report the popped-out tab: {}".format(popout_dump[-600:])
     held = [
         tabs
@@ -137,23 +142,47 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout inspector redock")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+tab="inspector"\s+redock=true'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+panel="inspector"\s+redock=true'),
         30,
         "the Inspector redocked",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="inspector"'),
         60,
         "the pop-out window closed",
         begin,
     )
-    back = session.request("dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after redock")
+    back = session.request("dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after redock")
     assert any(
         "inspector" in tabs[3].split(",")
         for tabs in re.findall(DOCK_LEAF_PATTERN, back)
     ), "the redocked tab did not return to the dock: {}".format(back[-600:])
     print_ok("the Inspector came back to the dock")
+
+    # The settings tabs draw read-only fields, and a tab is drawn once before
+    # its window exists: that first pass must have room for its rows.
+    for panel_name in ("editor_settings", "project_settings"):
+        begin = session.length()
+        session.send("popout {}".format(panel_name))
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="{}"'.format(panel_name)
+            ),
+            60,
+            "the {} window presented a frame".format(panel_name),
+            begin,
+        )
+        session.send("popout {} redock".format(panel_name))
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="{}"'.format(panel_name)
+            ),
+            60,
+            "the {} window closed".format(panel_name),
+            begin,
+        )
+    print_ok("the settings tabs pop out and come back")
 
     # A scene view popped out needs a window of its own: a child window
     # can never leave the editor's monitor, so the frontend rebuilds the
@@ -168,7 +197,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="scene"'),
         60,
         "the scene pop-out presented a frame",
         begin,
@@ -181,7 +210,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="scene"'),
         60,
         "the scene pop-out closed",
         begin,
@@ -194,13 +223,13 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout assets")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+tab="assets"\s+redock=false'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+panel="assets"\s+redock=false'),
         30,
         "the Assets tab popped out",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="assets"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="assets"'),
         60,
         "the Assets pop-out presented a frame",
         begin,
@@ -239,23 +268,21 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         1,
     )
     begin = session.length()
-    session.edit_source(state.tab_entities_source, patched_tab)
+    session.edit_source(state.entities_panel_source, patched_tab)
     session.wait(
-        HOT_PATCH_LIVE_PATTERN.format("entities_tab"),
+        HOT_PATCH_LIVE_PATTERN.format("entities_panel"),
         180,
-        "the tab body patched live",
+        "the panel body patched live",
         begin,
     )
     highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
-    print_ok(f"tab body patched live, frame counter continued past {highest}")
+    print_ok(f"panel body patched live, frame counter continued past {highest}")
 
     # The Systems tab's body names `icons` and `systems` by bare name, both
     # of which only `shell::prelude::*` publishes: a patch crate replaying
     # this file's opening compiles only because that glob is there. The
-    # probe goes inside the header closure, where a statement is legal.
-    systems_anchor = (
-        "        let enabled_system_count = snapshot.systems.iter().filter(|row| row.enabled).count();"
-    )
+    # probe goes before the summary line, where a statement is legal.
+    systems_anchor = "    draw_systems_summary(ui, &snapshot.systems);"
     assert (
         systems_anchor in state.original_systems_source
     ), "the Systems tab body moved; update the step"
@@ -263,24 +290,24 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         systems_anchor,
         newline.join(
             (
-                "        // A patch probe: one statement, inside the tab body only.",
-                "        let _hot_systems_probe = 0u8;",
+                "    // A patch probe: one statement, inside the tab body only.",
+                "    let _hot_systems_probe = 0u8;",
                 systems_anchor,
             )
         ),
         1,
     )
     begin = session.length()
-    session.edit_source(state.tab_systems_source, patched_systems)
+    session.edit_source(state.systems_panel_source, patched_systems)
     session.wait(
-        HOT_PATCH_LIVE_PATTERN.format("systems_tab"),
+        HOT_PATCH_LIVE_PATTERN.format("systems_panel"),
         180,
-        "the Systems tab body patched live",
+        "the Systems panel body patched live",
         begin,
     )
     highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
     print_ok(
-        "Systems tab body patched live, frame counter continued past "
+        "Systems panel body patched live, frame counter continued past "
         f"{highest}"
     )
 
@@ -301,26 +328,26 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     )
     print_ok("frame body patched live")
 
-    # The tab dispatch itself: this body lived in `impl TabViewer for
-    # EditorTabViewer<'_>` until it moved to the free `tab_body`, and the
+    # The panel dispatch itself: this body lived in `impl TabViewer for
+    # EditorPanelViewer<'_>` until it moved to the free `panel_body`, and the
     # scanner refuses an impl header carrying a lifetime, so a patch could
     # never address it there. The probe sits in the Scene arm, the first
     # one, where a statement is legal. This anchor is in the shell's own
-    # file, so it carries that file's endings rather than the tab body's:
+    # file, so it carries that file's endings rather than the panel body's:
     # the two are written by different tools and need not agree.
     shell_newline = "\r\n" if "\r\n" in state.original_source else "\n"
     dispatch_anchor = shell_newline.join(
         (
-            "        EditorTab::Scene(view) => {",
+            "        EditorPanel::Scene(view) => {",
             "            let view = view as usize;",
         )
     )
-    assert dispatch_anchor in patched_frame, "the tab dispatch moved; update the step"
+    assert dispatch_anchor in patched_frame, "the panel dispatch moved; update the step"
     patched_dispatch = patched_frame.replace(
         dispatch_anchor,
         shell_newline.join(
             (
-                "        EditorTab::Scene(view) => {",
+                "        EditorPanel::Scene(view) => {",
                 "            // A patch probe: one statement, inside the dispatch only.",
                 "            let _hot_dispatch_probe = 0u8;",
                 "            let view = view as usize;",
@@ -331,16 +358,77 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.edit_source(state.shell_source, patched_dispatch)
     session.wait(
-        HOT_PATCH_LIVE_PATTERN.format("tab_body"),
+        HOT_PATCH_LIVE_PATTERN.format("panel_body"),
         180,
-        "the tab dispatch patched live",
+        "the panel dispatch patched live",
         begin,
     )
     highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
     print_ok(
-        "tab dispatch patched live, frame counter continued past "
+        "panel dispatch patched live, frame counter continued past "
         f"{highest}"
     )
+
+    # The dock's style is built by a shell body every frame, so an edit to
+    # how the tab strip derives from the tokens patches in like any other
+    # body. The probe widens the gap between tabs.
+    dock_style_source = state.shell_source.parent / "shell" / "chrome" / "dock_style.rs"
+    with dock_style_source.open("r", encoding="utf-8", newline="") as file:
+        original_dock_style_source = file.read()
+    tab_gap_line = "dock_style.tab.spacing = dock_metrics.tab_gap;"
+    assert tab_gap_line in original_dock_style_source, "the dock style's tab gap moved; update the step"
+    begin = session.length()
+    session.edit_source(
+        dock_style_source,
+        original_dock_style_source.replace(
+            tab_gap_line, "dock_style.tab.spacing = dock_metrics.tab_gap + 4.0;", 1
+        ),
+    )
+    session.wait(
+        HOT_PATCH_LIVE_PATTERN.format("build_dock_style"),
+        180,
+        "the dock style body patched live",
+        begin,
+    )
+    highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
+    print_ok(f"dock style body patched live, frame counter continued past {highest}")
+
+    # The shell's theme hook changes the merged theme before it is installed,
+    # and every patch moves the theme's generation, so a body edit restyles
+    # the editor within one patch. The edit stays in place across the reload
+    # below, which must run the hook again.
+    merged_accent = re.search(
+        r"accent=(#[0-9a-f]+)", dump_theme(session, "the merged theme before the hook edit")
+    ).group(1)
+    theme_hook_source = state.shell_source.parent / "shell" / "chrome" / "editor_theme.rs"
+    with theme_hook_source.open("r", encoding="utf-8", newline="") as theme_hook_file:
+        original_theme_hook_source = theme_hook_file.read()
+    theme_hook_line = "    let _ = theme;\n"
+    assert theme_hook_line in original_theme_hook_source, "the theme hook's body moved; update the step"
+    begin = session.length()
+    session.edit_source(
+        theme_hook_source,
+        original_theme_hook_source.replace(
+            theme_hook_line,
+            "    theme.palette.accent = pill_editor_core::theme::Rgba::rgb(0xc2, 0x18, 0x5b);\n",
+            1,
+        ),
+    )
+    session.wait(
+        HOT_PATCH_LIVE_PATTERN.format("adjust_editor_theme"),
+        180,
+        "the theme hook body patched live",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(EDITOR_THEME_APPLIED_TOKEN), rf"[^\n]*\baccent={HOOK_ACCENT}\b"
+        ),
+        60,
+        "the patched hook's accent installed",
+        begin,
+    )
+    print_ok("the theme hook body patched live and restyled the editor")
 
     # Step 7: a structural edit of the shell reloads it; the rearranged
     # dock (a second surface) must survive the reload. An item added
@@ -361,10 +449,6 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     reloads = occurrence_count(session, re.escape(EXTENSION_RELOAD_TOKEN))
     loads = occurrence_count(session, re.escape(EDITOR_SHELL_LOADED_TOKEN))
     claims = occurrence_count(session, re.escape(SHELL_CONTEXT_CLAIMED_TOKEN))
-    # The theme the executable resolved before the reload: a reloaded
-    # shell seeds its applied generation from the record, so it installs
-    # nothing again.
-    applies = occurrence_count(session, re.escape(EDITOR_THEME_APPLIED_TOKEN))
     session.edit_source(state.shell_source, structural)
     session.wait_occurrence(
         re.escape(EXTENSION_RELOAD_TOKEN), reloads + 1, 180, "shell reload"
@@ -381,13 +465,13 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     # The reload's own notice reaches the toast stack, with the
     # level the host assigned and the timing its build reported.
     session.wait(
-        TOAST_PREAMBLE.format("info") + r'[^"]*reloaded in \d+ ms',
+        TOAST_PREAMBLE.format("success") + r'[^"]*reloaded in \d+ ms',
         60,
         "reload toast",
         toast_start,
     )
     after = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after shell reload"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after shell reload"
     )
     assert re.search(r"surfaces=2\b", after), (
         "the shell reload reset the dock: {}".format(after)
@@ -396,16 +480,45 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         session, highest, 120, "frame counter survived the reload"
     )
     print_ok("shell reloaded, dock and counter kept")
-    # The theme was not installed again: the record already held it, and
-    # the reloaded generation read its generation from there.
-    assert occurrence_count(session, re.escape(EDITOR_THEME_APPLIED_TOKEN)) == applies, (
-        "the shell reload installed the theme again"
+    # The reload moved the theme's generation, so the reloaded shell ran its
+    # hook again: the edited body is part of the image it was built from.
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(EDITOR_THEME_APPLIED_TOKEN), rf"[^\n]*\baccent={HOOK_ACCENT}\b"
+        ),
+        60,
+        "the reloaded shell ran the theme hook again",
+        toast_start,
     )
     themed = dump_theme(session, "theme after the shell reload")
-    assert f"generation={state.font_generation}" in themed, (
-        "the reloaded shell lost the resolved theme: {}".format(themed)
+    assert f"accent={merged_accent}" in themed, (
+        "the hook changed the executable's merge, not only the installed copy: {}".format(themed)
     )
-    print_ok("the theme survived the shell reload without a re-install")
+    themed_generation = int(re.search(r"generation=(\d+)", themed).group(1))
+    assert themed_generation > state.font_generation, (
+        "the patches and the reload did not move the theme's generation: {}".format(themed)
+    )
+    print_ok("the shell reload ran the theme hook again")
+
+    # Putting the hook's body back is one more patch, and the merged accent
+    # is installed again.
+    begin = session.length()
+    session.edit_source(theme_hook_source, original_theme_hook_source)
+    session.wait(
+        HOT_PATCH_LIVE_PATTERN.format("adjust_editor_theme"),
+        180,
+        "the restored theme hook patched live",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(EDITOR_THEME_APPLIED_TOKEN), rf"[^\n]*\baccent={re.escape(merged_accent)}\b"
+        ),
+        60,
+        "the merged accent installed again",
+        begin,
+    )
+    print_ok("the restored theme hook installed the merged theme again")
 
     # The pop-out that was open across the reload kept its window: the
     # new generation cleared its context before drawing into it, and the
@@ -421,7 +534,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         "the reloaded shell claimed the pop-out's context",
     )
     survived = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after the reload"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after the reload"
     )
 
     state.begin = begin

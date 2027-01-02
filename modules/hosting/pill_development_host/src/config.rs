@@ -10,8 +10,6 @@
 //! - Finds the renderer's two crates and an editor host's editor crates, and
 //!   writes the generated workspace members that build the project and each
 //!   extension crate.
-//! - Reads `editor:` from the project's own settings: the theme and the
-//!   play-time focus switch.
 //! - Copies the host's cargo profile, target triple and dioxus-CLI wrapper
 //!   onto every build the host starts.
 //!
@@ -44,9 +42,7 @@ use crate::generated_members::{
     materialize_host_project_member, prune_stale_host_module_wrappers,
     prune_stale_project_editor_wrappers, resolve_project_editor_crate, WrapperTarget,
 };
-use crate::project_settings::{
-    EditorSettings, ProjectSettings, ScopeProfilingSettings, PROJECT_SETTINGS_FILE,
-};
+use crate::project_settings::{ProjectSettings, ScopeProfilingSettings, PROJECT_SETTINGS_FILE};
 
 // =============================================================================
 // Constants
@@ -261,10 +257,6 @@ pub(crate) const MODULE_BUILD_TARGET_DIRECTORY: &str = "target/hot/build";
 
 /// A project's source asset directory, relative to the project root.
 const PROJECT_ASSET_DIRECTORY: &str = "res";
-
-/// The editor theme a project's editor layer uses when `editor.theme` names
-/// none and the file is there.
-const DEFAULT_EDITOR_THEME: &str = "editor/editor.theme";
 
 /// The renderer the editor requires a project to list. Used in the refusal
 /// message only: the editor needs a GPU renderer for its viewports, and it says
@@ -766,7 +758,7 @@ impl HostConfig {
         let renderer_setting =
             Self::renderer_setting_for_posture(load_editor_crates, settings.requested_renderer());
         if renderer_setting != settings.requested_renderer() {
-            tracing::info!(
+            tracing::debug!(
                 target: telemetry_target::EDITOR,
                 setting = crate::switches::RENDERER_SETTING,
                 named = settings.requested_renderer().unwrap_or_default(),
@@ -1019,7 +1011,7 @@ impl HostConfig {
     /// [`ConfigError::RendererDataTagMissing`] when the renderer
     /// names no data crate, and [`ConfigError::MultipleRenderers`] when the
     /// project enables two.
-    fn resolve_renderer(
+    pub(crate) fn resolve_renderer(
         setting: Option<&str>,
         enabled_modules: &[String],
         extensions_root: &Path,
@@ -1101,7 +1093,7 @@ impl HostConfig {
     ///
     /// Returns [`ConfigError::RendererDataCrateDisabled`] when a listed module
     /// draws with a crate the project turns off.
-    fn effective_enabled_modules(
+    pub(crate) fn effective_enabled_modules(
         renderer_setting: Option<&str>,
         enabled_modules: &[String],
         disabled_modules: &[String],
@@ -2142,28 +2134,6 @@ fn path_dependency(dependency_key: &str, dependency_item: &Item) -> Option<(Stri
     ))
 }
 
-/// Returns the theme path the project layer adds: the `editor.theme` value
-/// when the entry names one, `editor/editor.theme` when the project ships that
-/// file, and nothing otherwise.
-///
-/// The path is relative to the project's `res`. It is checked against the
-/// editor theme scope when it loads, not here, so a file naming
-/// `ui/x.theme` is refused at load rather than resolved.
-pub fn resolve_editor_theme(
-    project_directory: &Path,
-    editor_settings: &EditorSettings,
-) -> Option<String> {
-    if let Some(path) = editor_settings.editor_theme.clone() {
-        return Some(path);
-    }
-    project_directory
-        .join(PROJECT_ASSET_DIRECTORY)
-        .join("editor")
-        .join("editor.theme")
-        .is_file()
-        .then(|| DEFAULT_EDITOR_THEME.to_string())
-}
-
 /// Whether `build_binary_name` is a safe artifact file base: letters, digits
 /// and underscores only.
 fn is_valid_build_binary_name(build_binary_name: &str) -> bool {
@@ -2478,7 +2448,6 @@ pub(crate) fn declared_package_name(directory: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_settings::read_editor_settings;
     use crate::scratch::ScratchDirectory;
 
     /// A native project manifest that links the extension directly.
@@ -2681,6 +2650,11 @@ core = { path = "../modules/engine/core" }
             .logging()
             .clone();
         assert_eq!(located.source_location, Some(true));
+        let forced = read("host:\n  logging:\n    force_all_logs: true\n")
+            .logging()
+            .clone();
+        assert!(forced.force_all_logs);
+        assert!(!warning_level_settings.force_all_logs);
         let error = read_error("host:\n  logging:\n    timestamp: unix\n");
         assert!(error.to_string().contains("unix"), "{error}");
 
@@ -2818,78 +2792,6 @@ core = { path = "../modules/engine/core" }
         let host_config = HostConfig::from(native_config(None));
         assert_eq!(host_config.name, "project");
         assert!(host_config.project_directory.is_none());
-    }
-
-    // =========================================================================
-    // editor settings file
-    // =========================================================================
-
-    /// The editor's project layer reads `editor.theme` from the settings file.
-    #[test]
-    fn the_editor_settings_file_reads_the_theme_key() {
-        let directory = ScratchDirectory::new("editor_settings");
-        std::fs::create_dir_all(&directory).unwrap();
-
-        let absent = read_editor_settings(&directory).expect("no file is not an error");
-        assert_eq!(absent, EditorSettings::default());
-        assert_eq!(absent.editor_theme, None);
-
-        std::fs::write(
-            directory.join("project_settings.yaml"),
-            "name: \"Probe\"\nbuild_binary_name: \"Probe\"\neditor:\n  theme: \"editor/alt.theme\"\n",
-        )
-        .unwrap();
-        let named_settings = read_editor_settings(&directory).expect("the key parses");
-        assert_eq!(
-            named_settings.editor_theme.as_deref(),
-            Some("editor/alt.theme")
-        );
-
-        std::fs::write(
-            directory.join("project_settings.yaml"),
-            "name: \"Probe\"\nbuild_binary_name: \"Probe\"\neditor:\n  theme:\n",
-        )
-        .unwrap();
-        assert_eq!(
-            read_editor_settings(&directory).unwrap().editor_theme,
-            None,
-            "an empty value is no selection"
-        );
-    }
-
-    /// The project layer falls back to `editor/editor.theme` only when the
-    /// project ships that file, and a named path always wins over the default.
-    #[test]
-    fn the_editor_theme_resolves_the_default_file() {
-        let directory = ScratchDirectory::new("editor_settings_default");
-        std::fs::create_dir_all(directory.join("res").join("editor")).unwrap();
-        let settings = EditorSettings::default();
-
-        assert_eq!(
-            resolve_editor_theme(&directory, &settings),
-            None,
-            "a project without the file has no project layer"
-        );
-
-        std::fs::write(
-            directory.join("res").join("editor").join("editor.theme"),
-            "{}",
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_editor_theme(&directory, &settings).as_deref(),
-            Some("editor/editor.theme")
-        );
-
-        let named_settings = EditorSettings {
-            editor_theme: Some("editor/alt.theme".to_string()),
-            focus_game_on_play: true,
-        };
-        assert_eq!(
-            resolve_editor_theme(&directory, &named_settings).as_deref(),
-            Some("editor/alt.theme"),
-            "the key names the layer even when the default file exists"
-        );
     }
 
     /// An `extensions/` directory holding the named runtime crates, each in

@@ -174,6 +174,29 @@ impl SystemAccess {
         self.resource_writes.len()
     }
 
+    /// The components this system reads, as ids.
+    ///
+    /// Reporting only: the ids are copied out, so nothing outside this type
+    /// can change the set after registration.
+    pub fn component_reads(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        self.component_reads.iter().copied()
+    }
+
+    /// The components this system writes, as ids.
+    pub fn component_writes(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        self.component_writes.iter().copied()
+    }
+
+    /// The resources this system reads, as ids.
+    pub fn resource_reads(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.resource_reads.iter().copied()
+    }
+
+    /// The resources this system writes, as ids.
+    pub fn resource_writes(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.resource_writes.iter().copied()
+    }
+
     /// Checks whether this system conflicts with another.
     ///
     /// Two systems conflict when either one uses [`Commands`](crate::Commands),

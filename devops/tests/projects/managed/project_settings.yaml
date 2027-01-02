@@ -23,3 +23,9 @@ modules:
     enabled: true
   pill_test:
     enabled: true
+
+host:
+  # The suites wait for lines the host logs at debug, from the host and from
+  # the modules alike, so the run shows every log.
+  logging:
+    force_all_logs: true

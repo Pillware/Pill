@@ -11,17 +11,23 @@
 //! - The keyframe tables: the animation, transcribed from the browser mock-up it
 //!   was designed in, with the same easings.
 //! - The icon's three contours: the hollow half's outer outline and its hole,
-//!   and the solid half. They are the Pill mark, so the spinner is the brand
-//!   mark rather than a shape that resembles it.
+//!   and the solid half. They are the Pill mark, transcribed from
+//!   `assets/pill_mark.svg` and compared with it by
+//!   `devops/tests/test_pill_spinner.py`, so the spinner is the brand mark
+//!   rather than a shape that resembles it.
 //!
 //! # Design
 //!
 //! Every frame of the mock-up is two static outlines under 2D affine
 //! transforms, so nothing here rasterizes, decodes or uploads: the outlines come
-//! from the icon's own bezier contours, the transforms are one 2x2 matrix, and
-//! the result is emitted as epaint meshes. That keeps the mark crisp at any
-//! scale, lets it take the theme's colour, and keeps the animation a pure
-//! function of time - no clock, no frame counter.
+//! from the icon's own bezier contours, each transform is a 2x2 matrix with a
+//! translation, and the halves are emitted as epaint meshes. That keeps the mark
+//! crisp at any scale, lets it take the theme's colour, and keeps the animation
+//! a pure function of time - no clock, no frame counter.
+//!
+//! epaint smooths the edges of its own shapes but not of a mesh it is handed,
+//! so each half carries its own smooth edge: a band one physical pixel wide,
+//! centred on the outline, that fades from the mark's colour to transparent.
 //!
 //! The pose composes the way the mock-up's CSS nests its layers: each half
 //! drifts and grows inside a squash, which happens inside a spin. The keyframes
@@ -48,10 +54,6 @@ use crate::style;
 /// How long one spin, drift, click and settle takes, in seconds.
 pub const CYCLE_SECONDS: f32 = 4.5;
 
-/// The side of the mark's box, in points: the icon's own square, margins and
-/// all, so the mark keeps the proportions it was drawn with.
-pub const SIZE_POINTS: f32 = 96.0;
-
 /// The centre of the icon's own drawing box, in the icon's units. The box is
 /// square and the mark is centred in it, so this is the point the mark's
 /// outlines are measured from.
@@ -62,10 +64,17 @@ const ICON_CENTRE: [f32; 2] = [536.4355, 796.662];
 const ICON_SIZE: f32 = 160.0;
 
 /// How many straight pieces each bezier of the icon is flattened into.
-const CURVE_STEPS: usize = 14;
+const CURVE_STEP_COUNT: usize = 14;
 
 /// How many rays the hollow half's wall is built from.
-const RING_SEGMENTS: usize = 96;
+const RING_SEGMENT_COUNT: usize = 96;
+
+/// How wide the fading band along each outline is, in physical pixels.
+const EDGE_FADE_PIXELS: f32 = 1.0;
+
+/// How far a sharp corner of an offset outline may reach, as a multiple of the
+/// offset, so a pointed corner does not grow a spike.
+const CORNER_REACH_LIMIT: f32 = 2.0;
 
 /// The pill's axis, in degrees: the halves drift along it, the squash happens
 /// along and across it, and the whole mark spins around the centre. Up and to
@@ -75,11 +84,12 @@ const AXIS_DEGREES: f32 = -45.0;
 /// The two halves' own scale origins, as fractions of the box from its centre:
 /// each half scales about its own visual centre, which is what keeps the drift
 /// from looking like a slide. They are the mock-up's `transform-origin`s.
-const HOLLOW_ORIGIN: [f32; 2] = [0.126, -0.126];
-const SOLID_ORIGIN: [f32; 2] = [-0.114, 0.118];
+const HOLLOW_SCALE_ORIGIN: [f32; 2] = [0.126, -0.126];
+const SOLID_SCALE_ORIGIN: [f32; 2] = [-0.114, 0.118];
 
-/// The sparks' angles, in degrees: three above the seam and three below it.
-const SPARK_ANGLES: [f32; 6] = [20.0, 45.0, 70.0, 200.0, 225.0, 250.0];
+/// The sparks' angles, in degrees: three fan out from the seam's lower right
+/// end and three from its upper left end.
+const SPARK_ANGLES_DEGREES: [f32; 6] = [20.0, 45.0, 70.0, 200.0, 225.0, 250.0];
 
 /// A spark's own length and thickness, as shares of the box.
 const SPARK_LENGTH: f32 = 0.08;
@@ -99,8 +109,8 @@ enum Easing {
     Cubic(f32, f32, f32, f32),
 }
 
-/// One keyframe: where in the cycle it lands, what it holds, and how the value
-/// travels from here to the next one.
+/// One keyframe: its time as a fraction of the cycle, its value, and how the
+/// value changes from here to the next keyframe.
 type Keyframe = (f32, f32, Easing);
 
 /// The spin: an anticipation wind-back, three turns with an overshoot, then a
@@ -150,7 +160,7 @@ const SQUASH_ACROSS: &[Keyframe] = &[
 /// How far a half drifts from the seam, as a percentage of the box along the
 /// pill's axis: out with an overshoot, held, wound up further, snapped past the
 /// seam, then settled. The other half is its mirror image.
-const PART_DRIFT: &[Keyframe] = &[
+const HALF_DRIFT_PERCENT: &[Keyframe] = &[
     (0.0, 0.0, Easing::Linear),
     (0.56, 0.0, Easing::Cubic(0.22, 1.4, 0.36, 1.0)),
     (0.62, 3.0, Easing::EaseInOut),
@@ -164,7 +174,7 @@ const PART_DRIFT: &[Keyframe] = &[
 
 /// How much a half grows while it drifts, and the little bounce it takes when it
 /// snaps back.
-const PART_SCALE: &[Keyframe] = &[
+const HALF_SCALE: &[Keyframe] = &[
     (0.0, 1.0, Easing::Linear),
     (0.56, 1.0, Easing::Cubic(0.22, 1.4, 0.36, 1.0)),
     (0.62, 1.04, Easing::EaseInOut),
@@ -196,8 +206,8 @@ const SPARK_START: &[Keyframe] = &[
     (1.0, 0.30, Easing::Linear),
 ];
 
-/// How much of its length a spark has: short at the burst, longest at its
-/// furthest, then a thin streak as it fades.
+/// How much of its length a spark has: short at the burst, longest just before
+/// the fade starts, then shrinking while it fades.
 const SPARK_STRETCH: &[Keyframe] = &[
     (0.0, 0.2, Easing::Linear),
     (0.719, 0.2, Easing::Linear),
@@ -272,7 +282,7 @@ pub struct PillFrame {
     pub squash: (f32, f32),
     /// How far each half has drifted from the seam, as a percentage of the box
     /// along the pill's axis: the hollow half first, then the solid one.
-    pub drift: (f32, f32),
+    pub drift_percent: (f32, f32),
     /// How much each half has grown: the hollow half first, then the solid one.
     pub scale: (f32, f32),
     /// How visible the sparks are.
@@ -286,16 +296,25 @@ pub struct PillFrame {
 impl PillFrame {
     /// The pose `seconds` into the cycle, wrapped so the animation repeats.
     #[must_use]
-    pub fn at(seconds: f32) -> Self {
-        let cycle = seconds.max(0.0).rem_euclid(CYCLE_SECONDS) / CYCLE_SECONDS;
+    pub fn from_elapsed_seconds(seconds: f32) -> Self {
+        let cycle_fraction = seconds.max(0.0).rem_euclid(CYCLE_SECONDS) / CYCLE_SECONDS;
         Self {
-            spin_degrees: sample(SPIN, cycle),
-            squash: (sample(SQUASH_ALONG, cycle), sample(SQUASH_ACROSS, cycle)),
-            drift: (sample(PART_DRIFT, cycle), -sample(PART_DRIFT, cycle)),
-            scale: (sample(PART_SCALE, cycle), sample(PART_SCALE, cycle)),
-            spark_opacity: sample(SPARK_OPACITY, cycle),
-            spark_start: sample(SPARK_START, cycle),
-            spark_stretch: sample(SPARK_STRETCH, cycle),
+            spin_degrees: sample_track(SPIN, cycle_fraction),
+            squash: (
+                sample_track(SQUASH_ALONG, cycle_fraction),
+                sample_track(SQUASH_ACROSS, cycle_fraction),
+            ),
+            drift_percent: (
+                sample_track(HALF_DRIFT_PERCENT, cycle_fraction),
+                -sample_track(HALF_DRIFT_PERCENT, cycle_fraction),
+            ),
+            scale: (
+                sample_track(HALF_SCALE, cycle_fraction),
+                sample_track(HALF_SCALE, cycle_fraction),
+            ),
+            spark_opacity: sample_track(SPARK_OPACITY, cycle_fraction),
+            spark_start: sample_track(SPARK_START, cycle_fraction),
+            spark_stretch: sample_track(SPARK_STRETCH, cycle_fraction),
         }
     }
 }
@@ -309,101 +328,12 @@ struct Affine {
     translation: [f32; 2],
 }
 
-// =============================================================================
-// Free Functions
-// =============================================================================
-
-/// Paints the spinner with its centre at `centre`, in a box `size` points
-/// across, `elapsed_seconds` into its cycle.
-pub fn draw(painter: &Painter, centre: Pos2, size: f32, elapsed_seconds: f32) {
-    let frame = PillFrame::at(elapsed_seconds);
-    draw_mark(painter, centre, size, &frame);
-    draw_sparks(painter, centre, size, &frame);
-}
-
-/// The value of one keyframed track at `cycle`, a fraction of the whole cycle.
-fn sample(track: &[Keyframe], cycle: f32) -> f32 {
-    let cycle = cycle.clamp(0.0, 1.0);
-    for pair in track.windows(2) {
-        let (start_time, start_value, easing) = pair[0];
-        let (end_time, end_value, _) = pair[1];
-        if cycle <= end_time {
-            let span = end_time - start_time;
-            if span <= f32::EPSILON {
-                return end_value;
-            }
-            let along = ease(easing, (cycle - start_time) / span);
-            return start_value + (end_value - start_value) * along;
-        }
-    }
-    track.last().map(|(_, value, _)| *value).unwrap_or_default()
-}
-
-/// The eased share of a segment that a linear share `t` covers.
-fn ease(easing: Easing, t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    match easing {
-        Easing::Linear => t,
-        // The CSS keywords, as the beziers the specification names them by.
-        Easing::EaseOut => cubic_bezier(0.0, 0.0, 0.58, 1.0, t),
-        Easing::EaseInOut => cubic_bezier(0.42, 0.0, 0.58, 1.0, t),
-        Easing::Cubic(x1, y1, x2, y2) => cubic_bezier(x1, y1, x2, y2, t),
-    }
-}
-
-/// The y of a cubic bezier at `x`, with both endpoints at zero and one - CSS's
-/// timing function. Solved for the curve's own parameter: Newton first, because
-/// it converges in a few steps, with bisection for the curves Newton cannot
-/// follow.
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    let curve = |t: f32, p1: f32, p2: f32| {
-        let inverse = 1.0 - t;
-        3.0 * inverse * inverse * t * p1 + 3.0 * inverse * t * t * p2 + t * t * t
-    };
-    let slope = |t: f32, p1: f32, p2: f32| {
-        let inverse = 1.0 - t;
-        3.0 * inverse * inverse * p1 + 6.0 * inverse * t * (p2 - p1) + 3.0 * t * t * (1.0 - p2)
-    };
-    let mut t = x;
-    for _ in 0..8 {
-        let distance = curve(t, x1, x2) - x;
-        if distance.abs() < 1e-4 {
-            return curve(t, y1, y2);
-        }
-        let derivative = slope(t, x1, x2);
-        if derivative.abs() < 1e-6 {
-            break;
-        }
-        let next = t - distance / derivative;
-        if !(0.0..=1.0).contains(&next) {
-            break;
-        }
-        t = next;
-    }
-    let (mut low, mut high) = (0.0_f32, 1.0_f32);
-    let mut t = x;
-    for _ in 0..24 {
-        let value = curve(t, x1, x2);
-        if (value - x).abs() < 1e-4 {
-            break;
-        }
-        if value < x {
-            low = t;
-        } else {
-            high = t;
-        }
-        t = 0.5 * (low + high);
-    }
-    curve(t, y1, y2)
-}
-
 impl Affine {
     /// The transform that only moves.
-    fn translate(by: [f32; 2]) -> Self {
+    fn translate(offset: [f32; 2]) -> Self {
         Self {
             matrix: [[1.0, 0.0], [0.0, 1.0]],
-            translation: by,
+            translation: offset,
         }
     }
 
@@ -417,44 +347,48 @@ impl Affine {
     }
 
     /// The transform that only scales.
-    fn scale(by: [f32; 2]) -> Self {
+    fn scale(scale_factors: [f32; 2]) -> Self {
         Self {
-            matrix: [[by[0], 0.0], [0.0, by[1]]],
+            matrix: [[scale_factors[0], 0.0], [0.0, scale_factors[1]]],
             translation: [0.0, 0.0],
         }
     }
 
-    /// The transform that scales by `by` around `origin`.
-    fn scale_about(by: [f32; 2], origin: [f32; 2]) -> Self {
+    /// The transform that scales by `scale_factors` around `origin`.
+    fn scale_about(scale_factors: [f32; 2], origin: [f32; 2]) -> Self {
         Affine::translate(origin)
-            .then(Affine::scale(by))
+            .then(Affine::scale(scale_factors))
             .then(Affine::translate([-origin[0], -origin[1]]))
     }
 
     /// `self` followed by `next`.
     fn then(self, next: Affine) -> Self {
-        let m = self.matrix;
-        let n = next.matrix;
+        let first_matrix = self.matrix;
+        let next_matrix = next.matrix;
         Self {
             matrix: [
                 [
-                    n[0][0] * m[0][0] + n[0][1] * m[1][0],
-                    n[0][0] * m[0][1] + n[0][1] * m[1][1],
+                    next_matrix[0][0] * first_matrix[0][0] + next_matrix[0][1] * first_matrix[1][0],
+                    next_matrix[0][0] * first_matrix[0][1] + next_matrix[0][1] * first_matrix[1][1],
                 ],
                 [
-                    n[1][0] * m[0][0] + n[1][1] * m[1][0],
-                    n[1][0] * m[0][1] + n[1][1] * m[1][1],
+                    next_matrix[1][0] * first_matrix[0][0] + next_matrix[1][1] * first_matrix[1][0],
+                    next_matrix[1][0] * first_matrix[0][1] + next_matrix[1][1] * first_matrix[1][1],
                 ],
             ],
             translation: [
-                n[0][0] * self.translation[0] + n[0][1] * self.translation[1] + next.translation[0],
-                n[1][0] * self.translation[0] + n[1][1] * self.translation[1] + next.translation[1],
+                next_matrix[0][0] * self.translation[0]
+                    + next_matrix[0][1] * self.translation[1]
+                    + next.translation[0],
+                next_matrix[1][0] * self.translation[0]
+                    + next_matrix[1][1] * self.translation[1]
+                    + next.translation[1],
             ],
         }
     }
 
     /// One point through the transform.
-    fn apply(self, point: [f32; 2]) -> [f32; 2] {
+    fn transform_point(self, point: [f32; 2]) -> [f32; 2] {
         [
             self.matrix[0][0] * point[0] + self.matrix[0][1] * point[1] + self.translation[0],
             self.matrix[1][0] * point[0] + self.matrix[1][1] * point[1] + self.translation[1],
@@ -462,60 +396,194 @@ impl Affine {
     }
 }
 
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Paints the spinner with its centre at `centre`, in a box `size` points
+/// across, `elapsed_seconds` into its cycle.
+pub fn draw(painter: &Painter, centre: Pos2, size: f32, elapsed_seconds: f32) {
+    let frame = PillFrame::from_elapsed_seconds(elapsed_seconds);
+    draw_mark(painter, centre, size, &frame);
+    draw_sparks(painter, centre, size, &frame);
+}
+
+/// The value of one keyframed track at `cycle_fraction` of the whole cycle.
+fn sample_track(track: &[Keyframe], cycle_fraction: f32) -> f32 {
+    let cycle_fraction = cycle_fraction.clamp(0.0, 1.0);
+    for pair in track.windows(2) {
+        let (start_fraction, start_value, easing) = pair[0];
+        let (end_fraction, end_value, _) = pair[1];
+        if cycle_fraction <= end_fraction {
+            let segment_span = end_fraction - start_fraction;
+            if segment_span <= f32::EPSILON {
+                return end_value;
+            }
+            let eased_share = ease(easing, (cycle_fraction - start_fraction) / segment_span);
+            return start_value + (end_value - start_value) * eased_share;
+        }
+    }
+    track
+        .last()
+        .map(|(_, keyframe_value, _)| *keyframe_value)
+        .unwrap_or_default()
+}
+
+/// The eased share of a segment's change after `linear_share` of its time.
+fn ease(easing: Easing, linear_share: f32) -> f32 {
+    let linear_share = linear_share.clamp(0.0, 1.0);
+    match easing {
+        Easing::Linear => linear_share,
+        // The CSS keywords, as the beziers the specification names them by.
+        Easing::EaseOut => evaluate_cubic_bezier(0.0, 0.0, 0.58, 1.0, linear_share),
+        Easing::EaseInOut => evaluate_cubic_bezier(0.42, 0.0, 0.58, 1.0, linear_share),
+        Easing::Cubic(first_control_x, first_control_y, second_control_x, second_control_y) => {
+            evaluate_cubic_bezier(
+                first_control_x,
+                first_control_y,
+                second_control_x,
+                second_control_y,
+                linear_share,
+            )
+        }
+    }
+}
+
+/// The y of a cubic bezier at `x`, with both endpoints at zero and one - CSS's
+/// timing function. Solved for the curve's own parameter: Newton first, because
+/// it converges in a few steps, with bisection for the curves Newton cannot
+/// follow.
+fn evaluate_cubic_bezier(
+    first_control_x: f32,
+    first_control_y: f32,
+    second_control_x: f32,
+    second_control_y: f32,
+    x: f32,
+) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let evaluate_curve = |curve_parameter: f32, first_control: f32, second_control: f32| {
+        let complement = 1.0 - curve_parameter;
+        3.0 * complement * complement * curve_parameter * first_control
+            + 3.0 * complement * curve_parameter * curve_parameter * second_control
+            + curve_parameter * curve_parameter * curve_parameter
+    };
+    let evaluate_slope = |curve_parameter: f32, first_control: f32, second_control: f32| {
+        let complement = 1.0 - curve_parameter;
+        3.0 * complement * complement * first_control
+            + 6.0 * complement * curve_parameter * (second_control - first_control)
+            + 3.0 * curve_parameter * curve_parameter * (1.0 - second_control)
+    };
+    let mut curve_parameter = x;
+    for _ in 0..8 {
+        let distance = evaluate_curve(curve_parameter, first_control_x, second_control_x) - x;
+        if distance.abs() < 1e-4 {
+            return evaluate_curve(curve_parameter, first_control_y, second_control_y);
+        }
+        let derivative = evaluate_slope(curve_parameter, first_control_x, second_control_x);
+        if derivative.abs() < 1e-6 {
+            break;
+        }
+        let next_parameter = curve_parameter - distance / derivative;
+        if !(0.0..=1.0).contains(&next_parameter) {
+            break;
+        }
+        curve_parameter = next_parameter;
+    }
+    let (mut lower_parameter, mut upper_parameter) = (0.0_f32, 1.0_f32);
+    let mut curve_parameter = x;
+    for _ in 0..24 {
+        let curve_x = evaluate_curve(curve_parameter, first_control_x, second_control_x);
+        if (curve_x - x).abs() < 1e-4 {
+            break;
+        }
+        if curve_x < x {
+            lower_parameter = curve_parameter;
+        } else {
+            upper_parameter = curve_parameter;
+        }
+        curve_parameter = 0.5 * (lower_parameter + upper_parameter);
+    }
+    evaluate_curve(curve_parameter, first_control_y, second_control_y)
+}
+
 /// The transform a half is drawn under: its own drift and growth, inside the
 /// squash, inside the spin - the order the mock-up's layers nest in.
-fn half_transform(frame: &PillFrame, drift: f32, scale: f32, origin: [f32; 2]) -> Affine {
-    let axis = AXIS_DEGREES.to_radians();
-    let squash = Affine::rotate(AXIS_DEGREES)
+fn build_half_transform(
+    frame: &PillFrame,
+    drift_share: f32,
+    scale: f32,
+    scale_origin: [f32; 2],
+) -> Affine {
+    let axis_radians = AXIS_DEGREES.to_radians();
+    let squash_transform = Affine::rotate(AXIS_DEGREES)
         .then(Affine::scale([frame.squash.0, frame.squash.1]))
         .then(Affine::rotate(-AXIS_DEGREES));
-    Affine::translate([drift * axis.cos(), drift * axis.sin()])
-        .then(Affine::scale_about([scale, scale], origin))
-        .then(squash)
-        .then(Affine::rotate(frame.spin_degrees))
+    Affine::translate([
+        drift_share * axis_radians.cos(),
+        drift_share * axis_radians.sin(),
+    ])
+    .then(Affine::scale_about([scale, scale], scale_origin))
+    .then(squash_transform)
+    .then(Affine::rotate(frame.spin_degrees))
 }
 
 /// One point of a cubic bezier.
-fn bezier(start: [f32; 2], controls: ([f32; 2], [f32; 2]), end: [f32; 2], along: f32) -> [f32; 2] {
-    let inverse = 1.0 - along;
-    let a = inverse * inverse * inverse;
-    let b = 3.0 * inverse * inverse * along;
-    let c = 3.0 * inverse * along * along;
-    let d = along * along * along;
+fn compute_bezier_point(
+    start: [f32; 2],
+    control_points: ([f32; 2], [f32; 2]),
+    end: [f32; 2],
+    curve_parameter: f32,
+) -> [f32; 2] {
+    let complement = 1.0 - curve_parameter;
+    let start_weight = complement * complement * complement;
+    let first_control_weight = 3.0 * complement * complement * curve_parameter;
+    let second_control_weight = 3.0 * complement * curve_parameter * curve_parameter;
+    let end_weight = curve_parameter * curve_parameter * curve_parameter;
     [
-        a * start[0] + b * controls.0[0] + c * controls.1[0] + d * end[0],
-        a * start[1] + b * controls.0[1] + c * controls.1[1] + d * end[1],
+        start_weight * start[0]
+            + first_control_weight * control_points.0[0]
+            + second_control_weight * control_points.1[0]
+            + end_weight * end[0],
+        start_weight * start[1]
+            + first_control_weight * control_points.0[1]
+            + second_control_weight * control_points.1[1]
+            + end_weight * end[1],
     ]
 }
 
 /// An outline as straight pieces, in units of the mark's box: the icon's own
 /// drawing box maps onto it, so the mark keeps the icon's margins.
-fn flatten(contour: &Contour) -> Vec<[f32; 2]> {
+fn flatten_contour(contour: &Contour) -> Vec<[f32; 2]> {
     let to_box = |point: [f32; 2]| {
         [
             (point[0] - ICON_CENTRE[0]) / ICON_SIZE,
             (point[1] - ICON_CENTRE[1]) / ICON_SIZE,
         ]
     };
-    let mut points = Vec::with_capacity(contour.1.len() * CURVE_STEPS);
-    let mut cursor = contour.0;
+    let mut points = Vec::with_capacity(contour.1.len() * CURVE_STEP_COUNT);
+    let mut current_point = contour.0;
     for segment in contour.1 {
         match *segment {
             Segment::Line(to) => {
                 points.push(to_box(to));
-                cursor = to;
+                current_point = to;
             }
-            Segment::Curve(control1, control2, to) => {
-                for step in 1..=CURVE_STEPS {
-                    let along = step as f32 / CURVE_STEPS as f32;
-                    points.push(to_box(bezier(cursor, (control1, control2), to, along)));
+            Segment::Curve(first_control, second_control, to) => {
+                for step in 1..=CURVE_STEP_COUNT {
+                    let curve_parameter = step as f32 / CURVE_STEP_COUNT as f32;
+                    points.push(to_box(compute_bezier_point(
+                        current_point,
+                        (first_control, second_control),
+                        to,
+                        curve_parameter,
+                    )));
                 }
-                cursor = to;
+                current_point = to;
             }
         }
     }
-    // The last piece closes the outline back onto its first point, which the
-    // loops that use these read as closed anyway.
+    // Drop a last point that repeats the first one: the loops that use these
+    // points already join the last point to the first.
     if let (Some(last), Some(first)) = (points.last().copied(), points.first().copied()) {
         if (last[0] - first[0]).abs() < 1e-6 && (last[1] - first[1]).abs() < 1e-6 {
             points.pop();
@@ -527,32 +595,36 @@ fn flatten(contour: &Contour) -> Vec<[f32; 2]> {
 /// How far an outline reaches from `origin` along `degrees`: where the ray
 /// leaves it. Zero when the ray misses, which a closed outline cannot do from
 /// a point inside it.
-fn reach(outline: &[[f32; 2]], origin: [f32; 2], degrees: f32) -> f32 {
+fn measure_reach(outline: &[[f32; 2]], origin: [f32; 2], degrees: f32) -> f32 {
     let (sin, cos) = degrees.to_radians().sin_cos();
     let direction = [cos, sin];
-    let mut furthest = 0.0_f32;
+    let mut furthest_distance = 0.0_f32;
     for index in 0..outline.len() {
-        let from = outline[index];
-        let to = outline[(index + 1) % outline.len()];
-        let edge = [to[0] - from[0], to[1] - from[1]];
-        // Where the ray `origin + reach * direction` meets the edge's own line.
+        let edge_start = outline[index];
+        let edge_end = outline[(index + 1) % outline.len()];
+        let edge = [edge_end[0] - edge_start[0], edge_end[1] - edge_start[1]];
+        // Where the ray `origin + ray_distance * direction` meets the edge's
+        // own line.
         let determinant = -direction[0] * edge[1] + edge[0] * direction[1];
         if determinant.abs() < 1e-9 {
             continue;
         }
-        let offset = [from[0] - origin[0], from[1] - origin[1]];
-        let along_ray = (-offset[0] * edge[1] + edge[0] * offset[1]) / determinant;
-        let along_edge = (direction[0] * offset[1] - direction[1] * offset[0]) / determinant;
-        if (-1e-4..=1.0 + 1e-4).contains(&along_edge) && along_ray > furthest {
-            furthest = along_ray;
+        let edge_start_offset = [edge_start[0] - origin[0], edge_start[1] - origin[1]];
+        let ray_distance =
+            (-edge_start_offset[0] * edge[1] + edge[0] * edge_start_offset[1]) / determinant;
+        let edge_fraction = (direction[0] * edge_start_offset[1]
+            - direction[1] * edge_start_offset[0])
+            / determinant;
+        if (-1e-4..=1.0 + 1e-4).contains(&edge_fraction) && ray_distance > furthest_distance {
+            furthest_distance = ray_distance;
         }
     }
-    furthest
+    furthest_distance
 }
 
 /// The middle of an outline, as the average of its points: inside both halves
 /// and inside the hole, which is all the meshes below ask of it.
-fn middle_of(points: &[Pos2]) -> Pos2 {
+fn compute_outline_middle(points: &[Pos2]) -> Pos2 {
     Pos2::ZERO
         + points
             .iter()
@@ -563,76 +635,175 @@ fn middle_of(points: &[Pos2]) -> Pos2 {
 /// Paints the two halves: the hollow one above the seam and the solid one
 /// below it, each under its own drift and growth.
 fn draw_mark(painter: &Painter, centre: Pos2, size: f32, frame: &PillFrame) {
-    let to_points = |transform: Affine, outline: &[[f32; 2]]| -> Vec<Pos2> {
+    let place_outline = |transform: Affine, outline: &[[f32; 2]]| -> Vec<Pos2> {
         outline
             .iter()
             .map(|point| {
-                let placed = transform.apply(*point);
+                let placed = transform.transform_point(*point);
                 Pos2::new(centre.x + placed[0] * size, centre.y + placed[1] * size)
             })
             .collect()
     };
 
-    let hollow_transform =
-        half_transform(frame, frame.drift.0 / 100.0, frame.scale.0, HOLLOW_ORIGIN);
-    let solid_transform = half_transform(frame, frame.drift.1 / 100.0, frame.scale.1, SOLID_ORIGIN);
+    let hollow_transform = build_half_transform(
+        frame,
+        frame.drift_percent.0 / 100.0,
+        frame.scale.0,
+        HOLLOW_SCALE_ORIGIN,
+    );
+    let solid_transform = build_half_transform(
+        frame,
+        frame.drift_percent.1 / 100.0,
+        frame.scale.1,
+        SOLID_SCALE_ORIGIN,
+    );
 
-    let outer = to_points(hollow_transform, &flatten(&HOLLOW_OUTER));
-    let inner = to_points(hollow_transform, &flatten(&HOLLOW_INNER));
-    painter.add(Shape::Mesh(Arc::new(ring_mesh(
-        &outer,
-        &inner,
+    // One physical pixel in points, whatever the display's scale is.
+    let fade_width = EDGE_FADE_PIXELS / painter.pixels_per_point();
+    let hollow_outer_points = place_outline(hollow_transform, &flatten_contour(&HOLLOW_OUTER));
+    let hollow_inner_points = place_outline(hollow_transform, &flatten_contour(&HOLLOW_INNER));
+    painter.add(Shape::Mesh(Arc::new(build_ring_mesh(
+        &hollow_outer_points,
+        &hollow_inner_points,
         style::text(),
+        fade_width,
     ))));
 
-    let solid = to_points(solid_transform, &flatten(&SOLID));
-    painter.add(Shape::Mesh(Arc::new(fan_mesh(&solid, style::text()))));
+    let solid_points = place_outline(solid_transform, &flatten_contour(&SOLID));
+    painter.add(Shape::Mesh(Arc::new(build_fan_mesh(
+        &solid_points,
+        style::text(),
+        fade_width,
+    ))));
 }
 
-/// A mesh for the hollow half: a wall between the outer outline and its hole.
+/// A mesh for the hollow half: a wall between the outer outline and its hole,
+/// with a fading band `fade_width` points wide along both.
 ///
 /// epaint fills a path as a fan, which is only right for a convex outline, and
 /// this one has a hole in it - so the wall is emitted as triangles, one quad
 /// per ray through both outlines.
-fn ring_mesh(outer: &[Pos2], inner: &[Pos2], colour: Color32) -> Mesh {
-    let middle = middle_of(outer);
-    let outer_outline: Vec<[f32; 2]> = outer.iter().map(|point| [point.x, point.y]).collect();
-    let inner_outline: Vec<[f32; 2]> = inner.iter().map(|point| [point.x, point.y]).collect();
-    let origin = [middle.x, middle.y];
+fn build_ring_mesh(
+    outer_points: &[Pos2],
+    inner_points: &[Pos2],
+    colour: Color32,
+    fade_width: f32,
+) -> Mesh {
+    // Step 1: both outlines sampled along the same rays, so each point of one
+    // has a partner on the other.
+    let middle = compute_outline_middle(outer_points);
+    let sample_along_rays = |outline_points: &[Pos2]| -> Vec<Pos2> {
+        let outline: Vec<[f32; 2]> = outline_points
+            .iter()
+            .map(|point| [point.x, point.y])
+            .collect();
+        (0..RING_SEGMENT_COUNT)
+            .map(|step| {
+                let degrees = 360.0 * step as f32 / RING_SEGMENT_COUNT as f32;
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                let reach = measure_reach(&outline, [middle.x, middle.y], degrees);
+                middle + Vec2::new(cos, sin) * reach
+            })
+            .collect()
+    };
+    let outer_outline = sample_along_rays(outer_points);
+    let hole_outline = sample_along_rays(inner_points);
+
+    // Step 2: the opaque wall, drawn half a band short of each outline, and a
+    // band over each outline that fades away from the wall.
+    let half_fade = fade_width * 0.5;
+    let outer_opaque = build_offset_outline(&outer_outline, -half_fade);
+    let outer_transparent = build_offset_outline(&outer_outline, half_fade);
+    let hole_opaque = build_offset_outline(&hole_outline, half_fade);
+    let hole_transparent = build_offset_outline(&hole_outline, -half_fade);
     let mut mesh = Mesh::default();
-    for step in 0..=RING_SEGMENTS {
-        let degrees = 360.0 * step as f32 / RING_SEGMENTS as f32;
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let direction = Vec2::new(cos, sin);
-        let outer_reach = reach(&outer_outline, origin, degrees);
-        let inner_reach = reach(&inner_outline, origin, degrees);
-        mesh.colored_vertex(middle + direction * outer_reach, colour);
-        mesh.colored_vertex(middle + direction * inner_reach, colour);
-    }
-    for step in 0..RING_SEGMENTS {
-        let outer = (step * 2) as u32;
-        let inner = (step * 2 + 1) as u32;
-        let outer_next = (step * 2 + 2) as u32;
-        let inner_next = (step * 2 + 3) as u32;
-        mesh.add_triangle(outer, outer_next, inner_next);
-        mesh.add_triangle(outer, inner_next, inner);
-    }
+    add_band(&mut mesh, (&outer_opaque, colour), (&hole_opaque, colour));
+    add_band(
+        &mut mesh,
+        (&outer_opaque, colour),
+        (&outer_transparent, Color32::TRANSPARENT),
+    );
+    add_band(
+        &mut mesh,
+        (&hole_opaque, colour),
+        (&hole_transparent, Color32::TRANSPARENT),
+    );
     mesh
 }
 
-/// A mesh for the solid half: a fan from inside it, which its own shallow seat
-/// keeps valid.
-fn fan_mesh(points: &[Pos2], colour: Color32) -> Mesh {
+/// A mesh for the solid half: a fan of triangles from its middle point, with a
+/// fading band `fade_width` points wide along its outline. The seat curves in
+/// only slightly, so the fan never leaves the outline.
+fn build_fan_mesh(points: &[Pos2], colour: Color32, fade_width: f32) -> Mesh {
+    let half_fade = fade_width * 0.5;
+    let opaque_outline = build_offset_outline(points, -half_fade);
+    let transparent_outline = build_offset_outline(points, half_fade);
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(middle_of(points), colour);
-    for point in points {
+    mesh.colored_vertex(compute_outline_middle(points), colour);
+    for point in &opaque_outline {
         mesh.colored_vertex(*point, colour);
     }
-    for segment in 0..points.len() {
-        let next = (segment + 1) % points.len();
-        mesh.add_triangle(0, segment as u32 + 1, next as u32 + 1);
+    for point_index in 0..points.len() {
+        let next_point_index = (point_index + 1) % points.len();
+        mesh.add_triangle(0, point_index as u32 + 1, next_point_index as u32 + 1);
     }
+    add_band(
+        &mut mesh,
+        (&opaque_outline, colour),
+        (&transparent_outline, Color32::TRANSPARENT),
+    );
     mesh
+}
+
+/// Adds the closed band between two outlines with the same number of points,
+/// each in its own colour; the colours blend across the band.
+fn add_band(mesh: &mut Mesh, first_side: (&[Pos2], Color32), second_side: (&[Pos2], Color32)) {
+    let (first_outline, first_colour) = first_side;
+    let (second_outline, second_colour) = second_side;
+    debug_assert_eq!(first_outline.len(), second_outline.len());
+    let first_vertex_index = mesh.vertices.len() as u32;
+    for (first_point, second_point) in first_outline.iter().zip(second_outline) {
+        mesh.colored_vertex(*first_point, first_colour);
+        mesh.colored_vertex(*second_point, second_colour);
+    }
+    let point_count = first_outline.len() as u32;
+    for point_index in 0..point_count {
+        let pair_index = first_vertex_index + point_index * 2;
+        let next_pair_index = first_vertex_index + (point_index + 1) % point_count * 2;
+        mesh.add_triangle(pair_index, next_pair_index, next_pair_index + 1);
+        mesh.add_triangle(pair_index, next_pair_index + 1, pair_index + 1);
+    }
+}
+
+/// Builds a closed outline with every edge moved `distance` points outwards,
+/// or inwards when `distance` is negative. The points may run either way round.
+fn build_offset_outline(points: &[Pos2], distance: f32) -> Vec<Pos2> {
+    let point_count = points.len();
+    let doubled_area: f32 = (0..point_count)
+        .map(|index| {
+            let point = points[index];
+            let next_point = points[(index + 1) % point_count];
+            point.x * next_point.y - next_point.x * point.y
+        })
+        .sum();
+    let outward_sign = doubled_area.signum();
+    // The unit vector that points out of the outline from the edge after
+    // `index`.
+    let compute_edge_normal = |index: usize| -> Vec2 {
+        let edge = points[(index + 1) % point_count] - points[index];
+        Vec2::new(edge.y, -edge.x).normalized() * outward_sign
+    };
+    (0..point_count)
+        .map(|index| {
+            let previous_normal = compute_edge_normal((index + point_count - 1) % point_count);
+            let corner_normal = (previous_normal + compute_edge_normal(index)).normalized();
+            // A corner moves further than its edges do, so the edges stay
+            // parallel to where they were.
+            let corner_cosine = corner_normal.dot(previous_normal);
+            let corner_reach = 1.0 / corner_cosine.max(1.0 / CORNER_REACH_LIMIT);
+            points[index] + corner_normal * distance * corner_reach
+        })
+        .collect()
 }
 
 /// Paints the sparks: short dashes thrown out from the seam on the click.
@@ -643,14 +814,14 @@ fn draw_sparks(painter: &Painter, centre: Pos2, size: f32, frame: &PillFrame) {
     let colour = style::accent().gamma_multiply(frame.spark_opacity);
     let thickness = (SPARK_THICKNESS * size).max(1.0);
     let length = SPARK_LENGTH * size * frame.spark_stretch;
-    let start = frame.spark_start * size;
-    for degrees in SPARK_ANGLES {
+    let start_distance = frame.spark_start * size;
+    for degrees in SPARK_ANGLES_DEGREES {
         let (sin, cos) = degrees.to_radians().sin_cos();
         let direction = Vec2::new(cos, sin);
-        let from = centre + direction * start;
-        let to = centre + direction * (start + length);
+        let dash_start = centre + direction * start_distance;
+        let dash_end = centre + direction * (start_distance + length);
         painter.add(Shape::line_segment(
-            [from, to],
+            [dash_start, dash_end],
             Stroke::new(thickness, colour),
         ));
     }
@@ -664,80 +835,91 @@ fn draw_sparks(painter: &Painter, centre: Pos2, size: f32, frame: &PillFrame) {
 mod tests {
     use super::*;
 
-    /// A moment of the cycle, as a fraction of it.
-    fn at(cycle: f32) -> PillFrame {
-        PillFrame::at(cycle * CYCLE_SECONDS)
+    /// The pose at `cycle_fraction` of the whole cycle.
+    fn build_frame_at(cycle_fraction: f32) -> PillFrame {
+        PillFrame::from_elapsed_seconds(cycle_fraction * CYCLE_SECONDS)
     }
 
     /// The spin, folded into one turn: three whole turns are visually no turn.
-    fn spin_in_one_turn(frame: &PillFrame) -> f32 {
+    fn compute_spin_in_one_turn(frame: &PillFrame) -> f32 {
         frame.spin_degrees.rem_euclid(360.0)
     }
 
     #[test]
     fn the_cycle_wraps_without_a_jump() {
-        let start = at(0.0);
-        let end = PillFrame::at(CYCLE_SECONDS);
-        assert!((spin_in_one_turn(&start) - spin_in_one_turn(&end)).abs() < 0.01);
-        assert!((start.drift.0 - end.drift.0).abs() < 1e-3);
-        assert!((start.squash.0 - end.squash.0).abs() < 1e-3);
-        assert!((start.spark_opacity - end.spark_opacity).abs() < 1e-3);
+        let start_frame = build_frame_at(0.0);
+        let end_frame = PillFrame::from_elapsed_seconds(CYCLE_SECONDS);
+        assert!(
+            (compute_spin_in_one_turn(&start_frame) - compute_spin_in_one_turn(&end_frame)).abs()
+                < 0.01
+        );
+        assert!((start_frame.drift_percent.0 - end_frame.drift_percent.0).abs() < 1e-3);
+        assert!((start_frame.squash.0 - end_frame.squash.0).abs() < 1e-3);
+        assert!((start_frame.spark_opacity - end_frame.spark_opacity).abs() < 1e-3);
     }
 
     #[test]
     fn the_click_squashes_the_mark_at_seventy_two_percent() {
-        let click = at(0.72);
+        let click_frame = build_frame_at(0.72);
         assert!(
-            (click.squash.0 - 0.8).abs() < 0.01,
+            (click_frame.squash.0 - 0.8).abs() < 0.01,
             "the axis is crushed on impact: {}",
-            click.squash.0
+            click_frame.squash.0
         );
         assert!(
-            (click.squash.1 - 1.18).abs() < 0.01,
+            (click_frame.squash.1 - 1.18).abs() < 0.01,
             "and bulges across it: {}",
-            click.squash.1
+            click_frame.squash.1
         );
-        assert!(at(0.9).squash.0 > 0.95, "and it settles back");
+        assert!(build_frame_at(0.9).squash.0 > 0.95, "and it settles back");
     }
 
     #[test]
     fn the_halves_drift_apart_and_snap_past_the_seam() {
-        assert_eq!(at(0.0).drift.0, 0.0, "they start as one mark");
-        assert!(
-            (at(0.695).drift.0 - 3.8).abs() < 0.01,
-            "the furthest apart, just before the click: {}",
-            at(0.695).drift.0
+        assert_eq!(
+            build_frame_at(0.0).drift_percent.0,
+            0.0,
+            "they start as one mark"
         );
         assert!(
-            at(0.72).drift.0 < 0.0,
+            (build_frame_at(0.695).drift_percent.0 - 3.8).abs() < 0.01,
+            "the furthest apart, just before the click: {}",
+            build_frame_at(0.695).drift_percent.0
+        );
+        assert!(
+            build_frame_at(0.72).drift_percent.0 < 0.0,
             "the click carries each half past the seam"
         );
         assert!(
-            (at(0.0).drift.0 + at(0.0).drift.1).abs() < 1e-4,
+            (build_frame_at(0.0).drift_percent.0 + build_frame_at(0.0).drift_percent.1).abs()
+                < 1e-4,
             "the two halves mirror each other"
         );
     }
 
     #[test]
     fn the_sparks_only_show_after_the_click() {
-        assert_eq!(at(0.5).spark_opacity, 0.0);
+        assert_eq!(build_frame_at(0.5).spark_opacity, 0.0);
         assert!(
-            at(0.78).spark_opacity > 0.99,
+            build_frame_at(0.78).spark_opacity > 0.99,
             "the burst is at full strength"
         );
-        assert_eq!(at(0.9).spark_opacity, 0.0, "and it fades out");
+        assert_eq!(build_frame_at(0.9).spark_opacity, 0.0, "and it fades out");
         assert!(
-            at(0.78).spark_start > at(0.72).spark_start,
+            build_frame_at(0.78).spark_start > build_frame_at(0.72).spark_start,
             "they travel outward"
         );
     }
 
     #[test]
     fn the_spin_winds_back_before_it_turns() {
-        assert_eq!(at(0.0).spin_degrees, 0.0);
-        assert!(at(0.07).spin_degrees < 0.0, "the anticipation winds back");
+        assert_eq!(build_frame_at(0.0).spin_degrees, 0.0);
         assert!(
-            at(0.40).spin_degrees > 1080.0,
+            build_frame_at(0.07).spin_degrees < 0.0,
+            "the anticipation winds back"
+        );
+        assert!(
+            build_frame_at(0.40).spin_degrees > 1080.0,
             "and the turn overshoots before it settles"
         );
     }
@@ -755,14 +937,14 @@ mod tests {
                 (ease(easing, 1.0) - 1.0).abs() < 1e-3,
                 "{easing:?} ends at one"
             );
-            let mut previous = 0.0;
+            let mut previous_share = 0.0;
             for step in 0..=20 {
-                let value = ease(easing, step as f32 / 20.0);
+                let eased_share = ease(easing, step as f32 / 20.0);
                 assert!(
-                    value >= previous - 1e-3,
+                    eased_share >= previous_share - 1e-3,
                     "{easing:?} went backwards at {step}"
                 );
-                previous = value;
+                previous_share = eased_share;
             }
         }
     }
@@ -780,56 +962,106 @@ mod tests {
     }
 
     #[test]
-    fn the_two_halves_fill_the_box_and_leave_the_hollow_one_open() {
-        let outer = flatten(&HOLLOW_OUTER);
-        let inner = flatten(&HOLLOW_INNER);
-        let solid = flatten(&SOLID);
+    fn an_outline_moves_outwards_whichever_way_its_points_run() {
+        let mut square = vec![
+            Pos2::new(0.0, 0.0),
+            Pos2::new(10.0, 0.0),
+            Pos2::new(10.0, 10.0),
+            Pos2::new(0.0, 10.0),
+        ];
+        assert!((build_offset_outline(&square, 1.0)[0] - Pos2::new(-1.0, -1.0)).length() < 1e-4);
+        assert!((build_offset_outline(&square, -1.0)[2] - Pos2::new(9.0, 9.0)).length() < 1e-4);
+        square.reverse();
+        assert!((build_offset_outline(&square, 1.0)[3] - Pos2::new(-1.0, -1.0)).length() < 1e-4);
+    }
 
-        let mut reaches = 0.0_f32;
-        for outline in [&outer, &inner, &solid] {
+    /// Each half fades to transparent just outside its outline, which is what
+    /// keeps its edges smooth.
+    #[test]
+    fn both_halves_fade_out_along_their_outlines() {
+        let to_points = |contour: &Contour| -> Vec<Pos2> {
+            flatten_contour(contour)
+                .iter()
+                .map(|point| Pos2::new(point[0] * 80.0, point[1] * 80.0))
+                .collect()
+        };
+        let solid_points = to_points(&SOLID);
+        let solid_mesh = build_fan_mesh(&solid_points, style::text(), 1.0);
+        let hollow_mesh = build_ring_mesh(
+            &to_points(&HOLLOW_OUTER),
+            &to_points(&HOLLOW_INNER),
+            style::text(),
+            1.0,
+        );
+        for (mesh, expected_transparent_count) in [
+            (&solid_mesh, solid_points.len()),
+            (&hollow_mesh, RING_SEGMENT_COUNT * 2),
+        ] {
+            let transparent_count = mesh
+                .vertices
+                .iter()
+                .filter(|vertex| vertex.color == Color32::TRANSPARENT)
+                .count();
+            assert_eq!(transparent_count, expected_transparent_count);
+            assert!(mesh.is_valid(), "every triangle names a vertex it holds");
+            assert!(mesh.vertices.iter().all(|vertex| vertex.pos.is_finite()));
+        }
+    }
+
+    #[test]
+    fn the_two_halves_fill_the_box_and_leave_the_hollow_one_open() {
+        let outer_points = flatten_contour(&HOLLOW_OUTER);
+        let inner_points = flatten_contour(&HOLLOW_INNER);
+        let solid_points = flatten_contour(&SOLID);
+
+        let mut furthest_coordinate = 0.0_f32;
+        for outline in [&outer_points, &inner_points, &solid_points] {
             for point in outline.iter() {
-                reaches = reaches.max(point[0].abs()).max(point[1].abs());
+                furthest_coordinate = furthest_coordinate.max(point[0].abs()).max(point[1].abs());
             }
         }
         assert!(
-            reaches <= 0.5,
-            "the mark keeps the icon's margins in its box: {reaches}"
+            furthest_coordinate <= 0.5,
+            "the mark keeps the icon's margins in its box: {furthest_coordinate}"
         );
 
         // The hole is inside the wall everywhere, so the pair reads as an
         // outline rather than as a fill.
         let origin = [
-            inner.iter().map(|point| point[0]).sum::<f32>() / inner.len() as f32,
-            inner.iter().map(|point| point[1]).sum::<f32>() / inner.len() as f32,
+            inner_points.iter().map(|point| point[0]).sum::<f32>() / inner_points.len() as f32,
+            inner_points.iter().map(|point| point[1]).sum::<f32>() / inner_points.len() as f32,
         ];
-        let mut thinnest = f32::MAX;
-        let mut widest = 0.0_f32;
-        let mut across_hole = 0.0_f32;
+        let mut thinnest_wall = f32::MAX;
+        let mut widest_wall = 0.0_f32;
+        let mut furthest_hole_reach = 0.0_f32;
         for step in 0..180 {
             let degrees = step as f32 * 2.0;
-            let outer_reach = reach(&outer, origin, degrees);
-            let inner_reach = reach(&inner, origin, degrees);
+            let outer_reach = measure_reach(&outer_points, origin, degrees);
+            let inner_reach = measure_reach(&inner_points, origin, degrees);
             assert!(
                 inner_reach < outer_reach,
                 "the hole stays inside the wall at {degrees} degrees"
             );
-            thinnest = thinnest.min(outer_reach - inner_reach);
-            widest = widest.max(outer_reach - inner_reach);
-            across_hole = across_hole.max(inner_reach);
+            thinnest_wall = thinnest_wall.min(outer_reach - inner_reach);
+            widest_wall = widest_wall.max(outer_reach - inner_reach);
+            furthest_hole_reach = furthest_hole_reach.max(inner_reach);
         }
-        assert!(thinnest > 0.02, "the wall has a thickness: {thinnest}");
         assert!(
-            widest < thinnest * 2.5,
-            "and about the same one all the way round: {thinnest}..{widest}"
+            thinnest_wall > 0.02,
+            "the wall has a thickness: {thinnest_wall}"
         );
         assert!(
-            across_hole > 0.15,
-            "the hole is a hole, not a thicker wall: {across_hole}"
+            widest_wall < thinnest_wall * 2.5,
+            "and about the same one all the way round: {thinnest_wall}..{widest_wall}"
+        );
+        assert!(
+            furthest_hole_reach > 0.15,
+            "the hole is a hole, not a thicker wall: {furthest_hole_reach}"
         );
 
         // The solid half reaches the box's other corner, so the two halves
         // together read as the whole mark.
-        let furthest = solid.iter().fold(0.0_f32, |far, point| {
+        let furthest = solid_points.iter().fold(0.0_f32, |far, point| {
             far.max((point[0] * point[0] + point[1] * point[1]).sqrt())
         });
         assert!(

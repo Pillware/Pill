@@ -1,29 +1,30 @@
 //! The Entities tab's shared actions, used by the menus, the palette, the
-//! Cut command and the scripted channel. They are the recorded steps that
+//! Cut command and the scripted channel. They build the recorded steps that
 //! create one empty entity and delete the selected one.
 //!
 //! # Responsibilities
 //!
-//! - [`entity_create`]: one empty entity, under the `new entity` label.
-//! - [`entity_delete`]: the selection clear and the destroy as one recorded
-//!   step, under the `delete entity` label, so undo restores the entity and
-//!   the selection that pointed at it.
+//! - [`build_entity_create_step`]: one empty entity, under the `new entity`
+//!   label.
+//! - [`build_entity_delete_step`]: the selection clear and the destroy as one
+//!   recorded step, under the `delete entity` label, so undo restores the
+//!   entity and the selection that pointed at it.
 //!
 //! # Design
 //!
 //! The callers queue these commands in the shared
 //! [`PendingEditorCommands`](crate::commands::PendingEditorCommands)
 //! resource, and they apply at the frame boundary like every other editor
-//! edit. A restore gives the entity a new handle. From then on,
-//! [`EditorCommand::apply_recorded`] rewrites the rest of the batch, and
-//! the inverses already collected, to that handle.
+//! edit. A restore gives the entity a new handle, and
+//! [`EditorCommand::apply_recorded`] then rewrites the rest of the batch and
+//! the inverses already collected to that handle.
 
 // Current crate
 use crate::editor_state::EditorCommand;
 
 /// Returns the recorded create: one empty entity, with the history label
 /// `new entity`.
-pub fn entity_create() -> (EditorCommand, String) {
+pub fn build_entity_create_step() -> (EditorCommand, String) {
     (
         EditorCommand::CreateEntity {
             components: Vec::new(),
@@ -35,20 +36,22 @@ pub fn entity_create() -> (EditorCommand, String) {
 /// Returns the recorded delete: clearing the selection and destroying the
 /// entity, as one history step under the `delete entity` label.
 ///
-/// `asset` is the selected asset's path. The clear keeps it, so deleting an
-/// entity does not drop the selected file as well. The clear comes first on
-/// purpose: undo runs a step's commands backwards, so the restore runs
-/// first, gives the entity a new handle, and the selection command after it
-/// is moved to that handle (see [`EditorCommand::apply_recorded`]).
-pub fn entity_delete(
+/// `asset_path` is the selected asset's path. The selection clear keeps it, so
+/// deleting an entity does not also drop the selected file.
+///
+/// The clear comes first on purpose. Undo runs a step's commands backwards, so
+/// the entity restore runs first, gives the entity a new handle, and the
+/// selection command after it is moved to that handle (see
+/// [`EditorCommand::apply_recorded`]).
+pub fn build_entity_delete_step(
     entity: pill_engine::Entity,
-    asset: Option<String>,
+    asset_path: Option<String>,
 ) -> (Vec<EditorCommand>, String) {
     (
         vec![
             EditorCommand::SetSelection {
                 entities: Vec::new(),
-                asset,
+                asset: asset_path,
             },
             EditorCommand::DestroyEntity { entity },
         ],
@@ -62,14 +65,14 @@ mod tests {
 
     #[test]
     fn the_create_is_one_empty_entity_under_the_new_entity_label() {
-        let (command, label) = entity_create();
+        let (command, history_label) = build_entity_create_step();
         assert_eq!(
             command,
             EditorCommand::CreateEntity {
                 components: Vec::new()
             }
         );
-        assert_eq!(label, "new entity");
+        assert_eq!(history_label, "new entity");
     }
 
     #[test]
@@ -80,8 +83,9 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let (commands, label) = entity_delete(entity, Some("textures/x.png".to_string()));
-        assert_eq!(label, "delete entity");
+        let (commands, history_label) =
+            build_entity_delete_step(entity, Some("textures/x.png".to_string()));
+        assert_eq!(history_label, "delete entity");
         assert_eq!(
             commands,
             vec![

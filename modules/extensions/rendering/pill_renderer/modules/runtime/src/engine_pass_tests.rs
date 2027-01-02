@@ -221,6 +221,7 @@ fn draw_editor_marks(world: &mut World) {
     cameras.expect("a second surface").grid = SceneGrid {
         enabled: true,
         cell_size: 0.5,
+        ..SceneGrid::default()
     };
     let mut debug = DebugDraw::new(true);
     let style = DebugStyle {

@@ -52,6 +52,14 @@ pill_rendering = { path = "../../../pill_rendering_core/modules/runtime/data" }
 # links this crate without it and needs no `slangc`.
 pill_rendering_shaders = { path = "../../../pill_rendering_core/modules/runtime/shaders", features = ["wgsl"] }
 
+# The web build has one thread and runs background jobs inline, so its GPU
+# objects never change threads. This feature marks them `Send` there, which the
+# passes and the job pool require.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "31", default-features = false, features = [
+    "fragile-send-sync-non-atomic-wasm",
+] }
+
 [build-dependencies]
 # Cooks the ray tracing HLSL into the SPIR-V this crate embeds.
 pill_assets = { path = "../../../../../assets/pill_assets" }

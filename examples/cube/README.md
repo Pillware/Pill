@@ -9,7 +9,6 @@ not code:
 ```
 res/models/cube.obj        the mesh, with a committed .meta holding its guid
 res/materials/cube.material  a material naming the PBR shader by guid
-res/editor/editor.theme    the editor's project theme layer
 ```
 
 That is what makes the project editor-ready: the Assets tab lists those files,

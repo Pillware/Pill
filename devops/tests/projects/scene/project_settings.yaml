@@ -4,20 +4,17 @@ version: "0.1.0"
 author: "Matt Szymonski"
 description: "Four meshes, a themed UI layer and a fixed scene for the editor suites."
 
-# The rendering pair is what every editor suite draws through. The reload and
-# patch anchors live in the `native` test project, so this one adds no other
-# module.
+# The renderer is what every editor suite draws through; the rendering data
+# crate it names comes with it. The reload and patch anchors live in the
+# `native` test project, so this one adds no other module.
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
 
 # The editor suites locate widgets through the editor's rect dumps and pace
 # themselves on its heartbeats, and the web smoke waits for the test project's
-# own per-input lines; all of them log at debug.
+# own per-input lines. The suites read lines from several targets, so the run
+# shows every log rather than a list of targets.
 host:
   logging:
-    targets:
-      engine::editor: debug
-      project: debug
+    force_all_logs: true

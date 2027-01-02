@@ -19,8 +19,8 @@
 //! world can be borrowed mutably for a callback without borrowing the registry
 //! it came from. Before-callbacks run over the entire batch first, which is
 //! what makes a refusal drop the whole batch instead of leaving part of a
-//! multi-selection edit applied and unrecorded. Follow-ups are applied by the
-//! observed `apply_recorded`, never through the session, so a follow-up cannot
+//! multi-selection edit applied and unrecorded. Follow-ups are applied by
+//! `apply_recorded_observed`, never through the session, so a follow-up cannot
 //! re-enter a callback.
 
 // External crates
@@ -30,37 +30,41 @@ use pill_engine::{Engine, Entity, World};
 // Current crate
 use crate::commands::PendingCommandBatch;
 use crate::editor_state::{CommandObserver, EditorCommand, EditorSelection};
-use crate::hooks::context::{HookContext, HookNotice, HookNotices, HookQueue};
+use crate::hooks::context::{HookCommandQueue, HookContext, HookNotices};
 use crate::hooks::events::{
     AssetEdit, AssetEditKind, ComponentEdit, EntityEdit, FieldEditCause, FieldEditPhase,
     FieldEditView, HistoryEdit, HookVerdict, PlayEdit, SceneEdit,
 };
 use crate::hooks::registry::{EditorHookRegistry, HookCallback, HookEvent, LiveHook};
 use crate::hooks::watch::{self, HookWatch};
-use crate::notices::NoticeLevel;
+use crate::notices::Notification;
 
 /// Calls every live callback of one event with one payload.
 ///
 /// This is the one place a plain callback is pulled out of its erased
 /// registry entry, so the pattern and the payload stay next to each other.
-/// Each callback gets a context of its own, because a callback's follow-ups
-/// and notices belong to the drain, not to the callback.
+/// Each callback gets its own context, which holds the drain's queue and
+/// notices and names the callback that is running.
 macro_rules! call_callbacks {
     ($session:ident, $engine:ident, $event:expr, $kind:ident, $payload:expr) => {{
-        let selection = selection_copy($engine.world());
-        for hook in $session.live.iter().filter(|hook| hook.event == $event) {
+        let hook_selection = copy_selection($engine.world());
+        for hook in $session
+            .live_hooks
+            .iter()
+            .filter(|hook| hook.event == $event)
+        {
             let HookCallback::$kind(callback) = hook.callback else {
                 continue;
             };
-            let mut context = HookContext::new(
+            let mut hook_context = HookContext::new(
                 $engine.world_mut(),
-                &selection,
+                &hook_selection,
                 &mut $session.queue,
                 &mut $session.notices,
-                $session.cause,
-                hook.source.as_str(),
+                $session.field_edit_cause,
+                hook.callback_source.as_str(),
             );
-            callback(&mut context, $payload);
+            callback(&mut hook_context, $payload);
         }
     }};
 }
@@ -72,36 +76,36 @@ macro_rules! call_callbacks {
 /// One drain's callbacks, notices and follow-ups.
 pub struct HookSession {
     /// Every live callback, copied out of the registry.
-    live: Vec<LiveHook>,
+    live_hooks: Vec<LiveHook>,
     /// The notices the callbacks posted this drain.
-    notices: Vec<HookNotice>,
+    notices: Vec<Notification>,
     /// The commands the callbacks queued.
-    queue: HookQueue,
+    queue: HookCommandQueue,
     /// What made the current batch happen.
-    cause: FieldEditCause,
+    field_edit_cause: FieldEditCause,
     /// The interaction phase of the current batch.
-    phase: FieldEditPhase,
+    field_edit_phase: FieldEditPhase,
 }
 
 impl HookSession {
     /// Builds a session from the world's live registrations.
     pub(crate) fn new(world: &World) -> Self {
-        let live = match world.get_resource::<EditorHookRegistry>() {
-            Some(registry) => registry.live_all(),
+        let live_hooks = match world.get_resource::<EditorHookRegistry>() {
+            Some(registry) => registry.live_hooks(),
             None => Vec::new(),
         };
         Self {
-            live,
+            live_hooks,
             notices: Vec::new(),
-            queue: HookQueue::default(),
-            cause: FieldEditCause::Authored,
-            phase: FieldEditPhase::Committed,
+            queue: HookCommandQueue::default(),
+            field_edit_cause: FieldEditCause::Authored,
+            field_edit_phase: FieldEditPhase::Committed,
         }
     }
 
     /// Whether any live callback answers `event`.
-    fn has(&self, event: HookEvent) -> bool {
-        self.live.iter().any(|hook| hook.event == event)
+    fn has_callback_for_event(&self, event: HookEvent) -> bool {
+        self.live_hooks.iter().any(|hook| hook.event == event)
     }
 
     /// Runs the before-callbacks over one batch.
@@ -113,67 +117,77 @@ impl HookSession {
         &mut self,
         engine: &mut Engine,
         commands: &mut [EditorCommand],
-        cause: FieldEditCause,
-        phase: FieldEditPhase,
+        field_edit_cause: FieldEditCause,
+        field_edit_phase: FieldEditPhase,
     ) -> bool {
-        self.cause = cause;
-        self.phase = phase;
-        if !self.has(HookEvent::FieldEditBefore) {
+        self.field_edit_cause = field_edit_cause;
+        self.field_edit_phase = field_edit_phase;
+        if !self.has_callback_for_event(HookEvent::FieldEditBefore) {
             return true;
         }
         for command in commands.iter_mut() {
-            let Some(entity) = field_command_entity(command) else {
+            let Some(entity) = resolve_field_command_entity(command) else {
                 continue;
             };
-            let selection = selection_copy(engine.world());
-            let primary = is_primary(&selection, entity);
-            let Some(mut view) = before_view(engine.world(), command, cause, phase, primary) else {
+            let selection = copy_selection(engine.world());
+            let is_primary = is_primary(&selection, entity);
+            let Some(mut field_edit_view) = build_before_field_edit_view(
+                engine.world(),
+                command,
+                field_edit_cause,
+                field_edit_phase,
+                is_primary,
+            ) else {
                 continue;
             };
             let mut replacement: Option<pill_engine::component_field::FieldValue> = None;
             for hook in self
-                .live
+                .live_hooks
                 .iter()
                 .filter(|hook| hook.event == HookEvent::FieldEditBefore)
             {
-                let selection = selection_copy(engine.world());
-                let mut context = HookContext::new(
+                let hook_selection = copy_selection(engine.world());
+                let mut hook_context = HookContext::new(
                     engine.world_mut(),
-                    &selection,
+                    &hook_selection,
                     &mut self.queue,
                     &mut self.notices,
-                    cause,
-                    hook.source.as_str(),
+                    field_edit_cause,
+                    hook.callback_source.as_str(),
                 );
                 // SAFETY: the request constructors store a callback and its
                 // applier as one pair, and the registry copies both together.
-                let verdict = unsafe { hook.callback.call_field_edit(&mut context, &view) };
+                let verdict = unsafe {
+                    hook.callback
+                        .call_field_edit(&mut hook_context, &field_edit_view)
+                };
                 match verdict {
                     Some(HookVerdict::Keep) | None => {}
                     Some(HookVerdict::Replace(value)) => {
-                        // A replay must reproduce the step, not a callback's
-                        // opinion of it: the step already holds the result.
-                        if cause != FieldEditCause::HistoryRestored {
-                            view.current = value.clone();
+                        // A replay must reproduce the recorded step, so a
+                        // replacement is ignored there: the step already holds
+                        // the result.
+                        if field_edit_cause != FieldEditCause::HistoryRestored {
+                            field_edit_view.current_value = value.clone();
                             replacement = Some(value);
                         }
                     }
                     Some(HookVerdict::Refuse(reason)) => {
                         // A callback may not veto the history it is watching;
                         // the remaining callbacks still see the edit.
-                        if cause == FieldEditCause::HistoryRestored {
+                        if field_edit_cause == FieldEditCause::HistoryRestored {
                             continue;
                         }
-                        self.notices.push(HookNotice {
-                            level: NoticeLevel::Warning,
-                            text: format!("{} refused the edit: {reason}", hook.source),
-                        });
+                        self.notices.push(Notification::warning(format!(
+                            "{} refused the edit: {reason}",
+                            hook.callback_source
+                        )));
                         pill_core::warn!(
                             target: telemetry_target::EDITOR,
-                            source = hook.source.as_str(),
-                            event = HookEvent::FieldEditBefore.name(),
+                            source = hook.callback_source.as_str(),
+                            event = HookEvent::FieldEditBefore.wire_name(),
                             entity = %entity,
-                            field = view.field_name,
+                            field = field_edit_view.field_name,
                             reason = reason.as_str(),
                             "hook refused"
                         );
@@ -193,46 +207,47 @@ impl HookSession {
         &mut self,
         engine: &mut Engine,
         command: &EditorCommand,
-        inverse: Option<&EditorCommand>,
+        inverse_command: Option<&EditorCommand>,
     ) {
-        if !self.has(HookEvent::FieldEditAfter) {
+        if !self.has_callback_for_event(HookEvent::FieldEditAfter) {
             return;
         }
-        let Some(entity) = field_command_entity(command) else {
+        let Some(entity) = resolve_field_command_entity(command) else {
             return;
         };
-        let selection = selection_copy(engine.world());
-        let primary = is_primary(&selection, entity);
-        let Some(view) = after_view(
+        let selection = copy_selection(engine.world());
+        let is_primary = is_primary(&selection, entity);
+        let Some(field_edit_view) = build_after_field_edit_view(
             engine.world(),
             command,
-            inverse,
-            self.cause,
-            self.phase,
-            primary,
+            inverse_command,
+            self.field_edit_cause,
+            self.field_edit_phase,
+            is_primary,
         ) else {
             return;
         };
         for hook in self
-            .live
+            .live_hooks
             .iter()
             .filter(|hook| hook.event == HookEvent::FieldEditAfter)
         {
             // A context per callback, so a queued command is attributed to the
             // callback that queued it.
-            let selection = selection_copy(engine.world());
-            let mut context = HookContext::new(
+            let hook_selection = copy_selection(engine.world());
+            let mut hook_context = HookContext::new(
                 engine.world_mut(),
-                &selection,
+                &hook_selection,
                 &mut self.queue,
                 &mut self.notices,
-                self.cause,
-                hook.source.as_str(),
+                self.field_edit_cause,
+                hook.callback_source.as_str(),
             );
             // SAFETY: the request constructors store a callback and its
             // applier as one pair, and the registry copies both together.
             unsafe {
-                hook.callback.call_field_edit(&mut context, &view);
+                hook.callback
+                    .call_field_edit(&mut hook_context, &field_edit_view);
             }
         }
     }
@@ -242,9 +257,9 @@ impl HookSession {
         &mut self,
         engine: &mut Engine,
         command: &EditorCommand,
-        inverse: Option<&EditorCommand>,
+        inverse_command: Option<&EditorCommand>,
     ) {
-        if self.live.is_empty() {
+        if self.live_hooks.is_empty() {
             return;
         }
         match command {
@@ -255,7 +270,7 @@ impl HookSession {
                 ComponentEdit,
                 &ComponentEdit {
                     entity: *entity,
-                    component,
+                    component_type_name: component,
                     added: true,
                 }
             ),
@@ -266,7 +281,7 @@ impl HookSession {
                 ComponentEdit,
                 &ComponentEdit {
                     entity: *entity,
-                    component,
+                    component_type_name: component,
                     added: false,
                 }
             ),
@@ -279,14 +294,14 @@ impl HookSession {
                 ComponentEdit,
                 &ComponentEdit {
                     entity: *entity,
-                    component,
+                    component_type_name: component,
                     added: true,
                 }
             ),
             // A create command carries no handle; the inverse it produced
             // names the entity the world assigned.
             EditorCommand::CreateEntity { .. } => {
-                if let Some(EditorCommand::DestroyEntity { entity }) = inverse {
+                if let Some(EditorCommand::DestroyEntity { entity }) = inverse_command {
                     call_callbacks!(
                         self,
                         engine,
@@ -310,24 +325,24 @@ impl HookSession {
                 }
             ),
             EditorCommand::CreateStandaloneAsset { .. } => {
-                if let Some(EditorCommand::DeleteAssetFile { path }) = inverse {
-                    self.call_asset(engine, AssetEditKind::Created, path);
+                if let Some(EditorCommand::DeleteAssetFile { path }) = inverse_command {
+                    self.fire_asset_edit(engine, AssetEditKind::Created, path);
                 }
             }
             EditorCommand::DeleteAssetFile { path } => {
-                self.call_asset(engine, AssetEditKind::Deleted, path);
+                self.fire_asset_edit(engine, AssetEditKind::Deleted, path);
             }
             EditorCommand::MoveAssetFile { to, .. } => {
-                self.call_asset(engine, AssetEditKind::Moved, to);
+                self.fire_asset_edit(engine, AssetEditKind::Moved, to);
             }
             EditorCommand::WriteAssetMeta { path } => {
-                self.call_asset(engine, AssetEditKind::MetaWritten, path);
+                self.fire_asset_edit(engine, AssetEditKind::MetaWritten, path);
             }
             EditorCommand::SetAssetSettings { path, .. } => {
-                self.call_asset(engine, AssetEditKind::SettingsWritten, path);
+                self.fire_asset_edit(engine, AssetEditKind::SettingsWritten, path);
             }
             EditorCommand::ImportFiles { destination, .. } => {
-                self.call_asset(engine, AssetEditKind::Imported, destination);
+                self.fire_asset_edit(engine, AssetEditKind::Imported, destination);
             }
             EditorCommand::SceneOpen { path } => call_callbacks!(
                 self,
@@ -336,7 +351,7 @@ impl HookSession {
                 SceneEdit,
                 &SceneEdit {
                     loaded: true,
-                    path: Some(path),
+                    scene_path: Some(path),
                 }
             ),
             EditorCommand::SceneNew => call_callbacks!(
@@ -346,11 +361,13 @@ impl HookSession {
                 SceneEdit,
                 &SceneEdit {
                     loaded: false,
-                    path: None,
+                    scene_path: None,
                 }
             ),
-            // A start or stop that did not change the run mode was refused or
-            // was already the current posture, so nothing started or stopped.
+            // Fire the play event only when the run mode is the one the
+            // command asked for: `Playing` after a start, `Editing` after a
+            // stop. A refused start returns an error, so it never reaches this
+            // observer.
             EditorCommand::EnterPlay if engine.run_mode() == pill_engine::RunMode::Playing => {
                 call_callbacks!(
                     self,
@@ -374,19 +391,27 @@ impl HookSession {
     }
 
     /// Fires one asset edit at the callbacks that answer it.
-    fn call_asset(&mut self, engine: &mut Engine, kind: AssetEditKind, path: &str) {
+    fn fire_asset_edit(&mut self, engine: &mut Engine, edit_kind: AssetEditKind, asset_path: &str) {
         call_callbacks!(
             self,
             engine,
             HookEvent::AssetEdit,
             AssetEdit,
-            &AssetEdit { kind, path }
+            &AssetEdit {
+                edit_kind,
+                asset_path
+            }
         );
     }
 
     /// Fires the history event for one replay batch.
-    pub(crate) fn fire_history(&mut self, engine: &mut Engine, direction: &str, label: &str) {
-        if !self.has(HookEvent::HistoryEdit) {
+    pub(crate) fn fire_history(
+        &mut self,
+        engine: &mut Engine,
+        history_direction: &str,
+        step_label: &str,
+    ) {
+        if !self.has_callback_for_event(HookEvent::HistoryEdit) {
             return;
         }
         call_callbacks!(
@@ -394,33 +419,33 @@ impl HookSession {
             engine,
             HookEvent::HistoryEdit,
             HistoryEdit,
-            &HistoryEdit { direction, label }
+            &HistoryEdit {
+                history_direction,
+                step_label
+            }
         );
     }
 
     /// Compares the live selection and tool state with the last reported one
     /// and fires what changed.
-    pub(crate) fn fire_diffs(&mut self, engine: &mut Engine) {
-        let (selection, active_tool, elements) = {
+    pub(crate) fn fire_watch_diffs(&mut self, engine: &mut Engine) {
+        let (selection, active_tool) = {
             let world = engine.world();
-            let selection = selection_copy(world);
+            let live_selection = copy_selection(world);
             (
-                watch::snapshot(&selection),
-                watch::active_tool(world),
-                watch::element_watch(&selection),
+                watch::snapshot(&live_selection),
+                watch::active_tool_name(world),
             )
         };
-        if engine.world().get_resource::<HookWatch>().is_none() {
-            engine.world_mut().insert_resource(HookWatch::default());
-        }
+        HookWatch::ensure(engine.world_mut());
         let Some(changes) = engine
             .world_mut()
             .get_resource_mut::<HookWatch>()
-            .map(|watch| watch.apply(selection, active_tool, elements))
+            .map(|watch| watch.record_and_diff(selection, active_tool))
         else {
             return;
         };
-        if self.live.is_empty() {
+        if self.live_hooks.is_empty() {
             return;
         }
         if let Some(edit) = changes.selection {
@@ -435,7 +460,7 @@ impl HookSession {
         if let Some(edit) = changes.tool {
             call_callbacks!(self, engine, HookEvent::ToolActivated, ToolActivated, &edit);
         }
-        if let Some(edit) = changes.elements {
+        if let Some(edit) = changes.element_selection {
             call_callbacks!(
                 self,
                 engine,
@@ -446,27 +471,28 @@ impl HookSession {
         }
     }
 
-    /// Takes what the callbacks queued outside a command, as the batches it
-    /// needs.
+    /// Turns the commands the callbacks queued into pending batches for the
+    /// drain to apply.
     ///
-    /// A callback answering a diff (the selection, the tool or the element
-    /// slot) runs after every batch of the drain, so its edits have no batch to
-    /// join: they become one recorded step labelled after the callback that
-    /// queued them, `hook {source}`. Its controls (a tool, a space, snapping)
-    /// never record, so they run as one unrecorded batch of their own, exactly
-    /// what the toolbox's rows queue.
+    /// A callback that answers a change of selection, tool or element
+    /// selection runs after the batches of its round, so its edits have no
+    /// batch to join. They become one recorded step labelled `hook {source}`,
+    /// where `source` is the crate that registered the callback that queued
+    /// the first of them. The gizmo controls (a tool, a space, snapping) never
+    /// record, so they become one unrecorded batch of their own, the same
+    /// shape the viewport toolbar's rows queue.
     pub(crate) fn take_queued_batches(&mut self) -> Vec<PendingCommandBatch> {
         let mut batches = Vec::new();
         let controls = self.queue.take_controls();
         if !controls.is_empty() {
             batches.push(PendingCommandBatch {
                 commands: controls,
-                record: false,
-                label: String::new(),
+                is_recorded: false,
+                history_label: String::new(),
                 coalesce_key: None,
-                replay: None,
+                replay_direction: None,
                 replay_label: None,
-                phase: FieldEditPhase::Committed,
+                field_edit_phase: FieldEditPhase::Committed,
             });
         }
         let (commands, source) = self.queue.take_edits();
@@ -477,18 +503,19 @@ impl HookSession {
             };
             batches.push(PendingCommandBatch {
                 commands,
-                record: true,
-                label,
+                is_recorded: true,
+                history_label: label,
                 coalesce_key: None,
-                replay: None,
+                replay_direction: None,
                 replay_label: None,
-                phase: FieldEditPhase::Committed,
+                field_edit_phase: FieldEditPhase::Committed,
             });
         }
         batches
     }
 
-    /// Fold this drain's notices into the world's queue for the executable.
+    /// Moves this drain's notices into the world's [`HookNotices`] queue,
+    /// which the executable reads.
     pub(crate) fn publish_notices(&mut self, world: &mut World) {
         if self.notices.is_empty() {
             return;
@@ -508,13 +535,13 @@ impl CommandObserver for HookSession {
         engine: &mut Engine,
         _index: usize,
         command: &EditorCommand,
-        inverse: Option<&EditorCommand>,
+        inverse_command: Option<&EditorCommand>,
     ) {
-        self.fire_command_events(engine, command, inverse);
-        self.after_field_command(engine, command, inverse);
+        self.fire_command_events(engine, command, inverse_command);
+        self.after_field_command(engine, command, inverse_command);
     }
 
-    fn take_followups(&mut self) -> Vec<EditorCommand> {
+    fn take_followup_commands(&mut self) -> Vec<EditorCommand> {
         self.queue.take_edits().0
     }
 }
@@ -524,9 +551,9 @@ impl CommandObserver for HookSession {
 // =============================================================================
 
 /// The entity one field command targets, or `None` for every other command.
-fn field_command_entity(command: &EditorCommand) -> Option<Entity> {
+fn resolve_field_command_entity(command: &EditorCommand) -> Option<Entity> {
     match command {
-        EditorCommand::SetField { entity, .. }
+        EditorCommand::SetComponentField { entity, .. }
         | EditorCommand::SetArrayElement { entity, .. }
         | EditorCommand::SetFieldAsset { entity, .. }
         | EditorCommand::SetFieldEntity { entity, .. } => Some(*entity),
@@ -535,7 +562,7 @@ fn field_command_entity(command: &EditorCommand) -> Option<Entity> {
 }
 
 /// The shared selection, or a default one when the world has none.
-fn selection_copy(world: &World) -> EditorSelection {
+fn copy_selection(world: &World) -> EditorSelection {
     world
         .get_resource::<EditorSelection>()
         .cloned()
@@ -544,41 +571,41 @@ fn selection_copy(world: &World) -> EditorSelection {
 
 /// Whether `entity` is the selection's primary.
 fn is_primary(selection: &EditorSelection, entity: Entity) -> bool {
-    selection.primary() == Some(entity)
+    selection.primary_entity() == Some(entity)
 }
 
-/// The payload a before-callback sees, or `None` when the command's previous
-/// value cannot be read.
+/// Builds the view a before-callback sees for one command, or `None` when the
+/// command is not a value edit or its previous value cannot be read.
 ///
-/// A value edit (`SetField`, `SetArrayElement`) carries the proposed value, so
-/// a callback can replace it. A reference edit (`SetFieldAsset`,
-/// `SetFieldEntity`) is not offered to the before pass: its command holds a
-/// reference, not a value, and resolving it would duplicate the applier's
-/// asset loading. Reference edits reach the after-callbacks with the value the
-/// world holds.
-fn before_view<'a>(
+/// A value edit (`SetComponentField`, `SetArrayElement`) carries the proposed
+/// value, so a callback can replace it. A reference edit (`SetFieldAsset`,
+/// `SetFieldEntity`) is not offered to the before-callbacks: its command holds
+/// a reference, not a value, and resolving it here would repeat the asset
+/// loading the command's own applier does. Reference edits reach the
+/// after-callbacks with the value the world holds.
+fn build_before_field_edit_view<'a>(
     world: &World,
     command: &'a EditorCommand,
-    cause: FieldEditCause,
-    phase: FieldEditPhase,
-    primary: bool,
+    field_edit_cause: FieldEditCause,
+    field_edit_phase: FieldEditPhase,
+    is_primary: bool,
 ) -> Option<FieldEditView<'a>> {
     match command {
-        EditorCommand::SetField {
+        EditorCommand::SetComponentField {
             entity,
             component,
             field,
             value,
         } => Some(FieldEditView {
             entity: *entity,
-            component,
+            component_type_name: component,
             field_name: field,
-            index: None,
-            previous: world.read_component_field(*entity, component, field).ok()?,
-            current: value.clone(),
-            cause,
-            phase,
-            is_primary: primary,
+            element_index: None,
+            previous_value: world.read_component_field(*entity, component, field).ok()?,
+            current_value: value.clone(),
+            field_edit_cause,
+            field_edit_phase,
+            is_primary,
         }),
         EditorCommand::SetArrayElement {
             entity,
@@ -587,52 +614,52 @@ fn before_view<'a>(
             index,
             value,
         } => {
-            let previous = crate::inspector::element_field(
+            let previous_value = crate::inspector::read_array_element(
                 &world.read_component_field(*entity, component, field).ok()?,
                 *index,
             )?;
             Some(FieldEditView {
                 entity: *entity,
-                component,
+                component_type_name: component,
                 field_name: field,
-                index: Some(*index),
-                previous,
-                current: value.clone(),
-                cause,
-                phase,
-                is_primary: primary,
+                element_index: Some(*index),
+                previous_value,
+                current_value: value.clone(),
+                field_edit_cause,
+                field_edit_phase,
+                is_primary,
             })
         }
         _ => None,
     }
 }
 
-/// The payload an after-callback sees: the applied value and the value the
+/// Builds the view an after-callback sees: the applied value and the value the
 /// command's inverse restores.
-fn after_view<'a>(
+fn build_after_field_edit_view<'a>(
     world: &World,
     command: &'a EditorCommand,
-    inverse: Option<&EditorCommand>,
-    cause: FieldEditCause,
-    phase: FieldEditPhase,
-    primary: bool,
+    inverse_command: Option<&EditorCommand>,
+    field_edit_cause: FieldEditCause,
+    field_edit_phase: FieldEditPhase,
+    is_primary: bool,
 ) -> Option<FieldEditView<'a>> {
     match command {
-        EditorCommand::SetField {
+        EditorCommand::SetComponentField {
             entity,
             component,
             field,
             value,
         } => Some(FieldEditView {
             entity: *entity,
-            component,
+            component_type_name: component,
             field_name: field,
-            index: None,
-            previous: previous_from_inverse(inverse)?,
-            current: value.clone(),
-            cause,
-            phase,
-            is_primary: primary,
+            element_index: None,
+            previous_value: read_previous_value_from_inverse(inverse_command)?,
+            current_value: value.clone(),
+            field_edit_cause,
+            field_edit_phase,
+            is_primary,
         }),
         EditorCommand::SetArrayElement {
             entity,
@@ -642,14 +669,14 @@ fn after_view<'a>(
             value,
         } => Some(FieldEditView {
             entity: *entity,
-            component,
+            component_type_name: component,
             field_name: field,
-            index: Some(*index),
-            previous: previous_from_inverse(inverse)?,
-            current: value.clone(),
-            cause,
-            phase,
-            is_primary: primary,
+            element_index: Some(*index),
+            previous_value: read_previous_value_from_inverse(inverse_command)?,
+            current_value: value.clone(),
+            field_edit_cause,
+            field_edit_phase,
+            is_primary,
         }),
         // A reference edit's applied value is what the world now holds.
         EditorCommand::SetFieldAsset {
@@ -665,36 +692,38 @@ fn after_view<'a>(
             ..
         } => Some(FieldEditView {
             entity: *entity,
-            component,
+            component_type_name: component,
             field_name: field,
-            index: None,
-            previous: previous_from_inverse(inverse)?,
-            current: world.read_component_field(*entity, component, field).ok()?,
-            cause,
-            phase,
-            is_primary: primary,
+            element_index: None,
+            previous_value: read_previous_value_from_inverse(inverse_command)?,
+            current_value: world.read_component_field(*entity, component, field).ok()?,
+            field_edit_cause,
+            field_edit_phase,
+            is_primary,
         }),
         _ => None,
     }
 }
 
 /// The value one command's inverse puts back.
-fn previous_from_inverse(
-    inverse: Option<&EditorCommand>,
+fn read_previous_value_from_inverse(
+    inverse_command: Option<&EditorCommand>,
 ) -> Option<pill_engine::component_field::FieldValue> {
-    match inverse? {
-        EditorCommand::SetField { value, .. } | EditorCommand::SetArrayElement { value, .. } => {
-            Some(value.clone())
-        }
+    match inverse_command? {
+        EditorCommand::SetComponentField { value, .. }
+        | EditorCommand::SetArrayElement { value, .. } => Some(value.clone()),
         _ => None,
     }
 }
 
 /// Writes a before-callback's replacement into its command.
-fn write_replacement(command: &mut EditorCommand, value: pill_engine::component_field::FieldValue) {
+fn write_replacement(
+    command: &mut EditorCommand,
+    replacement: pill_engine::component_field::FieldValue,
+) {
     match command {
-        EditorCommand::SetField { value: current, .. }
-        | EditorCommand::SetArrayElement { value: current, .. } => *current = value,
+        EditorCommand::SetComponentField { value: current, .. }
+        | EditorCommand::SetArrayElement { value: current, .. } => *current = replacement,
         _ => {}
     }
 }

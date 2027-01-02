@@ -22,6 +22,9 @@
 //! too. The outline mask is a surface-sized texture the edge pass reads texel
 //! by texel, so its targets are made per surface and follow a resize.
 
+// Standard library
+use std::collections::BTreeMap;
+
 // External crates
 use pill_core::math::Matrix4f;
 use pill_core::telemetry::telemetry_target;
@@ -36,7 +39,6 @@ use super::{
 };
 use crate::assets::MeshVertex;
 use crate::components::RenderViewport;
-use crate::gpu::change_log::ChangeLog;
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
 use crate::gpu::mesh_runs::draw_mesh_runs;
 use crate::gpu::sampler::clamp_sampler;
@@ -56,9 +58,12 @@ use crate::Instance;
 const OUTLINE_WIDTH: f32 = 2.0;
 /// Format of the outline mask.
 const OUTLINE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
-/// The corner order of a point quad, as `point_quad` returns its six corners:
-/// top-left, top-right, bottom-right, top-left, bottom-right, bottom-left.
-const ICON_QUAD_CORNER_INDICES: [usize; 6] = [0, 1, 2, 0, 2, 3];
+/// Which entry of a texture coordinate list each corner of a point quad takes.
+///
+/// The list runs top-left, top-right, bottom-right, bottom-left. `point_quad`
+/// returns its corners from the bottom up, because clip space's y points up:
+/// bottom-left, bottom-right, top-right, bottom-left, top-right, top-left.
+const ICON_QUAD_CORNER_INDICES: [usize; 6] = [3, 2, 1, 3, 1, 0];
 /// How far past the icon's own size its quad reaches, in pixels, so the sheet's
 /// edge texels are not clipped by the sampling.
 const ICON_FEATHER: f32 = 0.5;
@@ -75,14 +80,17 @@ struct OutlineParameters {
     width_and_padding: [f32; 4],
 }
 
-/// The grid uniform: the cell size in `cell_size[0]`, and the drawing region in
-/// `viewport`, in pixels. The fragment shader turns each pixel back into a
-/// clip-space ray through that region.
+/// The grid uniform: the finest level's floor in `cell_size[0]` and the line
+/// width in pixels in `cell_size[1]`, the drawing region in `viewport`, in
+/// pixels, and the line colour in `colour`. The
+/// fragment shader turns each pixel back into a clip-space ray through that
+/// region and picks its cell level from the ray's screen density.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct GridParameters {
     cell_size: [f32; 4],
     viewport: [f32; 4],
+    colour: [f32; 4],
 }
 
 /// One corner of a scene icon's quad after projection: the spot on the icon
@@ -126,8 +134,13 @@ pub(crate) struct EditorDrawInputs<'a, 'b> {
     /// The surface's frame as the overlay sees it.
     pub overlay_frame: &'a OverlayFrame<'b>,
     pub outlined: &'a [(RendererMeshHandle, u32)],
-    /// The scene grid's cell size, when the surface draws one.
+    /// The scene grid's finest level floor, when the surface draws one.
     pub grid_cell_size: Option<f32>,
+    /// The scene grid's line colour, in linear channels; its alpha scales the
+    /// line opacity.
+    pub grid_colour: [f32; 4],
+    /// The scene grid's line width, in pixels.
+    pub grid_line_width: f32,
 }
 
 /// What one surface's editor chrome needs when the overlay's pass opens.
@@ -170,9 +183,9 @@ pub(crate) struct EditorDrawer {
     /// sheet uploads it on its first frame; one that already holds the revision
     /// uploads nothing.
     icon_sheet: Option<(u64, wgpu::BindGroup)>,
-    /// The icon counts this renderer last reported, so the log carries a change
-    /// rather than every frame of every surface.
-    last_logged_icon_counts: ChangeLog<(u32, u32, i32)>,
+    /// The icon counts each surface last reported, so a surface's log carries a
+    /// change of its own counts rather than every frame of every surface.
+    last_logged_icon_counts: BTreeMap<i32, (u32, u32)>,
     icon_tested_buffer: StreamBuffer,
     icon_dimmed_buffer: StreamBuffer,
 }
@@ -365,7 +378,7 @@ impl EditorDrawer {
             icon_bind_group_layout,
             icon_sampler,
             icon_sheet: None,
-            last_logged_icon_counts: ChangeLog::new(),
+            last_logged_icon_counts: BTreeMap::new(),
             icon_tested_buffer: StreamBuffer::new(
                 "overlay_icons_tested",
                 wgpu::BufferUsages::VERTEX,
@@ -521,6 +534,8 @@ impl EditorDrawer {
         let overlay_frame = inputs.overlay_frame;
         let render_frame = overlay_frame.frame;
         let grid_cell_size = inputs.grid_cell_size;
+        let grid_colour = inputs.grid_colour;
+        let grid_line_width = inputs.grid_line_width;
         let draws_outline = !inputs.outlined.is_empty();
         if draws_outline {
             self.record_outline_mask(encoder, overlay_targets, overlay_frame, inputs.outlined);
@@ -566,11 +581,7 @@ impl EditorDrawer {
             icon_dimmed_vertex_count / 6,
             overlay_frame.surface as i32,
         );
-        if icon_quad_counts.0 > 0
-            && self
-                .last_logged_icon_counts
-                .record_if_changed(icon_quad_counts)
-        {
+        if record_icon_counts(&mut self.last_logged_icon_counts, icon_quad_counts) {
             let has_icon_sheet = self.icon_sheet.is_some();
             pill_core::info!(
                 target: telemetry_target::RENDERING,
@@ -583,13 +594,14 @@ impl EditorDrawer {
         }
         if let Some(cell_size) = grid_cell_size {
             let grid_parameters = GridParameters {
-                cell_size: [cell_size, 0.0, 0.0, 0.0],
+                cell_size: [cell_size, grid_line_width, 0.0, 0.0],
                 viewport: [
                     overlay_frame.viewport.x as f32,
                     overlay_frame.viewport.y as f32,
                     overlay_frame.viewport.width.max(1) as f32,
                     overlay_frame.viewport.height.max(1) as f32,
                 ],
+                colour: grid_colour,
             };
             queue.write_buffer(
                 &self.grid_parameters_buffer,
@@ -756,6 +768,24 @@ fn icon_vertices(
     (tested_vertices, dimmed_vertices)
 }
 
+/// Records the icon counts one surface drew and says whether the log line
+/// should carry them.
+fn record_icon_counts(
+    last_logged: &mut BTreeMap<i32, (u32, u32)>,
+    icon_counts: (u32, u32, i32),
+) -> bool {
+    let (drawn, covered, surface) = icon_counts;
+    if drawn == 0 {
+        return false;
+    }
+    let counts = (drawn, covered);
+    if last_logged.get(&surface) == Some(&counts) {
+        return false;
+    }
+    last_logged.insert(surface, counts);
+    true
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -763,6 +793,37 @@ fn icon_vertices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two surfaces that draw the same icon counts each log them once: neither
+    /// surface's line makes the other log again every frame.
+    #[test]
+    fn two_surfaces_logging_the_same_icon_counts_each_log_once() {
+        let mut last_logged = BTreeMap::new();
+        assert!(
+            record_icon_counts(&mut last_logged, (3, 0, 1)),
+            "the first surface's counts are logged"
+        );
+        assert!(
+            record_icon_counts(&mut last_logged, (3, 0, 2)),
+            "the second surface's counts are logged"
+        );
+        assert!(
+            !record_icon_counts(&mut last_logged, (3, 0, 1)),
+            "the first surface's unchanged counts are not logged again"
+        );
+        assert!(
+            !record_icon_counts(&mut last_logged, (3, 0, 2)),
+            "the second surface's unchanged counts are not logged again"
+        );
+        assert!(
+            record_icon_counts(&mut last_logged, (4, 0, 1)),
+            "a changed count on one surface is logged"
+        );
+        assert!(
+            !record_icon_counts(&mut last_logged, (3, 0, 2)),
+            "the other surface keeps its own remembered counts"
+        );
+    }
 
     /// The editor's icons become two vertex sets: the depth-tested one the
     /// scene's own depth decides, and the covered one, muted and checkered the
@@ -781,16 +842,19 @@ mod tests {
         let (tested, dimmed) = icon_vertices(&icons, &projection, (100.0, 100.0));
         assert_eq!(tested.len(), 6, "one quad is two triangles");
         assert_eq!(dimmed.len(), 6, "the covered copy is queued as well");
-        assert_eq!(
-            tested[0].uv,
-            [0.25, 0.5],
-            "the first corner samples the cell's left edge at its top"
-        );
-        assert_eq!(
-            tested[2].uv,
-            [0.5, 0.75],
-            "the far corner samples the cell's right edge at its bottom"
-        );
+        // Clip space's y points up and the sheet's points down, so an upright
+        // icon samples the cell's top edge at its highest corners.
+        for vertex in &tested {
+            let [clip_x, clip_y, ..] = vertex.clip_position;
+            let expected_uv = [
+                if clip_x < 0.0 { 0.25 } else { 0.5 },
+                if clip_y > 0.0 { 0.5 } else { 0.75 },
+            ];
+            assert_eq!(
+                vertex.uv, expected_uv,
+                "the corner at ({clip_x}, {clip_y}) samples the wrong edge of the cell"
+            );
+        }
         assert_eq!(
             tested[0].style_parameters[0], 1.0,
             "the brightness it carried"

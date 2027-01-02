@@ -90,6 +90,7 @@ from core.host_logs import (  # noqa: E402
     parse_surface_size,
 )
 from core.host_runs import (  # noqa: E402
+    MEASURED_LOG_LEVEL,
     QUIET_HOST_SWITCHES,
     SHIPPING_PROFILES,
     build_shipping_binary,
@@ -477,6 +478,7 @@ def _capture_development_host(
     image_path = context.output_directory() / "capture.png"
     needs_hot_reload = bool(overrides) or slow_pan_speed is not None
     environment = dict(os.environ)
+    environment.update(MEASURED_LOG_LEVEL)
     environment.update(QUIET_HOST_SWITCHES)
     if needs_hot_reload:
         environment["PILL__HOST__HOT_RELOADING"] = "1"

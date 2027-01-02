@@ -112,18 +112,22 @@ MANAGED_PROJECT_PROBE_CS = MANAGED_PROJECT_BRIDGE_PROBE_CS
 # asserts `pill_spline`'s component mirror.
 #
 # `pill_renderer` draws the probe cube C# moves, so the scene check has a retained scene to compare.
+#
+# The session shows every log, so the scenarios read the bridge's lines at any
+# level and under any target.
 CSHARP_SETTINGS = """\
 name: "C# Bridge Test"
 build_binary_name: "CSharpBridgeTest"
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
   pill_test:
     enabled: true
+host:
+  logging:
+    force_all_logs: true
 """
 
 # The C# half of the bridge assertions.
@@ -839,29 +843,37 @@ def verify_managed_reload_report(scenario_name: str, output: str) -> bool:
     """Asserts a managed swap printed the shared reload report block.
 
     The block has to name the project and carry the managed phase mapping:
-    `kind=reload` (it is a reload of the project subject) with zero `init` and
-    `migrate`, which are the two phases the loader has no equivalent of. A
-    block that only appears for a module reload does not prove anything.
+    `kind=module hot reload` (it is a reload of the project subject) with zero
+    `init` and `migrate`, which are the two phases the loader has no equivalent
+    of. A block that only appears for a module reload does not prove anything.
     """
-    lines = [line for line in output.splitlines() if CSHARP_RELOAD_REPORT_TOKEN in line]
-    if not lines:
+    lines = output.splitlines()
+    reports: List[str] = []
+    for index, line in enumerate(lines):
+        if CSHARP_RELOAD_REPORT_TOKEN not in line:
+            continue
+        report_lines = [line]
+        for following in lines[index + 1 :]:
+            if not following.startswith("│"):
+                break
+            report_lines.append(following)
+        reports.append("\n".join(report_lines))
+        if any("kind=module hot reload" in report_line for report_line in report_lines) and any(
+            "init=0.0" in report_line and "migrate=0.0" in report_line for report_line in report_lines
+        ):
+            print(f"  [OK] {scenario_name}: the managed swap is in the shared reload report.")
+            return True
+    if not reports:
         print(f"  [FAIL] {scenario_name}: no {CSHARP_RELOAD_REPORT_TOKEN!r} line")
         return False
-    matching = [
-        line
-        for line in lines
-        if "kind=reload" in line and "init=0.0" in line and "migrate=0.0" in line
-    ]
-    if not matching:
-        print(
-            f"  [FAIL] {scenario_name}: the reload report does not describe the "
-            "managed swap (expected kind=reload with init=0.0 and migrate=0.0):"
-        )
-        for line in lines:
-            print(f"    {line}")
-        return False
-    print(f"  [OK] {scenario_name}: the managed swap is in the shared reload report.")
-    return True
+    print(
+        f"  [FAIL] {scenario_name}: the reload report does not describe the "
+        "managed swap (expected kind=module hot reload with init=0.0 and migrate=0.0):"
+    )
+    for report in reports:
+        for report_line in report.splitlines():
+            print(f"    {report_line}")
+    return False
 
 
 # The engine formatter's line prefix: the local time in brackets, to the
@@ -1418,7 +1430,7 @@ def run_csharp_session() -> bool:
     session_passed = True
 
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop in time.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False
@@ -1468,7 +1480,7 @@ def verify_codegen_rebuild() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Codegen-rebuild restart did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False

@@ -7,12 +7,14 @@
 //! - Draws nothing at all unless the settings document turns outlines on, so
 //!   the one switch works in every posture: an editor, a development host and a
 //!   shipped build that turned it on.
+//! - Offers the shape drawing without the switch, for an editor that outlines
+//!   the collider it has selected.
 //!
 //! # Design
 //!
 //! The outline is a component gizmo: [`ColliderComponent`] declares it with
 //! `#[pill(gizmo = ...)]`, and the engine draws it for every entity that
-//! carries the component. An editor hides the type from its preferences; a
+//! carries the component. An editor hides the type from its settings; a
 //! development host draws it on its game surface. Nothing here registers a
 //! system, so a build that installs no gizmo pass pays nothing for the module.
 
@@ -55,6 +57,19 @@ pub fn draw_collider_outline(
     let Some(transform) = context.transform() else {
         return;
     };
+    draw_collider_shape(draw, transform, collider);
+}
+
+/// Draws one collider's shape at its offset from `transform`, turned with the
+/// entity, whatever the settings switch says.
+///
+/// [`draw_collider_outline`] calls it once the switch is on; an editor calls it
+/// to outline a selected collider while the switch is off.
+pub fn draw_collider_shape(
+    draw: &mut GizmoDraw,
+    transform: &TransformComponent,
+    collider: &ColliderComponent,
+) {
     let placed = TransformComponent {
         translation: crate::manager::collider_center(transform, collider),
         ..*transform

@@ -10,6 +10,8 @@
 //! - Declare the registries the macros and the build-script inventory submit
 //!   into ([`PillHotSlotDescriptor`], [`PillFunctionAddress`],
 //!   [`PillHotFunctionDescriptor`]) and the functions that read them.
+//! - Keep each lookup to one artifact's own copies when several artifacts
+//!   share a list (the `*_in_artifact` functions).
 //! - Hold the two helpers the generated resolver exports share:
 //!   [`with_qualified_name`], which decodes the export's C-string argument,
 //!   and [`write_signature_out`], which writes a signature through the
@@ -22,6 +24,13 @@
 //! every DLL compiles in, rather than in the engine core, which has one copy
 //! per process. Each DLL's copy of the functions here reads only the lists
 //! that DLL submitted.
+//!
+//! One case breaks that: a shared dylib that links this crate. Every DLL that
+//! depends on such a dylib uses the dylib's copy of this crate, so all of them
+//! submit into one list, and so does each patch built against them. A list
+//! then holds one copy of a function per DLL, newest first. The resolver
+//! exports therefore ask through the `*_in_artifact` functions, which keep to
+//! the entries in the image of the export's own code ([`is_in_artifact`]).
 
 // External crates
 /// The core's hot-patch machinery, which is the same in every DLL: dispatch
@@ -80,6 +89,35 @@ impl PillHotSlotDescriptor {
             .into_iter()
             .find(|descriptor| descriptor.qualified_name == qualified_name)
     }
+
+    /// The descriptor of the `#[pill_hot_fn]` declared under `qualified_name`
+    /// whose slot lies in the same image as `artifact_anchor`.
+    pub fn find_in_artifact(artifact_anchor: usize, qualified_name: &str) -> Option<&'static Self> {
+        inventory::iter::<PillHotSlotDescriptor>
+            .into_iter()
+            .find(|descriptor| {
+                descriptor.qualified_name == qualified_name
+                    && is_in_artifact(
+                        artifact_anchor,
+                        descriptor.slot as *const PlainSlot as usize,
+                    )
+            })
+    }
+}
+
+/// Whether `address` lies in the same loaded image as `artifact_anchor`, the
+/// address of code the asking artifact compiled.
+///
+/// Where the image cannot be named (off Windows) every address answers yes, so
+/// a lookup keeps the first match, which is the only one there.
+pub fn is_in_artifact(artifact_anchor: usize, address: usize) -> bool {
+    match (
+        find_loaded_image(artifact_anchor),
+        find_loaded_image(address),
+    ) {
+        (Some(anchor_image), Some(address_image)) => anchor_image == address_image,
+        _ => true,
+    }
 }
 
 /// Redirects every call to one `#[pill_hot_fn]` this artifact declares.
@@ -101,10 +139,45 @@ pub fn install_plain_function(
     address: usize,
     signature: &str,
 ) -> Result<(), HotPatchError> {
-    let descriptor = PillHotSlotDescriptor::find(qualified_name).ok_or_else(|| {
-        HotPatchError::UnknownSystem {
-            name: qualified_name.to_string(),
-        }
+    install_into_descriptor(
+        PillHotSlotDescriptor::find(qualified_name),
+        qualified_name,
+        address,
+        signature,
+    )
+}
+
+/// Redirects the copy of one `#[pill_hot_fn]` that lives in the image of
+/// `artifact_anchor`, as [`install_plain_function`] does for the first copy.
+///
+/// # Errors
+///
+/// The same as [`install_plain_function`]: an unknown name (here: unknown in
+/// this image), a null `address` and a changed signature.
+pub fn install_plain_function_in_artifact(
+    artifact_anchor: usize,
+    qualified_name: &str,
+    address: usize,
+    signature: &str,
+) -> Result<(), HotPatchError> {
+    install_into_descriptor(
+        PillHotSlotDescriptor::find_in_artifact(artifact_anchor, qualified_name),
+        qualified_name,
+        address,
+        signature,
+    )
+}
+
+/// Installs `address` into `found_descriptor`'s slot after the gates
+/// [`install_plain_function`] documents.
+fn install_into_descriptor(
+    found_descriptor: Option<&'static PillHotSlotDescriptor>,
+    qualified_name: &str,
+    address: usize,
+    signature: &str,
+) -> Result<(), HotPatchError> {
+    let descriptor = found_descriptor.ok_or_else(|| HotPatchError::UnknownSystem {
+        name: qualified_name.to_string(),
     })?;
 
     if address == 0 {
@@ -143,6 +216,25 @@ pub fn reset_plain_function(qualified_name: &str) -> Result<(), HotPatchError> {
     Ok(())
 }
 
+/// Empties the slot of the copy of one `#[pill_hot_fn]` that lives in the
+/// image of `artifact_anchor`.
+///
+/// # Errors
+///
+/// Returns [`HotPatchError::UnknownSystem`] if that image declares no such
+/// function.
+pub fn reset_plain_function_in_artifact(
+    artifact_anchor: usize,
+    qualified_name: &str,
+) -> Result<(), HotPatchError> {
+    let descriptor = PillHotSlotDescriptor::find_in_artifact(artifact_anchor, qualified_name)
+        .ok_or_else(|| HotPatchError::UnknownSystem {
+            name: qualified_name.to_string(),
+        })?;
+    descriptor.slot.reset();
+    Ok(())
+}
+
 /// Returns the name of every `#[pill_hot_fn]` this artifact declares.
 ///
 /// These come from the `PillHotSlotDescriptor` registry. The `#[pill_hot]`
@@ -172,7 +264,26 @@ pub fn plain_function_signature(qualified_name: &str) -> Option<&'static str> {
 /// this one: the address to jump to, and the signature text that copy compares
 /// against its own before accepting it.
 pub fn plain_function_entry(qualified_name: &str) -> Option<(usize, &'static str)> {
-    let descriptor = PillHotSlotDescriptor::find(qualified_name)?;
+    read_descriptor_entry(PillHotSlotDescriptor::find(qualified_name)?)
+}
+
+/// Returns the address and signature of the copy of one `#[pill_hot_fn]` that
+/// lives in the image of `artifact_anchor`.
+pub fn find_plain_function_in_artifact(
+    artifact_anchor: usize,
+    qualified_name: &str,
+) -> Option<(usize, &'static str)> {
+    read_descriptor_entry(PillHotSlotDescriptor::find_in_artifact(
+        artifact_anchor,
+        qualified_name,
+    )?)
+}
+
+/// The body address and signature `descriptor` records, as
+/// [`plain_function_entry`] reports them.
+fn read_descriptor_entry(
+    descriptor: &'static PillHotSlotDescriptor,
+) -> Option<(usize, &'static str)> {
     // A `None` address means this artifact declares the function but cannot
     // point at its body, which is true of every inherent method outside a
     // patch. Reporting nothing is correct here, because only a patch is asked
@@ -231,6 +342,17 @@ impl PillFunctionAddress {
             .into_iter()
             .find(|function_entry| function_entry.qualified_name == qualified_name)
     }
+
+    /// The build-script entry for `qualified_name` whose function lies in the
+    /// same image as `artifact_anchor`.
+    pub fn find_in_artifact(artifact_anchor: usize, qualified_name: &str) -> Option<&'static Self> {
+        inventory::iter::<PillFunctionAddress>
+            .into_iter()
+            .find(|function_entry| {
+                function_entry.qualified_name == qualified_name
+                    && is_in_artifact(artifact_anchor, (function_entry.address)())
+            })
+    }
 }
 
 /// Returns the address of one build-script-scanned function in this artifact.
@@ -247,6 +369,16 @@ pub fn scanned_function_address(qualified_name: &str) -> Option<usize> {
 /// It comes from the `PillFunctionAddress` registry.
 pub fn scanned_function_signature(qualified_name: &str) -> Option<&'static str> {
     PillFunctionAddress::find(qualified_name).map(|function_entry| function_entry.signature)
+}
+
+/// Returns the address and recorded declaration of the copy of one
+/// build-script-scanned function that lives in the image of `artifact_anchor`.
+pub fn find_scanned_function_in_artifact(
+    artifact_anchor: usize,
+    qualified_name: &str,
+) -> Option<(usize, &'static str)> {
+    PillFunctionAddress::find_in_artifact(artifact_anchor, qualified_name)
+        .map(|function_entry| ((function_entry.address)(), function_entry.signature))
 }
 
 /// Lists every function this artifact can report the address of, for
@@ -266,9 +398,24 @@ pub fn function_addresses() -> impl Iterator<Item = (&'static str, usize)> {
 /// at all. Off Windows x86-64 nothing records a length, so the first count is
 /// always zero there.
 pub fn functions_with_known_extent() -> (usize, usize) {
+    count_known_extents(function_addresses().map(|(_, address)| address))
+}
+
+/// [`functions_with_known_extent`] for the entries whose function lies in the
+/// image of `artifact_anchor`.
+pub fn count_known_extents_in_artifact(artifact_anchor: usize) -> (usize, usize) {
+    count_known_extents(
+        function_addresses()
+            .map(|(_, address)| address)
+            .filter(|address| is_in_artifact(artifact_anchor, *address)),
+    )
+}
+
+/// Counts the addresses whose function has a known extent, with the total.
+fn count_known_extents(addresses: impl Iterator<Item = usize>) -> (usize, usize) {
     let mut known_function_count = 0usize;
     let mut total_function_count = 0usize;
-    for (_, address) in function_addresses() {
+    for address in addresses {
         total_function_count += 1;
         if function_extent(address).is_some() {
             known_function_count += 1;
@@ -315,6 +462,19 @@ impl PillHotFunctionDescriptor {
             .into_iter()
             .find(|descriptor| descriptor.qualified_name == qualified_name)
     }
+}
+
+/// Returns the dispatch address and signature hash of the copy of one
+/// `#[pill_hot]` function that lives in the image of `artifact_anchor`.
+pub fn resolve_hot_function_in_artifact(
+    artifact_anchor: usize,
+    qualified_name: &str,
+) -> Option<(usize, u64)> {
+    inventory::iter::<PillHotFunctionDescriptor>
+        .into_iter()
+        .filter(|descriptor| descriptor.qualified_name == qualified_name)
+        .map(|descriptor| (descriptor.resolve)())
+        .find(|(address, _)| is_in_artifact(artifact_anchor, *address))
 }
 
 /// Returns the dispatch address and signature hash of one `#[pill_hot]`
@@ -452,6 +612,92 @@ mod tests {
     #[test]
     fn registry_reports_nothing_for_an_unknown_name() {
         assert!(resolve_hot_function("nothing::declares::this").is_none());
+    }
+
+    // -------------------------------------------------------------------------
+    // Artifact-anchored lookups
+    // -------------------------------------------------------------------------
+    //
+    // A shared dylib that links this crate makes several DLLs submit into one
+    // list. The `*_in_artifact` lookups keep to the entries in the image of the
+    // anchor; these tests anchor in this test binary and in `kernel32.dll`,
+    // which declares nothing here.
+
+    /// The slot of a hand-submitted `#[pill_hot_fn]` stand-in.
+    static ANCHORED_PROBE_SLOT: PlainSlot = PlainSlot::new();
+
+    inventory::submit! {
+        PillHotSlotDescriptor {
+            qualified_name: "pill_engine::hot_patch::tests::anchored_probe",
+            slot: &ANCHORED_PROBE_SLOT,
+            signature: "()",
+            implementation_address: None,
+        }
+    }
+
+    /// An address in this test binary's own image.
+    fn this_image_anchor() -> usize {
+        this_image_anchor as *const () as usize
+    }
+
+    #[test]
+    fn an_anchored_lookup_finds_the_slot_in_its_own_image() {
+        let descriptor = PillHotSlotDescriptor::find_in_artifact(
+            this_image_anchor(),
+            "pill_engine::hot_patch::tests::anchored_probe",
+        )
+        .expect("the probe's slot lies in this test binary");
+        assert!(std::ptr::eq(descriptor.slot, &ANCHORED_PROBE_SLOT));
+    }
+
+    /// An address inside `kernel32.dll`, an image that declares nothing here.
+    ///
+    /// The address of a function another DLL exports would not do: taking it
+    /// yields the import thunk compiled into this binary.
+    #[cfg(windows)]
+    fn other_image_anchor() -> usize {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(module_name: *const u16) -> *mut core::ffi::c_void;
+        }
+        let kernel32_name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: the name is NUL-terminated and kernel32 is loaded in every
+        // Windows process, so the call returns its base without side effects.
+        let image_base = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) } as usize;
+        assert_ne!(image_base, 0, "kernel32 is loaded in every process");
+        // The PE headers occupy the image's first page, so one byte past the
+        // base still lies inside it.
+        image_base + 1
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_anchored_lookup_refuses_a_slot_in_another_image() {
+        let other_image_anchor = other_image_anchor();
+        assert_ne!(
+            find_loaded_image(other_image_anchor),
+            find_loaded_image(this_image_anchor()),
+            "the anchor must name an image other than this test binary"
+        );
+        assert!(
+            PillHotSlotDescriptor::find_in_artifact(
+                other_image_anchor,
+                "pill_engine::hot_patch::tests::anchored_probe",
+            )
+            .is_none(),
+            "a lookup anchored in another DLL must not answer with this binary's slot"
+        );
+        assert!(
+            install_plain_function_in_artifact(
+                other_image_anchor,
+                "pill_engine::hot_patch::tests::anchored_probe",
+                this_image_anchor(),
+                "()",
+            )
+            .is_err(),
+            "an install anchored in another DLL must leave this binary's slot alone"
+        );
+        assert!(!ANCHORED_PROBE_SLOT.is_patched());
     }
 
     #[test]

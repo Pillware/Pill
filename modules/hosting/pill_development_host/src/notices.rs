@@ -114,9 +114,10 @@ pub enum HostNotice {
 /// Queues one notice for the frontend to take on its next frame, dropping the
 /// oldest when the queue is full.
 pub(crate) fn push(notice: HostNotice) {
-    // Step 1: Log the notice. When no editor drains the queue, this line is
-    // the only record of what the host did.
-    pill_core::info!(
+    // Step 1: Log the notice, so the log records it when no editor drains the
+    // queue. The line is `debug`: every notice comes with a reload report or a
+    // warning that already tells a person what happened.
+    pill_core::debug!(
         target: telemetry_target::ENGINE,
         kind = notice_kind_log_name(&notice),
         "host notice"
@@ -136,10 +137,10 @@ pub(crate) fn push(notice: HostNotice) {
 fn notice_kind_log_name(notice: &HostNotice) -> &'static str {
     match notice {
         HostNotice::ModuleFailed { .. } => "module_failed",
-        HostNotice::Reloaded { .. } => "reloaded",
-        HostNotice::PatchApplied { .. } => "patch_applied",
-        HostNotice::PatchFailed { .. } => "patch_failed",
-        HostNotice::RolledBack { .. } => "rolled_back",
+        HostNotice::Reloaded { .. } => "module_reloaded",
+        HostNotice::PatchApplied { .. } => "function_patch_applied",
+        HostNotice::PatchFailed { .. } => "function_patch_failed",
+        HostNotice::RolledBack { .. } => "function_rolled_back",
     }
 }
 

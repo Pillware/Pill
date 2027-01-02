@@ -201,7 +201,7 @@ def run_assets_browser_and_pipeline_steps(state: StepState) -> None:
     )
     # The Inspector draws the section, so it has to be the open tab for
     # the row line to appear at all.
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(ASSET_READ_ONLY_ROW_TOKEN), r'\s+asset="?') + re.escape(module_key) + r'"?',
         30,
@@ -236,7 +236,7 @@ def run_assets_browser_and_pipeline_steps(state: StepState) -> None:
     print_ok("a module asset's delete was refused with no history step")
 
     # Back to the Assets tab and the project's root for the steps below.
-    session.send("tab assets")
+    session.send("panel assets")
     begin = session.length()
     session.send("browser root")
     session.wait(

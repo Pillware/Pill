@@ -2,8 +2,9 @@
 //!
 //! # Responsibilities
 //!
-//! - Registers the shell's session state and the boundary resources, and the
-//!   per-frame system that runs the dock ([`editor_shell_update`]).
+//! - Registers the shell's session state and the boundary resources, and
+//!   declares the per-frame system that runs the dock
+//!   ([`editor_shell_update`]).
 //! - Re-claims every resource on every load, so a reload keeps the dock
 //!   layout, the egui context and the shared selection.
 //!
@@ -17,15 +18,14 @@
 //! This file holds the crate's hot system. To patch [`editor_shell_update`],
 //! the hot-patch machinery copies it into a crate of its own and replays this
 //! file's top-level `use` lines there. Everything the system calls therefore
-//! has to be `pub` in [`shell`] and reachable by its package path, because a
-//! helper declared in this file does not exist in the patch crate.
+//! has to be `pub` in [`shell`] and reachable by its package path. A helper
+//! declared in this file does not exist in the patch crate.
 //!
 //! An edit in `shell.rs` is patched the same way. That patch crate replays the
-//! file's `use` lines and adds `use pill_editor_shell::*;` on top,
-//! and the glob reaches this module's items, which is why the shell's public
-//! items are re-exported below. Without the re-export, a tab body's bare-name
-//! call to a sibling would not resolve, and the edit would fall back to a
-//! reload.
+//! file's `use` lines and adds `use pill_editor_shell::*;` on top. That glob
+//! reaches this module's items, which is why the shell's public items are
+//! re-exported below. Without the re-export, a tab body's bare-name call to a
+//! sibling would not resolve, and the edit would fall back to a reload.
 
 // The crate's own name, so the `pub use` below resolves inside this crate
 // too. A generated patch crate replays the same `use` lines; there the name
@@ -35,7 +35,9 @@ extern crate self as pill_editor_shell;
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_editor_core::boundary::{EditorShellFrame, EditorShellInput, EguiPopoutInputs};
-use pill_editor_core::commands::{ensure_command_resources, PendingEditorCommands};
+use pill_editor_core::commands::{
+    ensure_command_resources, ensure_resource, ensure_resource_with, PendingEditorCommands,
+};
 use pill_editor_core::editor_state::{EditorSelection, EditorSnapshot};
 use pill_editor_core::notices::EditorNotices;
 use pill_editor_core::panels::{PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest};
@@ -55,9 +57,9 @@ pub mod shell;
 // The build script scans this crate and writes one address entry per function
 // into `function_inventory.rs`. Including that file is what makes every
 // function resolvable by qualified path, although nothing in its source is
-// annotated. Without it the host can patch only the `#[pill_hot]` system,
-// whose address rides the engine registry, and a body edit to
-// `shell::run_frame` falls back to a reload.
+// annotated. Without it the host can patch only the system the `#[system]`
+// attribute declares, whose address rides the engine registry, and a body edit
+// to `shell::run_frame` falls back to a reload.
 include!(concat!(env!("OUT_DIR"), "/function_inventory.rs"));
 
 // =============================================================================
@@ -72,81 +74,58 @@ include!(concat!(env!("OUT_DIR"), "/function_inventory.rs"));
 /// it.
 pub fn register(engine: &mut Engine) -> u32 {
     let world = engine.world_mut();
-    // Step 1: the command resources every editor action queues into - the
-    // command registry, the inbox, the pending batches, the entity pick
-    // request, the history and the scene session. The executable shares them,
-    // and re-claiming them lets a reload keep them.
+    // Step 1: the command resources the editor relies on - the command
+    // registry, the inbox, the pending batches, the entity pick request, the
+    // history, the scene session, the command registrations, the editor API's
+    // hooks, the viewport state and the placed-command state. The executable
+    // shares them, and re-claiming them lets a reload keep them.
     ensure_command_resources(world);
     // Step 2: the session - the egui context and the dock - built on the first
     // load only. Its type lives in `pill_editor_core`, so a reload of this
     // module finds the same resource and keeps the context alive.
-    world.register_resource::<EditorShellState>();
-    if world.get_resource::<EditorShellState>().is_none() {
-        world.insert_resource(EditorShellState::new());
-    }
+    ensure_resource_with(world, EditorShellState::new);
     // Step 3: the boundary resources, shared with the executable.
-    world.register_resource::<EditorShellInput>();
-    if world.get_resource::<EditorShellInput>().is_none() {
-        world.insert_resource(EditorShellInput::default());
-    }
-    world.register_resource::<EditorShellFrame>();
-    if world.get_resource::<EditorShellFrame>().is_none() {
-        world.insert_resource(EditorShellFrame::default());
-    }
+    ensure_resource::<EditorShellInput>(world);
+    ensure_resource::<EditorShellFrame>(world);
     // The popped-out windows' input: one record per tab. The frontend fills a
     // record, and the shell reads it when it runs that tab's pass.
-    world.register_resource::<EguiPopoutInputs>();
-    if world.get_resource::<EguiPopoutInputs>().is_none() {
-        world.insert_resource(EguiPopoutInputs::default());
-    }
+    ensure_resource::<EguiPopoutInputs>(world);
     // Step 4: what the tabs read and the selection they write, re-claimed so a
     // reload keeps which entity was selected. The executable refreshes the
-    // snapshot every frame; without one the dock draws empty rather than
-    // failing on a missing resource.
-    world.register_resource::<EditorSnapshot>();
-    if world.get_resource::<EditorSnapshot>().is_none() {
-        world.insert_resource(EditorSnapshot::default());
-    }
-    world.register_resource::<EditorSelection>();
-    if world.get_resource::<EditorSelection>().is_none() {
-        world.insert_resource(EditorSelection::default());
-    }
+    // snapshot every frame. Until it does, the dock draws an empty snapshot
+    // rather than failing on a missing resource.
+    ensure_resource::<EditorSnapshot>(world);
+    ensure_resource::<EditorSelection>(world);
     // The host's notices: the executable replaces them whenever the host
     // reports a reload, a patch or a failure. The type is shared, so the shell
     // reads whatever the current generation wrote.
-    world.register_resource::<EditorNotices>();
-    if world.get_resource::<EditorNotices>().is_none() {
-        world.insert_resource(EditorNotices::default());
-    }
+    ensure_resource::<EditorNotices>(world);
     // Step 5: this module's own editor panels. Their requests are queued here
-    // rather than registered: the executable ties each request to a liveness
+    // rather than registered. The executable ties each request to a liveness
     // marker that dies with this module's image, so the draw function of an
     // unloaded module is never called.
-    world.register_resource::<PanelRegistrations>();
-    if world.get_resource::<PanelRegistrations>().is_none() {
-        world.insert_resource(PanelRegistrations::default());
-    }
+    ensure_resource::<PanelRegistrations>(world);
     if let Some(registrations) = world.get_resource_mut::<PanelRegistrations>() {
         registrations.push(PanelRequest {
             id: "shell.demo",
             title: "Demo Panel",
             source: "pill_editor_shell",
-            draw: shell::demo_panel,
+            draw: shell::draw_demo_panel,
         });
         registrations.push(PanelRequest {
             id: shell::SPLINE_PANEL_ID,
             title: "Spline Tool",
             source: "pill_editor_shell",
-            draw: shell::spline_tool_panel,
+            draw: shell::draw_spline_tool_panel,
         });
     }
     // Step 6: the per-frame system that runs the dock needs no call of its
     // own. `editor_shell_update` declares itself as a post-update system, like
     // the renderer's frame build, so it keeps running while the engine is
-    // paused; the engine registers it before this function runs, on every
+    // paused. The engine registers it before this function runs, on every
     // generation.
     // Note: the egui editor's end-to-end suite looks for this exact line.
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         "pill_editor_shell loaded"
     );
@@ -155,8 +134,8 @@ pub fn register(engine: &mut Engine) -> u32 {
 
 /// The artifact's one-time entry point: nothing is one-time here.
 ///
-/// Every resource and system the shell owns is re-claimed by [`register`] on
-/// each generation, which is exactly what a reload has to repeat. This function
+/// Every resource the shell owns is re-claimed by [`register`] on each
+/// generation, which is exactly what a reload has to repeat. This function
 /// exists because a statically linked build loads the module once and calls
 /// this entry point alone, and because the generated
 /// `host_module_pill_editor_shell` wrapper carries it as
@@ -207,13 +186,11 @@ pub fn editor_shell_update(
         // Each popped-out window's input.
         Res<EguiPopoutInputs>,
         // What the modules publish for the shell to draw: their Inspector
-        // header actions' states, the state of the commands they placed, the
-        // draw functions they registered, and the unsaved work the quit prompt
-        // and the Assets tab show.
+        // header actions' states, the state of the commands they placed, and
+        // the draw functions they registered.
         (
             Res<pill_editor_core::placements::CommandStates>,
             Res<pill_editor_core::placements::CommandDraws>,
-            ResMut<pill_editor_core::unsaved_work::UnsavedWork>,
         ),
     ),
 ) {
@@ -226,7 +203,7 @@ pub fn editor_shell_update(
         (editor_snapshot, mut editor_selection, editor_notices),
         (mut pending_commands, panel_registry, mut panel_commands, mut editor_clipboard),
         popout_window_inputs,
-        (command_states, command_draws, mut unsaved_work),
+        (command_states, command_draws),
     ) = resources;
     let (
         Some(mut shell_state),
@@ -240,7 +217,7 @@ pub fn editor_shell_update(
             Some(mut editor_clipboard),
         ),
         Some(popout_window_inputs),
-        (Some(command_states), Some(command_draws), Some(mut unsaved_work)),
+        (Some(command_states), Some(command_draws)),
     ) = (
         shell_state.get_mut(),
         shell_input.get_mut(),
@@ -257,11 +234,7 @@ pub fn editor_shell_update(
             editor_clipboard.get_mut(),
         ),
         popout_window_inputs.get(),
-        (
-            command_states.get(),
-            command_draws.get(),
-            unsaved_work.get_mut(),
-        ),
+        (command_states.get(), command_draws.get()),
     )
     else {
         return;
@@ -280,6 +253,28 @@ pub fn editor_shell_update(
         popout_window_inputs,
         command_states,
         command_draws,
-        &mut unsaved_work,
     );
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use pill_engine::Engine;
+
+    /// The artifact declares exactly one system, the shell pass. A second
+    /// declaration would run two egui passes per frame.
+    #[test]
+    fn the_shell_declares_one_system() {
+        let mut engine = Engine::new();
+        pill_engine::declarations::register_all_systems(&mut engine);
+        let system_names: Vec<String> = engine
+            .system_snapshots()
+            .into_iter()
+            .map(|snapshot| snapshot.name)
+            .collect();
+        assert_eq!(system_names, ["editor_shell"], "{system_names:?}");
+    }
 }

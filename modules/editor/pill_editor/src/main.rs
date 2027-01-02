@@ -90,7 +90,7 @@ fn init_telemetry() -> pill_core::telemetry::capture::LogBuffer {
 ///
 /// Returns a styled report built by [`engine_report`] when the run ends with
 /// an error. The failure is logged before that, so it appears in the log next
-/// to the run's other messages and inside any span still active.
+/// to the run's other messages.
 fn main() -> miette::Result<()> {
     // Step 1: install the miette report handler before anything can fail.
     install_engine_report_handler();
