@@ -874,6 +874,10 @@ impl EditorWindow {
     ) {
         let window_attributes = Window::default_attributes()
             .with_title(title)
+            // A scripted run's pop-out opens inactive, like the main window:
+            // the suite reads it through the channel, and the person at the
+            // machine keeps the focus.
+            .with_active(!test_channel::scripted_channel_is_open())
             .with_inner_size(LogicalSize::new(
                 POPOUT_INITIAL_SIZE.0,
                 POPOUT_INITIAL_SIZE.1,

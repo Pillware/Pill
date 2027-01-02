@@ -21,9 +21,6 @@ using System.Runtime.InteropServices;
 // The renderer's components, generated from their Rust registration.
 using pill_engine;
 using pill_rendering;
-// The renderer's assets and their store operations.
-using pill_engine;
-using pill_rendering;
 // The ECS vocabulary (`Query`, `Commands`, the attribute types) and `Handle`.
 using TracyLive;
 

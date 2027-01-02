@@ -535,6 +535,8 @@ def run_git(arguments: Sequence[str]) -> str:
         cwd=REPOSITORY_ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"git {' '.join(arguments)} failed")

@@ -7,6 +7,8 @@
 //!   returns only the lines appended since the last poll.
 //! - [`auto_quit_seconds_from_environment`]: the `PILL_EDITOR_TEST_SECONDS`
 //!   auto-quit delay, so a run that gets stuck still ends.
+//! - [`scripted_channel_is_open`]: whether a suite drives this run, which the
+//!   runner asks so a scripted run opens its windows without taking the focus.
 //!
 //! # Design
 //!
@@ -24,6 +26,27 @@
 use std::path::PathBuf;
 
 // =============================================================================
+// Constants
+// =============================================================================
+
+/// The environment variable naming the commands file a suite appends to.
+const COMMANDS_VARIABLE: &str = "PILL_EDITOR_TEST_COMMANDS";
+
+// =============================================================================
+// Scripted Run
+// =============================================================================
+
+/// Whether a suite is driving this run through the scripted channel.
+///
+/// A scripted run opens the editor's windows without activating them, so a
+/// suite started in the background never takes the focus from the person at
+/// the machine. The channel is open when [`COMMANDS_VARIABLE`] is set, which
+/// is the variable [`TestChannel::from_environment`] reads.
+pub fn scripted_channel_is_open() -> bool {
+    std::env::var_os(COMMANDS_VARIABLE).is_some()
+}
+
+// =============================================================================
 // TestChannel
 // =============================================================================
 
@@ -39,7 +62,7 @@ impl TestChannel {
     /// Opens the channel when `PILL_EDITOR_TEST_COMMANDS` is set, and returns
     /// `None` when it is not.
     pub fn from_environment() -> Option<TestChannel> {
-        let commands_file_path = std::env::var_os("PILL_EDITOR_TEST_COMMANDS")?;
+        let commands_file_path = std::env::var_os(COMMANDS_VARIABLE)?;
         Some(TestChannel {
             commands_file_path: PathBuf::from(commands_file_path),
             consumed_byte_count: 0,

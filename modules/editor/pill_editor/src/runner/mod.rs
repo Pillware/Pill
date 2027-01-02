@@ -5289,6 +5289,9 @@ impl SurfaceWindow {
         let detached_window_attributes = Window::default_attributes()
             .with_title(format!("{title} (detached)"))
             .with_inner_size(INITIAL_SCENE_SIZE)
+            // The fallback is a top-level window, so a scripted run opens it
+            // inactive too. A child window has no activation to lose.
+            .with_active(!test_channel::scripted_channel_is_open())
             .with_visible(false);
         let window = event_loop
             .create_window(detached_window_attributes)

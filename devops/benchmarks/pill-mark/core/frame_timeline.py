@@ -109,6 +109,8 @@ def write(
         [sys.executable, str(PLOT_SCRIPT), str(frames_path), "--budget-ms", f"{budget_ms:g}", "--title", title],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         return None, (result.stderr or result.stdout).strip()

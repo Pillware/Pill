@@ -212,7 +212,8 @@ pub fn write_bytes(document_path: &Path, document_bytes: &[u8]) -> Result<(), Fi
     std::fs::write(&temporary_file_path, document_bytes)
         .map_err(|error| build_write_error(&temporary_file_path, error))?;
     // Step 3: Rename the temporary file over the target, replacing what is there.
-    std::fs::rename(&temporary_file_path, document_path).map_err(|error| {
+    let renamed = pill_engine::asset_store::rename_replacing(&temporary_file_path, document_path);
+    renamed.map_err(|error| {
         // A failed rename leaves the temporary file behind. Remove it so the
         // next write does not find it.
         let _ = std::fs::remove_file(&temporary_file_path);

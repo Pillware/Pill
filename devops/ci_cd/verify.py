@@ -626,7 +626,7 @@ def assert_default_lane_features() -> int:
     command = ["cargo", "tree", "--offline", "-e", "features", *DEFAULT_LANE, "-i", "pill_engine_core"]
     print(f"$ {format_command(command)}", flush=True)
     try:
-        result = subprocess.run(command, cwd=MODULES_ROOT, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=MODULES_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -730,7 +730,7 @@ def changed_paths() -> List[str]:
     """Repository paths changed in the working tree (tracked edits and untracked files)."""
     paths: List[str] = []
     for arguments in (["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
-        result = subprocess.run(["git", *arguments], cwd=REPOSITORY_ROOT, capture_output=True, text=True)
+        result = subprocess.run(["git", *arguments], cwd=REPOSITORY_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if result.returncode == 0:
             paths.extend(line for line in result.stdout.splitlines() if line)
     return paths

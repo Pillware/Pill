@@ -809,8 +809,44 @@ pub fn write_new(destination: &Path, bytes: &[u8]) -> AssetLoadResult<()> {
 /// written or moved into place.
 pub fn write_replacing(destination: &Path, bytes: &[u8]) -> AssetLoadResult<()> {
     write_then_place(destination, bytes, |temporary| {
-        std::fs::rename(temporary, destination)
+        rename_replacing(temporary, destination)
     })
+}
+
+/// Renames `temporary` to `destination`, replacing a file that is there.
+///
+/// On Windows a virus scanner or the search indexer may hold a file it has
+/// just seen written for a few milliseconds, and replacing it then fails with
+/// an access error. Such an error is retried for a short time, so a save does
+/// not fail because of a program the person cannot see. A destination that
+/// really is not writable still fails, a fifth of a second later.
+///
+/// # Errors
+///
+/// The error of the last rename tried.
+pub fn rename_replacing(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    const RETRY_COUNT: u32 = 20;
+    const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+    if cfg!(windows) {
+        for _ in 0..RETRY_COUNT {
+            match std::fs::rename(temporary, destination) {
+                Err(error) if is_held_by_another_program(&error) => {
+                    std::thread::sleep(RETRY_PAUSE);
+                }
+                settled => return settled,
+            }
+        }
+    }
+    std::fs::rename(temporary, destination)
+}
+
+/// Whether a file operation failed in a way another program's open handle
+/// causes on Windows.
+fn is_held_by_another_program(error: &std::io::Error) -> bool {
+    /// The Windows code for a file opened without sharing.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 /// Write `bytes` to a temporary sibling of `destination`, let `place` move it
@@ -1204,6 +1240,32 @@ mod tests {
                     .map(|text| (*text).to_owned())
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_replace_waits_for_another_program_to_let_go_of_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = scratch("held-replace");
+        let destination = directory.join("held.asset");
+        std::fs::write(&destination, b"old").unwrap();
+        // Opened without sharing, as a scanner does.
+        let held_file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&destination)
+            .unwrap();
+        assert!(std::fs::rename(directory.join("held.asset"), directory.join("moved")).is_err());
+        let releasing_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(held_file);
+        });
+
+        write_replacing(&destination, b"new").unwrap();
+
+        releasing_thread.join().unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

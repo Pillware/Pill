@@ -929,7 +929,7 @@ def rustc_verbose_info() -> dict:
     """Parses `rustc -vV` output into a dict (host, release, ...); {} on failure."""
     try:
         result = subprocess.run(
-            ["rustc", "-vV"], capture_output=True, text=True, timeout=30
+            ["rustc", "-vV"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
         )
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -962,7 +962,7 @@ def toolchain_versions() -> str:
     rustc_version = f"rustc {rustc_release}" if rustc_release else ""
     try:
         cargo_result = subprocess.run(
-            ["cargo", "-V"], capture_output=True, text=True, timeout=30
+            ["cargo", "-V"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
         )
         cargo_version = cargo_result.stdout.strip()
     except (OSError, subprocess.SubprocessError):
@@ -982,6 +982,8 @@ def git_info(repository_root: Path) -> str:
             ["git", "-C", str(repository_root), *arguments],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         return result.stdout.strip()
@@ -1161,6 +1163,8 @@ def run_cargo_bloat_json(
             env=environment,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except OSError as error:
         return None, f"cargo bloat not available: {error}"
@@ -2020,7 +2024,7 @@ def find_embedded_device_size_tool(target: Optional[str]) -> Optional[str]:
 def embedded_device_size_sections(elf_path: Path, size_tool: str) -> Optional[dict]:
     """Sums the loaded flash image and internal RAM from `size -A`."""
     completed = subprocess.run(
-        [size_tool, "-A", str(elf_path)], capture_output=True, text=True
+        [size_tool, "-A", str(elf_path)], capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     if completed.returncode != 0:
         return None

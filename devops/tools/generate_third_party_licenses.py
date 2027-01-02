@@ -104,7 +104,7 @@ class LicenseGenerationError(Exception):
 # cargo-about would list the crates of every platform, not the ones a host
 # build compiles.
 def host_target() -> str:
-    completed = subprocess.run(["rustc", "-vV"], capture_output=True, text=True)
+    completed = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     for line in completed.stdout.splitlines():
         if line.startswith("host:"):
             return line.split(":", 1)[1].strip()
@@ -294,7 +294,7 @@ def render_html(report: Dict, title: str, extra_links: List[tuple]) -> str:
 # its link tuple, or None when the toolchain does not ship it.
 def copy_rust_standard_library_notice(licenses_directory: Path) -> Optional[tuple]:
     completed = subprocess.run(
-        ["rustc", "--print", "sysroot"], capture_output=True, text=True
+        ["rustc", "--print", "sysroot"], capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     if completed.returncode != 0:
         return None

@@ -32,6 +32,7 @@ use pill_engine::settings::{BUILD_TARGET_OVERRIDES_KEY, GENERAL_SECTION};
 use pill_engine::{ApplyTiming, SettingKind};
 
 // Current crate
+use crate::editor_files::write_bytes;
 use crate::project_settings_file::{remove_setting, set_setting};
 
 // =============================================================================
@@ -583,8 +584,7 @@ pub fn restore_file(
 ) -> Result<(), String> {
     let settings_file_path = settings_path(project_directory, is_local);
     match restored_text {
-        Some(text) => std::fs::write(&settings_file_path, text)
-            .map_err(|error| format!("{}: {error}", settings_file_path.display())),
+        Some(text) => write_settings_text(&settings_file_path, text),
         None => match std::fs::remove_file(&settings_file_path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -620,8 +620,15 @@ pub fn edit_file(
     if edited_text == settings_text {
         return Ok(());
     }
-    std::fs::write(&settings_file_path, edited_text)
-        .map_err(|error| format!("{}: {error}", settings_file_path.display()))
+    write_settings_text(&settings_file_path, &edited_text)
+}
+
+/// Replaces a settings file with `settings_text` in one step.
+///
+/// The host watches these files and the person edits them by hand, so neither
+/// a reader nor a crash may ever find one half written.
+fn write_settings_text(settings_file_path: &Path, settings_text: &str) -> Result<(), String> {
+    write_bytes(settings_file_path, settings_text.as_bytes()).map_err(|error| error.to_string())
 }
 
 /// Removes one setting from one of the project's settings files, keeping the

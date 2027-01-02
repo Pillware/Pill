@@ -693,12 +693,18 @@ impl EditorWindow {
             None => INITIAL_WINDOW_SIZE.into(),
         };
         let saved_position = saved_placement.and_then(|window_placement| window_placement.position);
+        // A scripted run shows its window without activating it, so a suite
+        // running in the background leaves the focus with the person at the
+        // machine. Windows draws such a window the same way; winit's Windows
+        // backend shows it with `SW_SHOWNOACTIVATE` instead of `SW_SHOW`.
+        let window_is_activated = !test_channel::scripted_channel_is_open();
         let window_attributes = Window::default_attributes()
             .with_title(pill_editor_core::brand::PILL_EDITOR_WINDOW_TITLE)
             .with_inner_size(initial_size)
             .with_min_inner_size(MINIMUM_WINDOW_SIZE)
             .with_decorations(true)
             .with_resizable(true)
+            .with_active(window_is_activated)
             .with_visible(false)
             .with_window_icon(window_icon::window_icon());
         let window_attributes = match saved_position {

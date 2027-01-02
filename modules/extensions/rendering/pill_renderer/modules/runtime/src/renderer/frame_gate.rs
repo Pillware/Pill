@@ -153,6 +153,9 @@ mod tests {
             return;
         };
         let mut gate = FrameGate::default();
+        // A busy machine can take longer than one display period to finish even
+        // an empty submission.
+        gate.set_period(Duration::from_secs(30));
         for _ in 0..FRAMES_IN_FLIGHT {
             assert!(gate.wait(&device));
             gate.submitted(submit_empty(&queue));
