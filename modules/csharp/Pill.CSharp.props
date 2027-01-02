@@ -203,6 +203,33 @@
     <Compile Include="@(_PillMirror)" />
   </ItemGroup>
 
+  <!-- A renderer's manifest names the data crate it draws with
+       (`renderer_data = "<crate>"`), and a project that lists the renderer gets
+       that crate without listing it. The host passes a list that already holds
+       it; the IDE, a plain `dotnet build` and the shipping build read it from
+       the manifests here, so they compile the same mirrors. -->
+  <Target Name="PillCollectRendererDataMirrors" BeforeTargets="PillCollectManagedHelpers;CoreCompile" Condition="'$(_PillModules)' != ''">
+    <ItemGroup>
+      <_PillManifest Include="$(_PillExtensions)*/modules/**/Cargo.toml;$(_PillExtensions)*/*/modules/**/Cargo.toml" />
+      <_PillManifest>
+        <PackageName>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('%(FullPath)')), '(?m)^name\s*=\s*"([^"]+)"').Groups[1].Value)</PackageName>
+        <RendererData>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('%(FullPath)')), '(?m)^renderer_data\s*=\s*"([^"]+)"').Groups[1].Value)</RendererData>
+      </_PillManifest>
+      <_PillRendererManifest Include="@(_PillManifest)" Condition="'%(RendererData)' != '' And $([System.String]::new(';$(_PillModules);').Contains(';%(PackageName);'))" />
+      <_PillRendererData Include="@(_PillRendererManifest->'%(RendererData)')" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_PillRendererDataMirrorGlobs>@(_PillRendererData->'$(_PillExtensions)*/modules/**/generated/%(Identity)_Components.g.cs;$(_PillExtensions)*/*/modules/**/generated/%(Identity)_Components.g.cs')</_PillRendererDataMirrorGlobs>
+    </PropertyGroup>
+    <!-- A project may list the data crate too, so a mirror it already compiles
+         is not added twice. -->
+    <ItemGroup Condition="'@(_PillRendererData)' != ''">
+      <_PillRendererDataMirror Include="$(_PillRendererDataMirrorGlobs)" Exclude="@(_PillMirror)" />
+      <_PillMirror Include="@(_PillRendererDataMirror)" />
+      <Compile Include="@(_PillRendererDataMirror)" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="PillCollectManagedHelpers" BeforeTargets="CoreCompile" Condition="'@(_PillMirror)' != ''">
     <ItemGroup>
       <!-- The mirror's crate is its `generated/` folder's parent; the module's
