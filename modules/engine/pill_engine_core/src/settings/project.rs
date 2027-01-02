@@ -60,6 +60,12 @@ pub const ENVIRONMENT_SEPARATOR: &str = "__";
 /// The key every entry declares first: whether it is on.
 pub const ENABLED_KEY: &str = "enabled";
 
+/// The group a module entry's build options sit in.
+///
+/// A build option is a cargo feature the module's manifest declares, so a
+/// compiled schema never lists one. Only a schema read from source does.
+const BUILD_OPTIONS_GROUP: &str = "build";
+
 /// One top-level `project_settings.yaml` key that describes the project
 /// instead of configuring anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1450,14 +1456,15 @@ pub struct SettingsResolutionInput<'a> {
     /// The entries whose code is present: the enabled modules, plus `engine`
     /// and `host`.
     pub loaded_entries: &'a [&'a str],
-    /// The entries the project lists but turned off. Their settings are not
-    /// checked, and that is reported once per entry.
+    /// The entries the project lists but turned off. Their settings are
+    /// neither resolved nor checked. That is not reported, because a disabled
+    /// entry is a valid setup.
     pub disabled_entries: &'a [&'a str],
     /// The entries whose schema is not known yet. A module declares its
     /// settings in its own crate, so a run that reads the project's files
-    /// before any artifact has loaded cannot check them. Such a run does not
-    /// report the entry's document values. The resolution that runs after the
-    /// modules load checks them instead.
+    /// before any artifact has loaded cannot check them. Such a run reports
+    /// neither the entry's document values nor its environment variables. The
+    /// resolution that runs after the modules load checks them instead.
     pub deferred_entries: &'a [&'a str],
     /// The project's own document.
     pub project: Option<&'a SettingsDocument>,
@@ -1713,14 +1720,7 @@ pub fn resolve_layers(
 
     // Step 1: every declared setting of every present entry.
     for (module, schema) in &schemas {
-        if disabled_entries.contains(module) {
-            resolved.report(SettingsDiagnostic::new(
-                *module,
-                "the entry is disabled; its settings are not checked",
-            ));
-            continue;
-        }
-        if !loaded_entries.contains(module) {
+        if disabled_entries.contains(module) || !loaded_entries.contains(module) {
             continue;
         }
         for spec in schema.settings() {
@@ -1765,6 +1765,7 @@ pub fn resolve_layers(
                 settings,
                 declared,
                 layer.origin.as_deref(),
+                layer.document.is_module(entry),
                 &mut resolved,
                 &schemas,
             );
@@ -1792,13 +1793,24 @@ pub fn resolve_layers(
             ));
             continue;
         };
-        if disabled_entries.contains(entry.as_str()) {
+        let declared_schema = schemas.get(entry.as_str()).copied();
+        if disabled_entries.contains(entry.as_str())
+            || (declared_schema.is_none() && deferred_entries.contains(entry.as_str()))
+        {
             continue;
         }
-        let is_known = schemas
-            .get(entry.as_str())
+        let is_module = input
+            .layers
+            .iter()
+            .any(|layer| layer.document.is_module(&entry));
+        let is_build_option = path
+            .split_once('.')
+            .is_some_and(|(group, _)| group == BUILD_OPTIONS_GROUP);
+        let is_known = declared_schema
             .and_then(|schema| schema.spec(&path))
-            .is_some();
+            .is_some()
+            || (is_module && path == ENABLED_KEY)
+            || (is_module && is_build_option && !has_declared_build_options(declared_schema));
         if !is_known {
             let full_path = format!("{entry}.{path}");
             let mut diagnostic = SettingsDiagnostic::new(
@@ -2062,6 +2074,7 @@ fn report_unknown_paths(
     entry_settings: &SettingsValue,
     declared: Option<DeclaredSchema<'_>>,
     origin: Option<&str>,
+    is_module: bool,
     resolved: &mut ResolvedSettings,
     schemas: &BTreeMap<&str, DeclaredSchema<'_>>,
 ) {
@@ -2076,13 +2089,15 @@ fn report_unknown_paths(
         ));
         return;
     };
+    let skips_build_options = is_module && !has_declared_build_options(declared);
     let Some(schema) = declared else {
-        // A module may declare no runtime settings at all. `enabled` is the
-        // one key every entry accepts; anything else is a setting nobody
-        // declared.
+        // A module may declare no runtime settings at all. Every entry accepts
+        // `enabled`, and a module's build options are its manifest's to check;
+        // anything else is a setting nobody declared.
         let undeclared: Vec<&String> = settings_table
             .keys()
             .filter(|key| key.as_str() != ENABLED_KEY)
+            .filter(|key| !(skips_build_options && key.as_str() == BUILD_OPTIONS_GROUP))
             .collect();
         if !undeclared.is_empty() {
             resolved.report(SettingsDiagnostic::new(
@@ -2093,7 +2108,7 @@ fn report_unknown_paths(
         return;
     };
     for (key, value) in settings_table {
-        if key == ENABLED_KEY {
+        if key == ENABLED_KEY || (skips_build_options && key == BUILD_OPTIONS_GROUP) {
             continue;
         }
         match value {
@@ -2129,6 +2144,15 @@ fn report_unknown_paths(
             }
         }
     }
+}
+
+/// Whether `declared` is a schema that lists its module's build options.
+///
+/// A schema read from source includes the manifest's build options. A compiled
+/// schema holds only the runtime settings, so a name under `build:` cannot be
+/// checked against it.
+fn has_declared_build_options(declared: Option<DeclaredSchema<'_>>) -> bool {
+    matches!(declared, Some(DeclaredSchema::Scanned(_)))
 }
 
 /// Splits a `PILL__` variable's name into its entry and its path inside it.
@@ -2410,7 +2434,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_module_is_skipped_and_reported_once() {
+    fn a_disabled_module_is_skipped_without_a_report() {
         let project = document("modules:\n  pill_audio:\n    audio:\n      ambient_sink: 2\n");
         let schemas = [SCHEMA];
         let resolved = resolve(SettingsResolutionInput {
@@ -2421,15 +2445,90 @@ mod tests {
             project: Some(&project),
             local: None,
             environment: &SettingsEnvironment::empty(),
-            strict: false,
+            strict: true,
         })
-        .expect("not strict");
+        .expect("a disabled module is a valid setup, so strict accepts it");
 
-        assert_eq!(resolved.diagnostics().len(), 1);
-        assert_eq!(resolved.diagnostics()[0].path, "pill_audio");
+        assert!(resolved.diagnostics().is_empty());
         assert!(resolved
             .value("pill_audio", "audio.ambient_sinks")
             .is_none());
+    }
+
+    /// Before the modules load, nothing knows their settings, so a variable
+    /// for one is left to the resolution that runs afterwards. That one
+    /// accepts the declared setting and still reports a typo.
+    #[test]
+    fn a_deferred_modules_environment_variable_waits_for_its_schema() {
+        let project = document("modules:\n  pill_audio:\n    enabled: true\n");
+        let environment = SettingsEnvironment::from_pairs([
+            (
+                "PILL__PILL_AUDIO__AUDIO__AMBIENT_SINKS".to_string(),
+                "2".to_string(),
+            ),
+            (
+                "PILL__PILL_AUDIO__AUDIO__AMBIENT_SINK".to_string(),
+                "2".to_string(),
+            ),
+        ]);
+        let before_modules_load = resolve(SettingsResolutionInput {
+            schemas: &[],
+            loaded_entries: &[],
+            disabled_entries: &[],
+            deferred_entries: &["pill_audio"],
+            project: Some(&project),
+            local: None,
+            environment: &environment,
+            strict: false,
+        })
+        .expect("not strict");
+        assert!(before_modules_load.diagnostics().is_empty());
+
+        let after_modules_load =
+            resolve_with(Some(&project), None, &environment, false).expect("not strict");
+        let reported_paths: Vec<&str> = after_modules_load
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.path.as_str())
+            .collect();
+        assert_eq!(reported_paths, ["pill_audio.audio.ambient_sink"]);
+    }
+
+    /// Every module accepts `enabled` and its manifest's build options, which
+    /// a compiled schema cannot list. The `engine` entry accepts no build
+    /// option, because it is not a module.
+    #[test]
+    fn a_modules_switch_and_build_options_are_not_reported() {
+        let project = document(
+            "modules:\n  pill_audio:\n    build:\n      streaming: true\n  pill_spline:\n    \
+             enabled: true\n    build:\n      fast_paths: true\nengine:\n  build:\n    any: true\n",
+        );
+        let environment = SettingsEnvironment::from_pairs(
+            [
+                "PILL__PILL_AUDIO__BUILD__STREAMING",
+                "PILL__PILL_SPLINE__BUILD__FAST_PATHS",
+                "PILL__PILL_SPLINE__ENABLED",
+            ]
+            .map(|name| (name.to_string(), "true".to_string())),
+        );
+        let schemas = [SCHEMA];
+        let resolved = resolve(SettingsResolutionInput {
+            schemas: &schemas,
+            loaded_entries: &["pill_audio", "pill_spline", "engine"],
+            disabled_entries: &[],
+            deferred_entries: &[],
+            project: Some(&project),
+            local: None,
+            environment: &environment,
+            strict: false,
+        })
+        .expect("not strict");
+        let reported_paths: Vec<&str> = resolved
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.path.as_str())
+            .collect();
+        assert_eq!(reported_paths, ["engine"]);
     }
 
     #[test]
