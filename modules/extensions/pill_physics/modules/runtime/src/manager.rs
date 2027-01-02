@@ -130,6 +130,12 @@ pub struct PhysicsManager {
     collider_handles: HashMap<Entity, ColliderHandle>,
     /// The entity each collider belongs to, for contacts and raycast answers.
     collider_owners: HashMap<ColliderHandle, Entity>,
+    /// The entity each removed collider belonged to. rapier reports the end of
+    /// a removed collider's contacts on the next step, when the collider is
+    /// already gone, so its owner is kept until those events are read.
+    removed_collider_owners: HashMap<ColliderHandle, Entity>,
+    /// Whether a step ran since the events were last read.
+    has_stepped_since_drain: bool,
     /// The component values each body was last built from, so an edit to
     /// either component is noticed and the body rebuilt from it.
     applied_components: HashMap<Entity, (RigidBodyComponent, ColliderComponent)>,
@@ -185,6 +191,8 @@ impl PhysicsManager {
             body_handles: HashMap::new(),
             collider_handles: HashMap::new(),
             collider_owners: HashMap::new(),
+            removed_collider_owners: HashMap::new(),
+            has_stepped_since_drain: false,
             applied_components: HashMap::new(),
             static_colliders: HashMap::new(),
             written_poses: HashMap::new(),
@@ -342,18 +350,28 @@ impl PhysicsManager {
                 });
             }
         }
+
+        // Step 3: Forget the removed colliders once a step has reported them.
+        // A frame that ran no step has not heard from rapier yet.
+        if self.has_stepped_since_drain {
+            self.removed_collider_owners.clear();
+            self.has_stepped_since_drain = false;
+        }
         events
     }
 
     /// The two entities behind a pair of collider handles, when both are ours.
+    /// A collider removed since the events were last read still counts.
     pub fn pair_of(
         &self,
         first: ColliderHandle,
         second: ColliderHandle,
     ) -> Option<(Entity, Entity)> {
-        let entity_a = self.entity_of_collider(first)?;
-        let entity_b = self.entity_of_collider(second)?;
-        Some((entity_a, entity_b))
+        let find_owner = |collider: ColliderHandle| {
+            self.entity_of_collider(collider)
+                .or_else(|| self.removed_collider_owners.get(&collider).copied())
+        };
+        Some((find_owner(first)?, find_owner(second)?))
     }
 
     /// Builds a rapier body and collider for an entity from its components.
@@ -518,7 +536,7 @@ impl PhysicsManager {
         let Some(collider_handle) = self.collider_handles.remove(&entity) else {
             return;
         };
-        self.collider_owners.remove(&collider_handle);
+        self.retire_collider_owner(collider_handle);
         let _ = self.simulation.remove_collider(collider_handle);
     }
 
@@ -618,7 +636,26 @@ impl PhysicsManager {
         self.built_against_restore_epoch = restore_epoch;
     }
 
-    /// Moves a dynamic body to its transform when something other than the
+    /// Moves a fixed body to its transform when the two differ, so level
+    /// geometry moved by the gizmo or by game code is hit where it is drawn.
+    pub fn place_fixed_body(&mut self, entity: Entity, transform: &TransformComponent) {
+        let Some(rigid_body) = self
+            .body_handles
+            .get(&entity)
+            .and_then(|handle| self.simulation.bodies.get_mut(*handle))
+        else {
+            return;
+        };
+        let transform_pose = Pose::from_parts(
+            vector_from_array(transform.translation),
+            rotation_from_array(transform.rotation),
+        );
+        if *rigid_body.position() != transform_pose {
+            rigid_body.set_position(transform_pose, true);
+        }
+    }
+
+    /// Moves a body the simulation drives to its transform when something other than the
     /// simulation moved that transform since the last write-back: the editor's
     /// gizmo, an Inspector edit, or game code placing the entity.
     ///
@@ -657,14 +694,23 @@ impl PhysicsManager {
             return;
         };
         if let Some(collider_handle) = self.collider_handles.remove(&entity) {
-            self.collider_owners.remove(&collider_handle);
+            self.retire_collider_owner(collider_handle);
         }
         self.applied_components.remove(&entity);
         self.written_poses.remove(&entity);
+        self.previous_poses.remove(&entity);
         let _ = self
             .simulation
             .remove_body_with_colliders(body_handle, true);
         self.statistics.dropped_bodies += 1;
+    }
+
+    /// Moves a collider that is being removed from the live owners to the
+    /// removed ones, so its last events can still name the entity.
+    pub(crate) fn retire_collider_owner(&mut self, collider_handle: ColliderHandle) {
+        if let Some(entity) = self.collider_owners.remove(&collider_handle) {
+            self.removed_collider_owners.insert(collider_handle, entity);
+        }
     }
 
     /// Drops the bodies of every entity that is not in `live_bodies` and the
@@ -711,7 +757,7 @@ impl PhysicsManager {
     /// Copies a stepped body's pose into an entity's transform.
     ///
     /// A body the simulation does not move keeps whatever the transform already
-    /// holds, so a fixed or kinematic body is left alone.
+    /// holds, so a fixed body and one placed by its transform are left alone.
     pub fn write_back(&mut self, entity: Entity, transform: &mut TransformComponent) {
         let Some(handle) = self.body_handles.get(&entity).copied() else {
             return;
@@ -719,7 +765,7 @@ impl PhysicsManager {
         let Some(body) = self.simulation.bodies.get(handle) else {
             return;
         };
-        if body.is_fixed() || body.is_kinematic() {
+        if body.is_fixed() || body.body_type() == RigidBodyType::KinematicPositionBased {
             return;
         }
         let pose = body.position();
@@ -764,26 +810,33 @@ impl PhysicsManager {
     ///
     /// The frame time is added to an accumulator and spent one fixed step at a
     /// time, so the simulation advances at the same rate whatever the frame rate
-    /// is. A hitch spends at most
-    /// [`MAXIMUM_SUBSTEPS_PER_FRAME`](self) steps and drops the rest instead of
-    /// running faster than real time to catch up.
+    /// is. A hitch spends at most the settings' `max_substeps` steps and drops
+    /// the whole steps left over, instead of running faster than real time to
+    /// catch up. The part of a step that remains is kept: dropping it too would
+    /// slow the simulation down in every frame that reaches the limit.
     pub fn step(&mut self, delta_seconds: f32) -> u32 {
         self.accumulator_seconds =
             (self.accumulator_seconds + delta_seconds.max(0.0)).min(MAXIMUM_ACCUMULATED_SECONDS);
-        if self.accumulator_seconds >= self.settings.fixed_timestep {
-            self.remember_poses();
-        }
         let mut steps = 0;
         while self.accumulator_seconds >= self.settings.fixed_timestep
             && steps < self.settings.max_substeps
         {
+            // Interpolation blends over one step, so only the poses before the
+            // frame's last step are kept.
+            let remaining_seconds = self.accumulator_seconds - self.settings.fixed_timestep;
+            if remaining_seconds < self.settings.fixed_timestep
+                || steps + 1 == self.settings.max_substeps
+            {
+                self.remember_poses();
+            }
             self.simulation.step_with_events(&(), &self.event_collector);
-            self.accumulator_seconds -= self.settings.fixed_timestep;
+            self.has_stepped_since_drain = true;
+            self.accumulator_seconds = remaining_seconds;
             steps += 1;
             self.statistics.steps += 1;
         }
         if steps == self.settings.max_substeps {
-            self.accumulator_seconds = 0.0;
+            self.accumulator_seconds %= self.settings.fixed_timestep;
         }
         steps
     }
@@ -1530,5 +1583,120 @@ mod tests {
             center[0].abs() < 1e-5 && (center[1] - 2.0).abs() < 1e-5,
             "{center:?}"
         );
+    }
+
+    /// A game that counts what stands in a zone must hear about a visitor that
+    /// was despawned inside it.
+    #[test]
+    fn a_despawned_body_still_reports_the_end_of_its_contact() {
+        let mut world = World::new();
+        let mut manager = PhysicsManager::new();
+        let (floor, ball) = drop_a_ball(&mut manager, &mut world);
+        run_frames(&mut manager, 120);
+        manager.drain_events();
+
+        manager.despawn_body(ball);
+        assert!(
+            manager.drain_events().stopped.is_empty(),
+            "nothing is reported before a step runs"
+        );
+        run_frames(&mut manager, 1);
+        let stopped = manager.drain_events().stopped;
+
+        assert_eq!(stopped.len(), 1);
+        let pair = (stopped[0].entity_a, stopped[0].entity_b);
+        assert!(pair == (floor, ball) || pair == (ball, floor));
+        assert!(manager.removed_collider_owners.is_empty());
+    }
+
+    /// The simulation moves a velocity-driven body, so its transform follows.
+    #[test]
+    fn a_velocity_driven_body_moves_its_transform() {
+        let mut world = World::new();
+        let mut manager = PhysicsManager::new();
+        let platform = entity(&mut world);
+        let mut transform = transform_at(0.0);
+        manager.spawn_body(
+            platform,
+            &transform,
+            &RigidBodyComponent {
+                body_kind: BodyKind::KinematicVelocity,
+                linear_velocity: [0.0, 2.0, 0.0],
+                ..RigidBodyComponent::default()
+            },
+            &ball_collider(),
+        );
+
+        run_frames(&mut manager, 60);
+        manager.write_back(platform, &mut transform);
+
+        assert!(
+            (transform.translation[1] - 2.0).abs() < LANDING_TOLERANCE,
+            "the platform is at {}",
+            transform.translation[1]
+        );
+    }
+
+    /// A fixed body moved by its transform is hit at the new place.
+    #[test]
+    fn a_moved_fixed_body_follows_its_transform() {
+        let mut world = World::new();
+        let mut manager = PhysicsManager::new();
+        let (floor, _ball) = drop_a_ball(&mut manager, &mut world);
+
+        manager.place_fixed_body(floor, &transform_at(-4.0));
+        run_frames(&mut manager, 1);
+
+        let hit = manager
+            .cast_ray([3.0, 2.0, 0.0], [0.0, -1.0, 0.0], 20.0)
+            .expect("the ray reaches the floor");
+        assert_eq!(hit.entity, floor);
+        assert!((hit.point[1] - (FLOOR_TOP - 4.0)).abs() < LANDING_TOLERANCE);
+    }
+
+    /// A frame that runs several steps blends over the last one only.
+    #[test]
+    fn interpolation_blends_over_one_step_after_a_long_frame() {
+        let mut world = World::new();
+        let mut manager = PhysicsManager::new();
+        manager.set_interpolation(true);
+        let mover = entity(&mut world);
+        let mut transform = transform_at(0.0);
+        manager.spawn_body(
+            mover,
+            &transform,
+            &RigidBodyComponent {
+                linear_velocity: [0.0, 60.0, 0.0],
+                gravity_scale: 0.0,
+                ..RigidBodyComponent::default()
+            },
+            &ball_collider(),
+        );
+
+        // Three steps of one unit each, and half a step left over: the drawn
+        // pose is halfway between the second and the third.
+        manager.step(DEFAULT_FIXED_TIMESTEP_SECONDS * 3.5);
+        manager.write_back(mover, &mut transform);
+
+        assert!(
+            (transform.translation[1] - 2.5).abs() < LANDING_TOLERANCE,
+            "the body is drawn at {}",
+            transform.translation[1]
+        );
+    }
+
+    /// At a limit of one step per frame, frames shorter than a step still add
+    /// up to real time.
+    #[test]
+    fn the_step_limit_keeps_the_part_of_a_step_left_over() {
+        let mut manager = PhysicsManager::new();
+        manager.set_fixed_timestep(0.02, 1);
+
+        for _ in 0..200 {
+            manager.step(0.015);
+        }
+
+        let steps = manager.statistics().steps;
+        assert!((149..=150).contains(&steps), "{steps} steps ran");
     }
 }
