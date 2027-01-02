@@ -264,6 +264,7 @@ pub fn draw_nested_section_header(
     let row_size = egui::vec2(ui.available_width(), tokens.metrics.list_row_height);
     let hover_shape_index = ui.painter().add(Shape::Noop);
     let mut actions_rect = None;
+    let mut tag_rects = Vec::new();
     let row_frame = show_frame(
         ui,
         ElementRole::Section,
@@ -322,7 +323,7 @@ pub fn draw_nested_section_header(
                 );
             });
             for tag in tags {
-                add_tag(&mut contents_ui, *tag);
+                tag_rects.push(add_tag(&mut contents_ui, *tag).rect);
             }
         },
     );
@@ -333,6 +334,7 @@ pub fn draw_nested_section_header(
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    show_covered_tag_tooltips(ui, &response, tags, &tag_rects);
     // The pointer over the row's own switch is still over the row.
     if ui.rect_contains_pointer(row_frame.response.rect) {
         ui.painter().set(
@@ -347,6 +349,31 @@ pub fn draw_nested_section_header(
     SectionHeader {
         response,
         actions_rect,
+    }
+}
+
+/// Shows the tooltip of the hovered tag of a header whose click area,
+/// `header_response`, covers its tags.
+///
+/// egui reports a widget under a clickable one as not hovered, so each tag with
+/// a tooltip gets a hover area over the click area. A hover area takes no
+/// clicks, so a click on a tag still folds the header. `tag_rects` holds where
+/// each of `tags` was drawn.
+fn show_covered_tag_tooltips(
+    ui: &Ui,
+    header_response: &Response,
+    tags: &[Tag<'_>],
+    tag_rects: &[Rect],
+) {
+    for (tag_index, (tag, tag_rect)) in tags.iter().zip(tag_rects).enumerate() {
+        if let Some(tooltip_text) = tag.tooltip() {
+            let tag_response = ui.interact(
+                *tag_rect,
+                header_response.id.with(("tag", tag_index)),
+                egui::Sense::hover(),
+            );
+            crate::tooltip::on_hover_text(tag_response, tooltip_text);
+        }
     }
 }
 
@@ -383,6 +410,7 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
     let caret_size = tokens.icons.caret;
     let icon_size = tokens.icons.header;
     let mut actions_rect = None;
+    let mut tag_rects = Vec::new();
     let summary_galley = header_bar.summary.map(|summary| {
         ui.painter().layout_no_wrap(
             summary.to_owned(),
@@ -476,7 +504,7 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
                         },
                     );
                     for tag in header_bar.tags {
-                        add_tag(ui, *tag);
+                        tag_rects.push(add_tag(ui, *tag).rect);
                     }
                     // The buttons' space is only reserved here; the caller draws
                     // them once the header's click area exists.
@@ -502,6 +530,7 @@ fn draw_header_bar(ui: &mut Ui, header_bar: SectionHeaderBar<'_>) -> SectionHead
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    show_covered_tag_tooltips(ui, &response, header_bar.tags, &tag_rects);
     if let Some(preview_state) = header_bar.preview_state {
         crate::preview::apply_preview_state(&mut response, preview_state);
     }

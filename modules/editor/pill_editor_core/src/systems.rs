@@ -131,13 +131,16 @@ pub fn build_system_row_key(system_index: usize) -> String {
     format!("systems.system.{system_index}")
 }
 
-/// The tags a system's row shows after its name: `Play` when it runs only
-/// while the game plays, and `Ambiguous` when another system shares its name.
+/// The tooltip of the tag that marks a system which runs only in play mode.
+pub const PLAY_ONLY_TOOLTIP: &str = "Running only in play mode";
+
+/// The tags a system's row shows after its name: the play icon when it runs
+/// only while the game plays, and `Ambiguous` when another system shares its name.
 pub fn collect_system_tags(system: &SystemSummary) -> Vec<Tag<'static>> {
     let play_tag = (!system.run_in_edit_mode).then(|| {
-        Tag::new("Play")
-            .with_icon(Icon::Play)
+        Tag::from_icon(Icon::Play, "Play")
             .with_look(TagLook::Play)
+            .with_tooltip(PLAY_ONLY_TOOLTIP)
     });
     let ambiguous_tag = system
         .name_is_ambiguous

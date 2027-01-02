@@ -3,7 +3,8 @@
 //!
 //! # Responsibilities
 //!
-//! - [`Tag`]: the widget, a word with an optional small icon before it.
+//! - [`Tag`]: the widget, a word with an optional small icon before it, or the
+//!   icon alone.
 //! - [`TagLook`]: which pair of colours it takes.
 //! - [`add_tag`]: adds a tag and records it for the editor UI debugger.
 //!
@@ -20,6 +21,7 @@ use egui::{Color32, FontId, Pos2, Rect, Response, Sense, Ui, Vec2, Widget};
 use crate::icons::{paint_duotone, Icon};
 use crate::preview::{apply_preview_state, PreviewState};
 use crate::style;
+use crate::tooltip;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -49,13 +51,18 @@ impl TagLook {
     }
 }
 
-/// A short word in a rounded pill.
+/// A short word, an icon or both in a rounded pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tag<'a> {
-    /// The word the pill shows, as written.
+    /// The word the pill shows, as written. The editor UI debugger names the
+    /// tag by it even when the pill shows its icon alone.
     label: &'a str,
+    /// Whether the pill shows its icon without the word.
+    is_icon_only: bool,
     /// The small icon before the word.
     icon: Option<Icon>,
+    /// The text shown while the pointer rests on the pill.
+    tooltip: Option<&'a str>,
     /// The pill's colours.
     look: TagLook,
     /// A fixed preview state the widgets gallery draws the tag in instead of
@@ -68,7 +75,9 @@ impl<'a> Tag<'a> {
     pub fn new(label: &'a str) -> Self {
         Self {
             label,
+            is_icon_only: false,
             icon: None,
+            tooltip: None,
             look: TagLook::Neutral,
             preview_state: None,
         }
@@ -80,6 +89,27 @@ impl<'a> Tag<'a> {
     pub fn with_preview_state(mut self, preview_state: PreviewState) -> Self {
         self.preview_state = Some(preview_state);
         self
+    }
+
+    /// Creates a grey tag that shows `icon` alone. `label` is the word the
+    /// editor UI debugger names it by.
+    pub fn from_icon(icon: Icon, label: &'a str) -> Self {
+        Self {
+            is_icon_only: true,
+            icon: Some(icon),
+            ..Self::new(label)
+        }
+    }
+
+    /// Shows `tooltip` while the pointer rests on the tag.
+    pub fn with_tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+
+    /// The text shown while the pointer rests on the tag, when it has one.
+    pub fn tooltip(&self) -> Option<&'a str> {
+        self.tooltip
     }
 
     /// Puts `icon` before the word.
@@ -96,7 +126,14 @@ impl<'a> Tag<'a> {
 
     /// The size the tag takes in `ui`, in points.
     pub fn measure_size(&self, ui: &Ui) -> Vec2 {
-        let tag_metrics = style::editor_tokens().tag;
+        let editor_tokens = style::editor_tokens();
+        let tag_metrics = editor_tokens.tag;
+        if self.is_icon_only {
+            return Vec2::new(
+                tag_metrics.icon_side_padding * 2.0 + editor_tokens.icons.tag,
+                tag_metrics.height,
+            );
+        }
         let label_width = self.build_label_galley(ui).size().x;
         Vec2::new(
             self.measure_label_offset() + label_width + tag_metrics.side_padding,
@@ -147,6 +184,9 @@ impl Widget for Tag<'_> {
             );
             paint_duotone(ui.painter(), icon_rect, icon, text_color);
         }
+        if self.is_icon_only {
+            return response;
+        }
         let label_galley = self.build_label_galley(ui);
         let label_position = Pos2::new(
             tag_rect.left() + self.measure_label_offset(),
@@ -163,7 +203,7 @@ impl Widget for Tag<'_> {
 // =============================================================================
 
 /// Adds `tag` to `ui` and records it for the editor UI debugger under its
-/// word.
+/// word. The tag shows its tooltip, unless a later widget covers it.
 #[track_caller]
 pub fn add_tag(ui: &mut Ui, tag: Tag<'_>) -> Response {
     let response = ui.add(tag);
@@ -174,7 +214,10 @@ pub fn add_tag(ui: &mut Ui, tag: Tag<'_>) -> Response {
         std::panic::Location::caller(),
         HelperOrigin::new("add_tag", file!(), line!()),
     );
-    response
+    match tag.tooltip {
+        Some(tooltip_text) => tooltip::on_hover_text(response, tooltip_text),
+        None => response,
+    }
 }
 
 // =============================================================================
@@ -207,6 +250,18 @@ mod tests {
             // 6 + 8 + 4 before the word instead of 8.
             assert_eq!(icon_size.x - plain_size.x, 10.0);
             assert_eq!(ui.add(Tag::new("Play")).rect.size(), plain_size);
+        });
+    }
+
+    /// An icon-only pill is as wide as its icon and the two equal paddings,
+    /// whatever its word is.
+    #[test]
+    fn an_icon_only_tag_takes_no_room_for_its_word() {
+        run_in_pass(|ui| {
+            let play_tag = Tag::from_icon(Icon::Play, "Play");
+            // 6 + 8 + 6.
+            assert_eq!(play_tag.measure_size(ui), Vec2::new(20.0, 18.0));
+            assert_eq!(ui.add(play_tag).rect.size(), Vec2::new(20.0, 18.0));
         });
     }
 

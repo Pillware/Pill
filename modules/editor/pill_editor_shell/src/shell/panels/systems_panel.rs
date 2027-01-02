@@ -723,6 +723,10 @@ mod tests {
             1,
             "only the system that runs only in play mode carries the play tag"
         );
+        assert!(
+            !folded_painted_texts.iter().any(|(text, _)| text == "Play"),
+            "the play tag shows its icon alone"
+        );
 
         let probe_row = debugger
             .containers
@@ -776,6 +780,55 @@ mod tests {
         assert!(
             find_painted_rect(&opened_painted_texts, &pencil_glyph).right() <= resource_rect.left(),
             "the pencil sits before the resource name"
+        );
+    }
+
+    /// The play tag lies under its row's click area, and still shows its tooltip
+    /// under the pointer and lets a click fold the row.
+    #[test]
+    fn the_play_tag_shows_its_tooltip_and_passes_a_click_to_the_row() {
+        let engine = engine_with_probe_system();
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        egui_context.all_styles_mut(|egui_style| {
+            egui_style.interaction.tooltip_delay = 0.0;
+            egui_style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut pending = PendingEditorCommands::default();
+        let mut sections = section::SectionSession::default();
+        let mut draw_pass = |events| {
+            draw_panel_pass(
+                &egui_context,
+                &snapshot,
+                &mut pending,
+                &mut sections,
+                events,
+            )
+        };
+
+        let play_glyph = char::from_u32(icons::Icon::Play.codepoint() + 1)
+            .expect("the play codepoint is a char")
+            .to_string();
+        let is_tooltip_painted = |painted_texts: &[(String, egui::Rect)]| {
+            painted_texts
+                .iter()
+                .any(|(text, _)| text == systems::PLAY_ONLY_TOOLTIP)
+        };
+        let idle_painted_texts = draw_pass(Vec::new());
+        assert!(!is_tooltip_painted(&idle_painted_texts));
+        let tag_position = find_painted_rect(&idle_painted_texts, &play_glyph).center();
+        draw_pass(vec![egui::Event::PointerMoved(tag_position)]);
+        // A new tooltip measures itself in its first pass and paints after it.
+        draw_pass(Vec::new());
+        assert!(is_tooltip_painted(&draw_pass(Vec::new())));
+
+        draw_pass(click_events_at(tag_position));
+        assert!(
+            draw_pass(Vec::new())
+                .iter()
+                .any(|(text, _)| text == "ShellProbe"),
+            "a click on the tag opens the row"
         );
     }
 
