@@ -28,7 +28,7 @@ pub use hlsl_to_wgsl::HlslToWgsl;
 /// either fails or uses a shader left over from an earlier build.
 ///
 /// The two shader rules share one source tree and choose their files by name.
-/// Raster stages cook to WGSL; ray tracing and compute stages cook to SPIR-V.
+/// Raster and compute stages cook to WGSL; ray tracing stages cook to SPIR-V.
 pub fn default_rules() -> Vec<Box<dyn Rule>> {
     vec![Box::new(HlslToWgsl::new()), Box::new(HlslToSpirv::new())]
 }

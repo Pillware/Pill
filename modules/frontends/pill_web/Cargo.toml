@@ -15,8 +15,6 @@ pill_player = { path = "../../hosting/pill_player", features = ["rendering"] }
 winit = "0.30"
 pill_input = { path = "../pill_input", features = ["winit"] }
 wasm-bindgen = "0.2"
-# Awaiting a browser promise - the asset pack fetch - without blocking the page.
-wasm-bindgen-futures = "0.4"
 # Raw JS for calls web-sys has no typed bindings for.
 js-sys = "0.3"
 # The 2d context and ImageData a processor renderer draws its frames into.
@@ -28,7 +26,6 @@ web-sys = { version = "0.3", features = [
     "HtmlCanvasElement",
     "HtmlElement",
     "ImageData",
-    "Response",
     "Window",
 ] }
 # Panic messages in the browser console instead of `unreachable`.

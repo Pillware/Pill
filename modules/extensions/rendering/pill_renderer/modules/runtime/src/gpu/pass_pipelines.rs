@@ -623,7 +623,7 @@ fn catch_compile(
 }
 
 /// The WGSL cooked beside a shader file.
-fn read_wgsl(file: &AssetFile) -> Result<String> {
+pub(crate) fn read_wgsl(file: &AssetFile) -> Result<String> {
     let path = Path::new(file.path.as_ref()).with_extension("wgsl");
     let bytes = pill_engine::asset_store::read_from(file.scope, &path)
         .context(format!("shader `{}`", file.path))?;

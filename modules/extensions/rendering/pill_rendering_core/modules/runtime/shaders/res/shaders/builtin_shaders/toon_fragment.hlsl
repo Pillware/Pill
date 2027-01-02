@@ -60,6 +60,6 @@ PixelOutput fs_main(LitVaryings input)
 
     float3 colour = apply_fog(albedo * light, input.world_position);
 
-    result.output = float4(colour, sampled.a);
+    result.output = float4(storable_light(colour), sampled.a);
     return result;
 }

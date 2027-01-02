@@ -12,4 +12,4 @@
 )]
 mod runner;
 
-pub(crate) use runner::{start, submit, thread_count};
+pub(crate) use runner::{start, submit, thread_count, RUNS_INLINE};

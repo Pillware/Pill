@@ -3,7 +3,7 @@
 // Written by pill_shader_translator: regenerate it, never edit it.
 
 // External crates
-use pill_shader_runtime::{BindingKind, Mat3, Mat4, ShaderBinding, ShaderInfo, Texture2d, Vec2, Vec3, Vec4, clamp_scalar, dot, exp, length, mix, normalize};
+use pill_shader_runtime::{BindingKind, Mat3, Mat4, ShaderBinding, ShaderInfo, Texture2d, Vec2, Vec3, Vec4, clamp_scalar, dot, exp, length, min, mix, normalize};
 
 /// The `CameraParams_std140_0` struct.
 #[repr(C)]
@@ -305,6 +305,14 @@ pub fn apply_fog_0(
     return mix(color_1, fog_0.color_0, fog_factor_0);
 }
 
+/// The storable_light_0 function.
+#[allow(clippy::all, unused)]
+pub fn storable_light_0(
+    light_2: Vec3,
+) -> Vec3 {
+    return min(light_2, Vec3::new(65504.0_f32, 65504.0_f32, 65504.0_f32));
+}
+
 /// The fragment function.
 #[allow(clippy::all, unused)]
 pub fn fragment(
@@ -321,8 +329,9 @@ pub fn fragment(
     let albedo_1 = (Vec3::new(sampled_0.x, sampled_0.y, sampled_0.z) * Vec3::new(material_0.base_color_0.x, material_0.base_color_0.y, material_0.base_color_0.z));
     let _s8 = builtin_light_0(albedo_1, input.TBN_normal_0, lights_0);
     let colour_1 = apply_fog_0(_s8, input.world_position_1, camera_0, fog_0);
-    let _s9 = Vec4::new(colour_1.x, colour_1.y, colour_1.z, sampled_0.w);
-    result_0.output_0 = _s9;
+    let _s9 = storable_light_0(colour_1);
+    let _s10 = Vec4::new(_s9.x, _s9.y, _s9.z, sampled_0.w);
+    result_0.output_0 = _s10;
     return result_0;
 }
 

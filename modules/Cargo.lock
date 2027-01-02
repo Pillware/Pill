@@ -2457,6 +2457,7 @@ dependencies = [
  "crossbeam-utils",
  "either",
  "glam 0.33.7",
+ "js-sys",
  "libc",
  "libm",
  "log",
@@ -2774,6 +2775,7 @@ dependencies = [
  "glam 0.33.7",
  "half",
  "indexmap",
+ "pill_assets",
  "pill_core",
  "pill_core_macros",
  "pill_engine",
@@ -2988,7 +2990,6 @@ dependencies = [
  "pill_input",
  "pill_player",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "web-sys",
  "winit",
 ]

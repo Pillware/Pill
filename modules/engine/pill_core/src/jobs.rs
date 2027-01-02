@@ -5,7 +5,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -14,8 +14,101 @@ use crate::platform::threads;
 use crate::platform::Instant;
 use crate::profiling::ScopeName;
 
-/// How long one [`JobSet::take_finished`] may run inline jobs where there are no pool threads.
+/// Whether jobs run on the thread that takes their results, so that long work has to be sliced.
+pub const RUN_INLINE: bool = threads::RUNS_INLINE;
+
+/// How long the inline work of one frame may take, all its callers together.
 const INLINE_TIME_BUDGET: Duration = Duration::from_millis(4);
+
+static INLINE_FRAME: Mutex<InlineFrame> = Mutex::new(InlineFrame::new());
+
+/// The inline work of the current frame: its time, `None` before any ran, and the callers that
+/// found no time, longest-waiting first, each with the last frame it asked in.
+struct InlineFrame {
+    number: u64,
+    spent: Option<Duration>,
+    waiting: VecDeque<(u64, u64)>,
+}
+
+impl InlineFrame {
+    const fn new() -> Self {
+        Self {
+            number: 0,
+            spent: None,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    fn lock() -> MutexGuard<'static, Self> {
+        INLINE_FRAME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts the next frame. A caller that did not ask in the last one loses its place.
+    fn begin(&mut self) {
+        let last = self.number;
+        self.waiting.retain(|&(_, asked)| asked == last);
+        self.number += 1;
+        self.spent = None;
+    }
+
+    /// Whether `caller` may run its next piece of work. The frame's first always runs, however
+    /// long it takes, and belongs to the longest-waiting caller.
+    fn may_run(&mut self, caller: u64) -> bool {
+        let may_run = match self.spent {
+            Some(spent) => spent < INLINE_TIME_BUDGET,
+            None => self
+                .waiting
+                .front()
+                .is_none_or(|&(first, _)| first == caller),
+        };
+        let place = self.waiting.iter().position(|&(id, _)| id == caller);
+        match (may_run, place) {
+            (true, Some(place)) => drop(self.waiting.remove(place)),
+            (true, None) => {}
+            (false, Some(place)) => self.waiting[place].1 = self.number,
+            (false, None) => self.waiting.push_back((caller, self.number)),
+        }
+        may_run
+    }
+
+    fn charge(&mut self, took: Duration) {
+        self.spent = Some(self.spent.unwrap_or_default() + took);
+    }
+}
+
+/// Gives inline work a new frame's time. The engine calls it as each frame starts.
+pub fn begin_frame() {
+    InlineFrame::lock().begin();
+}
+
+/// One caller's share of the frame's time for inline work. Where pool threads run the jobs it
+/// may always run and nothing is charged.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineTurn(u64);
+
+impl Default for InlineTurn {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl InlineTurn {
+    /// Whether the caller may run its next piece of work this frame. Ask only with work to run:
+    /// a caller that is refused goes first in the next frame.
+    pub fn may_run(self) -> bool {
+        !threads::RUNS_INLINE || InlineFrame::lock().may_run(self.0)
+    }
+
+    /// Counts work the caller ran itself, outside a [`Job`].
+    pub fn charge(self, took: Duration) {
+        if threads::RUNS_INLINE {
+            InlineFrame::lock().charge(took);
+        }
+    }
+}
 
 /// A job's result, as the pool thread and the handle both see it.
 enum Slot<T> {
@@ -101,7 +194,9 @@ impl<T: Send + 'static> Job<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(run) = run {
+            let started = Instant::now();
             run();
+            InlineFrame::lock().charge(started.elapsed());
         }
     }
 }
@@ -186,12 +281,14 @@ pub fn panic_text(payload: &(dyn Any + Send)) -> String {
 /// Jobs of one kind whose results are taken in the order they finish.
 pub struct JobSet<T> {
     jobs: VecDeque<Job<T>>,
+    turn: InlineTurn,
 }
 
 impl<T> Default for JobSet<T> {
     fn default() -> Self {
         Self {
             jobs: VecDeque::new(),
+            turn: InlineTurn::default(),
         }
     }
 }
@@ -202,14 +299,14 @@ impl<T: Send + 'static> JobSet<T> {
         self.jobs.push_back(spawn(name, work));
     }
 
-    /// The results of every job that ended. Inline, runs queued jobs for 4 ms, at least one.
+    /// The results of every job that ended. Inline, runs queued jobs while the
+    /// frame has time for them ([`begin_frame`]).
     pub fn take_finished(&mut self) -> Vec<Result<T, String>> {
         let mut results = Vec::new();
-        let started = Instant::now();
         let mut index = 0;
         while index < self.jobs.len() {
             let job = &mut self.jobs[index];
-            if job.is_inline() && !results.is_empty() && started.elapsed() >= INLINE_TIME_BUDGET {
+            if job.is_inline() && !self.turn.may_run() {
                 break;
             }
             if job.is_inline() || job.is_finished() {
@@ -315,6 +412,43 @@ mod tests {
             matches!(&name, Ok(Some(name)) if name.starts_with("pill-job-")),
             "{name:?}"
         );
+    }
+
+    #[test]
+    fn inline_frame_first_work_always_runs_then_the_budget_is_shared() {
+        let mut frame = InlineFrame::new();
+        assert!(frame.may_run(1));
+        frame.charge(INLINE_TIME_BUDGET / 2);
+        assert!(frame.may_run(2));
+        frame.charge(INLINE_TIME_BUDGET / 2);
+        assert!(!frame.may_run(1));
+    }
+
+    #[test]
+    fn inline_frame_three_long_callers_take_turns() {
+        let mut frame = InlineFrame::new();
+        let mut ran = Vec::new();
+        for _ in 0..6 {
+            frame.begin();
+            for caller in [1, 2, 3] {
+                if frame.may_run(caller) {
+                    frame.charge(INLINE_TIME_BUDGET * 2);
+                    ran.push(caller);
+                }
+            }
+        }
+        assert_eq!(ran, [1, 2, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn inline_frame_waiting_caller_gone_holds_up_one_frame() {
+        let mut frame = InlineFrame::new();
+        frame.charge(INLINE_TIME_BUDGET);
+        assert!(!frame.may_run(1));
+        frame.begin();
+        assert!(!frame.may_run(2));
+        frame.begin();
+        assert!(frame.may_run(2));
     }
 
     #[test]

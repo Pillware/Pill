@@ -25,14 +25,18 @@
 //!
 //! An environment texture holds high dynamic range values, so it is stored as
 //! half floats: the widest format every backend can filter. A cubemap is
-//! projected from its panorama once, at import, instead of on every frame.
+//! projected from its panorama once, at import, instead of on every frame. One
+//! read from a file gives its texels to its first upload and keeps the file,
+//! which later uploads decode again.
 
 // Standard library
 use std::f32::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 // External crates
+use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
+use pill_core::platform::worker;
 use pill_engine::{
     asset, pill_mirror_impl, pill_mirror_method, pill_mirror_object, AssetLoadError,
     AssetLoadResult, AssetLoader, ImportedAsset, PillMirror,
@@ -209,9 +213,19 @@ pub struct Texture {
     /// Where a target with a small RAM budget keeps the packed copy: its own
     /// `.meta` choice, or the budget's by size.
     pub placement: TexturePlacement,
-    /// Decodes the texels when [`Self::rgba`] is empty. The renderer decodes
-    /// them for each upload and drops them after it.
+    /// Decodes the texels when [`Self::rgba`] is empty ([`Self::texels`]). The
+    /// renderer decodes them for each upload and drops them after it.
     pub source: Option<Arc<dyn TexelSource>>,
+    known_radiance: Option<KnownRadiance>,
+}
+
+/// An environment's averages, measured where it was decoded. They stand for the texels its source
+/// gives; texels stored in the texture since then are measured themselves.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct KnownRadiance {
+    average: [f32; 3],
+    horizon: [f32; 3],
 }
 
 /// Decodes a texture's texels when the renderer uploads it, so a large scene
@@ -220,7 +234,62 @@ pub trait TexelSource: std::fmt::Debug + Send + Sync {
     /// The texels as the texture's [`TextureType`] lays them out, at its width
     /// and height.
     fn decode(&self) -> Result<Vec<u8>, String>;
+
+    /// [`Self::decode`] for the web, where a source may hand the decode to a Web Worker so the
+    /// page's frame thread does not wait for it; by default it decodes here.
+    fn decode_off_thread(&self) -> TexelsOffThread<'_> {
+        Box::pin(std::future::ready(self.decode().map(Into::into)))
+    }
 }
+
+/// The file of an environment texture. The texels of its first decode wait for the first upload.
+struct EnvironmentFile {
+    file: worker::Input<'static>,
+    texture_type: TextureType,
+    first: Mutex<Option<worker::Output>>,
+}
+
+impl EnvironmentFile {
+    fn take_first(&self) -> Option<worker::Output> {
+        let mut first = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+        first.take()
+    }
+}
+
+impl std::fmt::Debug for EnvironmentFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "EnvironmentFile({:?})", self.texture_type)
+    }
+}
+
+impl TexelSource for EnvironmentFile {
+    fn decode(&self) -> Result<Vec<u8>, String> {
+        if let Some(texels) = self.take_first() {
+            return Ok(texels.into_vec());
+        }
+        let file = self
+            .file
+            .bytes()
+            .ok_or("a downloaded image decodes again only off the frame's thread")?;
+        let texture =
+            Texture::decode(String::new(), self.texture_type, file).map_err(decode_detail)?;
+        Ok(Arc::unwrap_or_clone(texture.rgba))
+    }
+
+    fn decode_off_thread(&self) -> TexelsOffThread<'_> {
+        Box::pin(async {
+            if let Some(texels) = self.take_first() {
+                return Ok(texels);
+            }
+            let (texels, _) = decode_on_worker(self.texture_type, &self.file).await?;
+            Ok(texels)
+        })
+    }
+}
+
+/// The texels [`TexelSource::decode_off_thread`] hands back once they are decoded.
+pub type TexelsOffThread<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<worker::Output, String>> + 'a>>;
 
 #[pill_mirror_impl]
 impl Texture {
@@ -244,7 +313,8 @@ impl Texture {
         loader: AssetLoader,
     ) -> AssetLoadResult<Self> {
         let source_bytes = loader.load()?;
-        Self::decode(name.into(), texture_type, &source_bytes)
+        let texture = Self::decode(name.into(), texture_type, &source_bytes)?;
+        Ok(texture.keeping_file(|| source_bytes))
     }
 
     /// Decodes an encoded image (PNG, JPEG or Radiance HDR) into a texture of
@@ -354,11 +424,12 @@ impl Texture {
             texture_type,
             placement: TexturePlacement::Auto,
             source: None,
+            known_radiance: None,
         })
     }
 
     /// Builds a texture whose texels `source` decodes at upload. Errors for an environment
-    /// texture, since the renderers read its texels on the CPU and it must keep them.
+    /// texture, whose light is measured from its texels: [`Self::new`] builds that one.
     pub fn from_source(
         name: impl Into<String>,
         texture_type: TextureType,
@@ -371,7 +442,7 @@ impl Texture {
             return Err(AssetLoadError::Decode {
                 label: name,
                 detail: format!(
-                    "a {texture_type:?} keeps its texels, so it cannot be decoded at upload"
+                    "a {texture_type:?} needs its light measured, so it is built from its file"
                 ),
             });
         }
@@ -383,6 +454,7 @@ impl Texture {
             texture_type,
             placement: TexturePlacement::Auto,
             source: Some(source),
+            known_radiance: None,
         })
     }
 
@@ -438,15 +510,11 @@ impl Texture {
             TextureType::Cubemap => {
                 let face_size = (width / 4).max(1);
                 let faces = project_equirect_to_cubemap(rgba, width, height, face_size);
-                (faces, face_size, face_size)
+                (half_float_bytes(&faces), face_size, face_size)
             }
-            _ => (rgba.to_vec(), width, height),
+            _ => (half_float_bytes(rgba), width, height),
         };
-        let rgba_bytes = texels
-            .iter()
-            .flat_map(|channel_value| half::f16::from_f32(*channel_value).to_le_bytes())
-            .collect();
-        Self::from_rgba(name, texture_type, rgba_bytes, width, height)
+        Self::from_rgba(name, texture_type, texels, width, height)
     }
 
     /// The average colour of the texture: the one value that stands for the
@@ -461,6 +529,9 @@ impl Texture {
     /// An empty texture averages to black rather than to a division by zero.
     #[pill_mirror_method]
     pub fn average_radiance(&self) -> [f32; 3] {
+        if let Some(known) = self.known_radiance() {
+            return known.average;
+        }
         let texel_bytes = self.texture_type.bytes_per_texel();
         if texel_bytes == 0 || self.rgba.len() < texel_bytes {
             return [0.0; 3];
@@ -497,6 +568,9 @@ impl Texture {
     /// direction. Any other texture answers with its average, and an image
     /// whose texels are not all there does too.
     pub fn horizon_radiance(&self) -> [f32; 3] {
+        if let Some(known) = self.known_radiance() {
+            return known.horizon;
+        }
         let texel_bytes = self.texture_type.bytes_per_texel();
         let width = self.width as usize;
         let height = self.height as usize;
@@ -533,6 +607,12 @@ impl Texture {
         ]
     }
 
+    /// The linear radiance of one texel of the first layer. Panics when it is not loaded.
+    pub fn radiance_at(&self, column: u32, row: u32) -> [f32; 3] {
+        let texel_index = row as usize * self.width as usize + column as usize;
+        self.texel_radiance(texel_index, self.texture_type.bytes_per_texel())
+    }
+
     /// The linear radiance of the texel at `texel_index`: its channels decoded
     /// the way the import stored them, half floats for an environment image and
     /// bytes for a colour map.
@@ -551,6 +631,142 @@ impl Texture {
     }
 }
 
+impl Texture {
+    /// The texels: the stored ones, or those its source decodes when none are stored.
+    pub fn texels(&self) -> Result<Arc<Vec<u8>>, String> {
+        match &self.source {
+            Some(source) if self.rgba.is_empty() => source.decode().map(Arc::new),
+            _ => Ok(Arc::clone(&self.rgba)),
+        }
+    }
+
+    /// The averages of the texels its source gives, when it stores none itself.
+    fn known_radiance(&self) -> Option<&KnownRadiance> {
+        self.known_radiance
+            .as_ref()
+            .filter(|_| self.rgba.is_empty())
+    }
+
+    fn facts(&self) -> DecodedFacts {
+        DecodedFacts {
+            size: [self.width, self.height],
+            radiance: KnownRadiance {
+                average: self.average_radiance(),
+                horizon: self.horizon_radiance(),
+            },
+        }
+    }
+
+    /// An environment swaps its texels for the `file` they came from; other textures keep them.
+    fn keeping_file(self, file: impl FnOnce() -> Vec<u8>) -> Self {
+        if !self.texture_type.is_high_dynamic_range() {
+            return self;
+        }
+        let facts = self.facts();
+        let (file, texels) = (file().into(), self.rgba.into());
+        Self::environment(self.name, self.texture_type, file, texels, facts)
+    }
+
+    /// An environment texture of `file`, whose first upload takes `texels`.
+    fn environment(
+        name: String,
+        texture_type: TextureType,
+        file: worker::Input<'static>,
+        texels: worker::Output,
+        facts: DecodedFacts,
+    ) -> Self {
+        let [width, height] = facts.size;
+        Self {
+            name,
+            rgba: Arc::default(),
+            width,
+            height,
+            texture_type,
+            placement: TexturePlacement::Auto,
+            source: Some(Arc::new(EnvironmentFile {
+                file,
+                texture_type,
+                first: Mutex::new(Some(texels)),
+            })),
+            known_radiance: Some(facts.radiance),
+        }
+    }
+
+    /// [`Self::new`] of bytes already read, decoded on a Web Worker off the page's frame thread.
+    pub async fn decode_off_thread(
+        name: impl Into<String>,
+        texture_type: TextureType,
+        source: impl Into<worker::Input<'static>>,
+    ) -> AssetLoadResult<Self> {
+        let name = name.into();
+        let file = source.into();
+        let (texels, facts) = match decode_on_worker(texture_type, &file).await {
+            Ok(decoded) => decoded,
+            Err(detail) => {
+                return Err(AssetLoadError::Decode {
+                    label: name,
+                    detail,
+                })
+            }
+        };
+        if texture_type.is_high_dynamic_range() {
+            return Ok(Self::environment(name, texture_type, file, texels, facts));
+        }
+        let [width, height] = facts.size;
+        Self::from_rgba(name, texture_type, texels.into_vec(), width, height)
+    }
+}
+
+/// What [`worker_decode`] adds after the texels.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DecodedFacts {
+    size: [u32; 2],
+    radiance: KnownRadiance,
+}
+
+/// What a failed decode found, without the texture's name.
+fn decode_detail(error: AssetLoadError) -> String {
+    match error {
+        AssetLoadError::Decode { detail, .. } => detail,
+        other => other.to_string(),
+    }
+}
+
+/// Decodes `file` with [`worker_decode`] and splits its answer.
+async fn decode_on_worker(
+    texture_type: TextureType,
+    file: &worker::Input<'_>,
+) -> Result<(worker::Output, DecodedFacts), String> {
+    let mut texels = worker::run(worker_decode, &[texture_type as u8], file).await?;
+    let facts_at = texels.len().saturating_sub(size_of::<DecodedFacts>());
+    let facts = bytemuck::try_pod_read_unaligned(&texels.read(facts_at..texels.len()))
+        .map_err(|_| "the worker answered without the size".to_owned())?;
+    texels.truncate(facts_at);
+    Ok((texels, facts))
+}
+
+/// [`Texture::decode`] of a type byte and the file's bytes: the texels, then [`DecodedFacts`].
+fn worker_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    const TYPES: [TextureType; 4] = [
+        TextureType::Color,
+        TextureType::Normal,
+        TextureType::Equirect,
+        TextureType::Cubemap,
+    ];
+    let (texture_type, source_bytes) = input
+        .split_first()
+        .and_then(|(index, rest)| Some((*TYPES.get(usize::from(*index))?, rest)))
+        .ok_or_else(|| "a decode job without its texture type".to_owned())?;
+    let texture =
+        Texture::decode(String::new(), texture_type, source_bytes).map_err(decode_detail)?;
+    let facts = texture.facts();
+    let mut answer = Arc::unwrap_or_clone(texture.rgba);
+    answer.reserve_exact(size_of::<DecodedFacts>());
+    answer.extend_from_slice(bytemuck::bytes_of(&facts));
+    Ok(answer)
+}
+
 // The metadata type name defaults to the shared name declared above, so every
 // binary's copy of `Texture` reads the same files.
 impl ImportedAsset for Texture {
@@ -565,6 +781,7 @@ impl ImportedAsset for Texture {
     ) -> AssetLoadResult<Self> {
         Ok(
             Self::decode(name.to_owned(), import_settings.texture_type, source_bytes)?
+                .keeping_file(|| source_bytes.to_vec())
                 .with_placement(import_settings.placement),
         )
     }
@@ -607,11 +824,21 @@ impl Default for TextureImportSettings {
 // =============================================================================
 
 /// The number of bytes a texture of this type and size holds.
-fn expected_byte_count(texture_type: TextureType, width: u32, height: u32) -> usize {
+pub fn expected_byte_count(texture_type: TextureType, width: u32, height: u32) -> usize {
     width as usize
         * height as usize
         * texture_type.bytes_per_texel()
         * texture_type.layer_count() as usize
+}
+
+/// Packs channel values as the half floats an `Rgba16Float` image holds. A value past their
+/// range, such as a panorama's sun, becomes the largest one instead of infinity.
+fn half_float_bytes(values: &[f32]) -> Vec<u8> {
+    let largest = half::f16::MAX.to_f32();
+    values
+        .iter()
+        .flat_map(|value| half::f16::from_f32(value.min(largest)).to_le_bytes())
+        .collect()
 }
 
 /// Returns the equirectangular uv that a direction samples, in `[0, 1]`.
@@ -625,6 +852,17 @@ pub fn equirect_uv(direction: Vec3) -> (f32, f32) {
     let u = 0.5 + direction.x.atan2(-direction.z) / (2.0 * PI);
     let v = 0.5 - direction.y.clamp(-1.0, 1.0).asin() / PI;
     (u, v)
+}
+
+/// Returns the direction the panorama shows at `(u, v)`: the inverse of [`equirect_uv`].
+pub fn equirect_direction(u: f32, v: f32) -> Vec3 {
+    let longitude = (u - 0.5) * 2.0 * PI;
+    let latitude = (0.5 - v) * PI;
+    Vec3::new(
+        latitude.cos() * longitude.sin(),
+        latitude.sin(),
+        -latitude.cos() * longitude.cos(),
+    )
 }
 
 /// Where a direction lands on a panorama, as the four texels a bilinear read
@@ -798,15 +1036,7 @@ mod tests {
             for column in 0..width {
                 let u = (column as f32 + 0.5) / width as f32;
                 let v = (row as f32 + 0.5) / height as f32;
-                // The inverse of `equirect_uv`.
-                let longitude = (u - 0.5) * 2.0 * PI;
-                let latitude = (0.5 - v) * PI;
-                texels.extend_from_slice(&[
-                    latitude.cos() * longitude.sin(),
-                    latitude.sin(),
-                    -latitude.cos() * longitude.cos(),
-                    1.0,
-                ]);
+                texels.extend_from_slice(&equirect_direction(u, v).extend(1.0).to_array());
             }
         }
         texels
@@ -885,13 +1115,11 @@ mod tests {
         let texture =
             Texture::import("sky.png", &encode_one_pixel_png(), &import_settings).unwrap();
 
-        assert_eq!(texture.rgba.len(), 8);
+        let texels = texture.texels().unwrap();
+        assert_eq!(texels.len(), 8);
         let channel = |channel_index: usize| {
-            half::f16::from_le_bytes([
-                texture.rgba[channel_index * 2],
-                texture.rgba[channel_index * 2 + 1],
-            ])
-            .to_f32()
+            half::f16::from_le_bytes([texels[channel_index * 2], texels[channel_index * 2 + 1]])
+                .to_f32()
         };
         assert!((channel(0) - srgb_to_linear(10.0 / 255.0)).abs() < 1.0e-3);
         assert!((channel(3) - 1.0).abs() < 1.0e-3);
@@ -909,8 +1137,17 @@ mod tests {
 
         let texture = Texture::import("sky.hdr", &radiance_bytes, &import_settings).unwrap();
 
-        let red = half::f16::from_le_bytes([texture.rgba[0], texture.rgba[1]]).to_f32();
+        let texels = texture.texels().unwrap();
+        let red = half::f16::from_le_bytes([texels[0], texels[1]]).to_f32();
         assert!((red - 8.0).abs() < 0.1, "red {red}");
+    }
+
+    #[test]
+    fn radiance_past_the_half_float_range_stays_finite() {
+        let texture =
+            Texture::from_rgba_f32("sun", TextureType::Equirect, &[1.0e6, 2.0, 0.0, 1.0], 1, 1)
+                .unwrap();
+        assert_eq!(texture.radiance_at(0, 0), [65504.0, 2.0, 0.0]);
     }
 
     /// A cubemap from a 2:1 panorama has six faces a quarter as wide, and
@@ -1041,6 +1278,59 @@ mod tests {
         assert_eq!(texture.average_radiance(), [1.0, 1.0, 4.0]);
     }
 
+    #[test]
+    fn decode_off_thread_hdr_same_texture_as_decode() {
+        let texels: Vec<[f32; 3]> = (0..8).map(|texel| [texel as f32, 2.0, 0.5]).collect();
+        let file = crate::assets::image_decode::encode_radiance(&texels, 4, 2);
+        let here = Texture::decode("sky".to_owned(), TextureType::Equirect, &file).unwrap();
+        let decoding = Texture::decode_off_thread("sky", TextureType::Equirect, file);
+        let sent = pill_core::platform::futures::block_on(decoding).unwrap();
+        assert_eq!((sent.width, sent.height), (4, 2));
+        assert_eq!(sent.texels().unwrap(), here.rgba);
+        assert_eq!(sent.average_radiance(), here.average_radiance());
+        assert_eq!(sent.horizon_radiance(), here.horizon_radiance());
+    }
+
+    #[test]
+    fn sky_from_a_file_every_upload_gets_its_texels_and_none_stay() {
+        let pixels: Vec<[f32; 3]> = (0..8).map(|texel| [texel as f32, 2.0, 0.5]).collect();
+        let file = crate::assets::image_decode::encode_radiance(&pixels, 4, 2);
+        let stored = Texture::decode("sky".to_owned(), TextureType::Equirect, &file).unwrap();
+        let sky = Texture::new(
+            "sky",
+            TextureType::Equirect,
+            AssetLoader::Bytes(file.into()),
+        );
+        let sky = sky.unwrap();
+        let source = sky.source.as_ref().expect("the file");
+
+        let first = sky.texels().unwrap();
+        let second = sky.texels().unwrap();
+        let third = pill_core::platform::futures::block_on(source.decode_off_thread()).unwrap();
+
+        assert!(sky.rgba.is_empty());
+        assert_eq!(first, stored.rgba);
+        assert_eq!(second, stored.rgba);
+        assert_eq!(third.into_vec(), *stored.rgba);
+        assert_eq!(sky.average_radiance(), stored.average_radiance());
+        assert_eq!(sky.horizon_radiance(), stored.horizon_radiance());
+    }
+
+    #[test]
+    fn sky_from_a_file_texels_stored_later_win() {
+        let file = crate::assets::image_decode::encode_radiance(&[[8.0; 3]; 8], 4, 2);
+        let sky = Texture::new(
+            "sky",
+            TextureType::Equirect,
+            AssetLoader::Bytes(file.into()),
+        );
+        let mut sky = sky.unwrap();
+        sky.rgba = Arc::new(half_float_bytes(&[1.0, 2.0, 3.0, 1.0].repeat(8)));
+        assert_eq!(sky.texels().unwrap(), sky.rgba);
+        assert_eq!(sky.average_radiance(), [1.0, 2.0, 3.0]);
+        assert_eq!(sky.horizon_radiance(), [1.0, 2.0, 3.0]);
+    }
+
     /// The horizon is the middle of the panorama, which is what a viewer sees
     /// level with the camera - not the average of the whole image.
     #[test]
@@ -1086,6 +1376,7 @@ mod tests {
             texture_type: TextureType::Equirect,
             placement: TexturePlacement::Auto,
             source: None,
+            known_radiance: None,
         };
         assert_eq!(texture.average_radiance(), [0.0; 3]);
         assert_eq!(texture.horizon_radiance(), [0.0; 3]);

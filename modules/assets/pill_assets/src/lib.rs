@@ -379,9 +379,9 @@ impl Pipeline {
                 input: unclaimed.clone(),
                 detail: format!(
                     "no cook rule claims {}: name a raster source *_vertex.hlsl or \
-                     *_fragment.hlsl, or a ray tracing or compute source *_raygen.hlsl, \
-                     *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl, *_intersection.hlsl or \
-                     *_compute.hlsl",
+                     *_fragment.hlsl, a compute source *_compute.hlsl, or a ray tracing source \
+                     *_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl or \
+                     *_intersection.hlsl",
                     unclaimed.display()
                 ),
             });

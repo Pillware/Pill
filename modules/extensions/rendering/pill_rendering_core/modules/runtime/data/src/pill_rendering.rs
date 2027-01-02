@@ -38,6 +38,10 @@ pub mod color_space;
 /// The world-side draw components and [`register_components`].
 pub mod components;
 
+/// glTF scene data → engine assets (feature `gltf`).
+#[cfg(feature = "gltf")]
+pub mod gltf;
+
 /// The resource a game sets its pipeline in.
 mod rendering_manager;
 
@@ -73,9 +77,9 @@ pub use assets::{
     PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
     RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
     ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
-    ShaderTextureKind, ShaderTextureSlot, TexelSource, Texture, TextureImportSettings,
-    TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_MATERIAL_PATH,
-    DEFAULT_NORMAL_TEXTURE_PATH,
+    ShaderTextureKind, ShaderTextureSlot, TexelSource, TexelsOffThread, Texture,
+    TextureImportSettings, TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE_PATH,
+    DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
 };
 pub use components::*;
 pub use rendering_manager::{AppendPipeline, RenderingManager};

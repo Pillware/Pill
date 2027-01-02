@@ -10,6 +10,7 @@
 //!   ([`camera`]).
 //! - Project debug geometry to the screen and clip it at the camera's near side
 //!   ([`projection`]).
+//! - Average a panorama into the light it gives a surface ([`environment`]).
 //! - Build an instance's model matrix ([`instance`]) and the one key a draw
 //!   queue sorts by ([`draw_order`]).
 //! - Answer a screen point with a world-space ray and test it against a mesh

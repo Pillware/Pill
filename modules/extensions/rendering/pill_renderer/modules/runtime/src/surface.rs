@@ -287,10 +287,12 @@ impl Surface {
         // reads when it expected a provider and did not get it.
         provider_host.log_provider_decisions();
         let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
-        // The temporal accumulation dispatch binds eleven storage buffers in
-        // its indirect stage; the default limit of eight would refuse it.
-        required_limits.max_storage_buffers_per_shader_stage =
-            required_limits.max_storage_buffers_per_shader_stage.max(16);
+        // The temporal accumulation dispatch binds eleven storage buffers in its indirect stage; ask
+        // for 16, capped at the adapter's limit, which a browser's WebGPU keeps lower (10 in Chrome).
+        required_limits.max_storage_buffers_per_shader_stage = adapter
+            .limits()
+            .max_storage_buffers_per_shader_stage
+            .min(16);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("pill renderer device"),
@@ -352,6 +354,14 @@ impl Surface {
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         if matches!(backing, Backing::Texture(_)) {
             usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        if crate::gpu::screenshot::requested_path().is_some() {
+            if crate::gpu::screenshot::is_supported(color_format) {
+                usage |= wgpu::TextureUsages::COPY_SRC & surface_capabilities.usages;
+            }
+            if !usage.contains(wgpu::TextureUsages::COPY_SRC) {
+                warn!(target: telemetry_target::RENDERING, "no screenshot: this window's images cannot be copied");
+            }
         }
         let surface_configuration = wgpu::SurfaceConfiguration {
             usage,

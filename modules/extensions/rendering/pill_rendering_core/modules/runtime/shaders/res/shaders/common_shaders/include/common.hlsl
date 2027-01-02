@@ -77,6 +77,37 @@ struct LightParams
 [[vk::binding(1, 0)]]
 ConstantBuffer<LightParams> lights;
 
+// Light as a half float target can hold it. A brighter value would be stored as infinity,
+// and blurring or scaling infinity gives NaN.
+float3 storable_light(float3 light)
+{
+    return min(light, 65504.0);
+}
+
+static const float SKY_PI = 3.14159265359;
+
+// A world direction turned by the sky's rotation. A positive angle swings the sky to the left.
+float3 turn_sky(float3 direction, float degrees)
+{
+    float angle = radians(degrees);
+    float cosine = cos(angle);
+    float sine = sin(angle);
+    return float3(
+        cosine * direction.x + sine * direction.z,
+        direction.y,
+        -sine * direction.x + cosine * direction.z
+    );
+}
+
+// Where a unit direction lands on a panorama: the rule `equirect_uv` states in Rust.
+float2 equirect_uv(float3 direction)
+{
+    return float2(
+        0.5 + atan2(direction.x, -direction.z) / (2.0 * SKY_PI),
+        0.5 - asin(clamp(direction.y, -1.0, 1.0)) / SKY_PI
+    );
+}
+
 // Corner `vertex_index` of the triangle a fullscreen pass draws: three vertices,
 // no vertex buffer, no input struct.
 //

@@ -37,6 +37,6 @@ PixelOutput fs_main(LitVaryings input)
     float3 albedo = sampled.rgb * material.base_color.rgb;
     float3 colour = apply_fog(builtin_light(albedo, input.TBN_normal), input.world_position);
 
-    result.output = float4(colour, sampled.a);
+    result.output = float4(storable_light(colour), sampled.a);
     return result;
 }

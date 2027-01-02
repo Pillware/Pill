@@ -23,10 +23,7 @@ use pill_rendering_shaders::pipelines::{
 };
 
 // Current crate
-use crate::{
-    gpu::{readback::read_buffers_blocking, texture_uploader::padded_row_bytes},
-    renderer::Renderer,
-};
+use crate::{gpu::readback::read_texture_level, renderer::Renderer};
 
 /// The first surface, in pixels.
 pub(crate) const SIZE: (u32, u32) = (320, 200);
@@ -158,36 +155,7 @@ impl Picture {
 
 fn read_picture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Picture {
     let size = (texture.width(), texture.height());
-    let row_bytes = padded_row_bytes(size.0, 4);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("test picture"),
-        size: u64::from(row_bytes) * u64::from(size.1),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
-    queue.submit([encoder.finish()]);
-    let sources = [(&buffer, buffer.size())];
-    let rgba = read_buffers_blocking(device, queue, "test picture", &sources, |bytes| {
-        bytes[0]
-            .chunks_exact(row_bytes as usize)
-            .flat_map(|row| &row[..(size.0 * 4) as usize])
-            .copied()
-            .collect()
-    })
-    .expect("the GPU hands the picture back");
+    let rgba = read_texture_level(device, queue, texture, 0);
     Picture { size, rgba }
 }
 
@@ -465,6 +433,28 @@ fn one_surface_draws_the_scene() {
         path.display()
     );
     assert_ne!(picture.pixel(2, 2), picture.pixel(160, 100));
+}
+
+#[test]
+fn first_load_is_loading_until_everything_is_uploaded() {
+    let Some(mut stage) = Stage::new() else {
+        return;
+    };
+    build_scene(stage.world());
+    for _ in 0..MAX_WARM_UP_FRAMES {
+        if stage.draw() == FrameOutcome::Skipped {
+            continue;
+        }
+        let assets = stage.engine.world().get_resource::<AssetManager>();
+        let manager = &stage.renderer.rendering_resources_manager;
+        let uploaded = manager.is_caught_up(assets.expect("registered"));
+        assert_eq!(stage.renderer.is_loading(), !uploaded);
+        if uploaded {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("assets are still uploading after {MAX_WARM_UP_FRAMES} frames");
 }
 
 #[test]

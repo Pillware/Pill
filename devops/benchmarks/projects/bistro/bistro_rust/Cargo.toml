@@ -15,7 +15,7 @@ pill_engine = { path = "../../../../../modules/engine/pill_engine" }
 pill_core = { path = "../../../../../modules/engine/pill_core" }
 # Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
 # `default-features = false` keeps its module exports out of this project's DLL.
-pill_rendering = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
+pill_rendering = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false, features = ["gltf"] }
 serde = { version = "1", features = ["derive"] }
 # The rail's curve: the engine's Catmull-Rom.
 pill_spline = { path = "../../../../../modules/extensions/pill_spline/modules/runtime", default-features = false }

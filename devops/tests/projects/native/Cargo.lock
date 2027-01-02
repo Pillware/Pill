@@ -472,6 +472,7 @@ dependencies = [
  "crossbeam-utils",
  "either",
  "glam",
+ "js-sys",
  "libc",
  "libm",
  "memchr",

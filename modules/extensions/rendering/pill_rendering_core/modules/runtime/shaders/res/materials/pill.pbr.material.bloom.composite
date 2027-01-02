@@ -5,7 +5,7 @@ asset:
   shader: 2855ec78709cbdb01cd7bbdc3685687b
   textures: {}
   parameters:
-    # How much of the bloom is added back over the lit image.
+    # The share of the light the bloom spreads, from 0 to 1.
     strength:
-      Scalar: 0.6
+      Scalar: 0.04
   rendering_order: 255

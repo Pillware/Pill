@@ -545,6 +545,7 @@ impl Renderer {
         let submission = self.state.finish_surface_frame(
             recording.earlier,
             recording.encoder,
+            id,
             opened.image,
             opened.viewport,
         )?;
