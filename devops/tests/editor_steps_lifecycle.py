@@ -62,6 +62,7 @@ from core.editor_log_tokens import (
     QUIT_REQUESTED_TOKEN,
     RECOVERED_STATE_TOKEN,
     REDRAW_ON_DEMAND_TOKEN,
+    SAFE_MODE_RETRY_BUTTON_TOKEN,
     SAFE_MODE_RETRY_TOKEN,
     SAFE_MODE_TOKEN,
     SCENE_NEW_TOKEN,
@@ -80,7 +81,7 @@ from core.editor_log_tokens import (
 )
 
 
-from editor_step_support import print_ok
+from editor_step_support import print_ok, window_scale_factor
 
 # The clipboard and window helpers bind Win32 and refuse to import elsewhere;
 # the checks that use them run only where they exist.
@@ -92,7 +93,7 @@ else:
 
 
 def run_lifecycle_steps(session: EditorSession, binary: Path, project: str) -> None:
-    """Runs the seven step areas that follow the main session, in order."""
+    """Runs the step areas that follow the main session, in order."""
     step_11_layout_survives_restart(session, binary, project)
     step_11b_recovery_after_unclean_exit(binary, project)
     step_12_redraw_cadence(binary, project)
@@ -100,6 +101,7 @@ def run_lifecycle_steps(session: EditorSession, binary: Path, project: str) -> N
     step_14_module_panels(session, binary, project)
     step_15_close_during_start(binary, project)
     step_16_terminal_interrupt(binary, project)
+    step_17_window_close(binary, project)
 
 
 AREAS = (
@@ -155,6 +157,11 @@ AREAS = (
         run=lambda context: step_16_terminal_interrupt(
             context.binary, context.project
         ),
+    ),
+    StepArea(
+        name="window_close",
+        order=17.4,
+        run=lambda context: step_17_window_close(context.binary, context.project),
     ),
 )
 
@@ -1068,11 +1075,23 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
                 "the safe-mode panel did not name the shell's source: {}".format(located)
             )
             print_ok("safe mode showed the shell's error with its location")
-            # Fix the source, then press the panel's Retry through the same
-            # path the button calls.
+            # Fix the source, then click the panel's Retry. The button sits
+            # below the error rows, so its last reported place is the one to
+            # click. Rectangles are in points and `click` takes pixels.
             session.edit_source(shell_source, shell_text)
+            button_places = re.findall(
+                log_layout.message_then_fields_pattern(re.escape(SAFE_MODE_RETRY_BUTTON_TOKEN), r"\s+x=([\d.]+)\s+y=([\d.]+)\s+width=([\d.]+)\s+height=([\d.]+)"),
+                safe.text(),
+            )
+            assert button_places, "the safe-mode panel reported no Retry button"
+            left, top, width, height = (float(coordinate) for coordinate in button_places[-1])
+            scale_factor = window_scale_factor(safe)
             retry_begin = safe.length()
-            safe.send("safe_mode retry")
+            safe.send(
+                "click {:.0f} {:.0f}".format(
+                    (left + width / 2) * scale_factor, (top + height / 2) * scale_factor
+                )
+            )
             safe.wait(
                 re.escape(SAFE_MODE_RETRY_TOKEN), 60, "the safe-mode retry", retry_begin
             )
@@ -1197,3 +1216,32 @@ def step_16_terminal_interrupt(binary: Path, project: str) -> None:
         print_ok("the terminal's interrupt quit the editor cleanly")
     finally:
         interrupted.close()
+
+
+# Closes a running editor's window and checks that it quits like the menu does.
+def step_17_window_close(binary: Path, project: str) -> None:
+    """The window's close request saves the layout and exits with code 0.
+
+    The message is the one Alt+F4 and the taskbar end in. Windows only: the
+    helper that posts it binds Win32.
+    """
+    if sys.platform != "win32":
+        print_ok("SKIP the window's close request: the window helpers need Windows")
+        return
+    closed = EditorSession(
+        "egui", "window_close", project=project, test_seconds=120, binary=binary
+    )
+    closed.start(editor_settings={"editor.continuous_redraw": True})
+    try:
+        # A drawn frame means the start is over, so the request reaches the
+        # window's own handler and not the start-up splash.
+        closed.wait(re.escape(FRAME_HEARTBEAT_TOKEN), 120, "the first drawn frames")
+        assert win_windows.close_process_windows(closed.process.pid) > 0, (
+            "the running editor showed no window to close"
+        )
+        exit_code = closed.wait_exit(30)
+        assert exit_code == 0, "the closed editor exited with {}".format(exit_code)
+        closed.wait(re.escape(LAYOUT_SAVED_TOKEN), 10, "the saved layout")
+        print_ok("closing the window saved the layout and quit cleanly")
+    finally:
+        closed.close()

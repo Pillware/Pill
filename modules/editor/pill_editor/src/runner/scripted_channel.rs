@@ -1607,9 +1607,9 @@ impl EditorWindow {
             ),
             ScriptedCommand::Undo => self.scripted_undo(),
             ScriptedCommand::Redo => self.scripted_redo(),
-            ScriptedCommand::Copy => self.scripted_clipboard(ClipboardAction::Copy),
-            ScriptedCommand::Cut => self.scripted_clipboard(ClipboardAction::Cut),
-            ScriptedCommand::Paste => self.scripted_clipboard(ClipboardAction::Paste),
+            ScriptedCommand::Copy => self.queue_clipboard_action(ClipboardAction::Copy),
+            ScriptedCommand::Cut => self.queue_clipboard_action(ClipboardAction::Cut),
+            ScriptedCommand::Paste => self.queue_clipboard_action(ClipboardAction::Paste),
             ScriptedCommand::PauseToggle => self.scripted_pause_toggle(),
             ScriptedCommand::Play => self.scripted_play(),
             ScriptedCommand::Stop => self.scripted_stop(),
@@ -1803,10 +1803,10 @@ impl EditorWindow {
         );
     }
 
-    /// Runs one scripted clipboard command (`command editor.copy/cut/paste`).
-    /// It queues the same request the Edit menu's rows queue, so the test
-    /// channel drives the menu's own path.
-    pub(super) fn scripted_clipboard(&mut self, action: ClipboardAction) {
+    /// Runs one clipboard command, for its chord and for the scripted
+    /// `command editor.copy/cut/paste`. It queues the same request the Edit
+    /// menu's rows queue.
+    pub(super) fn queue_clipboard_action(&mut self, action: ClipboardAction) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let selection = world
             .get_resource::<EditorSelection>()

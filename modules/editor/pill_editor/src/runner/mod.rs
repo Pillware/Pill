@@ -646,12 +646,13 @@ impl ApplicationHandler for EditorApplication {
         let is_redraw_requested = matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested => {
-                // The window is not closed here. The quit flag ends the next
-                // frame, and `about_to_wait` runs the shutdown while the loop is
-                // still turning. Closing the window straight away would destroy
-                // the surface the closing splash draws the release into.
+                // The window is not closed here. The request saves the layout
+                // and sets the quit flag, which ends the next frame, and
+                // `about_to_wait` runs the shutdown while the loop is still
+                // turning. Closing the window straight away would destroy the
+                // surface the closing splash draws the release into.
                 if is_main_window {
-                    editor_window.quit_requested = true;
+                    editor_window.request_quit();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -2195,6 +2196,33 @@ impl EditorWindow {
         pill_editor_core::layout::write_recovery(&document);
     }
 
+    /// Clears the Console's selected rows when a new entity or asset is
+    /// selected.
+    ///
+    /// Ctrl+C copies the Console's rows while any are selected, and the shared
+    /// selection otherwise. Clearing the rows makes it copy whichever the
+    /// person selected last. A selection that only became empty keeps the rows,
+    /// because nothing replaced them.
+    fn clear_replaced_console_selection(&mut self) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let Some(selection) = world.get_resource::<EditorSelection>() else {
+            return;
+        };
+        if selection.entities() == self.last_selected_entities
+            && selection.asset_path() == self.last_selected_asset_path.as_deref()
+        {
+            return;
+        }
+        self.last_selected_entities = selection.entities().to_vec();
+        self.last_selected_asset_path = selection.asset_path().map(str::to_string);
+        if self.last_selected_entities.is_empty() && self.last_selected_asset_path.is_none() {
+            return;
+        }
+        if let Some(shell_state) = world.get_resource_mut::<EditorShellState>() {
+            shell_state.console_session.selection.clear();
+        }
+    }
+
     /// Publish the shared selection as the renderer's outline set: the orange
     /// outline drawn around every selected entity, whether the Entities tab or
     /// a scene pick moved the selection. One resource write per change, before
@@ -2319,6 +2347,9 @@ impl EditorWindow {
                 CommandAction::ToggleUiDebugger => self.toggle_ui_debugger(),
                 CommandAction::GameInputRelease => self.release_game_input("shortcut"),
                 CommandAction::ResetLayout => self.reset_layout(),
+                CommandAction::Clipboard(clipboard_action) => {
+                    self.queue_clipboard_action(clipboard_action)
+                }
             }
         } else {
             // The registry only resolves ids something registered, so an id
@@ -4728,9 +4759,9 @@ impl EditorWindow {
 
     /// Leave the editor: write the dock layout, then set the quit flag.
     ///
-    /// Every way out - the menu, the scripted channel, the test deadline -
-    /// comes through here, so the layout a restart loads is always the one
-    /// the last session ended with.
+    /// Every way out - the menu, the window's close request, the scripted
+    /// channel, the test deadline - comes through here, so the layout a restart
+    /// loads is always the one the last session ended with.
     fn request_quit(&mut self) {
         // The dock's module tabs name slots; the ids they stood for are what
         // the next run needs, so they are written first.
@@ -5936,6 +5967,8 @@ enum CommandAction {
     GameInputRelease,
     /// Put the default dock layout back.
     ResetLayout,
+    /// Copy or cut the selection, or paste what the OS clipboard holds.
+    Clipboard(ClipboardAction),
 }
 
 /// What an invocation is about, as the log line spells it.
@@ -6069,6 +6102,9 @@ fn command_action(command_id: &str) -> Option<CommandAction> {
         "editor.ui_debugger_toggle" => Some(CommandAction::ToggleUiDebugger),
         "editor.game_input_release" => Some(CommandAction::GameInputRelease),
         "editor.reset_layout" => Some(CommandAction::ResetLayout),
+        "editor.copy" => Some(CommandAction::Clipboard(ClipboardAction::Copy)),
+        "editor.cut" => Some(CommandAction::Clipboard(ClipboardAction::Cut)),
+        "editor.paste" => Some(CommandAction::Clipboard(ClipboardAction::Paste)),
         _ => None,
     }
 }
@@ -6695,6 +6731,21 @@ mod tests {
             command_action("editor.game_input_release"),
             Some(CommandAction::GameInputRelease)
         );
+    }
+
+    /// The clipboard chords run the Edit menu's own actions.
+    #[test]
+    fn the_clipboard_commands_map_to_their_actions() {
+        for (command_id, clipboard_action) in [
+            ("editor.copy", ClipboardAction::Copy),
+            ("editor.cut", ClipboardAction::Cut),
+            ("editor.paste", ClipboardAction::Paste),
+        ] {
+            assert_eq!(
+                command_action(command_id),
+                Some(CommandAction::Clipboard(clipboard_action))
+            );
+        }
     }
 
     /// A still RMB press stays a click, and the pointer must travel past the

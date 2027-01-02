@@ -236,6 +236,19 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         assert payload.get("pill") == 1, "the payload's version is not 1"
         print_ok("the copy reached the OS clipboard as an entity payload")
 
+        # The chords the Edit menu shows run the same actions.
+        win_clipboard.clear()
+        begin = session.length()
+        session.send("key ctrl+c")
+        session.wait(
+            re.escape(CLIPBOARD_WRITTEN_TOKEN), 30, "the copy chord's write", begin
+        )
+        payload = json.loads(win_clipboard.read_payload())
+        assert payload.get("kind") == "entity", (
+            "Ctrl+C did not copy the selected entity: {}".format(payload)
+        )
+        print_ok("Ctrl+C copied the selected entity")
+
         component_payload = {
             "pill": 1,
             "kind": "component",
@@ -244,7 +257,7 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         win_clipboard.write_payload(json.dumps(component_payload))
         begin = session.length()
         applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
-        session.send("command editor.paste")
+        session.send("key ctrl+v")
         session.wait(
             log_layout.message_then_fields_pattern(re.escape(CLIPBOARD_PASTED_TOKEN), r'\s+kind="component"'),
             30,
@@ -278,7 +291,7 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
                 session.read_since(begin)[-600:]
             )
         )
-        print_ok("a component paste applied and undid in one step")
+        print_ok("a Ctrl+V component paste applied and undid in one step")
     else:
         print_ok("SKIP the OS clipboard round trip: the clipboard helpers need Windows")
 

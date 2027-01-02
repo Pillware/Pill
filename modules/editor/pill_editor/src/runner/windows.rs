@@ -1207,16 +1207,22 @@ impl EditorWindow {
         }
         let logical_width = self.size.0 as f32 / self.scale_factor;
         let logical_height = self.size.1 as f32 / self.scale_factor;
-        let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(logical_width, logical_height),
-            )),
-            viewports: pill_editor_core::input::build_root_viewport(self.scale_factor),
+        let fallback_context = self.fallback_context.clone();
+        // The shell module owns the world's `EditorShellInput`, so without it
+        // nothing else takes the events the window collected for the UI.
+        let fallback_input = EditorShellInput {
+            window_size: pill_core::math::Vector2f::new(logical_width, logical_height),
+            scale_factor: self.scale_factor,
+            focused: self.focused,
+            elapsed_seconds: self.started_at.elapsed().as_secs_f64(),
+            input_events: std::mem::take(&mut self.shell_events),
+            cursor_position: self.shell_cursor,
             ..Default::default()
         };
-        let fallback_context = self.fallback_context.clone();
+        let held_modifiers = fallback_context.input(|input| input.modifiers);
+        let raw_input = pill_editor_core::input::build_raw_input(&fallback_input, held_modifiers);
         let mut retry_requested = false;
+        let mut retry_button_rect = egui::Rect::NOTHING;
         let problems: Vec<(String, String, String)> = self
             .notices
             .problems
@@ -1259,8 +1265,10 @@ impl EditorWindow {
                         });
                 }
                 ui.separator();
+                let retry_button = ui.add(egui::Button::new("Retry"));
+                retry_button_rect = retry_button.rect;
                 if pill_editor_core::tooltip::on_hover_text(
-                    ui.add(egui::Button::new("Retry")),
+                    retry_button,
                     "rebuild and load the shell module",
                 )
                 .clicked()
@@ -1269,6 +1277,19 @@ impl EditorWindow {
                 }
             });
         });
+        // The button's place, so a scripted run can press it as a person does.
+        if self.test_channel.is_some() && self.reported_retry_button_rect != Some(retry_button_rect)
+        {
+            self.reported_retry_button_rect = Some(retry_button_rect);
+            debug!(
+                target: telemetry_target::EDITOR,
+                x = retry_button_rect.min.x,
+                y = retry_button_rect.min.y,
+                width = retry_button_rect.width(),
+                height = retry_button_rect.height(),
+                "safe mode retry button"
+            );
+        }
         if retry_requested {
             self.retry_shell_module();
         }

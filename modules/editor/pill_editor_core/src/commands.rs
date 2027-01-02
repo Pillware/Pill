@@ -902,10 +902,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Unity, "ctrl+y")
             .bind(Godot, "ctrl+shift+z")
             .bind(Unreal, "ctrl+y"),
-        // The clipboard commands have no built-in action: a ctrl+c/x/v press
-        // resolves to them and queues an invocation no module takes, so it
-        // changes nothing in the world. A focused text field's own Edit
-        // handling is what carries the key.
+        // The executable runs these on the selected entity or asset. A focused
+        // text field takes the chords first, for its own text.
         CommandSpec::new("editor.copy", "Copy")
             .with_menu_path(&["Edit", "Copy"])
             .bind(Pill, "ctrl+c")

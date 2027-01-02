@@ -294,6 +294,7 @@ impl EditorWindow {
         // gizmo handles for that selection and the active tool's element
         // handles.
         self.publish_selection_outline();
+        self.clear_replaced_console_selection();
         self.publish_gizmo_selection();
         self.publish_gizmo_geometry();
         self.publish_element_handles();

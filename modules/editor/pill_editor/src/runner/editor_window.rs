@@ -138,6 +138,8 @@ pub(super) struct EditorWindow {
     pub(super) fallback_context: egui::Context,
     /// Whether the fallback UI was reported already.
     pub(super) reported_fallback: bool,
+    /// Where the fallback UI's Retry button was last reported, in points.
+    pub(super) reported_retry_button_rect: Option<egui::Rect>,
     /// The window events not yet pushed into the engine's input.
     pub(super) pending_events: Vec<InputEvent>,
     /// The editor's own windows' events, not yet handed to the shell.
@@ -160,6 +162,11 @@ pub(super) struct EditorWindow {
     /// The entities the renderer's outline set currently names, so the world
     /// resource is written once per selection change.
     pub(super) outlined_entities: Vec<Entity>,
+    /// The selected entities as the last frame saw them, so a new selection
+    /// clears the Console's selected rows.
+    pub(super) last_selected_entities: Vec<Entity>,
+    /// The selected asset as the last frame saw it, for the same reason.
+    pub(super) last_selected_asset_path: Option<String>,
     /// The UI rectangles the shell reported last frame, in logical points.
     /// A click inside one belongs to the UI, not the scene.
     pub(super) overlay_regions: Vec<ShellRect>,
@@ -1048,6 +1055,7 @@ impl EditorWindow {
                 fallback_context
             },
             reported_fallback: false,
+            reported_retry_button_rect: None,
             pending_events: Vec::new(),
             shell_events: Vec::new(),
             shell_cursor: None,
@@ -1055,6 +1063,8 @@ impl EditorWindow {
             scene_cursor: vec![None; DEFAULT_SCENE_VIEW_COUNT],
             press_pick: None,
             outlined_entities: Vec::new(),
+            last_selected_entities: Vec::new(),
+            last_selected_asset_path: None,
             overlay_regions: Vec::new(),
             scene_rects: Vec::new(),
             gizmo_drag: None,
