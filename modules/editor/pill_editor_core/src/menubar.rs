@@ -806,6 +806,7 @@ mod tests {
                 assert_eq!(
                     commands,
                     vec![EditorCommand::CreateEntity {
+                        placeholder: None,
                         components: Vec::new()
                     }]
                 );

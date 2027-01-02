@@ -91,7 +91,8 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     session.wait(re.escape(SCENE_GRID_TOKEN), 30, "the grid dumped", step_begin)
     on_line = session.find(SCENE_GRID_PATTERN, step_begin)
     assert on_line, session.read_since(begin)[-400:]
-    assert on_line.group(1) == "true" and on_line.group(3) == "1,2,3", on_line.group(0)
+    scene_surfaces = f"1,2,{state.third_scene_surface}"
+    assert on_line.group(1) == "true" and on_line.group(3) == scene_surfaces, on_line.group(0)
     print_ok(f"the grid is on over the scene viewports ({on_line.group(3)})")
     begin = session.length()
     run_palette_command(session, "Grid")
@@ -422,6 +423,6 @@ AREA = StepArea(
     name="menus_and_dock",
     order=10,
     run=_area_entry,
-    needs=(),
+    needs=("third_scene_surface",),
     provides=("showcase_rows", "slider",),
 )

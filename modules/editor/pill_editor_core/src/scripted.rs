@@ -291,6 +291,16 @@ pub enum ScriptedCommand {
     /// `scene save [<path>]` - write the world to the open scene, or to
     /// `path` when one is given.
     SceneSave(Option<String>),
+    /// `scene replace` - save over a file that changed outside the editor, the
+    /// scripted stand-in for the prompt's Replace button.
+    SceneReplaceFile,
+    /// `scene keep` - close the question about a changed scene file, the
+    /// scripted stand-in for the prompt's Keep and Cancel buttons.
+    SceneKeepOpen,
+    /// `scene recover` - open the unsaved scene a previous run left.
+    SceneRecover,
+    /// `scene discard_recovery` - decline that scene and delete its copy.
+    SceneDiscardRecovery,
     /// `dialog set name <text>` - type into the open asset dialog's name field.
     DialogSetName(String),
     /// `dialog submit` - press the open asset dialog's confirm button.
@@ -1318,38 +1328,46 @@ fn reset(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     }
 }
 
-/// `scene new|open <path>|save [<path>]`.
+/// `scene new|open <path>|save [<path>]|replace|keep|recover|discard_recovery`.
 ///
 /// # Errors
 ///
 /// Returns an error when the action is missing or unknown, and when `open`
 /// names no path.
 fn scene(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
-    let parsed_command = match cursor.word() {
-        Some("new") => ScriptedCommand::SceneNew,
-        Some("open") => {
-            // Take the rest of the line, so a path with spaces in it parses.
-            // The header promises as much, and `save` below reads a path the
-            // same way.
-            let path = cursor.text("scene open needs a .scene path")?;
-            ScriptedCommand::SceneOpen(path)
-        }
-        // Save with no path writes the open scene; one argument is a save-as.
-        Some("save") => {
-            let path = if cursor.rest().is_empty() {
-                None
-            } else {
-                Some(cursor.text("scene save takes at most one path")?)
-            };
-            ScriptedCommand::SceneSave(path)
-        }
-        Some(other) => {
-            return Err(ParseError::new(format!(
-                "unknown scene action '{other}' (new, open, save)"
-            )))
-        }
-        None => return Err(ParseError::new("scene needs an action (new, open, save)")),
-    };
+    let parsed_command =
+        match cursor.word() {
+            Some("new") => ScriptedCommand::SceneNew,
+            Some("replace") => ScriptedCommand::SceneReplaceFile,
+            Some("keep") => ScriptedCommand::SceneKeepOpen,
+            Some("recover") => ScriptedCommand::SceneRecover,
+            Some("discard_recovery") => ScriptedCommand::SceneDiscardRecovery,
+            Some("open") => {
+                // Take the rest of the line, so a path with spaces in it parses.
+                // The header promises as much, and `save` below reads a path the
+                // same way.
+                let path = cursor.text("scene open needs a .scene path")?;
+                ScriptedCommand::SceneOpen(path)
+            }
+            // Save with no path writes the open scene; one argument is a save-as.
+            Some("save") => {
+                let path = if cursor.rest().is_empty() {
+                    None
+                } else {
+                    Some(cursor.text("scene save takes at most one path")?)
+                };
+                ScriptedCommand::SceneSave(path)
+            }
+            Some(other) => {
+                return Err(ParseError::new(format!(
+                    "unknown scene action '{other}' (new, open, save, replace, keep, \
+                 recover, discard_recovery)"
+                )))
+            }
+            None => return Err(ParseError::new(
+                "scene needs an action (new, open, save, replace, keep, recover, discard_recovery)",
+            )),
+        };
     cursor.finish("scene")?;
     Ok(parsed_command)
 }
@@ -2764,6 +2782,22 @@ mod tests {
             Accept {
                 line: "scene open \"res/my scene.scene\"",
                 command: ScriptedCommand::SceneOpen("res/my scene.scene".to_string()),
+            },
+            Accept {
+                line: "scene replace",
+                command: ScriptedCommand::SceneReplaceFile,
+            },
+            Accept {
+                line: "scene keep",
+                command: ScriptedCommand::SceneKeepOpen,
+            },
+            Accept {
+                line: "scene recover",
+                command: ScriptedCommand::SceneRecover,
+            },
+            Accept {
+                line: "scene discard_recovery",
+                command: ScriptedCommand::SceneDiscardRecovery,
             },
             Accept {
                 line: "edit asset meta textures/s16_stage.png",

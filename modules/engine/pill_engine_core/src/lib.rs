@@ -164,7 +164,7 @@ pub use assets::metadata::{
     MetadataSource, PendingReimport, ReimportOutcome, ReimportStart,
 };
 pub use assets::reference::AssetReference;
-pub use assets::standalone::{render_standalone, StandaloneAsset};
+pub use assets::standalone::{hash_file_content, render_standalone, StandaloneAsset};
 pub use assets::storage::{
     Asset, AssetBindingError, AssetBindingResult, AssetGuid, AssetLoadError, AssetLoadResult,
     AssetLoader, AssetManager, Handle,
@@ -216,19 +216,23 @@ pub use frame_breakdown::{
     FrameStepTiming, SystemTiming,
 };
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
-pub use hot_reload::persistence::{PersistResourceManifestEntry, ResourceSnapshot};
+pub use hot_reload::persistence::{
+    PersistResourceManifestEntry, ResetComponentType, ResourceSnapshot,
+};
 pub use pill_core::DynamicBuffer;
 pub use reflection::component_field::{
     parse_enum_tag, ComponentFieldError, EnumFieldTag, FieldValue,
 };
 pub use reflection::component_fields::{ComponentFieldId, ComponentFields};
 pub use reflection::{component_field, component_fields, component_registry, type_names};
+pub use scene::field_encoding::{decode_field_value, encode_field_value, SavedReferenceReader};
 pub use scene::saved_references::{
     restore_asset_reference, saved_reference, SavedAssetReference, SavedEntityLink,
     SavedEntityLinks, SavedReference,
 };
 pub use scene::scene::{
     load_scene, save_scene, Scene, SceneDocument, SceneEntity, SceneLoad, SceneSave,
+    UnresolvedReference, SCENE_VERSION,
 };
 pub use scene::startup_scene::{apply_startup_scene, queue_startup_scene, StartupScene};
 pub use services::cursor::{CursorMode, CursorRequest};

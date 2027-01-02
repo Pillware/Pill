@@ -39,6 +39,7 @@ pub use caption::paint_caption_accent_line;
 pub use caption::paint_caption_button_glyph;
 pub use caption::register_caption_edges;
 pub use caption::CaptionButton;
+pub use caption::UNSAVED_SCENE_MARK;
 pub use caption::UNTITLED_SCENE_NAME;
 
 /// The [`bar`] module: the menu bar's rows and the actions they run.

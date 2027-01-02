@@ -221,6 +221,13 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
         Err(error) => return error.to_compile_error().into(),
     };
 
+    // Record how to reach the buffer of each list field, so a scene, an undo
+    // step and the clipboard can carry its elements.
+    let container_field_records = match build_container_field_records(&input, ident) {
+        Ok(container_field_records) => container_field_records,
+        Err(error) => return error.to_compile_error().into(),
+    };
+
     let register_fn_name = format_ident!("__pill_register_{}", ident);
     let registration_call = if persistable {
         quote! {
@@ -403,6 +410,7 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
         fn #register_fn_name(world: &mut ::pill_engine::World) {
             #registration_call
             #asset_field_records
+            #container_field_records
         }
 
         ::pill_engine::submit! {
@@ -437,7 +445,7 @@ fn handle_field_records(
     };
     let mut asset_field_records = Vec::new();
     for field in &fields.named {
-        let Some(asset) = handle_type_argument(&field.ty) else {
+        let Some(asset) = handle_type_argument(find_element_type(&field.ty)) else {
             continue;
         };
         let field_name = field
@@ -455,6 +463,79 @@ fn handle_field_records(
         });
     }
     Ok(quote! { #(#asset_field_records)* })
+}
+
+/// Builds the statements that record the fields of a component that own data.
+///
+/// Each `Vec` and `DynamicBuffer` field records how its buffer is reached. A
+/// `String` field needs no record, because the engine knows its type. Any
+/// other field whose type owns something is listed as unbuildable.
+fn build_container_field_records(
+    input: &DeriveInput,
+    type_ident: &syn::Ident,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let syn::Data::Struct(data) = &input.data else {
+        return Ok(quote! {});
+    };
+    let syn::Fields::Named(fields) = &data.fields else {
+        return Ok(quote! {});
+    };
+    let mut container_field_records = Vec::new();
+    let mut other_field_checks = Vec::new();
+    for field in &fields.named {
+        let field_type = &field.ty;
+        let field_name = field
+            .ident
+            .as_ref()
+            .expect("named field has an identifier")
+            .to_string();
+        match field_type_tag(field_type, true)?.heap_field_kind {
+            Some(HeapFieldKind::String) => {}
+            Some(
+                HeapFieldKind::Vec { .. }
+                | HeapFieldKind::DynamicBuffer { .. }
+                | HeapFieldKind::VecString,
+            ) => container_field_records.push(quote! {
+                world.record_container_field::<#field_type>(
+                    ::pill_engine::ComponentId::of::<#type_ident>(),
+                    #field_name,
+                );
+            }),
+            None => other_field_checks.push(quote! {
+                (#field_name, ::core::mem::needs_drop::<#field_type>())
+            }),
+        }
+    }
+    Ok(quote! {
+        {
+            #(#container_field_records)*
+            let field_checks: &[(&'static str, bool)] = &[#(#other_field_checks),*];
+            world.record_unbuildable_fields(
+                ::pill_engine::ComponentId::of::<#type_ident>(),
+                field_checks
+                    .iter()
+                    .filter(|(_, owns_data)| *owns_data)
+                    .map(|(field_name, _)| *field_name)
+                    .collect(),
+            );
+        }
+    })
+}
+
+/// The element type of an array, a `Vec` or a `DynamicBuffer`, and the type
+/// itself for any other field.
+fn find_element_type(field_type: &syn::Type) -> &syn::Type {
+    match field_type {
+        syn::Type::Array(array) => &array.elem,
+        syn::Type::Path(path) => match path.path.segments.last() {
+            Some(segment) if segment.ident == "Vec" || segment.ident == "DynamicBuffer" => {
+                container_element_type(Some(segment), &segment.ident.to_string())
+                    .unwrap_or(field_type)
+            }
+            _ => field_type,
+        },
+        _ => field_type,
+    }
 }
 
 /// The `T` of a `Handle<T>` type, written with any path prefix.

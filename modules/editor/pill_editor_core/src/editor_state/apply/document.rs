@@ -26,6 +26,7 @@ use pill_engine::Engine;
 // Current crate
 use super::CommandOutcome;
 use super::*;
+use crate::scene_workflow::ChangedFilePolicy;
 
 /// Applies one document command.
 ///
@@ -41,7 +42,9 @@ use super::*;
 /// - a scene cannot be imported, written or read back, or no guid can be read
 ///   or made for it;
 /// - a save finds no open scene, or the engine has no asset directory,
-///   registered asset types or `AssetManager` to write with.
+///   registered asset types or `AssetManager` to write with;
+/// - a save finds that the scene's file changed outside the editor;
+/// - a recovery is accepted or declined while no scene is offered.
 ///
 /// # Panics
 ///
@@ -312,15 +315,48 @@ pub(super) fn apply(
         }
 
         EditorCommand::SceneSave => {
-            crate::scene_workflow::write_scene(engine, None)
+            crate::scene_workflow::write_scene(engine, None, ChangedFilePolicy::Ask)
+                .map_err(|error| format!("{command:?}: {error}"))?;
+            Ok(CommandOutcome::plain())
+        }
+
+        EditorCommand::SceneReplaceFile => {
+            crate::scene_workflow::write_scene(engine, None, ChangedFilePolicy::Replace)
+                .map_err(|error| format!("{command:?}: {error}"))?;
+            Ok(CommandOutcome::plain())
+        }
+
+        EditorCommand::SceneKeepOpen => {
+            if let Some(session) = engine
+                .world_mut()
+                .get_resource_mut::<crate::scene_workflow::SceneSession>()
+            {
+                session.file_watch.dismiss_question();
+            }
+            pill_core::info!(target: telemetry_target::EDITOR, "scene kept open");
+            Ok(CommandOutcome::plain())
+        }
+
+        EditorCommand::SceneRecover => {
+            crate::scene_recovery::recover_scene(engine)
+                .map_err(|error| format!("{command:?}: {error}"))?;
+            Ok(CommandOutcome::plain())
+        }
+
+        EditorCommand::SceneDiscardRecovery => {
+            crate::scene_recovery::discard_recovery(engine.world_mut())
                 .map_err(|error| format!("{command:?}: {error}"))?;
             Ok(CommandOutcome::plain())
         }
 
         EditorCommand::SceneSaveAs { path } => {
             let scene_file_name = crate::scene_workflow::build_scene_file_name(path);
-            crate::scene_workflow::write_scene(engine, Some(&scene_file_name))
-                .map_err(|error| format!("{command:?}: {error}"))?;
+            crate::scene_workflow::write_scene(
+                engine,
+                Some(&scene_file_name),
+                ChangedFilePolicy::Ask,
+            )
+            .map_err(|error| format!("{command:?}: {error}"))?;
             Ok(CommandOutcome::plain())
         }
 

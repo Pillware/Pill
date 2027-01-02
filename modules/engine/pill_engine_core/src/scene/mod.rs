@@ -19,6 +19,9 @@
 //! [`scene`] are re-exported here as well. `crate::scene::Scene` resolves, and
 //! `crate::scene::scene::Scene` names the same type.
 
+/// How one field's value is stored in a document.
+pub mod field_encoding;
+
 /// The saved form of asset and entity references: a guid and a stable id, plus
 /// what a later run needs to find the target again.
 pub mod saved_references;

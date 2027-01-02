@@ -215,6 +215,9 @@ impl EditorWindow {
         // `EditorCommand` contract names. A failed command never aborts the
         // rest of the batch.
         self.apply_pending_commands();
+        // The open scene's file is checked right after the commands that may
+        // have saved or opened it.
+        self.watch_scene_file();
         // The cameras the navigation gizmo asked to move, and any snap still
         // animating. Both belong to this executable, so they are applied beside
         // the command drain rather than through it.

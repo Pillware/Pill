@@ -142,6 +142,14 @@ pub(crate) fn date_file(path: &Path, modified_at: SystemTime) {
         .unwrap_or_else(|error| panic!("set the modification time of {}: {error}", path.display()));
 }
 
+/// Serializes the tests that mount an asset directory or declare a module's
+/// resources. Both are one value for the whole process, and tests run on
+/// parallel threads.
+pub(crate) fn lock_asset_mounts() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 // =============================================================================
 // Tests
 // =============================================================================

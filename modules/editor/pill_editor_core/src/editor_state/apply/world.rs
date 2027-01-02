@@ -45,6 +45,23 @@ fn resolve_editor_origin(engine: &Engine, editor_default: ChangeOrigin) -> Chang
     }
 }
 
+/// Whether a field holds `expected_value`.
+///
+/// A write reads its field back through this rather than compare the value it
+/// was given, because the component stores the value in the field's own type.
+fn is_field_value(
+    engine: &Engine,
+    entity: Entity,
+    component: &str,
+    field: &str,
+    expected_value: &FieldValue,
+) -> bool {
+    engine
+        .world()
+        .read_component_field_in_full(entity, component, field)
+        .is_ok_and(|stored_value| stored_value == *expected_value)
+}
+
 /// Applies one world command.
 ///
 /// # Errors
@@ -73,7 +90,10 @@ pub(super) fn apply(
     command: &EditorCommand,
 ) -> Result<CommandOutcome, String> {
     match command {
-        EditorCommand::CreateEntity { components } => {
+        EditorCommand::CreateEntity {
+            components,
+            placeholder,
+        } => {
             // Step 1: Build and check every component image before touching
             // the world, so one bad seed leaves the world unchanged.
             let mut native_components: Vec<Box<dyn pill_engine::commands::ComponentAdder>> =
@@ -86,25 +106,11 @@ pub(super) fn apply(
                     .world()
                     .build_component_image(&seed.type_name, &seed.fields)
                     .map_err(|error| format!("{command:?}: {error}"))?;
-                // Two registrations claiming the same name is an error,
-                // not a guess, so the editor never writes into the wrong
-                // component's storage.
-                let component_id = engine
-                    .world()
-                    .resolve_component_id_by_name_any(&seed.type_name)
-                    .map_err(|error| format!("{command:?}: {error}"))?
-                    .ok_or_else(|| {
-                        format!("{command:?}: `{}` is not registered", seed.type_name)
-                    })?;
+                let component_id = component_image.component_id();
                 if component_id.is_native_storage() {
-                    native_components.push(Box::new(
-                        pill_engine::commands::ByteComponentAdder::new(
-                            component_id,
-                            component_image,
-                        ),
-                    ));
+                    native_components.push(Box::new(component_image));
                 } else {
-                    descriptor_components.push((component_id, component_image));
+                    descriptor_components.push((component_id, component_image.into_plain_bytes()));
                 }
             }
 
@@ -127,15 +133,27 @@ pub(super) fn apply(
                     engine.flush_deferred_commands()
                 })
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
-            Ok(CommandOutcome::with_inverse(EditorCommand::DestroyEntity {
-                entity: assigned,
-            }))
+            // The new entity's own fields and the entities created before it
+            // may name it by its placeholder.
+            if let Some(placeholder) = placeholder {
+                engine
+                    .world_mut()
+                    .replace_entity_references(*placeholder, assigned);
+            }
+            Ok(CommandOutcome {
+                entity_remap: placeholder.map(|placeholder| (placeholder, assigned)),
+                ..CommandOutcome::with_inverse(EditorCommand::DestroyEntity { entity: assigned })
+            })
         }
 
         EditorCommand::DestroyEntity { entity } => {
             // Capture the component values before the destroy: the restore
             // re-creates the entity from them.
             let seeds = super::EditorCommand::capture_seeds(engine, *entity)?;
+            let entity_id = engine
+                .world()
+                .entity_id(*entity)
+                .ok_or_else(|| format!("{command:?}: the entity has no stable id"))?;
             // The destroy goes through the command queue, so the scripts on the
             // entity hear that it stops existing before it goes. A capture
             // above already refused an entity that was gone.
@@ -151,6 +169,7 @@ pub(super) fn apply(
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
             Ok(CommandOutcome::with_inverse(EditorCommand::RestoreEntity {
                 previous: destroyed_entity,
+                entity_id,
                 components: seeds,
             }))
         }
@@ -174,28 +193,18 @@ pub(super) fn apply(
                 .world()
                 .build_component_image(component, &[])
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            let component_id = engine
-                .world()
-                .resolve_component_id_by_name_any(component)
-                .map_err(|error| format!("{command:?}: {error}"))?
-                .ok_or_else(|| format!("{command:?}: `{component}` is not registered"))?;
+            let component_id = component_image.component_id();
             let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
             engine
                 .with_change_origin(origin, move |engine| {
                     engine.queue_deferred_commands(move |_world, queue| {
                         if component_id.is_native_storage() {
-                            queue.add_component_adder_to_entity(
-                                *entity,
-                                Box::new(pill_engine::commands::ByteComponentAdder::new(
-                                    component_id,
-                                    component_image,
-                                )),
-                            );
+                            queue.add_component_adder_to_entity(*entity, Box::new(component_image));
                         } else {
                             queue.add_descriptor_component_to_entity(
                                 *entity,
                                 component_id,
-                                component_image,
+                                component_image.into_plain_bytes(),
                             );
                         }
                     });
@@ -218,29 +227,17 @@ pub(super) fn apply(
             // Capture the field values first: the inverse re-attaches the
             // component with them. A component without a field layout has no
             // values to capture, so removing it cannot be undone.
-            let field_names: Vec<String> = engine
+            let has_field_layout = engine
                 .world()
                 .component_field_layout(component_id)
-                .map(|layout| {
-                    layout
-                        .iter()
-                        .map(|descriptor| descriptor.name.to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let captured_fields = if field_names.is_empty() {
-                None
-            } else {
-                let field_values = engine
-                    .world()
-                    .read_component_fields(*entity, component)
-                    .map_err(|error| format!("{command:?}: {error}"))?;
+                .is_some_and(|layout| !layout.is_empty());
+            let captured_fields = if has_field_layout {
                 Some(
-                    field_names
-                        .into_iter()
-                        .zip(field_values)
-                        .collect::<Vec<(String, FieldValue)>>(),
+                    super::EditorCommand::capture_component_fields(engine, *entity, component)
+                        .map_err(|error| format!("{command:?}: {error}"))?,
                 )
+            } else {
+                None
             };
             let removing_entity = *entity;
             let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
@@ -264,6 +261,7 @@ pub(super) fn apply(
 
         EditorCommand::RestoreEntity {
             previous,
+            entity_id,
             components,
         } => {
             // A restore goes through the creation path so that the fresh
@@ -272,6 +270,7 @@ pub(super) fn apply(
             // never becomes one.
             let create_command = EditorCommand::CreateEntity {
                 components: components.clone(),
+                placeholder: None,
             };
             let create_outcome = engine
                 .with_change_origin(ChangeOrigin::HistoryRestore, |engine| {
@@ -281,9 +280,29 @@ pub(super) fn apply(
             else {
                 return Err(format!("{command:?}: the restore reserved no handle"));
             };
+            // The entity is the one that was destroyed, so saved files find it
+            // by its old id and the fields that named it name it again.
+            let world = engine.world_mut();
+            if !world.assign_entity_id(assigned, *entity_id) {
+                pill_core::warn!(
+                    target: telemetry_target::EDITOR,
+                    entity = %assigned,
+                    id = %entity_id,
+                    "restored entity keeps a new id: another entity has its old one"
+                );
+            }
+            let reference_count = world.replace_entity_references(*previous, assigned);
+            pill_core::debug!(
+                target: telemetry_target::EDITOR,
+                previous = %previous,
+                assigned = %assigned,
+                references = reference_count,
+                "entity restored"
+            );
             Ok(CommandOutcome {
                 inverse: None,
                 entity_remap: Some((*previous, assigned)),
+                is_unchanged: false,
             })
         }
 
@@ -324,20 +343,22 @@ pub(super) fn apply(
             // resolve it the same way.
             let previous = engine
                 .world()
-                .read_component_field(*entity, component, field)
+                .read_component_field_in_full(*entity, component, field)
                 .map_err(|error| format!("{command:?}: {error}"))?;
             engine
                 .world_mut()
                 .write_component_field(*entity, component, field, value.clone())
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            Ok(CommandOutcome::with_inverse(
-                EditorCommand::SetComponentField {
+            let is_unchanged = is_field_value(engine, *entity, component, field, &previous);
+            Ok(
+                CommandOutcome::with_inverse(EditorCommand::SetComponentField {
                     entity: *entity,
                     component: component.clone(),
                     field: field.clone(),
                     value: previous,
-                },
-            ))
+                })
+                .with_unchanged(is_unchanged),
+            )
         }
 
         EditorCommand::SetFieldAsset {
@@ -373,14 +394,16 @@ pub(super) fn apply(
                 asset = reference.as_deref().unwrap_or("none"),
                 "asset reference set"
             );
-            Ok(CommandOutcome::with_inverse(
-                EditorCommand::SetComponentField {
+            let is_unchanged = is_field_value(engine, *entity, component, field, &previous);
+            Ok(
+                CommandOutcome::with_inverse(EditorCommand::SetComponentField {
                     entity: *entity,
                     component: component.clone(),
                     field: field.clone(),
                     value: previous,
-                },
-            ))
+                })
+                .with_unchanged(is_unchanged),
+            )
         }
 
         EditorCommand::SetFieldEntity {
@@ -432,14 +455,16 @@ pub(super) fn apply(
                     .unwrap_or_else(|| "none".to_owned()),
                 "entity reference set"
             );
-            Ok(CommandOutcome::with_inverse(
-                EditorCommand::SetComponentField {
+            let is_unchanged = is_field_value(engine, *entity, component, field, &previous);
+            Ok(
+                CommandOutcome::with_inverse(EditorCommand::SetComponentField {
                     entity: *entity,
                     component: component.clone(),
                     field: field.clone(),
                     value: previous,
-                },
-            ))
+                })
+                .with_unchanged(is_unchanged),
+            )
         }
 
         EditorCommand::SetArrayElement {
@@ -455,7 +480,7 @@ pub(super) fn apply(
                 .world()
                 .read_component_field(*entity, component, field)
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            let FieldValue::Array(array_elements) = current_value else {
+            let FieldValue::Array(array_elements) = &current_value else {
                 return Err(format!("{command:?}: `{field}` is not an array field"));
             };
             let previous = array_elements
@@ -466,15 +491,17 @@ pub(super) fn apply(
                 .world_mut()
                 .write_component_array_element(*entity, component, field, *index, value.clone())
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            Ok(CommandOutcome::with_inverse(
-                EditorCommand::SetArrayElement {
+            let is_unchanged = is_field_value(engine, *entity, component, field, &current_value);
+            Ok(
+                CommandOutcome::with_inverse(EditorCommand::SetArrayElement {
                     entity: *entity,
                     component: component.clone(),
                     field: field.clone(),
                     index: *index,
                     value: previous,
-                },
-            ))
+                })
+                .with_unchanged(is_unchanged),
+            )
         }
 
         EditorCommand::SetResourceField {
@@ -539,13 +566,15 @@ pub(super) fn apply(
                 elements = moves.len(),
                 "element transforms written"
             );
-            Ok(CommandOutcome::with_inverse(
-                EditorCommand::SetElementTransforms {
+            let is_unchanged = previous == *moves;
+            Ok(
+                CommandOutcome::with_inverse(EditorCommand::SetElementTransforms {
                     entity: *entity,
                     kind: kind.clone(),
                     moves: previous,
-                },
-            ))
+                })
+                .with_unchanged(is_unchanged),
+            )
         }
 
         EditorCommand::InsertElements {
@@ -659,3 +688,10 @@ pub(super) fn apply(
         other => unreachable!("{:?} is not a world command", other.family()),
     }
 }
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod world_tests;

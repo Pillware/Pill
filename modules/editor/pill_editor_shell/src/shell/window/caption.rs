@@ -36,6 +36,8 @@ use pill_editor_shell::shell::*;
 
 /// What the window's title shows for a scene no file backs.
 pub const UNTITLED_SCENE_NAME: &str = "Untitled Scene";
+/// What follows the scene's name while the scene has unsaved edits.
+pub const UNSAVED_SCENE_MARK: &str = " *";
 
 // =============================================================================
 // Types
@@ -190,6 +192,7 @@ pub fn draw_caption_bar(
                     ui,
                     caption_title_rect(caption_strip_rect, zone.left(), buttons_left),
                     viewer.snapshot.scene_name.as_deref(),
+                    viewer.snapshot.is_scene_unsaved,
                     &shell_input.project_name,
                 );
             }
@@ -259,9 +262,11 @@ pub fn caption_title_rect(
 /// name, a vertical line and the project's name.
 ///
 /// The scene's name and the line are dimmer than the project's name. A
-/// `scene_name` of `None` reads "Untitled Scene". When the room is short the
+/// `scene_name` of `None` reads "Untitled Scene", and [`UNSAVED_SCENE_MARK`]
+/// follows the name while `is_scene_unsaved` is set. When the room is short the
 /// scene's name is cut first and then left out with its line, and a project's
-/// name too long for the rectangle is cut with an ellipsis.
+/// name too long for the rectangle is cut with an ellipsis. The mark keeps its
+/// room, so it shows after a name that is cut.
 ///
 /// Nothing about it is interactive: a window's title is part of the strip a
 /// drag moves, not a control.
@@ -269,6 +274,7 @@ pub fn draw_caption_title(
     ui: &mut egui::Ui,
     title_rect: egui::Rect,
     scene_name: Option<&str>,
+    is_scene_unsaved: bool,
     project_name: &str,
 ) {
     if title_rect.width() <= 0.0 || title_rect.height() <= 0.0 {
@@ -304,7 +310,17 @@ pub fn draw_caption_title(
             .painter()
             .rect_filled(separator_rect, 0.0, scene_name_colour);
     }
-    // Step 3: the scene's name, in the room left of the line.
+    // Step 3: the unsaved mark and then the scene's name, in the room left of
+    // the line. The strip is laid out from the right, so the mark takes its
+    // room before the name is cut to the rest.
+    if is_scene_unsaved {
+        child.spacing_mut().item_spacing.x = 0.0;
+        child.add(
+            egui::Label::new(egui::RichText::new(UNSAVED_SCENE_MARK).color(scene_name_colour))
+                .selectable(false)
+                .extend(),
+        );
+    }
     draw_caption_name(
         &mut child,
         scene_name.unwrap_or(UNTITLED_SCENE_NAME),
@@ -800,11 +816,12 @@ mod tests {
     fn collect_painted_names(
         width: f32,
         scene_name: Option<&str>,
+        is_scene_unsaved: bool,
     ) -> Vec<(String, f32, egui::Color32)> {
         let egui_context = egui::Context::default();
         let title_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 32.0));
         let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
-            draw_caption_title(ui, title_rect, scene_name, "cube");
+            draw_caption_title(ui, title_rect, scene_name, is_scene_unsaved, "cube");
         });
         let mut painted_names: Vec<_> = frame_output
             .shapes
@@ -828,7 +845,7 @@ mod tests {
     /// room keeps the project's name alone.
     #[test]
     fn the_title_names_the_scene_before_the_project() {
-        let painted_names = collect_painted_names(400.0, Some("level"));
+        let painted_names = collect_painted_names(400.0, Some("level"), false);
         assert_eq!(painted_names.len(), 2, "{painted_names:?}");
         assert_eq!(
             (painted_names[0].0.as_str(), painted_names[1].0.as_str()),
@@ -838,13 +855,57 @@ mod tests {
             painted_names[0].2.a() < painted_names[1].2.a(),
             "the scene's name is the dimmer one: {painted_names:?}"
         );
-        assert_eq!(collect_painted_names(400.0, None)[0].0, UNTITLED_SCENE_NAME);
         assert_eq!(
-            collect_painted_names(60.0, Some("level"))
+            collect_painted_names(400.0, None, false)[0].0,
+            UNTITLED_SCENE_NAME
+        );
+        assert_eq!(
+            collect_painted_names(60.0, Some("level"), false)
                 .iter()
                 .map(|(name, ..)| name.as_str())
                 .collect::<Vec<_>>(),
             ["cube"]
+        );
+    }
+
+    /// The unsaved mark stands between the scene's name and the project's, for
+    /// a scene with a file and for one without, and a name cut for room keeps
+    /// the whole mark after it.
+    #[test]
+    fn an_unsaved_scene_is_marked_after_its_name() {
+        for (scene_name, painted_name) in [(Some("level"), "level"), (None, UNTITLED_SCENE_NAME)] {
+            let painted_texts: Vec<_> = collect_painted_names(400.0, scene_name, true)
+                .into_iter()
+                .map(|(text, ..)| text)
+                .collect();
+            assert_eq!(painted_texts, [painted_name, UNSAVED_SCENE_MARK, "cube"]);
+        }
+        let egui_context = egui::Context::default();
+        let title_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(140.0, 32.0));
+        let long_scene_name = "a scene name far too long for the title";
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            draw_caption_title(ui, title_rect, Some(long_scene_name), true, "cube");
+        });
+        let mut elided_texts: Vec<_> = frame_output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    assert!(title_rect.contains_rect(text.visual_bounding_rect()));
+                    Some((text.galley.job.text.clone(), text.galley.elided))
+                }
+                _ => None,
+            })
+            .collect();
+        frame_output.textures_delta.clear();
+        elided_texts.sort();
+        assert_eq!(
+            elided_texts,
+            [
+                (UNSAVED_SCENE_MARK.to_string(), false),
+                (long_scene_name.to_string(), true),
+                ("cube".to_string(), false),
+            ]
         );
     }
 }

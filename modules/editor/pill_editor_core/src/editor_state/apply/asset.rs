@@ -23,6 +23,24 @@ use pill_renderer_api::editor::DefaultShader;
 use super::CommandOutcome;
 use super::*;
 
+/// Runs `use_store` on the project's asset types and its loaded assets.
+///
+/// Returns `None`, without running it, when the engine has no asset types or no
+/// `AssetManager`.
+fn use_asset_store<R>(
+    engine: &mut Engine,
+    use_store: impl FnOnce(&pill_engine::ImportRegistry, &mut pill_engine::AssetManager) -> R,
+) -> Option<R> {
+    let registry = engine
+        .world()
+        .get_resource::<pill_engine::ImportRegistry>()
+        .cloned()?;
+    let assets = engine
+        .world_mut()
+        .get_resource_mut::<pill_engine::AssetManager>()?;
+    Some(use_store(&registry, assets))
+}
+
 /// Applies one asset command.
 ///
 /// # Errors
@@ -339,28 +357,26 @@ pub(super) fn apply(
             // this path. A file that appears here again carries its own guid,
             // and an import refuses a path that is loaded under a different
             // guid than the file.
-            if let Some(registry) = engine
-                .world()
-                .get_resource::<pill_engine::ImportRegistry>()
-                .cloned()
-            {
-                if let Some(assets) = engine
-                    .world_mut()
-                    .get_resource_mut::<pill_engine::AssetManager>()
-                {
-                    registry.remove_loaded(&mut *assets, &relative);
-                }
-            }
+            let was_loaded = use_asset_store(engine, |registry, assets| {
+                registry.remove_loaded(assets, &relative)
+            })
+            .unwrap_or(false);
             Ok(CommandOutcome::with_inverse(
                 EditorCommand::RestoreAssetFile {
                     path: path.clone(),
                     bytes,
                     meta,
+                    was_loaded,
                 },
             ))
         }
 
-        EditorCommand::RestoreAssetFile { path, bytes, meta } => {
+        EditorCommand::RestoreAssetFile {
+            path,
+            bytes,
+            meta,
+            was_loaded,
+        } => {
             let root = asset_authoring_directory()?;
             let relative = pill_engine::asset_metadata::checked_relative(path)
                 .map_err(|message| format!("{command:?}: {message}"))?;
@@ -380,6 +396,27 @@ pub(super) fn apply(
                         let meta_text = meta_path.display().to_string();
                         warn_left_behind_paths(&roll_back_files(&[meta_text]));
                     }
+                }
+            }
+            // Load the asset again when the delete unloaded it, so the
+            // components that refer to it resolve in this frame and not only
+            // after the host noticed the file. The file is back either way, so
+            // a load that fails is reported and does not fail the restore.
+            if *was_loaded {
+                let asset_load = use_asset_store(engine, |registry, assets| {
+                    registry.import(
+                        assets,
+                        &relative,
+                        pill_engine::asset_metadata::MetadataPolicy::ReadIfPresent,
+                    )
+                });
+                if let Some(Err(error)) = asset_load {
+                    pill_core::warn!(
+                        target: telemetry_target::EDITOR,
+                        path = path.as_str(),
+                        error = %error,
+                        "restored asset did not load"
+                    );
                 }
             }
             Ok(CommandOutcome::with_inverse(

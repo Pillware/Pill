@@ -286,7 +286,8 @@ impl EditorWindow {
                 },
                 standalone: asset_entry.standalone,
                 has_meta: asset_entry.guid.is_some(),
-                guid: asset_entry.guid.map(|guid| guid.to_string()),
+                guid: asset_entry.guid,
+                guid_owner: asset_entry.guid_owner,
             })
             .collect();
         // Step 2: Keep the previews of the rows that did not change. The walk
@@ -346,6 +347,7 @@ impl EditorWindow {
                     standalone: false,
                     has_meta: false,
                     guid: None,
+                    guid_owner: None,
                 },
             );
         }
@@ -407,6 +409,7 @@ impl EditorWindow {
                     standalone: false,
                     has_meta: false,
                     guid: None,
+                    guid_owner: None,
                 });
             // The settings document is read by its path inside the asset root.
             // The store searches every mounted root, so a module's resource

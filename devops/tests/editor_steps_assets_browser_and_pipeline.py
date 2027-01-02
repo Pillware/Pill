@@ -5,6 +5,7 @@ from `editor_step_support`, the log vocabulary from `editor_log_tokens`.
 """
 
 import re
+from typing import Optional
 
 import yaml
 
@@ -522,6 +523,41 @@ def run_assets_browser_and_pipeline_steps(state: StepState) -> None:
     wait_applied(session, applied_before, "pipeline create undo applied")
     wait_for_path(session, pipeline_path, False, 30, "the pipeline's undo removed it")
     print_ok("the created pipeline's undo removed it")
+
+    # A source copied together with its `.meta` claims a guid another file
+    # holds. The listing marks the copy with that file's path, and the mark
+    # goes when the copy does.
+    copied_source = state.asset_root / "models" / "s16_copied_cube.obj"
+    original_source = state.asset_root / "models" / "cube.obj"
+    copied_meta = copied_source.with_name(copied_source.name + ".meta")
+    copied_meta.write_bytes(
+        original_source.with_name(original_source.name + ".meta").read_bytes()
+    )
+    copied_source.write_bytes(original_source.read_bytes())
+    begin = session.length()
+
+    # Asks for a fresh listing on every poll, because the listing follows the
+    # disk on a timer of its own.
+    def find_marked_copy(text: str) -> Optional[bool]:
+        session.send("dump assets")
+        marked_row = re.search(
+            r'path="?models/s16_copied_cube\.obj"?\s[^\n]*guid_owner="?models/cube\.obj',
+            text[begin:],
+        )
+        return True if marked_row else None
+
+    session.wait_until(
+        find_marked_copy, 30, "the copied source is not marked as refused\n", poll=0.5
+    )
+    assert not re.search(
+        r'path="?models/cube\.obj"?\s[^\n]*guid_owner="?models/', session.read_since(begin)
+    ), "the file that holds the guid is marked too"
+    assert not re.search(
+        r'imported a new asset[^\n]*s16_copied_cube', session.read_since(begin)
+    ), "the refused copy was loaded, which takes the guid from the original"
+    copied_source.unlink()
+    copied_meta.unlink()
+    print_ok("a source copied with its .meta names the asset that holds the guid")
 
     # The write-meta action on the staged sourced file: the sidecar is
     # written action by action and the undo removes it again.

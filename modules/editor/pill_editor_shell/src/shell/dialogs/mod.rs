@@ -8,6 +8,10 @@
 //! - [`prompt`]: the modal prompt every editor prompt is built from - a title,
 //!   a body the caller draws, and a row of answers.
 //! - [`factory_reset`]: the question before the editor's settings are reset.
+//! - [`scene_file_prompt`]: what to do when the open scene's file changed
+//!   outside the editor.
+//! - [`scene_recovery_prompt`]: whether to open the unsaved scene a previous run
+//!   left behind.
 
 // Current crate
 // Unused in this build, but kept on purpose. A generated patch replays this
@@ -38,5 +42,13 @@ pub use factory_reset::{
 /// The [`prompt`] module: the modal prompt every editor prompt is built from -
 /// a title, a body the caller draws, and a row of answers.
 pub mod prompt;
+/// The [`scene_file_prompt`] module: what to do when the open scene's file
+/// changed outside the editor.
+pub mod scene_file_prompt;
+/// The [`scene_recovery_prompt`] module: whether to open the unsaved scene a
+/// previous run left behind.
+pub mod scene_recovery_prompt;
 
 pub use prompt::{draw_prompt_buttons, draw_prompt_window, Prompt, PromptButton};
+pub use scene_file_prompt::draw_scene_file_prompt;
+pub use scene_recovery_prompt::draw_scene_recovery_prompt;

@@ -4,30 +4,48 @@
 //! # Responsibilities
 //!
 //! - One versioned document that names a component by its registered type
-//!   name and a field by its field name, and carries each value as a token
-//!   string ([`format_field_value`] / [`parse_field_value`]). No pointer,
-//!   registry id or `ComponentId` is written, so a payload still means the
-//!   same thing after a reload and in another process.
-//! - Encoding a payload from the selected entity's detail in the snapshot,
-//!   and decoding it back into the commands a paste queues: `CreateEntity`'s
-//!   component seeds, or `SetComponentField`s (plus an `AddComponent` when
-//!   the component is missing).
+//!   name and a field by its field name. No pointer, registry id or
+//!   `ComponentId` is written, so a payload still means the same thing after a
+//!   reload and in another process.
+//! - Encoding a payload from the live world, and naming every field it cannot
+//!   carry ([`EncodedPayload`]).
+//! - Turning a payload back into the commands a paste queues
+//!   ([`build_paste_plan`]).
+//!
+//! # Design
+//!
+//! A field's value is stored exactly the way a scene file stores it
+//! ([`pill_engine::encode_field_value`]), so a copy carries what a save would
+//! keep. An asset reference travels as the asset's guid. An entity reference
+//! travels as the entity's stable id, and each copied entity states its own
+//! id. A paste compares the two: a reference to an entity that was copied too
+//! points at its pasted copy, and any other reference keeps its target.
+//!
+//! A field the payload does not carry is one the paste does not touch. A new
+//! component then has its default there, and an existing one keeps its value.
+//!
+//! Encoding needs the world, which the shell does not have. The shell queues a
+//! [`ClipboardRequest`] and the executable encodes it at the frame boundary.
 //!
 //! The clipboard carries this text as plain text too, which is how another
 //! editor instance, or a text editor, reads it. That is why the document is
 //! JSON and not a binary blob.
 
 // Standard library
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 // External crates
-use pill_engine::FieldValue;
-use serde_json::{json, Value};
+use pill_core::telemetry::telemetry_target;
+use pill_engine::{
+    decode_field_value, encode_field_value, restore_asset_reference, AssetDatabase, AssetManager,
+    Engine, Entity, EntityId, FieldValue, ImportRegistry, SavedAssetReference,
+    SavedReferenceReader, World,
+};
+use serde_json::{json, Map, Value};
 
 // Current crate
-use crate::editor_state::{
-    ComponentSeed, EditorCommand, EditorSelection, EditorSnapshot, EntityDetail,
-};
+use crate::editor_state::{ComponentSeed, EditorCommand, EditorSelection, EditorSnapshot};
 
 // =============================================================================
 // Constants
@@ -39,36 +57,39 @@ use crate::editor_state::{
 pub const CLIPBOARD_FORMAT_NAME: &str = "PillEditor.Object";
 
 /// The version of the payload document. A reader refuses any other version.
-pub const PAYLOAD_DOCUMENT_VERSION: u64 = 1;
+///
+/// Version 1 held each value as a text token and could carry only numbers and
+/// booleans.
+pub const PAYLOAD_DOCUMENT_VERSION: u64 = 2;
 
 // =============================================================================
-// Types
+// Payload
 // =============================================================================
 
 /// One decoded payload document.
 ///
-/// The variant is the document's `kind` member: a copy of an entity, of one
+/// The variant is the document's `kind` member: a copy of entities, of one
 /// component, of one field value, or of one asset reference.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Payload {
-    /// One entity, as the components a fresh entity is seeded with.
+    /// One or more entities copied together.
     Entity {
-        /// The components, each with the field values it carried.
-        components: Vec<SeededComponent>,
+        /// The entities, in the order they were selected.
+        entities: Vec<CopiedEntity>,
     },
     /// One component, as the values a paste writes onto an entity.
     Component {
         /// The component's type name and its carried field values.
-        component: SeededComponent,
+        component: CopiedComponent,
     },
-    /// One field value, carried as its token.
+    /// One field value.
     Field {
         /// Registered component type name.
         component: String,
         /// Field name.
         field: String,
-        /// The value's token, in the form [`format_field_value`] writes.
-        value: String,
+        /// The value, in the form a scene file stores it.
+        value: Value,
     },
     /// One asset reference, by project-relative path.
     Asset {
@@ -89,15 +110,40 @@ impl Payload {
     }
 }
 
+/// One entity in a payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopiedEntity {
+    /// The stable id of the entity the copy was taken from. References inside
+    /// the payload name it by this id. The pasted entity gets an id of its own.
+    pub id: Option<EntityId>,
+    /// The components, each with the field values it carried.
+    pub components: Vec<CopiedComponent>,
+}
+
 /// One component in a payload: its type name and the fields it carried.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SeededComponent {
+pub struct CopiedComponent {
     /// Registered component type name. This name, not a registry id, is the
     /// key that survives a reload.
     pub type_name: String,
-    /// Each field's name and its token value, in the component's layout order.
-    pub fields: Vec<(String, String)>,
+    /// Each carried field's name and its value, in the form a scene file
+    /// stores it.
+    pub fields: Map<String, Value>,
 }
+
+/// A payload document ready for the clipboard, and what it had to leave out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodedPayload {
+    /// The document's text.
+    pub document_text: String,
+    /// Each component (`type`) and field (`type.field`) that has a value the
+    /// document cannot hold. The caller tells the person.
+    pub uncarried_identifiers: Vec<String>,
+}
+
+// =============================================================================
+// Clipboard requests
+// =============================================================================
 
 /// The three clipboard commands the Edit menu and the shortcuts run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +165,16 @@ pub enum ClipboardAction {
 /// `PanelCommand` and `PendingEditorCommands` queue their work.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClipboardRequest {
-    /// Write this payload text to the clipboard, in the registered format and
-    /// as plain text.
+    /// Write this text to the clipboard, in the registered format and as plain
+    /// text.
     Write(String),
+    /// Write what `selection` holds ([`encode_selection`]).
+    CopySelection {
+        /// The selection when the command was given.
+        selection: EditorSelection,
+        /// Whether to delete the copied entities once the clipboard holds them.
+        is_cut: bool,
+    },
     /// Read the clipboard and apply it as a paste.
     Read,
 }
@@ -153,419 +206,262 @@ impl EditorClipboard {
     }
 }
 
-/// The recorded step one paste produces, and what the paste could not carry.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PastePlan {
-    /// The commands, in the order the batch applies them.
-    pub commands: Vec<EditorCommand>,
-    /// The history label the step is recorded under.
-    pub label: String,
-    /// What the paste skipped: a component type this build does not
-    /// register, named by its type name, or a field whose token it cannot
-    /// read, named `type.field`. The caller reports them by name.
-    pub skipped_component_and_field_identifiers: Vec<String>,
-    /// A note for the caller, shown as a notice. An asset paste sets it to the
-    /// asset it moved the selection to.
-    pub note: String,
-}
-
-/// A function that reads the digits in front of a type suffix and turns them
-/// into the field value of that suffix's type.
-type SuffixDigitsParser = fn(&str) -> Option<FieldValue>;
-
-// =============================================================================
-// Free Functions
-// =============================================================================
-
-/// Returns the token that stands for a field value, or `None` for a value the
-/// payload cannot carry.
-///
-/// Arrays, lists, text, enums, opaque payloads, and asset and entity
-/// references have no token. An enum value only means something next to the
-/// field tag that names its variants, and a token does not carry that tag.
-/// Asset and entity references hold a slot of the world that issued them, so
-/// their number would mean nothing in another process.
-pub fn format_field_value(field_value: &FieldValue) -> Option<String> {
-    Some(match field_value {
-        FieldValue::F32(value) => format!("{value:?}f"),
-        FieldValue::F64(value) => format!("{value:?}d"),
-        FieldValue::I8(value) => format!("{value}i8"),
-        FieldValue::I16(value) => format!("{value}i16"),
-        FieldValue::I32(value) => format!("{value}i32"),
-        FieldValue::I64(value) => format!("{value}i64"),
-        FieldValue::U8(value) => format!("{value}u8"),
-        FieldValue::U16(value) => format!("{value}u16"),
-        FieldValue::U32(value) => format!("{value}u32"),
-        FieldValue::U64(value) => format!("{value}u64"),
-        FieldValue::Usize(value) => format!("{value}usize"),
-        FieldValue::Isize(value) => format!("{value}isize"),
-        FieldValue::Bool(value) => value.to_string(),
-        FieldValue::Array(_)
-        | FieldValue::List { .. }
-        | FieldValue::Text(_)
-        | FieldValue::Asset { .. }
-        | FieldValue::Entity { .. }
-        | FieldValue::Enum { .. }
-        | FieldValue::Opaque { .. } => return None,
-    })
-}
-
-/// Returns the value a token stands for, or `None` when this build cannot read
-/// the token.
-pub fn parse_field_value(token: &str) -> Option<FieldValue> {
-    // Step 1: the two boolean tokens.
-    match token {
-        "true" => return Some(FieldValue::Bool(true)),
-        "false" => return Some(FieldValue::Bool(false)),
-        _ => {}
-    }
-    // Step 2: a number with a type suffix. The table lists the longest
-    // suffixes first. A token with no digits before its suffix (`f`) or with
-    // only a minus sign (`-i8`) is not a value.
-    const SUFFIX_PARSERS: [(&str, SuffixDigitsParser); 12] = [
-        ("usize", |digits| digits.parse().ok().map(FieldValue::Usize)),
-        ("isize", |digits| digits.parse().ok().map(FieldValue::Isize)),
-        ("u64", |digits| digits.parse().ok().map(FieldValue::U64)),
-        ("u32", |digits| digits.parse().ok().map(FieldValue::U32)),
-        ("u16", |digits| digits.parse().ok().map(FieldValue::U16)),
-        ("u8", |digits| digits.parse().ok().map(FieldValue::U8)),
-        ("i64", |digits| digits.parse().ok().map(FieldValue::I64)),
-        ("i32", |digits| digits.parse().ok().map(FieldValue::I32)),
-        ("i16", |digits| digits.parse().ok().map(FieldValue::I16)),
-        ("i8", |digits| digits.parse().ok().map(FieldValue::I8)),
-        ("f", |digits| digits.parse().ok().map(FieldValue::F32)),
-        ("d", |digits| digits.parse().ok().map(FieldValue::F64)),
-    ];
-    for (suffix, parse) in SUFFIX_PARSERS {
-        if let Some(digits) = token.strip_suffix(suffix) {
-            if !digits.is_empty() && digits != "-" {
-                if let Some(value) = parse(digits) {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Builds the payload document for one entity's detail: every editable
-/// component, with only the field values a payload can carry.
-pub fn encode_entity(entity_detail: &EntityDetail) -> String {
-    let mut components: Vec<Value> = Vec::new();
-    for component in &entity_detail.components {
-        if !component.editable {
-            continue;
-        }
-        components.push(build_component_document(
-            &component.type_name,
-            &build_component_field_pairs(component),
-        ));
-    }
-    let document = json!({
-        "pill": PAYLOAD_DOCUMENT_VERSION,
-        "kind": "entity",
-        "components": components,
-    });
-    document.to_string()
-}
-
-/// Builds the payload document for one component's current values.
-pub fn encode_component(type_name: &str, fields: &[(String, FieldValue)]) -> String {
-    let document = json!({
-        "pill": PAYLOAD_DOCUMENT_VERSION,
-        "kind": "component",
-        "component": build_component_document(type_name, fields),
-    });
-    document.to_string()
-}
-
-/// Builds the payload document for one field value, or returns `None` when the
-/// value has no token.
-pub fn encode_field(type_name: &str, field_name: &str, field_value: &FieldValue) -> Option<String> {
-    let token = format_field_value(field_value)?;
-    let document = json!({
-        "pill": PAYLOAD_DOCUMENT_VERSION,
-        "kind": "field",
-        "component": type_name,
-        "field": field_name,
-        "value": token,
-    });
-    Some(document.to_string())
-}
-
-/// Builds the payload document for one asset reference.
-pub fn encode_asset(asset_path: &str) -> String {
-    let document = json!({
-        "pill": PAYLOAD_DOCUMENT_VERSION,
-        "kind": "asset",
-        "path": asset_path,
-    });
-    document.to_string()
-}
-
-/// Builds the payload text a copy takes from the current selection.
-///
-/// An entity wins over an asset when both slots hold, because a cut deletes
-/// the entity. `None` means the selection holds nothing a copy could write.
-pub fn build_selection_payload(
-    selection: &EditorSelection,
-    snapshot: &EditorSnapshot,
-) -> Option<String> {
-    if let Some(detail) = snapshot.primary_entity_detail.as_ref() {
-        return Some(encode_entity(detail));
-    }
-    if let Some(path) = selection.asset_path() {
-        return Some(encode_asset(path));
-    }
-    None
-}
-
 /// Reports whether the selection holds something a copy would write.
 ///
-/// This is the boolean form of [`build_selection_payload`]. The Edit menu's
-/// Copy and Cut rows read it, so a row is offered exactly when the copy it
-/// runs would carry something. An entity whose detail the snapshot has not
-/// captured yet has no payload, so the row stays unavailable until the next
-/// capture.
+/// The Edit menu's Copy and Cut rows read it. An entity whose detail the
+/// snapshot has not captured yet has no payload to offer, so the row stays
+/// unavailable until the next capture.
 pub fn can_copy(selection: &EditorSelection, snapshot: &EditorSnapshot) -> bool {
-    build_selection_payload(selection, snapshot).is_some()
+    snapshot.primary_entity_detail.is_some() || selection.asset_path().is_some()
 }
 
-/// Queues one clipboard command from the shell.
+/// Queues one clipboard command for the executable.
 ///
-/// A copy writes the selection's payload. A cut writes it and also queues the
-/// delete, as the same recorded step the Entities tab's trash button queues.
-/// The delete is queued even when the selection had no payload to write. A
-/// paste asks the executable to read the clipboard.
-///
-/// Returns a one-line summary of the payload for the caller's log line, or
-/// `None` when a copy or a cut found nothing to write.
-pub fn queue_action(
-    clipboard: &mut EditorClipboard,
-    action: ClipboardAction,
-    selection: &EditorSelection,
-    snapshot: &EditorSnapshot,
-    pending_commands: &mut crate::commands::PendingEditorCommands,
-) -> Option<String> {
-    // Step 1: queue the request the executable carries out.
-    let payload_summary = queue_request(clipboard, action, selection, snapshot);
-    // Step 2: a cut also queues its delete, recorded as one step.
-    if action == ClipboardAction::Cut {
-        if let Some((commands, label)) = build_cut_commands(selection) {
-            pending_commands.push_recorded(commands, label, None);
-        }
-    }
-    payload_summary
-}
-
-/// Queues only the clipboard request: the write a copy or a cut needs, or
-/// the read a paste needs.
-///
-/// This is split from [`queue_action`] for callers that borrow the two
-/// resources separately, because both cannot be held mutably at once. The
-/// request lives on the clipboard resource, and the recorded delete on the
-/// pending-command queue.
-///
-/// Returns the payload's one-line summary for the caller's log line, `read`
-/// for a paste, or `None` when a copy or a cut found nothing to write.
+/// Returns a one-line summary of what was queued for the caller's log line:
+/// what a copy or a cut takes, `read` for a paste, or `None` when a copy or a
+/// cut found nothing to write.
 pub fn queue_request(
     clipboard: &mut EditorClipboard,
     action: ClipboardAction,
     selection: &EditorSelection,
     snapshot: &EditorSnapshot,
 ) -> Option<String> {
-    match action {
-        ClipboardAction::Copy | ClipboardAction::Cut => {
-            let payload_text = build_selection_payload(selection, snapshot)?;
-            let payload_summary = decode(&payload_text)
-                .map(|clipboard_payload| summarize_payload(&clipboard_payload))
-                .unwrap_or_else(|_| "payload".to_string());
-            clipboard.request = Some(ClipboardRequest::Write(payload_text));
-            Some(payload_summary)
-        }
-        ClipboardAction::Paste => {
-            clipboard.request = Some(ClipboardRequest::Read);
-            Some("read".to_string())
-        }
+    if action == ClipboardAction::Paste {
+        clipboard.request = Some(ClipboardRequest::Read);
+        return Some("read".to_string());
     }
+    if !can_copy(selection, snapshot) {
+        return None;
+    }
+    clipboard.request = Some(ClipboardRequest::CopySelection {
+        selection: selection.clone(),
+        is_cut: action == ClipboardAction::Cut,
+    });
+    Some(
+        match (&snapshot.primary_entity_detail, selection.entities().len()) {
+            (Some(_), entity_count) if entity_count > 1 => format!("{entity_count} entities"),
+            (Some(detail), _) => {
+                let mut selection_summary =
+                    format!("entity with {} component(s)", detail.components.len());
+                for component in &detail.components {
+                    let _ = write!(selection_summary, ", {}", component.type_name);
+                }
+                selection_summary
+            }
+            (None, _) => format!("asset {}", selection.asset_path().unwrap_or_default()),
+        },
+    )
 }
 
-/// Builds the recorded step a cut queues: the same delete the Entities tab's
-/// trash button queues.
+/// Builds the recorded step a cut queues: it clears the entity selection and
+/// destroys every selected entity.
 ///
-/// The step clears the selection and destroys the entity. Undoing it restores
-/// the entity with a new handle and selects that handle. `None` means the
-/// selection has no primary entity, so there is nothing to delete.
+/// The clear comes first so that an undo, which runs backwards, restores the
+/// entities before it selects them. `None` means no entity is selected, so
+/// there is nothing to delete.
 pub fn build_cut_commands(selection: &EditorSelection) -> Option<(Vec<EditorCommand>, String)> {
-    let entity = selection.primary_entity()?;
-    Some(crate::entities::build_entity_delete_step(
-        entity,
+    let (first_entity, other_entities) = selection.entities().split_first()?;
+    let (mut commands, mut label) = crate::entities::build_entity_delete_step(
+        *first_entity,
         selection.asset_path().map(str::to_string),
-    ))
+    );
+    commands.extend(
+        other_entities
+            .iter()
+            .map(|entity| EditorCommand::DestroyEntity { entity: *entity }),
+    );
+    if !other_entities.is_empty() {
+        label = format!("delete {} entities", selection.entities().len());
+    }
+    Some((commands, label))
 }
 
-/// Builds the recorded step a paste applies.
-///
-/// An entity payload becomes one `CreateEntity`. A component payload becomes
-/// an `AddComponent` (only when the entity does not carry the component yet)
-/// plus one `SetComponentField` per field. A field payload becomes one
-/// `SetComponentField`. An asset payload queues no command, because it only
-/// moves the selection.
-///
-/// In an entity payload, a component this build does not register is skipped
-/// and named in [`PastePlan::skipped_component_and_field_identifiers`]. In
-/// every payload kind that carries fields, a field whose token does not parse
-/// is skipped the same way. A skipped field keeps its current value, or the
-/// component's default when the component is new, so a paste never writes a
-/// value it could not read.
+// =============================================================================
+// Encoding
+// =============================================================================
+
+/// Encodes what `selection` holds. Entities win over an asset when both are
+/// selected, because a cut deletes the entities. `Ok(None)` means the
+/// selection holds nothing a copy could write.
 ///
 /// # Errors
 ///
-/// Returns a message when a component payload names a component this build
-/// does not register or cannot add, when a component or field payload has no
-/// selected entity, or when a field payload's value is not a token this build
-/// parses.
-pub fn build_paste_plan(
-    clipboard_payload: &Payload,
+/// As [`encode_entities`].
+pub fn encode_selection(
+    world: &World,
     selection: &EditorSelection,
-    snapshot: &EditorSnapshot,
-) -> Result<PastePlan, String> {
-    let is_registered = |type_name: &str| {
-        snapshot.components.iter().any(|registered_component| {
-            registered_component.type_name == type_name && registered_component.addable
-        })
-    };
-    let mut skipped_component_and_field_identifiers = Vec::new();
-    match clipboard_payload {
-        Payload::Entity { components } => {
-            let mut component_seeds = Vec::with_capacity(components.len());
-            for component in components {
-                if !is_registered(&component.type_name) {
-                    skipped_component_and_field_identifiers.push(component.type_name.clone());
-                    continue;
-                }
-                component_seeds.push(build_component_seed(
-                    component,
-                    &mut skipped_component_and_field_identifiers,
-                ));
-            }
-            Ok(PastePlan {
-                commands: vec![EditorCommand::CreateEntity {
-                    components: component_seeds,
-                }],
-                label: "paste entity".to_string(),
-                skipped_component_and_field_identifiers,
-                note: String::new(),
-            })
-        }
-        Payload::Component { component } => {
-            if !is_registered(&component.type_name) {
-                return Err(format!(
-                    "no component named `{}` is loaded",
-                    component.type_name
-                ));
-            }
-            let Some(entity) = selection.primary_entity() else {
-                return Err("paste a component onto a selected entity".to_string());
-            };
-            // An entity that already carries the component takes the payload's
-            // values over it. `AddComponent` is only for an entity that does
-            // not, because attaching a component twice fails. One failed
-            // command stops the batch from being recorded, so the step could
-            // not be undone.
-            let already_carries_component = snapshot
-                .selected_details
-                .iter()
-                .chain(snapshot.primary_entity_detail.iter())
-                .find(|detail| detail.entity == entity)
-                .is_some_and(|detail| {
-                    detail
-                        .components
-                        .iter()
-                        .any(|view| view.type_name == component.type_name)
-                });
-            let mut commands = Vec::new();
-            if !already_carries_component {
-                commands.push(EditorCommand::AddComponent {
-                    entity,
-                    component: component.type_name.clone(),
-                });
-            }
-            for (field, token) in &component.fields {
-                let Some(field_value) = parse_field_value(token) else {
-                    skipped_component_and_field_identifiers
-                        .push(format!("{}.{}", component.type_name, field));
-                    continue;
-                };
-                commands.push(EditorCommand::SetComponentField {
-                    entity,
-                    component: component.type_name.clone(),
-                    field: field.clone(),
-                    value: field_value,
-                });
-            }
-            Ok(PastePlan {
-                commands,
-                label: format!("paste {}", component.type_name),
-                skipped_component_and_field_identifiers,
-                note: String::new(),
-            })
-        }
-        Payload::Field {
-            component,
-            field,
-            value,
-        } => {
-            let Some(entity) = selection.primary_entity() else {
-                return Err("paste a value onto a selected entity".to_string());
-            };
-            let Some(field_value) = parse_field_value(value) else {
-                return Err(format!("`{value}` is not a value this build parses"));
-            };
-            Ok(PastePlan {
-                commands: vec![EditorCommand::SetComponentField {
-                    entity,
-                    component: component.clone(),
-                    field: field.clone(),
-                    value: field_value,
-                }],
-                label: format!("paste {component}.{field}"),
-                skipped_component_and_field_identifiers,
-                note: String::new(),
-            })
-        }
-        Payload::Asset { path } => Ok(PastePlan {
-            commands: Vec::new(),
-            label: "paste asset".to_string(),
-            skipped_component_and_field_identifiers,
-            note: format!("asset {path}"),
-        }),
+) -> Result<Option<EncodedPayload>, String> {
+    let live_entities: Vec<Entity> = selection
+        .entities()
+        .iter()
+        .copied()
+        .filter(|entity| world.is_entity_valid(*entity))
+        .collect();
+    if !live_entities.is_empty() {
+        return encode_entities(world, &live_entities).map(Some);
     }
+    Ok(selection.asset_path().map(|asset_path| EncodedPayload {
+        document_text: encode_asset(asset_path),
+        uncarried_identifiers: Vec::new(),
+    }))
 }
 
-/// Turns one payload component into the seed a create rebuilds.
+/// Encodes `entities` with every component that has a field layout.
 ///
-/// A field whose token does not parse is left out and named in
-/// `skipped_component_and_field_identifiers` as `type.field`, the same form
-/// the component paste uses. The new entity then gets the component's default
-/// for that field, and a notice names what was skipped.
-fn build_component_seed(
-    component: &SeededComponent,
-    skipped_component_and_field_identifiers: &mut Vec<String>,
-) -> ComponentSeed {
-    let mut fields = Vec::with_capacity(component.fields.len());
-    for (field, token) in &component.fields {
-        match parse_field_value(token) {
-            Some(value) => fields.push((field.clone(), value)),
-            None => skipped_component_and_field_identifiers
-                .push(format!("{}.{}", component.type_name, field)),
+/// # Errors
+///
+/// Returns a message when an entity is not alive, or when the world has no
+/// asset store or no asset types to name references with.
+pub fn encode_entities(world: &World, entities: &[Entity]) -> Result<EncodedPayload, String> {
+    let mut uncarried_identifiers = Vec::new();
+    let mut entity_documents = Vec::with_capacity(entities.len());
+    for entity in entities {
+        let component_names = world
+            .entity_component_names(*entity)
+            .ok_or_else(|| format!("entity {entity} is not alive"))?;
+        let mut component_documents = Vec::with_capacity(component_names.len());
+        for component_name in component_names {
+            component_documents.extend(encode_component_document(
+                world,
+                *entity,
+                &component_name,
+                &mut uncarried_identifiers,
+            )?);
+        }
+        entity_documents.push(json!({
+            "id": world.entity_id(*entity).map(|id| id.to_string()),
+            "components": component_documents,
+        }));
+    }
+    Ok(EncodedPayload {
+        document_text: build_document("entity", json!({ "entities": entity_documents })),
+        uncarried_identifiers,
+    })
+}
+
+/// Encodes the component `component_name` of `entity`.
+///
+/// # Errors
+///
+/// Returns a message when the entity has no such component with a field
+/// layout, or when the world has no asset store or no asset types.
+pub fn encode_component(
+    world: &World,
+    entity: Entity,
+    component_name: &str,
+) -> Result<EncodedPayload, String> {
+    let mut uncarried_identifiers = Vec::new();
+    let component_document =
+        encode_component_document(world, entity, component_name, &mut uncarried_identifiers)?
+            .ok_or_else(|| format!("`{component_name}` has no fields to copy"))?;
+    Ok(EncodedPayload {
+        document_text: build_document("component", json!({ "component": component_document })),
+        uncarried_identifiers,
+    })
+}
+
+/// Encodes the field `field_name` of the component `component_name`.
+///
+/// # Errors
+///
+/// Returns a message when the field cannot be read or its value has no saved
+/// form, and when the world has no asset store or no asset types.
+pub fn encode_field(
+    world: &World,
+    entity: Entity,
+    component_name: &str,
+    field_name: &str,
+) -> Result<EncodedPayload, String> {
+    let (assets, registry) = read_asset_resources(world)?;
+    let field_value = world
+        .read_component_field_in_full(entity, component_name, field_name)
+        .map_err(|error| error.to_string())?;
+    let encoded_value = encode_field_value(world, assets, registry, &field_value)
+        .ok_or_else(|| format!("`{component_name}.{field_name}` cannot be copied"))?;
+    Ok(EncodedPayload {
+        document_text: build_document(
+            "field",
+            json!({
+                "component": component_name,
+                "field": field_name,
+                "value": encoded_value,
+            }),
+        ),
+        uncarried_identifiers: Vec::new(),
+    })
+}
+
+/// Encodes one asset reference.
+pub fn encode_asset(asset_path: &str) -> String {
+    build_document("asset", json!({ "path": asset_path }))
+}
+
+/// Builds the JSON object for one component: its type name and its carried
+/// fields. Returns `None` for a component without a field layout.
+///
+/// What cannot be carried is added to `uncarried_identifiers`.
+///
+/// # Errors
+///
+/// Returns a message when the fields cannot be read, or when the world has no
+/// asset store or no asset types.
+fn encode_component_document(
+    world: &World,
+    entity: Entity,
+    component_name: &str,
+    uncarried_identifiers: &mut Vec<String>,
+) -> Result<Option<Value>, String> {
+    let (assets, registry) = read_asset_resources(world)?;
+    let layout = world
+        .resolve_entity_component_id(entity, component_name)
+        .and_then(|component_id| world.component_field_layout(component_id))
+        .unwrap_or_default();
+    if layout.is_empty() {
+        uncarried_identifiers.push(component_name.to_owned());
+        return Ok(None);
+    }
+    let field_values = world
+        .read_component_fields_in_full(entity, component_name)
+        .map_err(|error| error.to_string())?;
+    let mut carried_fields = Map::new();
+    for (descriptor, field_value) in layout.iter().zip(&field_values) {
+        match encode_field_value(world, assets, registry, field_value) {
+            Some(encoded_value) => {
+                carried_fields.insert(descriptor.name.to_owned(), encoded_value);
+            }
+            None => uncarried_identifiers.push(format!("{component_name}.{}", descriptor.name)),
         }
     }
-    ComponentSeed {
-        type_name: component.type_name.clone(),
-        fields,
-    }
+    Ok(Some(
+        json!({ "type": component_name, "fields": carried_fields }),
+    ))
 }
+
+/// The asset store and the asset types, which name an asset a field refers to.
+///
+/// # Errors
+///
+/// Returns a message naming the one the world does not have.
+fn read_asset_resources(world: &World) -> Result<(&AssetManager, &ImportRegistry), String> {
+    let assets = world
+        .get_resource::<AssetManager>()
+        .ok_or("the world has no asset store")?;
+    let registry = world
+        .get_resource::<ImportRegistry>()
+        .ok_or("no asset types are registered")?;
+    Ok((assets, registry))
+}
+
+/// Builds a document's text from its kind and the object of its own members.
+fn build_document(kind: &str, mut members: Value) -> String {
+    members["pill"] = json!(PAYLOAD_DOCUMENT_VERSION);
+    members["kind"] = json!(kind);
+    members.to_string()
+}
+
+// =============================================================================
+// Decoding
+// =============================================================================
 
 /// Decodes a payload document.
 ///
@@ -573,10 +469,9 @@ fn build_component_seed(
 ///
 /// Returns a message when the text is not JSON, or when the document's
 /// version is not [`PAYLOAD_DOCUMENT_VERSION`]. It also returns a message when
-/// the `kind` member is missing or unknown, when an entity payload has no
-/// `components` list, when a field or asset payload is missing one of its
-/// string members, or when a component entry is malformed: no type name, or a
-/// field entry that is not a name and a token.
+/// the `kind` member is missing or unknown, when a member the kind needs is
+/// missing, and when a component entry is malformed: no type name, or fields
+/// that are not an object.
 pub fn decode(document_text: &str) -> Result<Payload, String> {
     // Step 1: read the document and refuse anything that is not this version.
     let document: Value = serde_json::from_str(document_text)
@@ -594,106 +489,76 @@ pub fn decode(document_text: &str) -> Result<Payload, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "payload has no kind".to_string())?;
     match kind {
-        "entity" => {
-            let components = document
-                .get("components")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "entity payload has no components".to_string())?;
-            let mut seeded_components = Vec::with_capacity(components.len());
-            for component in components {
-                seeded_components.push(decode_component(component)?);
-            }
-            Ok(Payload::Entity {
-                components: seeded_components,
-            })
-        }
-        "component" => {
-            let component = document
-                .get("component")
-                .ok_or_else(|| "component payload has no component".to_string())?;
-            Ok(Payload::Component {
-                component: decode_component(component)?,
-            })
-        }
-        "field" => {
-            let type_name = read_string_field(&document, "component")?;
-            let field_name = read_string_field(&document, "field")?;
-            let field_value_token = read_string_field(&document, "value")?;
-            Ok(Payload::Field {
-                component: type_name,
-                field: field_name,
-                value: field_value_token,
-            })
-        }
+        "entity" => Ok(Payload::Entity {
+            entities: read_member_list(&document, "entities")?
+                .iter()
+                .map(|entity_document| {
+                    Ok(CopiedEntity {
+                        id: entity_document
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(EntityId::parse),
+                        components: read_member_list(entity_document, "components")?
+                            .iter()
+                            .map(decode_component)
+                            .collect::<Result<_, String>>()?,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+        }),
+        "component" => Ok(Payload::Component {
+            component: decode_component(
+                document
+                    .get("component")
+                    .ok_or_else(|| "component payload has no component".to_string())?,
+            )?,
+        }),
+        "field" => Ok(Payload::Field {
+            component: read_string_member(&document, "component")?,
+            field: read_string_member(&document, "field")?,
+            value: document
+                .get("value")
+                .cloned()
+                .ok_or_else(|| "payload has no `value`".to_string())?,
+        }),
         "asset" => Ok(Payload::Asset {
-            path: read_string_field(&document, "path")?,
+            path: read_string_member(&document, "path")?,
         }),
         other => Err(format!("unknown payload kind `{other}`")),
     }
 }
 
-/// Pairs each field of one component view with its current value.
-///
-/// Every value is kept, including the ones a payload cannot carry. The caller
-/// drops those when it writes the document.
-pub fn build_component_field_pairs(
-    component_view: &crate::editor_state::ComponentView,
-) -> Vec<(String, FieldValue)> {
-    component_view
-        .fields
-        .iter()
-        .zip(component_view.field_values.iter())
-        .map(|(descriptor, field_value)| (descriptor.name.to_string(), field_value.clone()))
-        .collect()
-}
-
-/// Builds the JSON object for one component: its type name and its carried
-/// fields, each written as a `[name, token]` pair.
-fn build_component_document(type_name: &str, fields: &[(String, FieldValue)]) -> Value {
-    let mut carried_fields: Vec<Value> = Vec::new();
-    for (name, value) in fields {
-        if let Some(token) = format_field_value(value) {
-            carried_fields.push(json!([name, token]));
-        }
-    }
-    json!({ "type": type_name, "fields": carried_fields })
-}
-
-/// Decodes one component object into its seed.
-///
-/// A field entry is never dropped: losing one without a word would make the
-/// paste quietly lossy. A component with no `fields` member decodes with no
-/// fields.
+/// Decodes one component object. A component with no `fields` member decodes
+/// with no fields.
 ///
 /// # Errors
 ///
-/// Returns a message when the object has no `type`, when a field entry is not
-/// a `[name, token]` pair, or when the name or the token is not a string.
-fn decode_component(component: &Value) -> Result<SeededComponent, String> {
-    let type_name = component
+/// Returns a message when the object has no `type`, or when `fields` is not an
+/// object that names each field.
+fn decode_component(component_document: &Value) -> Result<CopiedComponent, String> {
+    let type_name = component_document
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| "component has no type".to_string())?
         .to_string();
-    let mut fields: Vec<(String, String)> = Vec::new();
-    if let Some(entries) = component.get("fields").and_then(Value::as_array) {
-        for entry in entries {
-            let pair = entry
-                .as_array()
-                .filter(|pair| pair.len() == 2)
-                .ok_or_else(|| format!("field entry of `{type_name}` is not a pair"))?;
-            let field_name = pair[0]
-                .as_str()
-                .ok_or_else(|| format!("field entry of `{type_name}` has no name"))?
-                .to_string();
-            let token = pair[1]
-                .as_str()
-                .ok_or_else(|| format!("field `{field_name}` of `{type_name}` has no value"))?
-                .to_string();
-            fields.push((field_name, token));
-        }
-    }
-    Ok(SeededComponent { type_name, fields })
+    let fields = match component_document.get("fields") {
+        None => Map::new(),
+        Some(Value::Object(fields)) => fields.clone(),
+        Some(_) => return Err(format!("the fields of `{type_name}` are not an object")),
+    };
+    Ok(CopiedComponent { type_name, fields })
+}
+
+/// Reads one required list member of a document.
+///
+/// # Errors
+///
+/// Returns a message naming the member when it is missing or is not a list.
+fn read_member_list<'a>(document: &'a Value, member_name: &str) -> Result<&'a Vec<Value>, String> {
+    document
+        .get(member_name)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("payload has no `{member_name}`"))
 }
 
 /// Reads one required string member of a document.
@@ -701,7 +566,7 @@ fn decode_component(component: &Value) -> Result<SeededComponent, String> {
 /// # Errors
 ///
 /// Returns a message naming the member when it is missing or is not a string.
-fn read_string_field(document: &Value, member_name: &str) -> Result<String, String> {
+fn read_string_member(document: &Value, member_name: &str) -> Result<String, String> {
     document
         .get(member_name)
         .and_then(Value::as_str)
@@ -709,40 +574,351 @@ fn read_string_field(document: &Value, member_name: &str) -> Result<String, Stri
         .ok_or_else(|| format!("payload has no `{member_name}`"))
 }
 
-/// Builds a one-line summary of a payload, for a log line.
-pub fn summarize_payload(clipboard_payload: &Payload) -> String {
-    let mut payload_summary = String::new();
-    match clipboard_payload {
-        Payload::Entity { components } => {
-            let _ = write!(
-                payload_summary,
-                "entity with {} component(s)",
-                components.len()
-            );
-            for component in components {
-                let _ = write!(payload_summary, ", {}", component.type_name);
+// =============================================================================
+// Pasting
+// =============================================================================
+
+/// The recorded step one paste produces, and what the paste could not carry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PastePlan {
+    /// The commands, in the order the batch applies them.
+    pub commands: Vec<EditorCommand>,
+    /// The history label the step is recorded under.
+    pub label: String,
+    /// What the paste skipped: a component type (`type`) this build cannot
+    /// create, or a field (`type.field`) whose value it cannot write or whose
+    /// reference names nothing here. The caller reports them by name.
+    pub skipped_component_and_field_identifiers: Vec<String>,
+    /// A note for the caller, shown as a notice. An asset paste sets it to the
+    /// asset it moved the selection to.
+    pub note: String,
+}
+
+/// Builds the recorded step a paste applies.
+///
+/// An entity payload becomes one `CreateEntity` per copied entity. Each one
+/// carries a placeholder handle, which the references between the copies name
+/// until the entity exists. A component payload becomes an `AddComponent`
+/// (only when the entity does not carry the component yet) plus one
+/// `SetComponentField` per field. A field payload becomes one
+/// `SetComponentField`. An asset payload queues no command, because it only
+/// moves the selection.
+///
+/// A component or a field that cannot be pasted is left out and named in
+/// [`PastePlan::skipped_component_and_field_identifiers`]. A field left out
+/// keeps its current value, or the component's default when the component is
+/// new. An asset the payload names is loaded here, because the field holds a
+/// handle to a loaded asset.
+///
+/// # Errors
+///
+/// Returns a message when a component payload names a component this build
+/// does not register or cannot add, when a component or field payload has no
+/// selected entity, when a field payload's value cannot be written, or when
+/// the world has no asset store or no asset types.
+pub fn build_paste_plan(
+    engine: &mut Engine,
+    clipboard_payload: &Payload,
+    selection: &EditorSelection,
+    snapshot: &EditorSnapshot,
+) -> Result<PastePlan, String> {
+    let is_registered = |type_name: &str| {
+        snapshot.components.iter().any(|registered_component| {
+            registered_component.type_name == type_name && registered_component.addable
+        })
+    };
+    let mut paste_reader = PasteReader::new(engine)?;
+    let (commands, label, note) = match clipboard_payload {
+        Payload::Entity { entities } => {
+            // Every placeholder exists before the first value is read, so an
+            // entity can name one that is pasted after it.
+            for (index, copied_entity) in entities.iter().enumerate() {
+                if let Some(id) = copied_entity.id {
+                    paste_reader
+                        .placeholders_by_id
+                        .insert(id, build_placeholder(index));
+                }
             }
+            let mut commands = Vec::with_capacity(entities.len());
+            for (index, copied_entity) in entities.iter().enumerate() {
+                let mut component_seeds = Vec::with_capacity(copied_entity.components.len());
+                for component in &copied_entity.components {
+                    if !is_registered(&component.type_name)
+                        || !paste_reader.can_build(&component.type_name)
+                    {
+                        paste_reader
+                            .skipped_identifiers
+                            .push(component.type_name.clone());
+                        continue;
+                    }
+                    component_seeds.push(ComponentSeed {
+                        type_name: component.type_name.clone(),
+                        fields: paste_reader.read_component_fields(component),
+                    });
+                }
+                commands.push(EditorCommand::CreateEntity {
+                    components: component_seeds,
+                    placeholder: Some(build_placeholder(index)),
+                });
+            }
+            let label = match entities.len() {
+                1 => "paste entity".to_string(),
+                entity_count => format!("paste {entity_count} entities"),
+            };
+            (commands, label, String::new())
         }
         Payload::Component { component } => {
-            let _ = write!(
-                payload_summary,
-                "component {} with {} field(s)",
-                component.type_name,
-                component.fields.len()
-            );
+            if !is_registered(&component.type_name) {
+                return Err(format!(
+                    "no component named `{}` is loaded",
+                    component.type_name
+                ));
+            }
+            let Some(entity) = selection.primary_entity() else {
+                return Err("paste a component onto a selected entity".to_string());
+            };
+            // An entity that already carries the component takes the payload's
+            // values over it. `AddComponent` is only for an entity that does
+            // not, because attaching a component twice fails. One failed
+            // command stops the batch from being recorded, so the step could
+            // not be undone.
+            let already_carries_component = paste_reader
+                .engine
+                .world()
+                .resolve_entity_component_id(entity, &component.type_name)
+                .is_some();
+            let mut commands = Vec::new();
+            if !already_carries_component {
+                commands.push(EditorCommand::AddComponent {
+                    entity,
+                    component: component.type_name.clone(),
+                });
+            }
+            for (field, value) in paste_reader.read_component_fields(component) {
+                commands.push(EditorCommand::SetComponentField {
+                    entity,
+                    component: component.type_name.clone(),
+                    field,
+                    value,
+                });
+            }
+            (
+                commands,
+                format!("paste {}", component.type_name),
+                String::new(),
+            )
         }
         Payload::Field {
             component,
             field,
             value,
         } => {
-            let _ = write!(payload_summary, "field {component}.{field} = {value}");
+            let Some(entity) = selection.primary_entity() else {
+                return Err("paste a value onto a selected entity".to_string());
+            };
+            let field_value = paste_reader.read_field(component, field, value)?;
+            (
+                vec![EditorCommand::SetComponentField {
+                    entity,
+                    component: component.clone(),
+                    field: field.clone(),
+                    value: field_value,
+                }],
+                format!("paste {component}.{field}"),
+                String::new(),
+            )
         }
-        Payload::Asset { path } => {
-            let _ = write!(payload_summary, "asset {path}");
+        Payload::Asset { path } => (
+            Vec::new(),
+            "paste asset".to_string(),
+            format!("asset {path}"),
+        ),
+    };
+    Ok(PastePlan {
+        commands,
+        label,
+        skipped_component_and_field_identifiers: paste_reader.skipped_identifiers,
+        note,
+    })
+}
+
+/// The handle that stands for the copied entity at `index` until the paste has
+/// created it. A world hands its slots out from zero, so no live entity has
+/// one of these.
+fn build_placeholder(index: usize) -> Entity {
+    Entity::from_raw(Entity::NULL.id() - 1 - index as u64, 0)
+}
+
+/// Reads the values of one payload against a world.
+struct PasteReader<'a> {
+    /// The engine the payload is pasted into.
+    engine: &'a mut Engine,
+    /// The asset types that can be loaded.
+    registry: ImportRegistry,
+    /// The index guids are looked up in.
+    database: AssetDatabase,
+    /// The placeholder of each entity that was copied, by its id.
+    placeholders_by_id: HashMap<EntityId, Entity>,
+    /// The field being read, as `type.field`.
+    field_identifier: String,
+    /// What was left out so far.
+    skipped_identifiers: Vec<String>,
+}
+
+impl<'a> PasteReader<'a> {
+    /// A reader for `engine`'s world.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the world has no asset store or no asset types.
+    fn new(engine: &'a mut Engine) -> Result<Self, String> {
+        let world = engine.world();
+        let registry = read_asset_resources(world)?.1.clone();
+        let database = world
+            .get_resource::<AssetDatabase>()
+            .cloned()
+            .unwrap_or_default();
+        Ok(Self {
+            engine,
+            registry,
+            database,
+            placeholders_by_id: HashMap::new(),
+            field_identifier: String::new(),
+            skipped_identifiers: Vec::new(),
+        })
+    }
+
+    /// Whether a component of this type can be made from field values.
+    fn can_build(&self, component_name: &str) -> bool {
+        self.engine
+            .world()
+            .build_component_image(component_name, &[])
+            .is_ok()
+    }
+
+    /// The values of a component's carried fields. One that cannot be written
+    /// is left out and named.
+    fn read_component_fields(&mut self, component: &CopiedComponent) -> Vec<(String, FieldValue)> {
+        let mut field_values = Vec::with_capacity(component.fields.len());
+        for (field_name, encoded_value) in &component.fields {
+            match self.read_field(&component.type_name, field_name, encoded_value) {
+                Ok(field_value) => field_values.push((field_name.clone(), field_value)),
+                Err(message) => {
+                    pill_core::debug!(
+                        target: telemetry_target::EDITOR,
+                        error = message.as_str(),
+                        "pasted field skipped"
+                    );
+                    self.skipped_identifiers
+                        .push(format!("{}.{field_name}", component.type_name));
+                }
+            }
+        }
+        field_values
+    }
+
+    /// The value one field takes from the payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the field when the component has no such field,
+    /// or when the value does not have the field's shape.
+    fn read_field(
+        &mut self,
+        component_name: &str,
+        field_name: &str,
+        encoded_value: &Value,
+    ) -> Result<FieldValue, String> {
+        let field_identifier = format!("{component_name}.{field_name}");
+        // Step 1: look the field's shape up.
+        let world = self.engine.world();
+        let component_id = world
+            .resolve_component_id_by_name_any(component_name)
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("no component named `{component_name}` is loaded"))?;
+        let type_tag = world
+            .component_field_layout(component_id)
+            .and_then(|layout| layout.iter().find(|field| field.name == field_name))
+            .map(|field| field.type_tag)
+            .ok_or_else(|| format!("there is no field `{field_identifier}`"))?;
+        let list_element = world.list_element(component_id, field_name).cloned();
+        // Step 2: read the value, resolving the references in it.
+        self.field_identifier.clone_from(&field_identifier);
+        let field_value = decode_field_value(type_tag, list_element.as_ref(), encoded_value, self)
+            .map_err(|reason| format!("`{field_identifier}` {reason}"))?;
+        // Step 3: let the field layer check it now. A value refused while the
+        // step applies would fail the whole entity, not this field alone.
+        if self.can_build(component_name) {
+            self.engine
+                .world()
+                .build_component_image(
+                    component_name,
+                    &[(field_name.to_owned(), field_value.clone())],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(field_value)
+    }
+
+    /// Names the field being read as one that lost something, once.
+    fn report_loss(&mut self) {
+        if self.skipped_identifiers.last() != Some(&self.field_identifier) {
+            self.skipped_identifiers.push(self.field_identifier.clone());
         }
     }
-    payload_summary
+}
+
+impl SavedReferenceReader for PasteReader<'_> {
+    fn read_asset(&mut self, saved_asset_reference: &SavedAssetReference) -> FieldValue {
+        let assets = self
+            .engine
+            .world_mut()
+            .get_resource_mut::<AssetManager>()
+            .expect("the asset store was found when the reader was made");
+        // An asset built in code has a guid but no file, so only the store
+        // knows it.
+        if let Some((asset_type, _name, index, generation)) = self
+            .registry
+            .loaded_by_guid(assets, saved_asset_reference.guid)
+        {
+            return FieldValue::Asset {
+                asset_type: Some(asset_type),
+                index,
+                generation,
+            };
+        }
+        let field_value = restore_asset_reference(
+            assets,
+            &self.database,
+            &self.registry,
+            saved_asset_reference,
+        );
+        if field_value.references_nothing() {
+            self.report_loss();
+        }
+        field_value
+    }
+
+    fn read_entity(&mut self, saved_id: EntityId) -> FieldValue {
+        let referenced_entity = self
+            .placeholders_by_id
+            .get(&saved_id)
+            .copied()
+            .or_else(|| self.engine.world().entity_by_id(saved_id));
+        if referenced_entity.is_none() {
+            self.report_loss();
+        }
+        let entity = referenced_entity.unwrap_or(Entity::NULL);
+        FieldValue::Entity {
+            id: entity.id(),
+            generation: entity.generation(),
+        }
+    }
+
+    fn report_partial_loss(&mut self, _reason: String) {
+        self.report_loss();
+    }
 }
 
 // =============================================================================
@@ -750,334 +926,4 @@ pub fn summarize_payload(clipboard_payload: &Payload) -> String {
 // =============================================================================
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::editor_state::{ComponentFieldView, ComponentView, EntityDetail};
-    use pill_engine::Entity;
-
-    /// One field of a component view, with no decorators.
-    fn build_field_view(field_name: &str) -> ComponentFieldView {
-        ComponentFieldView {
-            name: field_name.to_string(),
-            decorators: Vec::new(),
-        }
-    }
-
-    /// A detail carrying one editable component and one that is not.
-    ///
-    /// The entity comes from a real world: the payload only carries the
-    /// components, but a test that invents handles tests nothing.
-    fn sample_detail() -> EntityDetail {
-        let mut engine = pill_engine::Engine::new();
-        let entity = engine
-            .world_mut()
-            .create_entity()
-            .build()
-            .expect("an empty entity builds");
-        EntityDetail {
-            entity,
-            components: vec![
-                ComponentView {
-                    asset_labels: Vec::new(),
-                    entity_labels: Vec::new(),
-                    type_name: "Position".to_string(),
-                    persistable: true,
-                    editable: true,
-                    fields: vec![build_field_view("x"), build_field_view("y")],
-                    field_values: vec![FieldValue::F32(1.5), FieldValue::F32(-2.25)],
-                },
-                ComponentView {
-                    asset_labels: Vec::new(),
-                    entity_labels: Vec::new(),
-                    type_name: "Opaque".to_string(),
-                    persistable: false,
-                    editable: false,
-                    fields: Vec::new(),
-                    field_values: Vec::new(),
-                },
-            ],
-        }
-    }
-
-    /// An editable component and its values come back from the payload
-    /// unchanged, and a component that is not editable is left out.
-    #[test]
-    fn an_entity_round_trips_through_the_payload() {
-        let payload_text = encode_entity(&sample_detail());
-        match decode(&payload_text).expect("round trip") {
-            Payload::Entity { components } => {
-                assert_eq!(components.len(), 1, "only editable components are carried");
-                assert_eq!(components[0].type_name, "Position");
-                assert_eq!(
-                    components[0].fields,
-                    vec![
-                        ("x".to_string(), "1.5f".to_string()),
-                        ("y".to_string(), "-2.25f".to_string()),
-                    ]
-                );
-            }
-            other => panic!("unexpected payload {other:?}"),
-        }
-    }
-
-    /// Every scalar value survives a trip through its token, and the values a
-    /// payload cannot carry get no token at all.
-    #[test]
-    fn every_scalar_token_round_trips() {
-        let scalar_values = [
-            FieldValue::F32(1.5),
-            FieldValue::F64(-0.125),
-            FieldValue::I8(-8),
-            FieldValue::I16(-16),
-            FieldValue::I32(-32),
-            FieldValue::I64(-64),
-            FieldValue::U8(8),
-            FieldValue::U16(16),
-            FieldValue::U32(32),
-            FieldValue::U64(64),
-            FieldValue::Usize(4),
-            FieldValue::Isize(-4),
-            FieldValue::Bool(true),
-            FieldValue::Bool(false),
-        ];
-        for field_value in scalar_values {
-            let token = format_field_value(&field_value).expect("scalar formats");
-            assert_eq!(
-                parse_field_value(&token),
-                Some(field_value.clone()),
-                "token {token}"
-            );
-        }
-        for unformattable_field_value in [
-            FieldValue::Array(Vec::new()),
-            FieldValue::List {
-                element_tag: "f32",
-                element_count: 3,
-            },
-            FieldValue::Text("hi".to_string()),
-        ] {
-            assert_eq!(format_field_value(&unformattable_field_value), None);
-        }
-    }
-
-    /// Text that is not JSON, another version and an unknown kind are each
-    /// refused, while a field payload decodes.
-    #[test]
-    fn versions_and_kinds_are_refused_by_name() {
-        assert!(decode("not json").is_err());
-        assert!(decode(r#"{"pill": 99, "kind": "entity", "components": []}"#).is_err());
-        assert!(decode(r#"{"pill": 1, "kind": "mystery"}"#).is_err());
-        let field_payload_text =
-            encode_field("Position", "x", &FieldValue::F32(2.0)).expect("carried");
-        assert!(matches!(
-            decode(&field_payload_text),
-            Ok(Payload::Field { .. })
-        ));
-    }
-
-    /// A snapshot whose registry knows `component_type_names` and nothing
-    /// else.
-    fn build_snapshot_with_components(component_type_names: &[&str]) -> EditorSnapshot {
-        EditorSnapshot {
-            components: component_type_names
-                .iter()
-                .map(|type_name| crate::editor_state::RegisteredComponent {
-                    type_name: type_name.to_string(),
-                    addable: true,
-                })
-                .collect(),
-            ..EditorSnapshot::default()
-        }
-    }
-
-    /// A selection holding exactly one entity.
-    fn build_selection_for_entity(entity: Entity) -> EditorSelection {
-        let mut selection = EditorSelection::default();
-        selection.select_only(entity);
-        selection
-    }
-
-    /// Pasting an entity creates one, seeded with what the payload carried, and
-    /// names the components this build does not register.
-    #[test]
-    fn an_entity_paste_seeds_a_create_and_names_what_it_skipped() {
-        let payload_text = concat!(
-            r#"{"pill": 1, "kind": "entity", "components": ["#,
-            r#"{"type": "Position", "fields": [["x", "1.5f"]]},"#,
-            r#"{"type": "Gone", "fields": []}]}"#
-        );
-        let clipboard_payload = decode(payload_text).expect("a well-formed payload");
-        let plan = build_paste_plan(
-            &clipboard_payload,
-            &build_selection_for_entity(Entity::from_raw(1, 0)),
-            &build_snapshot_with_components(&["Position"]),
-        )
-        .expect("the paste plans");
-        assert_eq!(
-            plan.skipped_component_and_field_identifiers,
-            vec!["Gone".to_string()]
-        );
-        assert_eq!(plan.commands.len(), 1);
-        match &plan.commands[0] {
-            EditorCommand::CreateEntity { components } => {
-                assert_eq!(components.len(), 1, "the unregistered component is skipped");
-                assert_eq!(components[0].type_name, "Position");
-                assert_eq!(
-                    components[0].fields,
-                    vec![("x".to_string(), FieldValue::F32(1.5))]
-                );
-            }
-            other => panic!("an entity paste queued {other:?}"),
-        }
-    }
-
-    /// An entity paste whose component carries a token this build cannot parse
-    /// names the field it dropped, exactly as the single-component paste does:
-    /// a lossy paste says what it lost.
-    #[test]
-    fn an_entity_paste_names_the_field_it_could_not_read() {
-        let payload_text = concat!(
-            r#"{"pill": 1, "kind": "entity", "components": ["#,
-            r#"{"type": "Demo", "fields": [["first", "1.5f"], ["second", "nonsense"]]}]}"#
-        );
-        let clipboard_payload = decode(payload_text).expect("a well-formed payload");
-        let plan = build_paste_plan(
-            &clipboard_payload,
-            &build_selection_for_entity(Entity::from_raw(1, 0)),
-            &build_snapshot_with_components(&["Demo"]),
-        )
-        .expect("the paste plans");
-        assert_eq!(
-            plan.skipped_component_and_field_identifiers,
-            vec!["Demo.second".to_string()]
-        );
-        match &plan.commands[0] {
-            EditorCommand::CreateEntity { components } => {
-                assert_eq!(
-                    components[0].fields,
-                    vec![("first".to_string(), FieldValue::F32(1.5))],
-                    "the unparsable field is left out of the seed"
-                );
-            }
-            other => panic!("an entity paste queued {other:?}"),
-        }
-    }
-
-    /// A component paste is `AddComponent` plus one `SetComponentField` per
-    /// field: one recorded step, undone in one.
-    #[test]
-    fn a_component_paste_is_one_step() {
-        let entity = Entity::from_raw(2, 0);
-        let payload_text = encode_component(
-            "Position",
-            &[
-                ("x".to_string(), FieldValue::F32(4.0)),
-                ("y".to_string(), FieldValue::F32(5.0)),
-            ],
-        );
-        let clipboard_payload = decode(&payload_text).expect("a well-formed payload");
-        let plan = build_paste_plan(
-            &clipboard_payload,
-            &build_selection_for_entity(entity),
-            &build_snapshot_with_components(&["Position"]),
-        )
-        .expect("the paste plans");
-        assert_eq!(plan.label, "paste Position");
-        assert_eq!(plan.commands.len(), 3);
-        assert!(matches!(
-            plan.commands[0],
-            EditorCommand::AddComponent { entity: queued, .. } if queued == entity
-        ));
-        let field_names: Vec<&str> = plan
-            .commands
-            .iter()
-            .skip(1)
-            .filter_map(|command| match command {
-                EditorCommand::SetComponentField { field, .. } => Some(field.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(field_names, vec!["x", "y"]);
-    }
-
-    /// An entity that already carries the component takes the values over it:
-    /// no `AddComponent`, which would fail and cost the step its recording.
-    #[test]
-    fn a_component_paste_over_a_carried_component_only_writes_fields() {
-        let entity = Entity::from_raw(5, 0);
-        let mut snapshot = build_snapshot_with_components(&["Position"]);
-        snapshot.primary_entity_detail = Some(EntityDetail {
-            entity,
-            components: vec![ComponentView {
-                asset_labels: Vec::new(),
-                entity_labels: Vec::new(),
-                type_name: "Position".to_string(),
-                persistable: true,
-                editable: true,
-                fields: vec![build_field_view("x")],
-                field_values: vec![FieldValue::F32(1.0)],
-            }],
-        });
-        let payload_text = encode_component("Position", &[("x".to_string(), FieldValue::F32(9.0))]);
-        let clipboard_payload = decode(&payload_text).expect("a well-formed payload");
-        let plan = build_paste_plan(
-            &clipboard_payload,
-            &build_selection_for_entity(entity),
-            &snapshot,
-        )
-        .expect("the paste plans");
-        assert_eq!(plan.commands.len(), 1);
-        assert!(matches!(
-            plan.commands[0],
-            EditorCommand::SetComponentField { entity: queued, .. } if queued == entity
-        ));
-    }
-
-    /// A component paste needs a selected entity, and says so.
-    #[test]
-    fn a_component_paste_without_a_selection_is_refused() {
-        let payload_text = encode_component("Position", &[("x".to_string(), FieldValue::F32(1.0))]);
-        let clipboard_payload = decode(&payload_text).expect("a well-formed payload");
-        let error = build_paste_plan(
-            &clipboard_payload,
-            &EditorSelection::default(),
-            &build_snapshot_with_components(&["Position"]),
-        )
-        .expect_err("an empty selection cannot take a component");
-        assert!(error.contains("selected entity"), "{error}");
-    }
-
-    /// A field paste writes the primary alone; an asset paste only moves the
-    /// selection, so it queues no command.
-    #[test]
-    fn a_field_paste_writes_one_field_and_an_asset_paste_writes_none() {
-        let entity = Entity::from_raw(3, 0);
-        let payload_text = encode_field("Position", "y", &FieldValue::F32(-1.0)).expect("carried");
-        let field_payload = decode(&payload_text).expect("a well-formed payload");
-        let plan = build_paste_plan(
-            &field_payload,
-            &build_selection_for_entity(entity),
-            &build_snapshot_with_components(&["Position"]),
-        )
-        .expect("the paste plans");
-        assert!(matches!(
-            plan.commands.as_slice(),
-            [EditorCommand::SetComponentField { entity: queued, field, .. }] if *queued == entity && field == "y"
-        ));
-
-        let asset_payload =
-            decode(&encode_asset("res/models/fox.gltf")).expect("a well-formed payload");
-        let asset_plan = build_paste_plan(
-            &asset_payload,
-            &build_selection_for_entity(entity),
-            &build_snapshot_with_components(&[]),
-        )
-        .expect("the paste plans");
-        assert!(asset_plan.commands.is_empty());
-        assert!(
-            asset_plan.note.contains("res/models/fox.gltf"),
-            "{}",
-            asset_plan.note
-        );
-    }
-}
+mod clipboard_tests;

@@ -8,7 +8,9 @@
 //! - Picks one of two strategies for each type: an in-place column swap when
 //!   the component id is unchanged, or a full archetype move when the reload
 //!   changed the id.
-//! - Reports what it migrated and what it skipped, so the host can log both.
+//! - Gives a row whose old value does not fit the new layout the type's default
+//!   value.
+//! - Reports what it migrated, reset and skipped, so the host can log all three.
 //!
 //! # Design
 //!
@@ -24,6 +26,19 @@
 use pill_core::telemetry::telemetry_target;
 
 use super::*;
+
+// =============================================================================
+// Migrated Rows
+// =============================================================================
+
+/// The rows one component type's migration rewrote.
+#[derive(Debug, Default)]
+pub(super) struct MigratedRows {
+    /// Number of rows whose values were carried over.
+    pub(super) migrated_row_count: usize,
+    /// The entities whose rows were given the default value instead.
+    pub(super) reset_entities: Vec<Entity>,
+}
 
 // =============================================================================
 // World — Selective Migration
@@ -103,6 +118,9 @@ impl World {
             // retiring generation's rows and function table, so leaving it
             // alone would leave a column that calls unmapped code.
             let mut migrated_entity_count_for_type = 0;
+            // The held storage has a copy of the live entities, so a set counts
+            // an entity that is reset in both once.
+            let mut reset_entities: HashSet<Entity> = HashSet::new();
             let mut failure: Option<String> = None;
             self.run_on_every_entity_storage(|world| {
                 match world.migrate_single_component_type(
@@ -110,12 +128,21 @@ impl World {
                     previous_metadata,
                     pre_swap_entities,
                 ) {
-                    Ok(migrated_entity_count) => {
-                        migrated_entity_count_for_type += migrated_entity_count
+                    Ok(migrated_rows) => {
+                        migrated_entity_count_for_type += migrated_rows.migrated_row_count;
+                        reset_entities.extend(migrated_rows.reset_entities);
                     }
                     Err(error) => failure = Some(error.to_string()),
                 }
             });
+            // One storage can be reset while the other one fails, so the reset
+            // rows are reported in both cases.
+            if !reset_entities.is_empty() {
+                migration_report.reset_types.push(ResetComponentType {
+                    type_name: (*type_name).to_string(),
+                    entity_count: reset_entities.len(),
+                });
+            }
             match failure {
                 None => {
                     debug!(
@@ -173,7 +200,7 @@ impl World {
         type_name: &str,
         previous_metadata: &PersistTypeMetadata,
         pre_swap_entities: Option<&HashSet<Entity>>,
-    ) -> Result<usize, PersistenceError> {
+    ) -> Result<MigratedRows, PersistenceError> {
         let current_component_id = match self.resolve_component_id_by_name(type_name) {
             Ok(Some(component_id)) => component_id,
             Ok(None) => {
@@ -286,7 +313,7 @@ impl World {
         deserialize_current_component: DeserializeComponentFn,
         insert_current_component: InsertComponentFn,
         pre_swap_entities: Option<&HashSet<Entity>>,
-    ) -> Result<usize, PersistenceError> {
+    ) -> Result<MigratedRows, PersistenceError> {
         // Step 1: Find every archetype that stores the old component id.
         let archetype_ids: Vec<_> = self
             .storage
@@ -296,7 +323,7 @@ impl World {
             .map(|(archetype_id, _)| *archetype_id)
             .collect();
 
-        let mut migrated_entity_count: usize = 0;
+        let mut migrated_rows = MigratedRows::default();
 
         for archetype_id in archetype_ids {
             // Step 2: Serialize every value before the column is removed.
@@ -328,12 +355,16 @@ impl World {
                 serialized
             };
 
-            // Step 3: Decode each value with the new schema. When the bytes no
-            // longer parse, an empty `{}` object is tried instead.
-            let (migrated_components, reset_rows) = decode_all_migrated(
-                deserialize_current_component,
+            // Step 3: Decode each value with the new schema.
+            let Some(serialized_archetype) = self.storage.archetypes.get(&archetype_id) else {
+                continue;
+            };
+            let (migrated_components, row_reset_flags) = decode_migrated_rows(
                 &serialized_components,
+                &serialized_archetype.entities,
+                deserialize_current_component,
                 component_id,
+                &mut migrated_rows,
             )?;
 
             // Step 4: Replace the storage column. Remove the old one, build a
@@ -386,17 +417,15 @@ impl World {
                 insert_current_component(&mut archetype.component_storages, component);
             }
             if let Some(column) = archetype.component_storages.get_mut(component_id) {
-                for (row, &reset) in reset_rows.iter().enumerate() {
+                for (row, &is_reset) in row_reset_flags.iter().enumerate() {
                     let ticks =
-                        migrated_row_ticks(old_ticks.get(row).copied(), reset, current_tick);
+                        migrated_row_ticks(old_ticks.get(row).copied(), is_reset, current_tick);
                     column.set_row_ticks(row, ticks);
                 }
             }
-
-            migrated_entity_count += serialized_components.len();
         }
 
-        Ok(migrated_entity_count)
+        Ok(migrated_rows)
     }
 
     /// Moves every entity from the archetypes that hold the old component id
@@ -427,7 +456,7 @@ impl World {
         serialize_retiring_component: SerializeComponentFn,
         deserialize_current_component: DeserializeComponentFn,
         insert_current_component: InsertComponentFn,
-    ) -> Result<usize, PersistenceError> {
+    ) -> Result<MigratedRows, PersistenceError> {
         // Step 1: Find every archetype that holds the old component id.
         let source_archetype_ids: Vec<_> = self
             .storage
@@ -437,7 +466,7 @@ impl World {
             .map(|(archetype_id, _)| *archetype_id)
             .collect();
 
-        let mut migrated_entity_count: usize = 0;
+        let mut migrated_rows = MigratedRows::default();
 
         for source_archetype_id in source_archetype_ids {
             // Step 2: Remove the source archetype and work out which ids its
@@ -466,8 +495,7 @@ impl World {
             let destination_archetype_id = self.get_or_create_archetype(destination_component_ids);
 
             // Step 3: Serialize the old component values and decode them with
-            // the new schema, trying `{}` when the bytes no longer parse. A
-            // refused serialization puts the source archetype back before the
+            // the new schema. A refused serialization puts the source archetype back before the
             // error is returned, so a skipped type leaves the world as it was.
             let mut serialized_components: Vec<Vec<u8>> =
                 Vec::with_capacity(source_archetype.entities.len());
@@ -486,10 +514,12 @@ impl World {
                 serialized_components.push(bytes);
             }
 
-            let (migrated_components, reset_rows) = decode_all_migrated(
-                deserialize_current_component,
+            let (migrated_components, row_reset_flags) = decode_migrated_rows(
                 &serialized_components,
+                &source_archetype.entities,
+                deserialize_current_component,
                 retiring_component_id,
+                &mut migrated_rows,
             )?;
 
             // Step 4: Move each entity into the destination archetype, hand
@@ -558,7 +588,7 @@ impl World {
                     .and_then(|column| column.row_ticks(entity_index))
                     .copied();
                 let rewritten_ticks =
-                    migrated_row_ticks(old_ticks, reset_rows[entity_index], current_tick);
+                    migrated_row_ticks(old_ticks, row_reset_flags[entity_index], current_tick);
                 if let Some(column) = destination_archetype
                     .component_storages
                     .get_mut(current_component_id)
@@ -574,45 +604,58 @@ impl World {
                     },
                 );
             }
-
-            migrated_entity_count += source_archetype.entities.len();
         }
 
         // Step 5: Add one to the archetype generation, so cached query plans
         // notice the new archetype layout.
         self.storage.archetype_generation = self.storage.archetype_generation.wrapping_add(1);
-        Ok(migrated_entity_count)
+        Ok(migrated_rows)
     }
 }
 
-/// Decodes one migrated value, or `{}` when its bytes no longer parse. The
-/// `bool` is `true` for `{}`: the row then holds defaults its old ticks do not show.
-fn decode_migrated(
-    deserialize: DeserializeComponentFn,
-    bytes: &[u8],
-) -> Option<(Box<dyn Component>, bool)> {
-    deserialize(bytes)
-        .map(|component| (component, false))
-        .or_else(|| deserialize(b"{}").map(|component| (component, true)))
-}
+// =============================================================================
+// Free Functions
+// =============================================================================
 
-/// The migrated values, and for each one its [`decode_migrated`] reset flag.
-type MigratedRows = (Vec<Box<dyn Component>>, Vec<bool>);
+/// The decoded values of one archetype's rows, and for each one whether it was
+/// reset to the type's default.
+type DecodedRows = (Vec<Box<dyn Component>>, Vec<bool>);
 
-/// Decodes every migrated value.
-fn decode_all_migrated(
-    deserialize: DeserializeComponentFn,
-    serialized: &[Vec<u8>],
+/// Decodes one archetype's serialized rows with the new schema, and records in
+/// `migrated_rows` which of them kept their values.
+///
+/// A row whose bytes no longer fit is decoded from an empty `{}` instead, which
+/// gives it the type's default value. `serialized_components` and `entities`
+/// are in the same row order, and so are the returned values and flags.
+///
+/// # Errors
+///
+/// Returns [`PersistenceError::DeserializationFailed`], naming `component_id`,
+/// when a value cannot be decoded from either its own bytes or `{}`.
+fn decode_migrated_rows(
+    serialized_components: &[Vec<u8>],
+    entities: &[Entity],
+    deserialize_current_component: DeserializeComponentFn,
     component_id: ComponentId,
-) -> Result<MigratedRows, PersistenceError> {
-    serialized
-        .iter()
-        .map(|bytes| {
-            decode_migrated(deserialize, bytes)
-                .ok_or(PersistenceError::DeserializationFailed { component_id })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|rows| rows.into_iter().unzip())
+    migrated_rows: &mut MigratedRows,
+) -> Result<DecodedRows, PersistenceError> {
+    let mut decoded_components = Vec::with_capacity(serialized_components.len());
+    let mut row_reset_flags = Vec::with_capacity(serialized_components.len());
+    for (bytes, entity) in serialized_components.iter().zip(entities) {
+        let kept_component = deserialize_current_component(bytes);
+        row_reset_flags.push(kept_component.is_none());
+        let component = if let Some(component) = kept_component {
+            migrated_rows.migrated_row_count += 1;
+            component
+        } else {
+            let default_component = deserialize_current_component(b"{}")
+                .ok_or(PersistenceError::DeserializationFailed { component_id })?;
+            migrated_rows.reset_entities.push(*entity);
+            default_component
+        };
+        decoded_components.push(component);
+    }
+    Ok((decoded_components, row_reset_flags))
 }
 
 /// A migrated row keeps its old ticks, and a row reset to defaults is changed at `now`.

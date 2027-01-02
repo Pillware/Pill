@@ -4433,3 +4433,24 @@ fn resource_display_name_prefers_the_declaring_type_then_the_claim() {
         "an id no table names has no display name"
     );
 }
+
+/// An entity takes another id only while no live entity has it, and both
+/// lookups answer the new id afterwards.
+#[test]
+fn assigning_an_entity_id_moves_both_lookups() {
+    let mut world = World::new();
+    let first = world.create_entity().build().expect("entity builds");
+    let second = world.create_entity().build().expect("entity builds");
+    let first_id = world.entity_id(first).expect("a stable id");
+    let second_id = world.entity_id(second).expect("a stable id");
+
+    assert!(!world.assign_entity_id(second, first_id), "the id is taken");
+    assert_eq!(world.entity_id(second), Some(second_id));
+
+    assert!(world.destroy_entity(first));
+    assert!(!world.assign_entity_id(first, first_id), "not alive");
+    assert!(world.assign_entity_id(second, first_id));
+    assert_eq!(world.entity_id(second), Some(first_id));
+    assert_eq!(world.entity_by_id(first_id), Some(second));
+    assert_eq!(world.entity_by_id(second_id), None);
+}

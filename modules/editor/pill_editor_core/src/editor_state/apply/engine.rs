@@ -253,8 +253,11 @@ pub(super) fn apply(
             if engine.run_mode() == pill_engine::RunMode::Playing {
                 return Ok(CommandOutcome::plain());
             }
-            // Step 1: Take the document's own state aside before the world is
-            // copied, so the copy a game runs against cannot hold it.
+            // Step 1: Bring the recovery copy up to date, because a game that
+            // crashes takes the editor with it. Then take the document's own
+            // state aside before the world is copied, so the copy a game runs
+            // against cannot hold it.
+            crate::scene_recovery::autosave_scene(engine);
             crate::play_session::EditorPlaySession::save(engine.world_mut());
             // Step 2: Copy the world. A refusal changes nothing, so the state
             // taken above is put straight back.

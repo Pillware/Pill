@@ -487,6 +487,27 @@ pub fn module_roots() -> Vec<ModuleAssetRoot> {
         .clone()
 }
 
+/// Every directory the store reads assets from, in lookup order: the project's
+/// asset directory, then each module root in declaration order.
+///
+/// The development fallbacks are left out, because they answer a read but hold
+/// no assets of their own. Empty when no project directory is mounted, so the
+/// first entry is always the project's.
+pub fn asset_directories() -> Vec<PathBuf> {
+    if mounted_directory().is_none() {
+        return Vec::new();
+    }
+    lookup_directories().collect()
+}
+
+/// The project's asset directory, when one is mounted, then each module root in
+/// declaration order. A default that an extension ships lives beside the
+/// module, so a project file at the same path replaces it.
+fn lookup_directories() -> impl Iterator<Item = PathBuf> {
+    let module_directories = module_roots().into_iter().map(|root| root.directory);
+    mounted_directory().into_iter().chain(module_directories)
+}
+
 /// Forget every root `module` declared, so its resources stop resolving and
 /// stop being listed.
 pub fn forget_module_root(module: &str) {
@@ -639,8 +660,8 @@ fn resolve_in(scope: Option<AssetScope>, path: &Path) -> Option<PathBuf> {
     if let Some(directory) = mounted_directory().filter(|_| in_game) {
         candidates.push(directory.join(path));
     }
-    // The module roots come next, in declaration order. A default that an
-    // extension ships lives beside the module, not in the project.
+    // The module roots come next, in the order [`lookup_directories`] lists
+    // them, so the asset index and a read by path find the same file.
     if scope != Some(AssetScope::Game) {
         for root in module_roots() {
             candidates.push(root.directory.join(path));

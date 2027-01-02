@@ -1617,6 +1617,7 @@ mod tests {
             standalone: false,
             has_meta: true,
             guid: None,
+            guid_owner: None,
         }];
         let primary_entity = Entity::from_raw(1, 0);
         let view = ComponentView {

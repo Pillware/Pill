@@ -149,8 +149,8 @@ impl EditorWindow {
             "[test] assets"
         );
         for row in &self.asset_entries {
-            // The suites' log patterns match these fields in this order, so
-            // the root and the read-only flag come last.
+            // The suites' log patterns match these fields in this order, so a
+            // new field goes last.
             info!(
                 target: telemetry_target::EDITOR,
                 path = row.key().as_str(),
@@ -159,6 +159,7 @@ impl EditorWindow {
                 has_meta = row.has_meta,
                 root = row.root.as_str(),
                 read_only = row.read_only,
+                guid_owner = row.guid_owner.as_deref().unwrap_or_default(),
                 "[test] asset"
             );
         }
@@ -1536,6 +1537,14 @@ impl EditorWindow {
                 Some(path) => self.scripted_scene(EditorCommand::SceneSaveAs { path }),
                 None => self.scripted_scene(EditorCommand::SceneSave),
             },
+            ScriptedCommand::SceneReplaceFile => {
+                self.scripted_scene(EditorCommand::SceneReplaceFile)
+            }
+            ScriptedCommand::SceneKeepOpen => self.scripted_scene(EditorCommand::SceneKeepOpen),
+            ScriptedCommand::SceneRecover => self.scripted_scene(EditorCommand::SceneRecover),
+            ScriptedCommand::SceneDiscardRecovery => {
+                self.scripted_scene(EditorCommand::SceneDiscardRecovery)
+            }
             ScriptedCommand::DialogSetName(text) => self.scripted_dialog_set_name(&text),
             ScriptedCommand::DialogSubmit => self.scripted_dialog_submit(),
             ScriptedCommand::EditAsset(edit) => self.scripted_asset_edit(edit),
@@ -1820,16 +1829,6 @@ impl EditorWindow {
             Some(clipboard) => clipboard::queue_request(clipboard, action, &selection, &snapshot),
             None => None,
         };
-        // The cut's delete is queued in its own borrow, because the two
-        // resources cannot be held mutably at once.
-        if action == ClipboardAction::Cut {
-            if let (Some((commands, label)), Some(pending)) = (
-                clipboard::build_cut_commands(&selection),
-                world.get_resource_mut::<PendingEditorCommands>(),
-            ) {
-                pending.push_recorded(commands, label, None);
-            }
-        }
         info!(
             target: telemetry_target::EDITOR,
             action = match action {

@@ -259,13 +259,12 @@ const GIZMO_DASH_FRACTION: f32 = 0.05;
 /// the listing at once instead of waiting for this cadence.
 const ASSET_REFRESH_FRAME_COUNT: u64 = 120;
 
-/// Time between checks of whether the recovery document's key changed, so the
-/// document is written at most once in that span instead of every frame.
+/// The time between two checks of whether the state saved for recovery changed,
+/// which is also the most a crash can lose.
 ///
-/// It is measured in time, not frames: 120 frames is two seconds at 60 FPS but
-/// over a minute on a software renderer, and a change must reach the file
-/// within the same span on either.
-const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// It is measured in time, not frames: a change must reach the file within the
+/// same span on a software renderer, which draws only a few frames a second.
+const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Frames between unconditional re-reads of the editor's state files - the
 /// theme's layers poll on it, and the watchers in
@@ -2155,46 +2154,48 @@ impl EditorWindow {
         );
     }
 
-    /// Write the recovery document when the key built from the arrangement and
-    /// the selection changed. The key is compared on a slow cadence, so a
-    /// change reaches the file within [`RECOVERY_AUTOSAVE_INTERVAL`].
+    /// Saves what a run after a crash needs: the arrangement and the selection,
+    /// and a copy of a scene with unsaved edits.
+    ///
+    /// Each is written only when it changed, and compared at most once per
+    /// [`RECOVERY_AUTOSAVE_INTERVAL`]. The first check starts once the shell's
+    /// session exists. The modules are loaded by then, so the components of a
+    /// recovered scene are known.
     fn autosave_recovery(&mut self) {
-        // The first check runs at once, so the document exists from the first
-        // frames; later ones wait out the interval since the previous check.
-        let check_is_due = self
-            .last_recovery_check
+        let is_check_due = self
+            .last_recovery_check_at
             .is_none_or(|checked_at| checked_at.elapsed() >= RECOVERY_AUTOSAVE_INTERVAL);
-        if !(check_is_due || self.last_recovery_key.is_none()) {
+        if !is_check_due {
             return;
         }
-        self.last_recovery_check = Some(Instant::now());
-        let world = self.host.host_mut().engine_mut().world_mut();
+        let engine = self.host.host_mut().engine_mut();
+        let world = engine.world_mut();
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             return;
         };
+        self.last_recovery_check_at = Some(Instant::now());
         let selection = world
             .get_resource::<EditorSelection>()
             .cloned()
             .unwrap_or_default();
-        let recovery_key = format!(
-            "{}|{}|{}|{}",
-            shell_state.dock.state().surfaces_count(),
-            shell_state.dock.panel_ids().len(),
-            selection
-                .entities()
-                .iter()
-                .map(|entity| entity.to_string())
-                .collect::<Vec<String>>()
-                .join(","),
-            selection.asset_path().unwrap_or("")
-        );
-        if self.last_recovery_key.as_deref() == Some(recovery_key.as_str()) {
-            return;
-        }
         let document =
             pill_editor_core::layout::RecoveryDocument::capture(&shell_state.dock, &selection);
-        self.last_recovery_key = Some(recovery_key);
-        pill_editor_core::layout::write_recovery(&document);
+        // The whole text is compared, so a tab switch or a moved splitter
+        // counts like any other change.
+        let document_text = serde_json::to_string(&document).ok();
+        if document_text != self.written_recovery_text {
+            self.written_recovery_text = document_text;
+            pill_editor_core::layout::write_recovery(&document);
+        }
+        if self.scene_recovery_started {
+            pill_editor_core::scene_recovery::autosave_scene(engine);
+        } else {
+            self.scene_recovery_started = true;
+            pill_editor_core::scene_recovery::start_scene_recovery(
+                world,
+                pill_editor_core::layout::layout_directory(),
+            );
+        }
     }
 
     /// Clears the Console's selected rows when a new entity or asset is
@@ -2708,23 +2709,81 @@ impl EditorWindow {
             return;
         };
         match request {
-            ClipboardRequest::Write(text) => self.write_os_clipboard(&text, true),
+            ClipboardRequest::Write(text) => {
+                self.write_os_clipboard(&text, true);
+            }
+            ClipboardRequest::CopySelection { selection, is_cut } => {
+                self.copy_selection(&selection, is_cut);
+            }
             ClipboardRequest::Read => self.apply_paste(),
         }
     }
 
-    /// Puts `clipboard_text` on the OS clipboard and reports the outcome.
+    /// Puts what `selection` holds on the OS clipboard, and queues the delete
+    /// when it is a cut.
+    ///
+    /// Every field the payload cannot hold is named in a notice. A cut whose
+    /// clipboard write failed deletes nothing, because the copy would be lost.
+    fn copy_selection(&mut self, selection: &EditorSelection, is_cut: bool) {
+        // Step 1: encode the selection as it is in the world now.
+        let world = self.host.host_mut().engine_mut().world();
+        let encoded_payload = match clipboard::encode_selection(world, selection) {
+            Ok(Some(encoded_payload)) => encoded_payload,
+            Ok(None) => return,
+            Err(message) => {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    error = message.as_str(),
+                    "clipboard copy failed"
+                );
+                self.push_toast(Notification::warning("Clipboard").with_detail(message));
+                return;
+            }
+        };
+        if !self.write_os_clipboard(&encoded_payload.document_text, true) {
+            return;
+        }
+        // Step 2: name what the clipboard does not hold.
+        if !encoded_payload.uncarried_identifiers.is_empty() {
+            let identifiers = encoded_payload.uncarried_identifiers.join(", ");
+            warn!(
+                target: telemetry_target::EDITOR,
+                identifiers = identifiers.as_str(),
+                "clipboard copy is incomplete"
+            );
+            self.push_toast(
+                Notification::warning("Clipboard")
+                    .with_detail(format!("not copied: {identifiers}")),
+            );
+        }
+        // Step 3: a cut deletes the entities it copied, as one recorded step.
+        if !is_cut {
+            return;
+        }
+        if let Some((commands, label)) = clipboard::build_cut_commands(selection) {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+                pending.push_recorded(commands, label, None);
+            }
+        }
+    }
+
+    /// Puts `clipboard_text` on the OS clipboard, reports the outcome and
+    /// returns whether the clipboard holds the text.
     ///
     /// A failed write warns with the reason and, when `should_report_failure`
     /// is true, raises a toast for the person.
-    fn write_os_clipboard(&mut self, clipboard_text: &str, should_report_failure: bool) {
+    fn write_os_clipboard(&mut self, clipboard_text: &str, should_report_failure: bool) -> bool {
         match crate::clipboard::write(clipboard_text) {
-            Ok(()) => debug!(
-                target: telemetry_target::EDITOR,
-                bytes = clipboard_text.len(),
-                writer = crate::clipboard::process_id(),
-                "clipboard written"
-            ),
+            Ok(()) => {
+                debug!(
+                    target: telemetry_target::EDITOR,
+                    bytes = clipboard_text.len(),
+                    writer = crate::clipboard::process_id(),
+                    "clipboard written"
+                );
+                true
+            }
             Err(message) => {
                 warn!(
                     target: telemetry_target::EDITOR,
@@ -2734,6 +2793,7 @@ impl EditorWindow {
                 if should_report_failure {
                     self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 }
+                false
             }
         }
     }
@@ -2784,20 +2844,23 @@ impl EditorWindow {
             .get_resource::<EditorSnapshot>()
             .cloned()
             .unwrap_or_default();
-        let plan = match clipboard::build_paste_plan(&clipboard_payload, &selection, &snapshot) {
-            Ok(plan) => plan,
-            Err(message) => {
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    error = message.as_str(),
-                    "clipboard paste refused"
-                );
-                self.push_toast(Notification::warning("Clipboard").with_detail(message));
-                return;
-            }
-        };
+        let engine = self.host.host_mut().engine_mut();
+        let plan =
+            match clipboard::build_paste_plan(engine, &clipboard_payload, &selection, &snapshot) {
+                Ok(plan) => plan,
+                Err(message) => {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        error = message.as_str(),
+                        "clipboard paste refused"
+                    );
+                    self.push_toast(Notification::warning("Clipboard").with_detail(message));
+                    return;
+                }
+            };
         // Step 3: Queue the paste as one recorded step, and report what could
         // not be pasted.
+        let world = self.host.host_mut().engine_mut().world_mut();
         if !plan.commands.is_empty() {
             if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
                 pending.push_recorded(plan.commands, plan.label.clone(), None);
@@ -3211,6 +3274,18 @@ impl EditorWindow {
             // so a committed row shows its new value at once, and a reordered
             // list shows its new order.
             self.asset_detail_path = None;
+        }
+    }
+
+    /// Checks the open scene's file for a change made outside the editor and
+    /// shows the notification it raises.
+    fn watch_scene_file(&mut self) {
+        let now_millis = self.started_at.elapsed().as_millis() as u64;
+        let engine = self.host.host_mut().engine_mut();
+        if let Some(notification) =
+            pill_editor_core::scene_file::watch_open_scene_file(engine, now_millis)
+        {
+            self.push_toast(notification);
         }
     }
 
@@ -4472,6 +4547,14 @@ impl EditorWindow {
                     // install runs it.
                     self.theme_generation = self.theme_generation.wrapping_add(1);
                 }
+                // The reload changed the scene's own entities, so the scene
+                // no longer matches its file and no undo brings the values
+                // back.
+                HostNotice::ComponentValuesReset { .. } => {
+                    pill_editor_core::scene_workflow::record_irreversible_scene_change(
+                        self.host.host_mut().engine_mut().world_mut(),
+                    );
+                }
                 HostNotice::PatchFailed { function, detail } => {
                     self.notices
                         .problems
@@ -4792,8 +4875,11 @@ impl EditorWindow {
             );
         }
         self.save_window_placement();
-        // The run is ending on purpose: there is nothing left to recover.
+        // The run is ending on purpose: there is nothing left to recover, except
+        // an earlier scene the person was offered and did not answer about.
         pill_editor_core::layout::remove_recovery();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        pill_editor_core::scene_recovery::finish_scene_recovery(world);
         self.quit_requested = true;
     }
 }
@@ -5100,8 +5186,11 @@ fn is_text_field_chord(key: KeyCode, modifiers: EngineModifiers) -> bool {
 // Editor Notices
 // =============================================================================
 
+/// How many component types a notification about reset values names.
+const RESET_TYPES_IN_NOTIFICATION: usize = 3;
+
 /// The notification a host notice becomes: a success for a reload or a live
-/// patch, a warning for a rollback and a failure for a failed build or patch,
+/// patch, a warning for a rollback or for lost component values and a failure for a failed build or patch,
 /// with what to know about it as the detail line.
 fn build_host_notification(notice: &HostNotice) -> Notification {
     match notice {
@@ -5115,6 +5204,28 @@ fn build_host_notification(notice: &HostNotice) -> Notification {
             } else {
                 Notification::success(format!("{module} reloaded in {build_ms} ms"))
             }
+        }
+        HostNotice::ComponentValuesReset {
+            module,
+            reset_types,
+        } => {
+            // The log names every component; the notification has room for a few.
+            let mut reset_descriptions: Vec<String> = reset_types
+                .iter()
+                .take(RESET_TYPES_IN_NOTIFICATION)
+                .map(|reset_type| format!("{} ({})", reset_type.type_name, reset_type.entity_count))
+                .collect();
+            if reset_types.len() > RESET_TYPES_IN_NOTIFICATION {
+                reset_descriptions.push(format!(
+                    "and {} more",
+                    reset_types.len() - RESET_TYPES_IN_NOTIFICATION
+                ));
+            }
+            Notification::warning(format!("{module} reset component values to their defaults"))
+                .with_detail(format!(
+                    "The stored values do not fit the new layout. Entities affected: {}.",
+                    reset_descriptions.join(", ")
+                ))
         }
         HostNotice::PatchApplied {
             function,
@@ -6696,6 +6807,7 @@ mod tests {
             standalone: false,
             has_meta: guid.is_some(),
             guid: guid.map(str::to_string),
+            guid_owner: None,
         };
         let listing = [
             row("materials/pill.pbr.material", None),

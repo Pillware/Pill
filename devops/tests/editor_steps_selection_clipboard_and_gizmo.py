@@ -233,7 +233,7 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         assert payload.get("kind") == "entity", (
             "the registered format does not carry an entity payload: {}".format(payload)
         )
-        assert payload.get("pill") == 1, "the payload's version is not 1"
+        assert payload.get("pill") == 2, "the payload's version is not 2"
         print_ok("the copy reached the OS clipboard as an entity payload")
 
         # The chords the Edit menu shows run the same actions.
@@ -250,9 +250,9 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         print_ok("Ctrl+C copied the selected entity")
 
         component_payload = {
-            "pill": 1,
+            "pill": 2,
             "kind": "component",
-            "component": {"type": SHOWCASE_TYPE_NAME, "fields": [["frame", "7.25f"]]},
+            "component": {"type": SHOWCASE_TYPE_NAME, "fields": {"frame": 7.25}},
         }
         win_clipboard.write_payload(json.dumps(component_payload))
         begin = session.length()
@@ -554,6 +554,20 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         ),
         60,
         "the label drag undone",
+        begin,
+    )
+
+    # The drags below act on the selected entity, and an earlier area can leave
+    # another entity selected.
+    begin = session.length()
+    session.send(f"select entity {state.gizmo_entity}")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SELECTION_CHANGED_TOKEN),
+            rf"\s+entity={re.escape(state.gizmo_entity)}\s+count=1\b",
+        ),
+        30,
+        "the gizmo's entity selected for the scale drag",
         begin,
     )
 

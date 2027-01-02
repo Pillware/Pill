@@ -93,6 +93,9 @@ mod watchers;
 /// The project's assets as a tool sees them: the tree listing, import settings
 /// and moves.
 mod asset_browser;
+/// The index of the project's assets and the modules' resources by guid and by
+/// path, kept current as files change and modules reload.
+mod asset_index;
 
 /// Test-only helpers: temporary directories and explicit file dates.
 #[cfg(test)]

@@ -225,6 +225,8 @@ pub fn choose_field_widget(field_value: &FieldValue) -> FieldWidget {
         FieldValue::Enum { .. } => FieldWidget::Enum,
         FieldValue::Array(_)
         | FieldValue::List { .. }
+        | FieldValue::Elements(_)
+        | FieldValue::Struct(_)
         | FieldValue::Asset { .. }
         | FieldValue::Entity { .. }
         | FieldValue::Opaque { .. } => FieldWidget::ReadOnly,
@@ -534,13 +536,15 @@ pub fn build_field_rows(component: &ComponentView) -> Vec<FieldRow> {
                 field_name: descriptor.name.to_string(),
                 tooltip,
             },
-            FieldValue::Array(_) | FieldValue::List { .. } | FieldValue::Opaque { .. } => {
-                FieldRow::ReadOnly {
-                    field_index,
-                    field_name: descriptor.name.to_string(),
-                    tooltip,
-                }
-            }
+            FieldValue::Array(_)
+            | FieldValue::List { .. }
+            | FieldValue::Elements(_)
+            | FieldValue::Struct(_)
+            | FieldValue::Opaque { .. } => FieldRow::ReadOnly {
+                field_index,
+                field_name: descriptor.name.to_string(),
+                tooltip,
+            },
             _ => FieldRow::Single {
                 field_index,
                 field_name: descriptor.name.to_string(),
@@ -848,10 +852,12 @@ fn hash_value_kind(field_value: &FieldValue, hasher: &mut DefaultHasher) {
         FieldValue::Entity { .. } => 18,
         FieldValue::Opaque { .. } => 19,
         FieldValue::Enum { .. } => 20,
+        FieldValue::Elements(_) => 21,
+        FieldValue::Struct(_) => 22,
     };
     value_kind.hash(hasher);
     match field_value {
-        FieldValue::Array(elements) => {
+        FieldValue::Array(elements) | FieldValue::Elements(elements) => {
             elements.len().hash(hasher);
             for element in elements {
                 hash_value_kind(element, hasher);
@@ -1822,7 +1828,9 @@ pub fn format_field_value_text(field_value: &FieldValue) -> String {
         FieldValue::Isize(value) => format!("{value}"),
         FieldValue::Bool(value) => format!("{value}"),
         FieldValue::Text(value) => value.clone(),
-        FieldValue::Array(elements) => format!("[{}]", elements.len()),
+        FieldValue::Array(elements) | FieldValue::Elements(elements) => {
+            format!("[{}]", elements.len())
+        }
         FieldValue::List { element_count, .. } => format!("[{element_count}]"),
         FieldValue::Enum { discriminant, .. } => field_value
             .enum_variant_name()
@@ -3114,6 +3122,7 @@ mod tests {
             standalone: false,
             has_meta: true,
             guid: None,
+            guid_owner: None,
         };
         let asset_listings = vec![
             build_asset_listing("models", "folder"),
@@ -3142,6 +3151,7 @@ mod tests {
             standalone: true,
             has_meta: true,
             guid: Some(format!("file-{path}")),
+            guid_owner: None,
         };
         let build_engine_asset = |name: &str, kind: &str| EngineAsset {
             type_name: kind.to_owned(),

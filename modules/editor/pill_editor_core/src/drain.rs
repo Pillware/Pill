@@ -31,13 +31,15 @@ use std::hash::{Hash, Hasher};
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_engine::{Engine, World};
+use pill_engine::{Engine, Entity, World};
 
 // Current crate
 use crate::commands::PendingEditorCommands;
 use crate::editor_state::{EditorCommand, EditorSelection};
 use crate::history::{CommandHistory, HistoryEntry};
 use crate::hooks::{FieldEditCause, HookSession};
+use crate::scene_revision::SceneRevisionStep;
+use crate::scene_workflow::{read_current_revision, scene_revisions_mut};
 
 // =============================================================================
 // The drain
@@ -89,7 +91,8 @@ pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutco
     // therefore become one more batch of this drain, and the differences are
     // read again over what that batch changed.
     loop {
-        for mut batch in batches.drain(..) {
+        let mut waiting_batches = std::collections::VecDeque::from(std::mem::take(&mut batches));
+        while let Some(mut batch) = waiting_batches.pop_front() {
             drain_outcome.batch_count += 1;
             // Step 2a: a tool's menu row is only a request. The tool decides what
             // it means, so it is asked here and its commands run in the row's
@@ -123,6 +126,7 @@ pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutco
                 }
                 continue;
             }
+            let revision_before = read_current_revision(engine.world());
             let recorded_apply =
                 EditorCommand::apply_recorded_observed(engine, &batch.commands, &mut hook_session);
             let failed_command_count = recorded_apply.failures.len();
@@ -194,10 +198,27 @@ pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutco
                     hook_session.fire_history(engine, direction.name(), replay_label.as_str());
                 }
             }
-            // A restore gives its entity a fresh handle. The history follows the
-            // new handle before anything else is recorded, so a later undo cannot
-            // target the old one.
+            // The entities an undo removed keep their identity for the redo.
+            if let (Some(HistoryDirection::Undo), Some(step_number), 0) = (
+                batch.replay_direction,
+                batch.replay_step_number,
+                failed_command_count,
+            ) {
+                if let Some(history) = engine.world_mut().get_resource_mut::<CommandHistory>() {
+                    history.keep_undone_entities(step_number, &recorded_apply.inverses);
+                }
+            }
+            // A restore gives its entity a fresh handle. The history and the
+            // batches still waiting in this drain follow the new handle before
+            // anything else is recorded, so a later undo cannot target the old
+            // one.
             for (previous, assigned) in &recorded_apply.entity_remaps {
+                for command in waiting_batches
+                    .iter_mut()
+                    .flat_map(|waiting_batch| &mut waiting_batch.commands)
+                {
+                    command.remap_entity(*previous, *assigned);
+                }
                 let world = engine.world_mut();
                 let Some(history) = world.get_resource_mut::<CommandHistory>() else {
                     break;
@@ -210,15 +231,49 @@ pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutco
                     "history remap"
                 );
             }
+            // An entity this batch created may have had a placeholder, which
+            // the recorded commands still name. A redo needs the real handle.
+            let placeholders: Vec<Entity> = batch
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    EditorCommand::CreateEntity { placeholder, .. } => *placeholder,
+                    _ => None,
+                })
+                .collect();
+            for (previous, assigned) in &recorded_apply.entity_remaps {
+                if placeholders.contains(previous) {
+                    for command in &mut batch.commands {
+                        command.remap_entity(*previous, *assigned);
+                    }
+                }
+            }
             // An edit batch becomes one undo step, unless it failed or could not
             // be fully inverted. A step that cannot be undone would be worse than
             // no step.
-            if batch.is_recorded && recorded_apply.fully_invertible && !batch.commands.is_empty() {
+            let becomes_step = batch.is_recorded
+                && recorded_apply.fully_invertible
+                && !batch.commands.is_empty()
+                && engine.world().get_resource::<CommandHistory>().is_some();
+            settle_scene_revision(
+                engine,
+                &batch,
+                revision_before,
+                recorded_apply.scene_changed,
+                failed_command_count > 0,
+                becomes_step,
+            );
+            if becomes_step {
+                let scene_revision_step = recorded_apply.scene_changed.then(|| SceneRevisionStep {
+                    before: revision_before,
+                    after: read_current_revision(engine.world()),
+                });
                 let history_entry = HistoryEntry::new(
                     batch.history_label.clone(),
                     batch.commands.clone(),
                     recorded_apply.inverses.clone(),
-                );
+                )
+                .with_scene_revision_step(scene_revision_step);
                 let history_entry = match &batch.coalesce_key {
                     Some(key) => history_entry.with_coalescing(key.clone(), now_millis),
                     None => history_entry,
@@ -269,6 +324,40 @@ pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutco
     hook_session.publish_notices(engine.world_mut());
     prune_history(engine);
     drain_outcome
+}
+
+/// Tells the scene's unsaved marker what an applied batch means for it.
+///
+/// A batch that becomes an undo step keeps the revision its edits produced. A
+/// replay moves to the revision its step names. Any other batch that changed
+/// the scene is a change no undo reverses, and so is a replay that failed after
+/// some of its scene commands may have applied.
+fn settle_scene_revision(
+    engine: &mut Engine,
+    batch: &crate::commands::PendingCommandBatch,
+    revision_before: u64,
+    scene_changed: bool,
+    has_failed_command: bool,
+    becomes_step: bool,
+) {
+    let Some(scene_revisions) = scene_revisions_mut(engine.world_mut()) else {
+        return;
+    };
+    match batch.replay_revision_step {
+        Some(replayed_step) if !has_failed_command => {
+            scene_revisions.settle_replay(replayed_step, revision_before);
+        }
+        // The replay's step goes back to the side it came from, so the history
+        // still starts at the revision before the replay.
+        Some(_) => {
+            scene_revisions.record_edit();
+            scene_revisions.settle_unrecorded_change(revision_before);
+        }
+        None if scene_changed && !becomes_step => {
+            scene_revisions.settle_unrecorded_change(revision_before);
+        }
+        None => {}
+    }
 }
 
 /// Replaces every [`EditorCommand::RunElementMenu`] in `batch` with the
@@ -508,9 +597,16 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
         return HistoryOutcome::Empty;
     };
     let label = history_entry.history_label.clone();
+    let step_number = history_entry.step_number;
     let remaining_step_count = match direction {
         HistoryDirection::Undo => history.undo_depth(),
         HistoryDirection::Redo => history.redo_depth(),
+    };
+    let replay_revision_step = match direction {
+        HistoryDirection::Undo => history_entry
+            .scene_revision_step
+            .map(SceneRevisionStep::to_reversed),
+        HistoryDirection::Redo => history_entry.scene_revision_step,
     };
     let commands = match direction {
         HistoryDirection::Undo => history_entry.inverse_commands,
@@ -518,7 +614,13 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
     };
     // Step 3: Queue the step's batch for the next drain, then log the walk.
     if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-        pending.push_replay(commands, direction, Some(label.as_str()));
+        pending.push_replay(
+            commands,
+            direction,
+            Some(label.as_str()),
+            replay_revision_step,
+            step_number,
+        );
     }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
@@ -576,6 +678,7 @@ fn prune_history_with_identifiers(
         current_registry_stamp,
     );
     if dropped_entry_count > 0 {
+        settle_pruned_steps(world);
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             dropped = dropped_entry_count,
@@ -584,6 +687,20 @@ fn prune_history_with_identifiers(
         );
     }
     dropped_entry_count
+}
+
+/// Tells the scene's unsaved marker that steps left the middle of the history.
+///
+/// The dropped steps can no longer be undone, so a state saved before them is
+/// out of reach. The world itself did not change, so a saved scene stays saved.
+pub(crate) fn settle_pruned_steps(world: &mut World) {
+    let applied_scene_revision = world
+        .get_resource::<CommandHistory>()
+        .and_then(CommandHistory::applied_scene_revision);
+    if let Some(scene_revisions) = scene_revisions_mut(world) {
+        let revision = applied_scene_revision.unwrap_or_else(|| scene_revisions.current_revision());
+        scene_revisions.settle_unrecorded_change(revision);
+    }
 }
 
 /// A stamp of the world's component registry: the component names plus every

@@ -492,6 +492,8 @@ impl HookSession {
                 coalesce_key: None,
                 replay_direction: None,
                 replay_label: None,
+                replay_revision_step: None,
+                replay_step_number: None,
                 field_edit_phase: FieldEditPhase::Committed,
             });
         }
@@ -508,6 +510,8 @@ impl HookSession {
                 coalesce_key: None,
                 replay_direction: None,
                 replay_label: None,
+                replay_revision_step: None,
+                replay_step_number: None,
                 field_edit_phase: FieldEditPhase::Committed,
             });
         }
@@ -601,7 +605,9 @@ fn build_before_field_edit_view<'a>(
             component_type_name: component,
             field_name: field,
             element_index: None,
-            previous_value: world.read_component_field(*entity, component, field).ok()?,
+            previous_value: world
+                .read_component_field_in_full(*entity, component, field)
+                .ok()?,
             current_value: value.clone(),
             field_edit_cause,
             field_edit_phase,
@@ -696,7 +702,9 @@ fn build_after_field_edit_view<'a>(
             field_name: field,
             element_index: None,
             previous_value: read_previous_value_from_inverse(inverse_command)?,
-            current_value: world.read_component_field(*entity, component, field).ok()?,
+            current_value: world
+                .read_component_field_in_full(*entity, component, field)
+                .ok()?,
             field_edit_cause,
             field_edit_phase,
             is_primary,

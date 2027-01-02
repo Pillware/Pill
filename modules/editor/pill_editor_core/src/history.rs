@@ -26,10 +26,11 @@
 use std::time::Duration;
 
 // External crates
-use pill_engine::{Entity, FieldValue};
+use pill_engine::{Entity, EntityId, FieldValue};
 
 // Current crate
 use crate::editor_state::EditorCommand;
+use crate::scene_revision::SceneRevisionStep;
 
 // =============================================================================
 // Types
@@ -54,6 +55,12 @@ pub struct HistoryEntry {
     pub coalesce_key: Option<String>,
     /// Arrival time of the newest coalesced edit, in milliseconds.
     pub coalesced_at_millis: u64,
+    /// The scene states the step moves between, or `None` when it changes
+    /// nothing a scene file holds.
+    pub scene_revision_step: Option<SceneRevisionStep>,
+    /// Tells the step apart from every other step of its history. The history
+    /// assigns it when the step is pushed.
+    pub step_number: u64,
 }
 
 impl HistoryEntry {
@@ -77,7 +84,19 @@ impl HistoryEntry {
             memory_bytes,
             coalesce_key: None,
             coalesced_at_millis: 0,
+            scene_revision_step: None,
+            step_number: 0,
         }
+    }
+
+    /// Records which scene states the entry moves between.
+    #[must_use]
+    pub fn with_scene_revision_step(
+        mut self,
+        scene_revision_step: Option<SceneRevisionStep>,
+    ) -> Self {
+        self.scene_revision_step = scene_revision_step;
+        self
     }
 
     /// Marks the entry as one of a continuous edit sequence.
@@ -147,6 +166,8 @@ pub struct CommandHistory {
     /// fields) that the last prune ran against. It starts at zero, so the first
     /// prune that gets a real stamp checks every entry.
     registry_stamp: u64,
+    /// The number the last pushed step got.
+    last_step_number: u64,
 }
 
 impl CommandHistory {
@@ -167,6 +188,7 @@ impl CommandHistory {
             memory_budget_bytes,
             memory_used_bytes: 0,
             registry_stamp: 0,
+            last_step_number: 0,
         }
     }
 
@@ -185,6 +207,32 @@ impl CommandHistory {
         self.history_entries.clear();
         self.applied_entry_count = 0;
         self.memory_used_bytes = 0;
+    }
+
+    /// Pushes the applied steps of `finished_history` that only changed files,
+    /// in the order they ran, and drops its other steps.
+    ///
+    /// The end of a play session calls this with the steps recorded while the
+    /// game ran. The world those steps changed is gone, but the files are not.
+    pub fn adopt_file_steps(&mut self, finished_history: CommandHistory) {
+        let applied_entry_count = finished_history.applied_entry_count;
+        for mut history_entry in finished_history
+            .history_entries
+            .into_iter()
+            .take(applied_entry_count)
+        {
+            let edits_only_files = history_entry
+                .forward_commands
+                .iter()
+                .chain(&history_entry.inverse_commands)
+                .all(EditorCommand::edits_only_files);
+            if !edits_only_files || history_entry.forward_commands.is_empty() {
+                continue;
+            }
+            // The step is finished, so no later edit may merge into it.
+            history_entry.coalesce_key = None;
+            self.push(history_entry, 0, Duration::ZERO);
+        }
     }
 
     /// Applies the limits the editor settings set and drops the oldest entries
@@ -249,6 +297,16 @@ impl CommandHistory {
                     }
                 }
                 newest_entry.coalesced_at_millis = now_millis;
+                // The merged step undoes to where the first edit started, and
+                // the state between the two edits is out of reach.
+                if let Some(incoming_step) = incoming_entry.scene_revision_step {
+                    newest_entry.scene_revision_step = Some(SceneRevisionStep {
+                        before: newest_entry
+                            .scene_revision_step
+                            .map_or(incoming_step.before, |newest_step| newest_step.before),
+                        after: incoming_step.after,
+                    });
+                }
                 outcome.coalesced = true;
                 outcome.step_count = self.history_entries.len();
                 return outcome;
@@ -267,6 +325,8 @@ impl CommandHistory {
         self.memory_used_bytes = self
             .memory_used_bytes
             .saturating_add(incoming_entry.memory_bytes);
+        self.last_step_number += 1;
+        incoming_entry.step_number = self.last_step_number;
         self.history_entries.push(incoming_entry);
         self.applied_entry_count = self.history_entries.len();
         let (dropped_step_count, trim_reason) = self.trim();
@@ -365,6 +425,65 @@ impl CommandHistory {
         }
     }
 
+    /// Makes the redo of an undone step bring back the entities it created,
+    /// instead of creating new ones.
+    ///
+    /// `undone_restores` are the commands that would reverse the undo, in the
+    /// order the step ran. Each one that restores an entity belongs to one
+    /// create of the step. The create becomes a restore under the entity's own
+    /// handle and id, with the components the step gave it. Every later step
+    /// then still finds the entity once it is redone.
+    ///
+    /// A step whose creates and restores do not pair up is left as it was,
+    /// which happens when a callback of the editor API created or destroyed
+    /// entities of its own.
+    pub fn keep_undone_entities(&mut self, step_number: u64, undone_restores: &[EditorCommand]) {
+        let Some(undone_entry) = self
+            .history_entries
+            .iter_mut()
+            .find(|undone_entry| undone_entry.step_number == step_number)
+        else {
+            return;
+        };
+        let entity_creates: Vec<&mut EditorCommand> = undone_entry
+            .forward_commands
+            .iter_mut()
+            .filter(|command| {
+                matches!(
+                    command,
+                    EditorCommand::CreateEntity { .. } | EditorCommand::RestoreEntity { .. }
+                )
+            })
+            .collect();
+        let undone_identities: Vec<(Entity, EntityId)> = undone_restores
+            .iter()
+            .filter_map(|command| match command {
+                EditorCommand::RestoreEntity {
+                    previous,
+                    entity_id,
+                    ..
+                } => Some((*previous, *entity_id)),
+                _ => None,
+            })
+            .collect();
+        if entity_creates.len() != undone_identities.len() {
+            return;
+        }
+        for (entity_create, (previous, entity_id)) in
+            entity_creates.into_iter().zip(undone_identities)
+        {
+            if let EditorCommand::CreateEntity { components, .. }
+            | EditorCommand::RestoreEntity { components, .. } = entity_create
+            {
+                *entity_create = EditorCommand::RestoreEntity {
+                    previous,
+                    entity_id,
+                    components: std::mem::take(components),
+                };
+            }
+        }
+    }
+
     /// Returns whether the entries need checking against `registry_stamp`.
     ///
     /// The stamp identifies the registry the check runs against. An unchanged
@@ -419,7 +538,43 @@ impl CommandHistory {
         }
         self.history_entries = kept_entries;
         self.applied_entry_count = applied_count_kept;
+        if dropped_entry_count > 0 {
+            self.reconnect_scene_revisions();
+        }
         dropped_entry_count
+    }
+
+    /// Makes each step start at the revision the step before it ends at, which
+    /// a dropped entry between the two broke.
+    fn reconnect_scene_revisions(&mut self) {
+        let mut previous_revision = None;
+        for scene_revision_step in self
+            .history_entries
+            .iter_mut()
+            .filter_map(|history_entry| history_entry.scene_revision_step.as_mut())
+        {
+            if let Some(revision) = previous_revision {
+                scene_revision_step.before = revision;
+            }
+            previous_revision = Some(scene_revision_step.after);
+        }
+    }
+
+    /// The scene revision the applied steps lead to, or `None` when no entry
+    /// changes the scene.
+    #[must_use]
+    pub fn applied_scene_revision(&self) -> Option<u64> {
+        let (applied_entries, redo_entries) =
+            self.history_entries.split_at(self.applied_entry_count);
+        let last_applied_revision = applied_entries
+            .iter()
+            .rev()
+            .find_map(|history_entry| history_entry.scene_revision_step.map(|step| step.after));
+        last_applied_revision.or_else(|| {
+            redo_entries
+                .iter()
+                .find_map(|history_entry| history_entry.scene_revision_step.map(|step| step.before))
+        })
     }
 }
 
@@ -478,7 +633,7 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             EditorCommand::AddComponent { component, .. }
             | EditorCommand::RemoveComponent { component, .. }
             | EditorCommand::RestoreComponent { component, .. } => component.len(),
-            EditorCommand::CreateEntity { components }
+            EditorCommand::CreateEntity { components, .. }
             | EditorCommand::RestoreEntity { components, .. } => components
                 .iter()
                 .map(|seed| {
@@ -548,9 +703,9 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             EditorCommand::DeleteAssetFile { path } | EditorCommand::WriteAssetMeta { path } => {
                 path.len()
             }
-            EditorCommand::RestoreAssetFile { path, bytes, meta } => {
-                path.len() + bytes.len() + meta.as_ref().map(Vec::len).unwrap_or(0)
-            }
+            EditorCommand::RestoreAssetFile {
+                path, bytes, meta, ..
+            } => path.len() + bytes.len() + meta.as_ref().map(Vec::len).unwrap_or(0),
             EditorCommand::MoveAssetFile { from, to } => from.len() + to.len(),
             EditorCommand::SetAssetSettings { path, settings } => {
                 path.len() + settings.to_string().len()
@@ -583,7 +738,12 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             }
             // New and save are never recorded, so they cost nothing; the arm
             // only keeps the match exhaustive.
-            EditorCommand::SceneNew | EditorCommand::SceneSave => 0,
+            EditorCommand::SceneNew
+            | EditorCommand::SceneSave
+            | EditorCommand::SceneReplaceFile
+            | EditorCommand::SceneKeepOpen
+            | EditorCommand::SceneRecover
+            | EditorCommand::SceneDiscardRecovery => 0,
             EditorCommand::SceneOpen { path } | EditorCommand::SceneSaveAs { path } => path.len(),
             // A settings write costs the directory, the path it writes and the
             // text of the value.
@@ -642,12 +802,18 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
     estimated_bytes
 }
 
-/// Returns the bytes one field value holds: a string's length, an array's
-/// elements added up, or a fixed eight for any other value.
+/// Returns the bytes one field value holds: a string's length, the elements
+/// of an array or a list and the fields of a struct added up, or a fixed eight for any other value.
 fn count_field_value_bytes(field_value: &FieldValue) -> usize {
     match field_value {
         FieldValue::Text(text) => text.len(),
-        FieldValue::Array(elements) => elements.iter().map(count_field_value_bytes).sum(),
+        FieldValue::Array(elements) | FieldValue::Elements(elements) => {
+            elements.iter().map(count_field_value_bytes).sum()
+        }
+        FieldValue::Struct(leaf_values) => leaf_values
+            .iter()
+            .map(|(leaf_name, leaf_value)| leaf_name.len() + count_field_value_bytes(leaf_value))
+            .sum(),
         _ => 8,
     }
 }
@@ -687,6 +853,7 @@ mod tests {
             path: "textures/helmet.png".to_string(),
             bytes: deleted_file_bytes.clone(),
             meta: Some(b"{\"guid\":\"abc\"}".to_vec()),
+            was_loaded: true,
         };
         let history_entry =
             HistoryEntry::new("delete asset", vec![forward_command], vec![inverse_command]);

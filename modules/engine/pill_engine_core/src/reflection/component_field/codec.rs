@@ -8,7 +8,7 @@
 //!   interpret.
 //! - Encode a value back into row bytes for every field the generic write path
 //!   accepts: scalars, handles, entity references and fixed arrays of scalars.
-//!   Heap containers are read-only here and every write to one is refused.
+//!   A heap container is refused here; `container.rs` builds and replaces it.
 //! - Own the size facts a row is validated against - handle size, entity
 //!   reference size, the array element size - so the reads and the writes
 //!   agree on them.
@@ -43,7 +43,7 @@ const ASSET_HANDLE_SIZE: usize = 8;
 
 /// The byte size of an entity reference: the `u64` slot id, the `u32`
 /// generation, and the padding `#[repr(C)]` puts after them.
-const ENTITY_REFERENCE_SIZE: usize = size_of::<Entity>();
+pub(super) const ENTITY_REFERENCE_SIZE: usize = size_of::<Entity>();
 
 // =============================================================================
 // ScalarKind
@@ -392,8 +392,8 @@ fn native_buffer_header(bytes: &[u8], offset: usize) -> Option<(*const u8, usize
 pub(super) fn decode_field(bytes: &[u8], descriptor: &ComponentFieldDescriptor) -> FieldValue {
     // Heap-backed containers are not copied out. A `vec:` or `dynbuf:` field
     // comes back as its element count, and a `string` field comes back as its
-    // text. All three are read-only here. To write one, use the accessors the
-    // derive generates for that field: they edit the live buffer in place.
+    // text. The elements of a list are read by `container.rs`, which knows
+    // their type.
     //
     // A `vec:` field and a `dynbuf:` field keep their length in different
     // words. `vec:` is a std `Vec`, whose word order the compiler chooses (see
@@ -541,10 +541,9 @@ fn decode_tagged(
 ///
 /// Returns [`ComponentFieldError::UnsupportedField`] for these refusals:
 ///
-/// - a heap-backed container, whose buffer is only writable through the
-///   field's own accessors;
-/// - a tag outside the editable vocabulary, or a fixed array whose elements
-///   are not scalar primitives;
+/// - a heap-backed container, which is more than bytes in a row;
+/// - a tag outside the editable vocabulary, for a field or for the elements of
+///   a fixed array;
 /// - an enum field whose tag cannot be read, or whose value is not one of the
 ///   enum's variants.
 ///
@@ -557,201 +556,177 @@ pub(super) fn encode_field_write(
     field_value: &FieldValue,
 ) -> Result<FieldWrite, ComponentFieldError> {
     let type_tag = descriptor.type_tag;
-    // A heap-backed container is never writable through the generic path. Its
-    // buffer is reached through the field's accessors, which edit the live
-    // container in place instead of replacing it, so an editor holding a stale
-    // copy cannot overwrite the real value here. `is_container_tag` decides
-    // which tags are heap-backed, so a container tag added there is refused
-    // here too.
+    // Writing a container's header bytes would leak the buffer it holds and
+    // could give two containers one buffer. The write paths handle these tags
+    // before they get here, so this refuses a caller that did not.
     if is_container_tag(type_tag) {
         return Err(ComponentFieldError::UnsupportedField {
             field: field_name.to_string(),
-            reason: "heap-backed fields are read-only here; edit them through the field accessors",
+            reason: "a heap-backed field cannot be written as bytes",
         });
     }
-    // A captured payload is written back byte for byte when its tag and its
-    // size still match the field. A restore relies on this: the editor
-    // re-creating a destroyed entity, or re-attaching a removed component,
-    // hands back the bytes an earlier read produced. A payload whose tag or
-    // size does not match is refused, and every other kind of value goes
-    // through the checks below.
-    if let FieldValue::Opaque {
-        type_tag: captured_type_tag,
-        bytes,
-    } = field_value
-    {
-        if *captured_type_tag == type_tag && bytes.len() == descriptor.size {
-            return Ok(FieldWrite {
-                row_offset: descriptor.offset,
-                bytes: bytes.clone(),
-            });
-        }
-        return Err(ComponentFieldError::TypeMismatch {
-            field: field_name.to_string(),
-            expected: type_tag,
-            found: field_value.variant_tag(),
-        });
-    }
-    // A handle field takes an asset value, written as its index and then its
-    // generation in the row's native byte order (see the module's row byte
-    // convention). The asset type itself is checked by the caller, which knows
-    // the field's record (`World::write_component_field`).
-    if let FieldValue::Asset {
-        index, generation, ..
-    } = field_value
-    {
-        if !is_handle_tag(type_tag) || descriptor.size != ASSET_HANDLE_SIZE {
-            return Err(ComponentFieldError::TypeMismatch {
-                field: field_name.to_string(),
-                expected: type_tag,
-                found: field_value.variant_tag(),
-            });
-        }
-        let mut encoded_bytes = Vec::with_capacity(ASSET_HANDLE_SIZE);
-        encode_scalar("u32", &FieldValue::U32(*index), &mut encoded_bytes);
-        encode_scalar("u32", &FieldValue::U32(*generation), &mut encoded_bytes);
-        return Ok(FieldWrite {
-            row_offset: descriptor.offset,
-            bytes: encoded_bytes,
-        });
-    }
-    // A handle field is editable, but only by an asset value.
-    if is_handle_tag(type_tag) {
-        return Err(ComponentFieldError::TypeMismatch {
-            field: field_name.to_string(),
-            expected: type_tag,
-            found: field_value.variant_tag(),
-        });
-    }
-    // An entity reference takes an entity value. The row gets the slot id, then
-    // the generation, then zeros for the padding `#[repr(C)]` inserts after
-    // them, so no row byte carries a stale value.
-    if is_entity_tag(type_tag) {
-        let FieldValue::Entity { id, generation } = field_value else {
-            return Err(ComponentFieldError::TypeMismatch {
-                field: field_name.to_string(),
-                expected: type_tag,
-                found: field_value.variant_tag(),
-            });
-        };
-        if descriptor.size != ENTITY_REFERENCE_SIZE {
-            return Err(ComponentFieldError::TypeMismatch {
-                field: field_name.to_string(),
-                expected: type_tag,
-                found: field_value.variant_tag(),
-            });
-        }
-        let mut encoded_bytes = Vec::with_capacity(ENTITY_REFERENCE_SIZE);
-        encoded_bytes.extend_from_slice(&id.to_ne_bytes());
-        encoded_bytes.extend_from_slice(&generation.to_ne_bytes());
-        encoded_bytes.resize(ENTITY_REFERENCE_SIZE, 0);
-        return Ok(FieldWrite {
-            row_offset: descriptor.offset,
-            bytes: encoded_bytes,
-        });
-    }
-    // An enum field takes an enum value that carries the field's own tag, and
-    // only a discriminant that one of its variants declares. Any other integer
-    // in a Rust enum's bytes is undefined behaviour for the code that reads it.
-    if is_enum_tag(type_tag) {
-        let type_mismatch = || ComponentFieldError::TypeMismatch {
-            field: field_name.to_string(),
-            expected: type_tag,
-            found: field_value.variant_tag(),
-        };
-        let FieldValue::Enum {
-            type_tag: value_tag,
-            discriminant,
-        } = field_value
-        else {
-            return Err(type_mismatch());
-        };
-        if *value_tag != type_tag {
-            return Err(type_mismatch());
-        }
-        let enum_tag = parse_enum_tag(type_tag).ok_or(ComponentFieldError::UnsupportedField {
-            field: field_name.to_string(),
-            reason: "the field's enum tag cannot be read",
-        })?;
-        if enum_tag.variant_name(*discriminant).is_none() {
-            return Err(ComponentFieldError::UnsupportedField {
-                field: field_name.to_string(),
-                reason: "the value is not one of the enum's variants",
-            });
-        }
-        let representation_value = enum_discriminant_value(enum_tag.representation, *discriminant)
-            .ok_or_else(type_mismatch)?;
-        let mut encoded_bytes = Vec::with_capacity(descriptor.size);
-        encode_scalar(
-            enum_tag.representation,
-            &representation_value,
-            &mut encoded_bytes,
-        );
-        if encoded_bytes.len() != descriptor.size {
-            return Err(type_mismatch());
-        }
-        return Ok(FieldWrite {
-            row_offset: descriptor.offset,
-            bytes: encoded_bytes,
-        });
-    }
-    // A `struct:` field, or any other tag the engine cannot interpret, is never
-    // writable through the generic path.
-    if !is_scalar_tag(type_tag) && !type_tag.starts_with("array:") {
-        return Err(ComponentFieldError::UnsupportedField {
-            field: field_name.to_string(),
-            reason: "the field's type is outside the editable vocabulary",
-        });
-    }
-    if let Some(inner_tag) = type_tag.strip_prefix("array:") {
-        let FieldValue::Array(element_values) = field_value else {
-            return Err(ComponentFieldError::TypeMismatch {
-                field: field_name.to_string(),
-                expected: type_tag,
-                found: field_value.variant_tag(),
-            });
-        };
-        if !is_scalar_tag(inner_tag) {
-            return Err(ComponentFieldError::UnsupportedField {
-                field: field_name.to_string(),
-                reason: "array elements are not scalar primitives",
-            });
-        }
-        if element_values.len() != descriptor.element_count {
-            return Err(ComponentFieldError::ArrayLengthMismatch {
-                field: field_name.to_string(),
-                expected: descriptor.element_count,
-                found: element_values.len(),
-            });
-        }
-        let mut encoded_bytes = Vec::with_capacity(descriptor.size);
-        for element in element_values {
-            if !encode_scalar(inner_tag, element, &mut encoded_bytes) {
-                return Err(ComponentFieldError::TypeMismatch {
+    let bytes = match (type_tag.strip_prefix("array:"), field_value) {
+        // An array is written element by element, each one checked like a field
+        // of the element's type.
+        (Some(element_tag), FieldValue::Array(element_values)) => {
+            if element_values.len() != descriptor.element_count {
+                return Err(ComponentFieldError::ArrayLengthMismatch {
                     field: field_name.to_string(),
-                    expected: inner_tag,
-                    found: element.variant_tag(),
+                    expected: descriptor.element_count,
+                    found: element_values.len(),
                 });
             }
+            let element_size = array_element_size(descriptor).unwrap_or(0);
+            let mut encoded_bytes = Vec::with_capacity(descriptor.size);
+            for array_element in element_values {
+                encoded_bytes.extend(encode_tagged(
+                    element_tag,
+                    element_size,
+                    field_name,
+                    array_element,
+                )?);
+            }
+            encoded_bytes
         }
-        return Ok(FieldWrite {
-            row_offset: descriptor.offset,
-            bytes: encoded_bytes,
-        });
-    }
+        _ => encode_tagged(type_tag, descriptor.size, field_name, field_value)?,
+    };
+    Ok(FieldWrite {
+        row_offset: descriptor.offset,
+        bytes,
+    })
+}
 
-    // A scalar field: the value must carry the exact scalar tag.
-    let mut encoded_bytes = Vec::new();
-    if encode_scalar(type_tag, field_value, &mut encoded_bytes) {
-        Ok(FieldWrite {
-            row_offset: descriptor.offset,
-            bytes: encoded_bytes,
-        })
+/// Encodes one value of a tag into exactly `value_size` bytes. It is the
+/// counterpart of [`decode_tagged`], and serves a whole field and one element
+/// of a fixed array alike.
+///
+/// # Errors
+///
+/// Returns [`ComponentFieldError::TypeMismatch`] when the value does not match
+/// the tag or the size, and [`ComponentFieldError::UnsupportedField`] when the
+/// tag is outside the editable vocabulary, or when an enum's tag cannot be read
+/// or has no such variant.
+fn encode_tagged(
+    type_tag: &'static str,
+    value_size: usize,
+    field_name: &str,
+    field_value: &FieldValue,
+) -> Result<Vec<u8>, ComponentFieldError> {
+    let build_type_mismatch = || ComponentFieldError::TypeMismatch {
+        field: field_name.to_string(),
+        expected: type_tag,
+        found: field_value.variant_tag(),
+    };
+    let mut encoded_bytes = Vec::with_capacity(value_size);
+    match field_value {
+        // A captured payload is written back byte for byte when its tag and its
+        // size still match. A restore relies on this: the editor re-creating a
+        // destroyed entity, or re-attaching a removed component, hands back the
+        // bytes an earlier read produced.
+        FieldValue::Opaque {
+            type_tag: captured_type_tag,
+            bytes,
+        } => {
+            if *captured_type_tag != type_tag || bytes.len() != value_size {
+                return Err(build_type_mismatch());
+            }
+            encoded_bytes.extend_from_slice(bytes);
+        }
+        // An asset value is written as its index and then its generation, in the
+        // row's native byte order (see the module's row byte convention). The
+        // asset type itself is checked by the caller, which knows the field's
+        // record (`World::write_component_field`).
+        FieldValue::Asset {
+            index, generation, ..
+        } if is_handle_tag(type_tag) => {
+            encoded_bytes.extend_from_slice(&index.to_ne_bytes());
+            encoded_bytes.extend_from_slice(&generation.to_ne_bytes());
+        }
+        // The row gets the slot id, then the generation, then zeros for the
+        // padding `#[repr(C)]` inserts after them, so no row byte carries a
+        // stale value.
+        FieldValue::Entity { id, generation } if is_entity_tag(type_tag) => {
+            encoded_bytes.extend_from_slice(&id.to_ne_bytes());
+            encoded_bytes.extend_from_slice(&generation.to_ne_bytes());
+            encoded_bytes.resize(ENTITY_REFERENCE_SIZE, 0);
+        }
+        // An enum value must carry the field's own tag and a discriminant that
+        // one of its variants declares. Any other integer in a Rust enum's bytes
+        // is undefined behaviour for the code that reads it.
+        FieldValue::Enum {
+            type_tag: value_tag,
+            discriminant,
+        } if *value_tag == type_tag => {
+            let enum_tag =
+                parse_enum_tag(type_tag).ok_or(ComponentFieldError::UnsupportedField {
+                    field: field_name.to_string(),
+                    reason: "the field's enum tag cannot be read",
+                })?;
+            if enum_tag.variant_name(*discriminant).is_none() {
+                return Err(ComponentFieldError::UnsupportedField {
+                    field: field_name.to_string(),
+                    reason: "the value is not one of the enum's variants",
+                });
+            }
+            let representation_value =
+                enum_discriminant_value(enum_tag.representation, *discriminant)
+                    .ok_or_else(build_type_mismatch)?;
+            encode_scalar(
+                enum_tag.representation,
+                &representation_value,
+                &mut encoded_bytes,
+            );
+        }
+        _ if is_scalar_tag(type_tag) => {
+            if !encode_scalar(type_tag, field_value, &mut encoded_bytes) {
+                return Err(build_type_mismatch());
+            }
+        }
+        // The tag is editable, but not with this kind of value.
+        _ if is_handle_tag(type_tag)
+            || is_entity_tag(type_tag)
+            || is_enum_tag(type_tag)
+            || type_tag.starts_with("array:") =>
+        {
+            return Err(build_type_mismatch());
+        }
+        // A `struct:` field, or any other tag the engine cannot interpret, is
+        // never writable through the generic path.
+        _ => {
+            return Err(ComponentFieldError::UnsupportedField {
+                field: field_name.to_string(),
+                reason: "the field's type is outside the editable vocabulary",
+            });
+        }
+    }
+    if encoded_bytes.len() != value_size {
+        return Err(build_type_mismatch());
+    }
+    Ok(encoded_bytes)
+}
+
+/// The value that clears a field of references: a single reference, or a fixed
+/// array of `element_count` of them. Returns `None` for any other field.
+pub(crate) fn build_cleared_references(type_tag: &str, element_count: usize) -> Option<FieldValue> {
+    let is_reference_tag = |tag: &str| is_handle_tag(tag) || tag == "entity";
+    match type_tag.strip_prefix("array:") {
+        Some(element_tag) if is_reference_tag(element_tag) => Some(FieldValue::Array(vec![
+            build_cleared_reference(element_tag);
+            element_count
+        ])),
+        None if is_reference_tag(type_tag) => Some(build_cleared_reference(type_tag)),
+        _ => None,
+    }
+}
+
+/// The value of a reference that names nothing.
+pub(crate) fn build_cleared_reference(type_tag: &str) -> FieldValue {
+    if type_tag == "entity" {
+        FieldValue::Entity {
+            id: Entity::NULL.id(),
+            generation: Entity::NULL.generation(),
+        }
     } else {
-        Err(ComponentFieldError::TypeMismatch {
-            field: field_name.to_string(),
-            expected: type_tag,
-            found: field_value.variant_tag(),
-        })
+        FieldValue::unset_asset()
     }
 }

@@ -24,8 +24,12 @@
 //! written, so a refused write leaves the row untouched.
 
 // Current crate
-use super::codec::{decode_field, encode_field_write, encode_scalar, is_scalar_tag, scalar_size};
-use super::{ComponentFieldError, FieldValue};
+use super::codec::{
+    build_cleared_references, decode_field, encode_field_write, encode_scalar, is_scalar_tag,
+    scalar_size,
+};
+use super::image::ComponentImage;
+use super::{is_container_tag, ComponentFieldError, FieldValue};
 use crate::archetype::{ArchetypeId, ComponentColumn};
 use crate::component::{ComponentId, Tick};
 use crate::component_registry::ComponentFieldDescriptor;
@@ -186,7 +190,7 @@ impl World {
     }
 
     /// [`Self::row_column`]'s mutable twin, for the write paths.
-    fn row_column_mut(
+    pub(super) fn row_column_mut(
         &mut self,
         archetype_id: ArchetypeId,
         row: usize,
@@ -354,20 +358,7 @@ impl World {
         descriptor: &ComponentFieldDescriptor,
         field_value: FieldValue,
     ) -> FieldValue {
-        match field_value {
-            FieldValue::Asset {
-                asset_type: None,
-                index,
-                generation,
-            } => FieldValue::Asset {
-                asset_type: self
-                    .asset_field_type(component_id, descriptor.name)
-                    .map(str::to_owned),
-                index,
-                generation,
-            },
-            other => other,
-        }
+        field_value.with_asset_type(self.asset_field_type(component_id, descriptor.name))
     }
 
     /// Records that the handle in `component_id`'s field `field_name` points at
@@ -394,7 +385,7 @@ impl World {
 
     /// Refuses an asset value whose type differs from the one recorded for the
     /// field. A value with no type, or a field with no recorded type, passes.
-    fn check_asset_type(
+    pub(super) fn check_asset_type(
         &self,
         component_id: ComponentId,
         field_name: &str,
@@ -446,8 +437,8 @@ impl World {
     /// variants [`Self::read_component_field`] reports. It also fails when the
     /// value is refused: [`ComponentFieldError::AssetTypeMismatch`] for an asset
     /// value of another type, and [`ComponentFieldError::UnsupportedField`] for
-    /// a heap-backed field, a tag the write path cannot edit, or a fixed array
-    /// of non-scalars. [`ComponentFieldError::TypeMismatch`] follows when the
+    /// a list whose elements are out of reach, or a tag the write path cannot
+    /// edit, on the field or on a fixed array's elements. [`ComponentFieldError::TypeMismatch`] follows when the
     /// value does not match the field's tag, and
     /// [`ComponentFieldError::ArrayLengthMismatch`] when a whole array has the
     /// wrong element count. A payload that would extend past the row reports
@@ -468,6 +459,26 @@ impl World {
             component_id,
             descriptor,
         } = self.resolve_field(entity, component_name, field_name)?;
+        let target = RowWriteTarget {
+            archetype_id,
+            row,
+            component_id,
+            component_name,
+            field_name,
+        };
+        // A text or a list is replaced as a whole container, not as bytes.
+        if is_container_tag(descriptor.type_tag) {
+            let container = self.build_container(component_id, &descriptor, &field_value)?;
+            let current_tick = self.increment_change_tick();
+            self.replace_container(&target, &descriptor, container)?;
+            return self.stamp_row_changed(
+                archetype_id,
+                row,
+                component_id,
+                component_name,
+                current_tick,
+            );
+        }
         self.check_asset_type(component_id, field_name, &field_value)?;
         let field_write = encode_field_write(&descriptor, field_name, &field_value)?;
 
@@ -481,17 +492,7 @@ impl World {
         // stamped; a `Changed<T>` filter would then compare equal ticks and
         // never report the edit.
         let current_tick = self.increment_change_tick();
-        self.apply_row_write(
-            RowWriteTarget {
-                archetype_id,
-                row,
-                component_id,
-                component_name,
-                field_name,
-            },
-            field_write.row_offset,
-            &field_write.bytes,
-        )?;
+        self.apply_row_write(target, field_write.row_offset, &field_write.bytes)?;
         self.stamp_row_changed(
             archetype_id,
             row,
@@ -505,22 +506,15 @@ impl World {
     /// from field values starts from ([`Self::build_component_image`]). That is
     /// the editor's Add Component, and a field a scene document leaves out.
     ///
-    /// Call it after the component has registered its field layout. A component
-    /// with a heap-owning field (`Vec`, `String`, a dynamic buffer) records
-    /// nothing and still starts from zeros. Copying its default bytes would
-    /// leave the image pointing at a buffer that the dropped default frees.
+    /// Call it after the component has registered its field layout. The default
+    /// contents of a text or list field are not kept: a built component starts
+    /// with these empty.
     pub fn record_component_default<T>(&mut self)
     where
         T: crate::component::Component + Default,
     {
         let component_id = crate::component::ComponentId::of::<T>();
-        let Some(layout) = self.component_field_layout(component_id) else {
-            return;
-        };
-        if layout
-            .iter()
-            .any(|descriptor| super::is_container_tag(descriptor.type_tag))
-        {
+        if self.component_field_layout(component_id).is_none() {
             return;
         }
         let default_value = T::default();
@@ -528,7 +522,9 @@ impl World {
         let mut component_image = vec![0u8; component_size];
         // SAFETY: `default_value` is a live `T` of `component_size` bytes and
         // `component_image` holds that many writable bytes, with no overlap.
-        // The type has no heap buffer (checked above), so only plain bytes copy.
+        // A copied pointer to something the default owns is never followed:
+        // `build_component_image` replaces each text and list field, and
+        // refuses a component that owns anything else.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (&default_value as *const T).cast::<u8>(),
@@ -551,8 +547,9 @@ impl World {
     /// registry, which is the correct lookup for this path.
     ///
     /// The image starts from the default value the component recorded, when
-    /// there is one, and from zeros otherwise. A missing or empty layout is
-    /// refused, because the image is built and checked field by field.
+    /// there is one, and from zeros and unset references otherwise. Text and
+    /// list fields start empty. A missing or empty layout is refused, because the image is built
+    /// and checked field by field.
     ///
     /// # Errors
     ///
@@ -566,12 +563,13 @@ impl World {
     /// [`ComponentFieldError::TypeMismatch`],
     /// [`ComponentFieldError::ArrayLengthMismatch`] or
     /// [`ComponentFieldError::UnsupportedField`], the last also for a value
-    /// that would extend past the image.
+    /// that would extend past the image, and for a component with a field that
+    /// owns something other than a text or a list.
     pub fn build_component_image(
         &self,
         component_name: &str,
         fields: &[(String, FieldValue)],
-    ) -> Result<Vec<u8>, ComponentFieldError> {
+    ) -> Result<ComponentImage, ComponentFieldError> {
         // Step 1: find the component through the registry. An ambiguous name
         // means two registrations claim it, so there is no single component to
         // build an image for. It counts as not found, which is the safe answer
@@ -591,12 +589,47 @@ impl World {
         // Step 2: start from the component's default value when its
         // registration recorded one, and from zeros otherwise, then write each
         // supplied value into it.
-        let mut component_image = self
+        let unbuildable_fields = self.unbuildable_fields.get(&component_id);
+        if let Some(field_name) = unbuildable_fields.and_then(|field_names| field_names.first()) {
+            return Err(ComponentFieldError::UnsupportedField {
+                field: field_name.clone(),
+                reason: "it owns data that field values cannot describe",
+            });
+        }
+        let default_bytes = self
             .component_default_images
             .get(&component_id)
             .filter(|default_image| default_image.len() == component_size)
-            .cloned()
-            .unwrap_or_else(|| vec![0u8; component_size]);
+            .cloned();
+        let starts_from_zeros = default_bytes.is_none();
+        let mut component_image = ComponentImage::new(
+            component_id,
+            default_bytes.unwrap_or_else(|| vec![0u8; component_size]),
+            unbuildable_fields.is_some(),
+        );
+        // A zeroed reference names the first asset or the first entity, so
+        // every reference is cleared before the given values are written.
+        if starts_from_zeros {
+            for descriptor in layout {
+                let cleared_references =
+                    build_cleared_references(descriptor.type_tag, descriptor.element_count);
+                if let Some(cleared_references) = cleared_references {
+                    write_value_into_image(descriptor, &cleared_references, &mut component_image)?;
+                }
+            }
+        }
+        // Zeroed bytes are not a valid `Vec` or `String`, so each of these
+        // fields gets an empty container, or the one its value describes.
+        for descriptor in layout
+            .iter()
+            .filter(|descriptor| is_container_tag(descriptor.type_tag))
+        {
+            let field_value = fields
+                .iter()
+                .find(|(field_name, _)| field_name == descriptor.name)
+                .map(|(_, field_value)| field_value);
+            self.add_container_to_image(descriptor, field_value, &mut component_image)?;
+        }
         for (field_name, field_value) in fields {
             let descriptor = layout
                 .iter()
@@ -605,15 +638,11 @@ impl World {
                     component: component_name.to_string(),
                     field: field_name.clone(),
                 })?;
+            if is_container_tag(descriptor.type_tag) {
+                continue;
+            }
             self.check_asset_type(component_id, field_name, field_value)?;
-            let field_write = encode_field_write(descriptor, field_name, field_value)?;
-            let target = component_image
-                .get_mut(field_write.row_offset..field_write.row_offset + field_write.bytes.len())
-                .ok_or(ComponentFieldError::UnsupportedField {
-                    field: field_name.clone(),
-                    reason: "write extends past the component image",
-                })?;
-            target.copy_from_slice(&field_write.bytes);
+            write_value_into_image(descriptor, field_value, &mut component_image)?;
         }
         Ok(component_image)
     }
@@ -816,6 +845,30 @@ impl World {
 // =============================================================================
 // Free Functions
 // =============================================================================
+
+/// Writes the value of a field that is neither a text nor a list into a
+/// component image.
+///
+/// # Errors
+///
+/// As [`encode_field_write`], and [`ComponentFieldError::UnsupportedField`]
+/// when the value would extend past the image.
+fn write_value_into_image(
+    descriptor: &ComponentFieldDescriptor,
+    field_value: &FieldValue,
+    component_image: &mut ComponentImage,
+) -> Result<(), ComponentFieldError> {
+    let field_write = encode_field_write(descriptor, descriptor.name, field_value)?;
+    component_image
+        .bytes_mut()
+        .get_mut(field_write.row_offset..field_write.row_offset + field_write.bytes.len())
+        .ok_or_else(|| ComponentFieldError::UnsupportedField {
+            field: descriptor.name.to_owned(),
+            reason: "write extends past the component image",
+        })?
+        .copy_from_slice(&field_write.bytes);
+    Ok(())
+}
 
 /// Formats a copied component row for native debugger helpers.
 ///

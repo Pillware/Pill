@@ -54,8 +54,20 @@ impl EditorCommand {
     /// history entries are. Without that, undoing a delete would restore the
     /// entity under a new handle while the selection restore still named the
     /// destroyed one, and the selection would come back pointing at nothing.
+    ///
+    /// The caller owns the history, so nothing here can connect the batch to an
+    /// undo step. A scene change is therefore settled as one no undo reverses.
     pub fn apply_recorded(engine: &mut Engine, commands: &[EditorCommand]) -> RecordedApplyOutcome {
-        Self::apply_recorded_observed(engine, commands, &mut NoopObserver)
+        let revision_before = crate::scene_workflow::read_current_revision(engine.world());
+        let recorded = Self::apply_recorded_observed(engine, commands, &mut NoopObserver);
+        if recorded.scene_changed {
+            if let Some(scene_revisions) =
+                crate::scene_workflow::scene_revisions_mut(engine.world_mut())
+            {
+                scene_revisions.settle_unrecorded_change(revision_before);
+            }
+        }
+        recorded
     }
 
     /// [`Self::apply_recorded`], reporting each applied command to `observer`.
@@ -64,6 +76,11 @@ impl EditorCommand {
     /// may queue follow-up commands. A follow-up runs right after the command
     /// that queued it, inside the same history step, and never reaches the
     /// observer again, so a callback cannot re-enter itself.
+    ///
+    /// Every command that changes the scene gives it a new revision. When
+    /// [`RecordedApplyOutcome::scene_changed`] is set, the caller must settle
+    /// that revision: as an undo step, as a replay, or as a change no undo
+    /// reverses.
     pub(crate) fn apply_recorded_observed(
         engine: &mut Engine,
         commands: &[EditorCommand],
@@ -83,17 +100,16 @@ impl EditorCommand {
             }
             match Self::apply_one(engine, &working_commands[index]) {
                 Ok(command_outcome) => {
-                    // Only an undoable edit makes the document unsaved. Pause,
-                    // step, the gizmo tool and the grid leave the marker
-                    // alone, and the scene commands clear it themselves.
-                    if working_commands[index].recordable()
-                        && !working_commands[index].edits_settings()
-                    {
-                        crate::scene_workflow::mark_dirty(engine.world_mut());
-                    }
+                    Self::record_scene_change(
+                        engine,
+                        &working_commands[index],
+                        &command_outcome,
+                        &mut recorded,
+                    );
                     let CommandOutcome {
                         inverse,
                         entity_remap: remap,
+                        is_unchanged: _,
                     } = command_outcome;
                     if let Some(inverse) = &inverse {
                         recorded.inverses.push(inverse.clone());
@@ -152,9 +168,7 @@ impl EditorCommand {
         }
         match Self::apply_one(engine, command) {
             Ok(outcome) => {
-                if command.recordable() {
-                    crate::scene_workflow::mark_dirty(engine.world_mut());
-                }
+                Self::record_scene_change(engine, command, &outcome, recorded);
                 match outcome.inverse {
                     Some(inverse) => recorded.inverses.push(inverse),
                     None => recorded.fully_invertible = false,
@@ -169,6 +183,24 @@ impl EditorCommand {
                     .push((command_index, format!("follow-up {command:?}: {message}")));
                 recorded.fully_invertible = false;
             }
+        }
+    }
+
+    /// Gives the scene a new revision when an applied command changed it.
+    fn record_scene_change(
+        engine: &mut Engine,
+        command: &EditorCommand,
+        command_outcome: &CommandOutcome,
+        recorded: &mut RecordedApplyOutcome,
+    ) {
+        if !command.edits_scene() || command_outcome.is_unchanged {
+            return;
+        }
+        recorded.scene_changed = true;
+        if let Some(scene_revisions) =
+            crate::scene_workflow::scene_revisions_mut(engine.world_mut())
+        {
+            scene_revisions.record_edit();
         }
     }
 
@@ -189,18 +221,51 @@ impl EditorCommand {
             if !view.editable {
                 continue;
             }
-            let fields = view
-                .fields
-                .iter()
-                .map(|descriptor| descriptor.name.to_string())
-                .zip(view.field_values.iter().cloned())
-                .collect();
+            let fields = Self::capture_component_fields(engine, entity, &view.type_name)?;
             seeds.push(ComponentSeed {
                 type_name: view.type_name,
                 fields,
             });
         }
         Ok(seeds)
+    }
+
+    /// Captures every field value of one component, with lists in full, so a
+    /// restore can write them back.
+    ///
+    /// A list whose elements the engine cannot read is left out with a
+    /// warning. Writing its bare count back would fail the whole restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the component when its fields cannot be read.
+    fn capture_component_fields(
+        engine: &Engine,
+        entity: Entity,
+        component: &str,
+    ) -> Result<Vec<(String, FieldValue)>, String> {
+        let world = engine.world();
+        let field_values = world
+            .read_component_fields_in_full(entity, component)
+            .map_err(|error| format!("`{component}` cannot be captured: {error}"))?;
+        let layout = world
+            .resolve_entity_component_id(entity, component)
+            .and_then(|component_id| world.component_field_layout(component_id))
+            .unwrap_or_default();
+        let mut captured_fields = Vec::with_capacity(layout.len());
+        for (descriptor, field_value) in layout.iter().zip(field_values) {
+            if matches!(field_value, FieldValue::List { .. }) {
+                pill_core::warn!(
+                    target: telemetry_target::EDITOR,
+                    component = component,
+                    field = descriptor.name,
+                    "undo will bring this list back empty: its elements cannot be read"
+                );
+                continue;
+            }
+            captured_fields.push((descriptor.name.to_string(), field_value));
+        }
+        Ok(captured_fields)
     }
 
     /// Applies one command and returns the outcome the recording layer keeps.

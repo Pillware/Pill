@@ -128,9 +128,11 @@ pub fn import_scene_document(
         .get_resource_mut::<crate::asset::AssetManager>()
         .ok_or_else(|| "the engine has no AssetManager".to_string())?;
     // Step 3: Import the scene and read its document back out. The guid comes
-    // from the file's own header, which a standalone scene always carries.
+    // from the file's own header, which a standalone scene always carries. A
+    // scene that is already loaded is read again, because its file may have
+    // changed since.
     let scene_import = assets
-        .import_standalone_asset::<Scene>(Path::new(path))
+        .reimport_standalone::<Scene>(Path::new(path))
         .map_err(|error| format!("`{path}` did not load: {error}"))?;
     let guid = scene_import.guid;
     let document = assets
@@ -144,19 +146,18 @@ pub fn import_scene_document(
 ///
 /// The world's [`AssetDatabase`] comes first, when the host built one: a
 /// shipped pack's index, or an index of the project's files. Without it, the
-/// index is built from the mounted asset directory, and it is empty when
-/// nothing is mounted. That preference is what lets a guid-only reference
+/// index is built from the mounted asset directory and the modules' resource
+/// directories, and it is empty when nothing is mounted. That preference is what lets a guid-only reference
 /// resolve in a pack build, where no directory is mounted.
 pub fn scene_database(engine: &Engine) -> AssetDatabase {
     let world = engine.world();
     if let Some(database) = world.get_resource::<AssetDatabase>() {
         return database.clone();
     }
-    let Some(asset_directory) = asset_store::mounted_directory() else {
-        return AssetDatabase::new();
-    };
     match world.get_resource::<ImportRegistry>() {
-        Some(registry) => AssetDatabase::from_directory(&asset_directory, registry),
+        Some(registry) => {
+            AssetDatabase::from_directories(&asset_store::asset_directories(), registry)
+        }
         None => AssetDatabase::new(),
     }
 }

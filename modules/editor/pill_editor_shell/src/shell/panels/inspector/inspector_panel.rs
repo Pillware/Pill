@@ -792,6 +792,7 @@ mod tests {
                 standalone: false,
                 has_meta: false,
                 guid: None,
+                guid_owner: None,
             },
             import_settings_document: Some(serde_json::json!({ "mips": 4 })),
             references: Vec::new(),
@@ -1081,6 +1082,7 @@ mod tests {
                 standalone: false,
                 has_meta: false,
                 guid: None,
+                guid_owner: None,
             },
             import_settings_document: Some(serde_json::json!({
                 "texture_type": "Color",
@@ -1328,6 +1330,7 @@ mod tests {
                 standalone: true,
                 has_meta: false,
                 guid: None,
+                guid_owner: None,
             },
             import_settings_document: Some(serde_json::json!({
                 "debug_draw": true,
